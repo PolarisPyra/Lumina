@@ -5,7 +5,7 @@
 use margrete_format::ugr::{self, Course, CourseClass, DamageCondition, FieldWall, HealCondition, Track};
 
 /// Tools > Create Course under Wine: the dialog's defaults, every track a random level 1, no
-/// duplicates, every special control on with the speed set to 1.25 (`re/README.md`, "Course
+/// duplicates, every special control on with the speed set to 1.25 (`research/README.md`, "Course
 /// export").
 const ORIGINAL: &[u8] = include_bytes!("data/course.ugr");
 

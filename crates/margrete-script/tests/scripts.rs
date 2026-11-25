@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use margrete_script::{Element, RunErrorStatus, ScriptRunner, VariableKind, beat_value, load_scripts};
 
 fn bundled_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts/slide")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../research/margrete/scripts/slide")
 }
 
 fn fixture(name: &str) -> PathBuf {

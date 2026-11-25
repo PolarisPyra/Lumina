@@ -1,7 +1,7 @@
 # Edit commands
 
 What each Edit and Transform command in Margrete 1.9.3 does to the chart, from the decompiled
-handlers (`re/out/decomp_edit_*.c`, regeneration commands in `re/README.md`). The Rust
+handlers (`research/out/decomp_edit_*.c`, regeneration commands in `research/README.md`). The Rust
 implementation is the `margrete-edit` crate; each section names its function.
 
 Terms: a *root* is a note with no parent (a TAP, the begin of a HOLD, SLIDE or AIR-CRUSH, …).
@@ -29,8 +29,8 @@ restores the same states.
 
 ## Saving and the title — `History::is_modified`, `Shell`
 
-Decompiles: `re/out/decomp_doc_*.c`, `decomp_frame_title.c`, `decomp_view_cursor_restore.c`
-and `decomp_import_*.c` (commands in `re/README.md`).
+Decompiles: `research/out/decomp_doc_*.c`, `decomp_frame_title.c`, `decomp_view_cursor_restore.c`
+and `decomp_import_*.c` (commands in `research/README.md`).
 
 - **Modified.** Each committed step gets the next number, starting at 1 (`FUN_1400f02d0`).
   Saving remembers the number of the step the chart is at, or 0 below the first
@@ -76,8 +76,8 @@ old file whole, and the new file gets the default mode for new files, not the ol
 
 ## New window — `margrete_app::command_line`
 
-Decompiles: `re/out/decomp_new_window.c` and `decomp_command_line_info.c` (commands in
-`re/README.md`).
+Decompiles: `research/out/decomp_new_window.c` and `decomp_command_line_info.c` (commands in
+`research/README.md`).
 
 - **File > New window** (`FUN_1400ea590`, command 33024) starts the program again with
   `/windowPosLeft=X /windowPosTop=Y`. The position is the window's rectangle moved 15 pixels
@@ -136,11 +136,11 @@ File > Open Recent lists them in place of its placeholder entry (`ID_FILE_MRU_FI
 stays, disabled, while the list is empty. Each entry is its number and the path, by the file
 name alone when the file is in the current folder, shortened by `AfxAbbreviatePath` to 30
 characters: the drive and first folder, `\...`, and as many of the last folders as fit, or the
-file name alone (`re/wine/shots/orig-open-recent.png`). Opening a chart, Save and Save As put
+file name alone (`research/wine/shots/orig-open-recent.png`). Opening a chart, Save and Save As put
 its file first; an import does not, as the document has no file. An entry whose file cannot be
 read leaves the list (`CWinApp::OnOpenRecentFile`). The port does the same
 (`settings::recent_file_label`, `Shell::open_recent`) with `/` as the root where Windows has a
-drive, so a Linux path keeps one folder more before `/...` (`re/wine/shots/port-open-recent.png`).
+drive, so a Linux path keeps one folder more before `/...` (`research/wine/shots/port-open-recent.png`).
 It compares paths exactly, where Windows ignores case.
 
 The port keeps the same keys and values in an INI file, `Margrete2_<lang>.ini`, in
@@ -180,7 +180,7 @@ The port does the same (`i18n::init`, called before the preferences are read), e
 its default is English: it always lists `en_US` "English (US)" (after the others when the
 `lang_list` lacks it), and uses `en_US` when `conf` names no listed language. The app dir is
 the program's folder, or `MARGRETE_APP_DIR` when set. Its texts are tables generated from both resources
-(`i18n/resources.rs`, by `re/tools/text_table.py`; the menus by `re/tools/menu_table.py`):
+(`i18n/resources.rs`, by `research/tools/text_table.py`; the menus by `research/tools/menu_table.py`):
 `i18n::string` gives a string table entry, `i18n::dialog` a dialog template's text by its
 English text. A language other than `en_US` and `ja_JP` that a `lang_list` adds is listed and
 chosen as in the original, but the port has only the two languages' texts and shows Japanese

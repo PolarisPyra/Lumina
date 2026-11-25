@@ -1,7 +1,7 @@
 # Extensions
 
 Margrete 1.9.3 loads plugins: Windows x64 DLLs with a COM-style interface
-(`re/research/04-plugin-sdk.md`). A Linux process cannot load them, so the port loads Lua 5.3
+(`research/research/04-plugin-sdk.md`). A Linux process cannot load them, so the port loads Lua 5.3
 scripts in their place. The folder, the description files, the settings key, the menu and
 dialog 570 stay as in Margrete. Only the DLL becomes a Lua file, and the SDK's interfaces become
 Lua objects with the same method names.
@@ -158,7 +158,7 @@ dialog, choose and check the sample, confirm, then run it:
 ```sh
 mkdir -p target/test-scratch/app/plugins
 cp samples/extensions/MargretePluginSample.* target/test-scratch/app/plugins/
-MARGRETE_APP_DIR=$PWD/target/test-scratch/app re/wine/shot-port.sh click:429,38 shot:ext-menu \
+MARGRETE_APP_DIR=$PWD/target/test-scratch/app research/wine/shot-port.sh click:429,38 shot:ext-menu \
     click:478,88 screen:ext-dialog click:480,281 click:404,281 screen:ext-checked click:751,567 \
     click:429,38 shot:ext-menu2 click:478,59 screen:ext-message
 rm -r target/test-scratch/app

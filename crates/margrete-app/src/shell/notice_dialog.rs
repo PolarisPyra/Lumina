@@ -6,7 +6,7 @@
 //! button. However it is closed, a ticked check box is remembered under
 //! `DontShowMeThisDialogAgain` and the notice is not shown again; playback starts once it is
 //! closed. The layout and the colors were measured on the original running under Wine
-//! (`re/wine/shots/orig-play-notice-crop.png`, `docs/rendering.md` §8).
+//! (`research/wine/shots/orig-play-notice-crop.png`, `docs/rendering.md` §8).
 
 // Rust guideline compliant 2026-10-09
 

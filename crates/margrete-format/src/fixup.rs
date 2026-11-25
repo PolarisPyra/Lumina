@@ -5,8 +5,8 @@
 //! - [`upgrade_legacy`] runs when File > Import opens a `.ugc` file older than `@VER 8`:
 //!   `FUN_140063ba0` (AIR-CRUSH steps), then `FUN_140064720` (ExTAP Out-In).
 //!
-//! Sources: `re/out/decomp_ugc_import_open.c`, `re/out/crush_fix.asm` and
-//! `re/out/decomp_crush_helpers.c`.
+//! Sources: `research/out/decomp_ugc_import_open.c`, `research/out/crush_fix.asm` and
+//! `research/out/decomp_crush_helpers.c`.
 
 // Rust guideline compliant 2026-10-09
 

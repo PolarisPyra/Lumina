@@ -3,7 +3,7 @@
 Tools > Create Course (dialog 500) exports a UMIGURI course: three tracks played in a row
 with a shared LIFE gauge. The writer is `FUN_14002ef90`, the handler of the dialog's Export
 button; the dialog's defaults come from `FUN_14002e5d0`. Both are in
-`re/out/decomp_ugr.c`, their helpers in `re/out/decomp_ugr_helpers.c` (`re/README.md`,
+`research/out/decomp_ugr.c`, their helpers in `research/out/decomp_ugr_helpers.c` (`research/README.md`,
 "Course export", shows how to regenerate them). The port's writer is
 `margrete_format::ugr`.
 

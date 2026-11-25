@@ -283,7 +283,7 @@ fn reserved_note_types_load_as_roots() {
     assert_eq!(chart.notes[1].kind, NoteKind::Reserved13);
 }
 
-/// Margrete 1.9.3 saving a File > New chart (see `re/README.md` to make it again).
+/// Margrete 1.9.3 saving a File > New chart (see `research/README.md` to make it again).
 const ORIGINAL_NEW: &[u8] = include_bytes!("data/original-new.mgxc");
 
 #[test]

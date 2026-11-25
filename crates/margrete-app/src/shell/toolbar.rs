@@ -1,9 +1,9 @@
 //! The toolbars and the status bar, drawn as Margrete's dark visual manager draws them.
 //!
 //! The button order is the `RT_TOOLBAR` resources'; the colors are
-//! `MargreteVisualManagerDarkMode`'s (`re/out/decomp_visual_manager_dark.c`). Sizes and the
+//! `MargreteVisualManagerDarkMode`'s (`research/out/decomp_visual_manager_dark.c`). Sizes and the
 //! controls MFC puts in place of some buttons were measured on the original running under Wine
-//! (`re/wine/run-original.sh`); see `docs/rendering.md` §8.
+//! (`research/wine/run-original.sh`); see `docs/rendering.md` §8.
 
 // Rust guideline compliant 2026-10-09
 

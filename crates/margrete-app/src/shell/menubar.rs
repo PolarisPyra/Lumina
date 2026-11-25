@@ -1,9 +1,9 @@
 //! The menu bar and its menus, drawn as Margrete's dark visual manager draws them.
 //!
 //! `InitInstance` (`FUN_1400bd390`) makes `MargreteVisualManagerDarkMode` the visual manager of
-//! every MFC bar, so the colors here are that class's (`re/out/decomp_visual_manager_dark.c`).
+//! every MFC bar, so the colors here are that class's (`research/out/decomp_visual_manager_dark.c`).
 //! Sizes, the check mark, the bullet and the arrow were measured on the original running under
-//! Wine (`re/wine/run-original.sh`); see `docs/rendering.md` §7.
+//! Wine (`research/wine/run-original.sh`); see `docs/rendering.md` §7.
 
 // Rust guideline compliant 2026-10-09
 

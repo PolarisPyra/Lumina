@@ -11,7 +11,7 @@ fn workspace() -> &'static Path {
 fn draw(options: Options) -> margrete_image::ChartImage {
     let root = workspace();
     let chart = margrete_format::mgxc::read(&std::fs::read(root.join("samples/sample.mgxc")).unwrap()).unwrap();
-    let icons = NoteIcons::load(&root.join("..")).unwrap();
+    let icons = NoteIcons::load(&root.join("research/margrete")).unwrap();
     let font = std::fs::read(root.join("crates/margrete-app/assets/fonts/Inter-Regular.ttf")).unwrap();
     render(&chart, options, &icons, &font).unwrap()
 }
@@ -45,7 +45,7 @@ fn dump_for_comparison() {
 #[test]
 fn lines_match_the_original() {
     for (name, options) in [("plain", Options::default()), ("wide", Options { extended_field: true, ..Options::default() })] {
-        let reference = tiny_skia::Pixmap::load_png(workspace().join(format!("re/wine/shots/convert-{name}.png"))).unwrap();
+        let reference = tiny_skia::Pixmap::load_png(workspace().join(format!("research/wine/shots/convert-{name}.png"))).unwrap();
         let port = draw(options).to_rgba();
         let (mut lines, mut covered) = (0, 0);
         for (i, pixel) in reference.pixels().iter().enumerate() {

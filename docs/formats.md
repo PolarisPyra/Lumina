@@ -1,6 +1,6 @@
 # Margrete 1.9.3 — File Formats
 
-Every statement here is traceable to a decompiled function in `re/out/` (see `re/README.md` for
+Every statement here is traceable to a decompiled function in `research/out/` (see `research/README.md` for
 how to regenerate those dumps). "Confirmed" means it was read from the original binary;
 "cross-checked" means a third-party implementation agrees. Open questions are listed at the end
 of each section rather than guessed silently.
@@ -8,7 +8,7 @@ of each section rather than guessed silently.
 ## 1. `.mgxc` — native chart (binary, little-endian)
 
 Writer: `FUN_14005a2c0` (top level), `FUN_14005a4e0` (`meta`), `FUN_14005ba50` (`evnt`), per-note
-serializer `FUN_14005c150` (`dat2`). Reader: `FUN_140060b10`. Dump: `re/out/decomp_mgxc_binary.c`.
+serializer `FUN_14005c150` (`dat2`). Reader: `FUN_140060b10`. Dump: `research/out/decomp_mgxc_binary.c`.
 
 ### 1.1 Container
 
@@ -100,7 +100,7 @@ The writer emits the kinds in this order:
 
 One flat list in pre-order: every note is followed by its attached notes (see 1.5.1).
 Reader `FUN_140060b10` → per-block `FUN_140062390`; writer per note `FUN_14005c150`.
-Dump: `re/out/decomp_mgxc_dat2.c`.
+Dump: `research/out/decomp_mgxc_dat2.c`.
 
 ```
 offset  v4 (current)        v2, v3              v1 (`data` block, 16 bytes)
@@ -290,10 +290,10 @@ Rust: `margrete_format::mgcf::write`. Margrete only uses it for Copy (`FUN_1400c
 
 Margrete 1.9.3 writes this format from File > Export (Rust: `margrete_format::ugc::write`) and
 reads it from File > Import Other Format File (§3.4).
-Sources: `re/out/decomp_ugc_writer.c` (`FUN_14007a180` top level), `re/out/decomp_mgxc.c` line 4811
+Sources: `research/out/decomp_ugc_writer.c` (`FUN_14007a180` top level), `research/out/decomp_mgxc.c` line 4811
 (`FUN_14007a2f0` header),
-`re/out/decomp_ugc_writer_notes.c` and `re/out/ugc_writer_notes.asm` (`FUN_14007b6c0` notes),
-`re/out/decomp_variation.c` (`FUN_14004b000` colour codes), and `re/out/decomp_edit_workers.c`
+`research/out/decomp_ugc_writer_notes.c` and `research/out/ugc_writer_notes.asm` (`FUN_14007b6c0` notes),
+`research/out/decomp_variation.c` (`FUN_14004b000` colour codes), and `research/out/decomp_edit_workers.c`
 (`FUN_140048f50` slide outline cache).
 
 ### 3.1 Layout
@@ -408,7 +408,7 @@ use the outline for AIR-CRUSH.
 
 Rust: `margrete_format::ugc::read`, which returns the chart, whether the file is legacy, and the
 upgrades applied to it. The importer is `FUN_14007d5e0`. The open handler `FUN_1400d1150`
-(`re/out/decomp_ugc_import_sort.c`) runs the legacy upgrades of §3.5 after it. Module docs in
+(`research/out/decomp_ugc_import_sort.c`) runs the legacy upgrades of §3.5 after it. Module docs in
 `crates/margrete-format/src/ugc/read/` name the function behind each step.
 
 - **Text:** the file is converted from UTF-8 to UTF-16. Invalid bytes become U+FFFD, and a
@@ -450,8 +450,8 @@ upgrades applied to it. The importer is `FUN_14007d5e0`. The open handler `FUN_1
 Files before `@VER 8` are *legacy*. After importing one, Margrete runs `FUN_140063ba0` and then
 `FUN_140064720`. If either changed something, it shows message 577 ("The chart is fixed due to
 extinct notes have been included."). Rust: the `upgrades` of the import, applied by
-`margrete_format::ugc::read`. Sources: `re/out/decomp_ugc_import_open.c`, `re/out/crush_fix.asm`
-and `re/out/decomp_crush_helpers.c`.
+`margrete_format::ugc::read`. Sources: `research/out/decomp_ugc_import_open.c`, `research/out/crush_fix.asm`
+and `research/out/decomp_crush_helpers.c`.
 
 **AIR-CRUSH steps** (`FUN_140063ba0`) apply to each top-level AIR-CRUSH begin with interval 0.
 
@@ -507,7 +507,7 @@ never produces an AIR-CRUSH begin without parts; the port leaves such a note unc
 Rust: `margrete_format::sus::read`, which returns the chart and the upgrades applied to it. The
 importer is `FUN_14006de30`; the header parser is `FUN_14006a330`, and the note parser is
 `FUN_14006bfb0`. Module docs in `crates/margrete-format/src/sus/` name the function behind each
-step. Sources: `re/out/decomp_sus_import.c` and `re/out/decomp_sus_helpers.c`.
+step. Sources: `research/out/decomp_sus_import.c` and `research/out/decomp_sus_helpers.c`.
 
 - **Text:** decoded and split into lines like `.ugc` (§3.4).
 - **Lines** match `^#([a-zA-Z0-9]+)[ :]\s*([\s\S]*)$`. The line is passed to the regex as a C
@@ -599,7 +599,7 @@ INI-style section `Settings`, application key `inonote.margrete.1.0.0.0`; key li
 
 ## 6. Slide scripts (Lua 5.3)
 
-`margrete_script`; sources in `re/out/decomp_script*.c` (`re/README.md` §Script SLIDE).
+`margrete_script`; sources in `research/out/decomp_script*.c` (`research/README.md` §Script SLIDE).
 
 ### 6.1 Catalog (`FUN_140095950`)
 

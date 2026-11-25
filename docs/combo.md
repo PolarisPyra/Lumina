@@ -3,7 +3,7 @@
 How Margrete builds the points that make up the combo (Tools > Calculate combo, and the COMBO
 pane while playing). `margrete_edit::combo` implements both builders; this is the analysis it
 follows, checked against the disassembly. Regenerate the sources with the `decomp_player*.c`
-commands in `re/README.md`.
+commands in `research/README.md`.
 
 Sources: `decomp_player_parts.c` (lines 238-939 and 940-1835), and disassembly
 checked with `objdump -d -M intel` over 0x14004b1e0-0x14004beb0 and
@@ -357,7 +357,7 @@ so any sort by tick gives the same result (no dedup).
 
 ## 9. Tools > Calculate Combo (FUN_1400e1880)
 
-The handler of command 32938 (`re/out/decomp_calculate_combo.c`) builds the entries with the
+The handler of command 32938 (`research/out/decomp_calculate_combo.c`) builds the entries with the
 same builder the player picks (legacy when `xver < 1` and `ForceFixedJudgment` is off), sorts
 them with FUN_14004dcc0 and counts them by kind (+0x4), long_attr (+0x8) and flag (+0xC):
 
@@ -387,6 +387,6 @@ FLICK: 2
 ```
 
 It is shown with `AfxMessageBox(text, MB_ICONINFORMATION)` (FUN_140100198, `0x40`). The
-numbers above are the original's under Wine for `samples/sample.mgxc` (`re/wine/shots/calculate-combo-original.png`), and the port gives the
+numbers above are the original's under Wine for `samples/sample.mgxc` (`research/wine/shots/calculate-combo-original.png`), and the port gives the
 same. `margrete_edit::combo::combo_points` returns the entries and `ComboCount` counts them.
 The port shows the title line as the prompt's message and the counts as its detail.

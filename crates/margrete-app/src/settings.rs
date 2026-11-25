@@ -487,7 +487,7 @@ mod tests {
 
     #[test]
     fn long_paths_are_shortened_as_mfc_does() {
-        // The cases of re/wine/shots/orig-open-recent.png as Linux paths. The root is "/" where
+        // The cases of research/wine/shots/orig-open-recent.png as Linux paths. The root is "/" where
         // Windows has "C:\", so one more folder fits after "/...".
         assert_eq!(abbreviate("/home/very long folder name here/another folder/song.mgxc", 30), "/home/.../song.mgxc");
         assert_eq!(abbreviate("/x/y/z/w/v/u/t/s/r/q/p/o/n/m/l/k/chart.mgxc", 30), "/x/.../p/o/n/m/l/k/chart.mgxc");

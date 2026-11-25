@@ -41,7 +41,7 @@ const CLIENT: (i32, i32) = (409, 166);
 /// Left, top, width and height in dialog units of the canvas (button 1132).
 const CANVAS_AT: (i32, i32, i32, i32) = (12, 12, 192, 138);
 /// Inset in pixels of the drawn area from the canvas window's edge, under its one-pixel
-/// `MENU_BORDER` frame (measured under Wine, `re/wine/shots/curve-dialog.png`).
+/// `MENU_BORDER` frame (measured under Wine, `research/wine/shots/curve-dialog.png`).
 const CANVAS_INSET: f32 = 2.0;
 /// Left, top and width in dialog units of the "> TIME >" text under the canvas, centered.
 const TIME_AT: (i32, i32, i32) = (12, 150, 192);

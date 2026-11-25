@@ -1,8 +1,8 @@
 # Margrete 1.9.3 — Feature Inventory
 
 Source of truth: static analysis of `Margrete.exe` v1.9.3-89c5cdc (MFC Feature Pack, x64,
-Direct2D/GDI+), `i18n/en_US.dll`, bundled data and scripts. Raw dumps live in `re/out/`
-(regenerate with `re/tools/dump_resources.py`, see `re/README.md`). Resource IDs are kept
+Direct2D/GDI+), `i18n/en_US.dll`, bundled data and scripts. Raw dumps live in `research/out/`
+(regenerate with `research/tools/dump_resources.py`, see `research/README.md`). Resource IDs are kept
 so every item can be traced back to the original.
 
 Legend for the parity column: ✅ implemented and verified · 🟡 partial · ⬜ not started ·

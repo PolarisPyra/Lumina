@@ -2,9 +2,9 @@
 
 File > Convert Chart to Image (menu command 32955) opens dialog 496. It shows a preview of the
 whole chart drawn as an image and saves it as a PNG. The renderer is the class
-`ChuniChartBitmapExporter`; its methods are in `re/out/decomp_chart_bitmap.c` (the drawing
-slots) and `re/out/decomp_chart_bitmap_top.c` (columns, music info and the backing bitmap).
-The dialog and command are in `re/out/decomp_chart_image*.c`. `re/README.md`, "Chart to
+`ChuniChartBitmapExporter`; its methods are in `research/out/decomp_chart_bitmap.c` (the drawing
+slots) and `research/out/decomp_chart_bitmap_top.c` (columns, music info and the backing bitmap).
+The dialog and command are in `research/out/decomp_chart_image*.c`. `research/README.md`, "Chart to
 image", shows how to regenerate them. The port is the `margrete-image` crate.
 
 ## Dialog
@@ -139,7 +139,7 @@ it vertical: a row `y` takes position `frac((y − c) / len + 0.5)`, tiling ever
 | SLIDE | `0xaca54fd7` | `0xac00ffff` | `0xacd64faf` |
 | HOLD | `0xacd850ad` | `0xacffe400` | `0xaca64fd6` |
 
-The reference images in `re/wine/shots` come from Wine, whose `GdipRotateLineTransform` is a
+The reference images in `research/wine/shots` come from Wine, whose `GdipRotateLineTransform` is a
 stub that returns `NotImplemented`. Their gradients are therefore horizontal with period
 `len`. Wine's GDI+ also does not anti-alias. The port follows Windows.
 
@@ -209,7 +209,7 @@ dialog's dark gray, with Windows scroll bars where it does not fit:
 - The dialog opens scrolled to the bottom, where the first bar is.
 
 In the headless KWin the port's dialog was compared with the original's under Wine at the same
-size (`re/wine/shots/convert-dialog.png` and `convert-dialog-wide.png`, the original's, with
+size (`research/wine/shots/convert-dialog.png` and `convert-dialog-wide.png`, the original's, with
 `port-convert-dialog.png` and `port-convert-dialog-wide.png`). Buttons, check boxes, the
 image's position and the vertical scroll bar match to the pixel, except for these
 differences:

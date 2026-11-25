@@ -696,7 +696,7 @@ mod tests {
 
     #[test]
     fn shipped_wav_samples_decode_when_present() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../research/margrete");
         for name in [super::TAP_SAMPLE, super::METRONOME_SAMPLE] {
             let path = root.join(super::DATA_FOLDER).join(name);
             if path.is_file() {
@@ -711,7 +711,7 @@ mod tests {
     #[test]
     fn embedded_umiguri_wav_samples_decode() {
         let tap_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../")
+            .join("../../research/margrete")
             .join(super::DATA_FOLDER)
             .join(super::TAP_SAMPLE);
         for kind in super::UmiguriSe::ALL {

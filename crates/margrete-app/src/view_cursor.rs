@@ -12,7 +12,7 @@
 //! [`FADE`]; a drawn cursor coming in after the arrow fades in from [`FADE_IN_FROM`].
 //!
 //! `assets/cursors/cursor-*.png` are Margrete's resources, written by
-//! `re/tools/cursor_png.py re/out/exe/raw crates/margrete-app/assets/cursors`. The `size-*.svg`
+//! `research/tools/cursor_png.py research/out/exe/raw crates/margrete-app/assets/cursors`. The `size-*.svg`
 //! arrows are drawn for the port, 17 pixels long against the 32 of the Windows ones.
 
 // Rust guideline compliant 2026-10-09
