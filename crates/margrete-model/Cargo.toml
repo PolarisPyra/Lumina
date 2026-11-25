@@ -1,0 +1,9 @@
+[package]
+name = "margrete-model"
+description = "Chart domain types for the Margrete editor."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

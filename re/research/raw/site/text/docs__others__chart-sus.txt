@@ -1,0 +1,33 @@
+- 
+- 
+- 
+このページの見出し
+
+# SUS 形式譜面の制限について
+UMIGURI で sus 形式の譜面を遊ぶ際には以下の制限に注意してください。
+
+## ノーツ幅​
+以下のノーツはノーツ幅が強制的に 1, 2, 3, 4, 6, 8, 16 のうち最も近い値に収められます。
+- FLICK
+- AIR (対象の AIR の親ノーツにも幅変更処理が適用されます)
+
+## AIR-HOLD​
+- AIR-HOLD に付属する AIR は強制的に上向き AIR になります。
+- AIR-HOLD の高さ、AIR-ACTION の横位置、幅は無視されます。
+
+## 読み込めないノーツ​
+- 親ノーツが存在しない AIR
+
+## 非対応の構文​
+以下の構文に対応していません。
+- #SUBTITLE
+- #GENRE
+- #ATR
+- #ATTRIBUTE
+- #NOATTRIBUTE
+- #NOSPEED
+- #BASEBPM
+- #REQUEST の enable_priority enable_moving_lane segments_per_second
+
+## ベジェ曲線 SLIDE​
+任意の次数のベジェ曲線に一応対応はしていますが、非推奨の互換機能なので描画があまり綺麗ではないかもしれないです。

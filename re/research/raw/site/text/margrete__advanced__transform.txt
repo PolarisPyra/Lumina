@@ -1,0 +1,45 @@
+- 
+- 
+- 
+このページの見出し
+
+# ノーツ変形
+変形メニューから変形操作をおこなえます。
+
+## 左右反転 / 前後反転​
+選択したノーツの左右または上下が反転します。
+
+備考
+
+AIR ノーツ付きロング ノーツに対する前後反転は機能しません。
+
+## SLIDE 結合 (中継点 / 制御点)​
+始点と終点が重なっている SLIDE を結合します。対象ノーツをあらかじめ選択する必要があります。
+ [img:/assets/images/mg-transform-marge-slide-23d4f1d27cc397630aab3c29b74fb15e.gif] 
+
+## SLIDE 分割​
+カーソルと重なっている SLIDE の中継点または制御点で SLIDE を分割します。
+ [img:/assets/images/mg-transform-split-slide-ec962ff8770208d3eafcbfc2c57f46ad.gif] 
+
+## SLIDE を AIR-SLIDE に変換​
+AIR が設置されているノーツと、そのノーツと同じ位置に SLIDE 始点がある SLIDE を AIR-SLIDE に変換して接続します。対象ノーツをあらかじめ選択する必要があります。
+ [img:/assets/images/mg-transform-slide-air-slide-cbd3ec36c6275d287374917e0fbd5106.gif] 
+
+## AIR-SLIDE を SLIDE に変換​
+カーソルと重なっている AIR-SLIDE を SLIDE に変換します。あらかじめ対象 AIR-SLIDE の根元部分にカーソルを移動しておく必要があります。
+ [img:/assets/images/mg-transform-air-slide-slide-2ef175824787491eb990e1d815cf0f25.gif] 
+
+## AIR-CRUSH 結合​
+始点と終点が重なっている AIR-CRUSH を結合します。対象ノーツをあらかじめ選択する必要があります。
+ [img:/assets/images/mg-transform-marge-air-crush-34ffc4073789b75d3b3dc2bb8a664321.gif] 
+
+## AIR-CRUSH 分割​
+カーソルと重なっている AIR-CRUSH の制御点で AIR-CRUSH を分割します。
+ [img:/assets/images/mg-transform-split-air-crush-6605361f325af2833bfc3a5ab22a00d6.gif] 
+
+## 時間軸拡大 / 縮小​
+選択したノーツの間隔を拡大または縮小します。
+
+ヒント
+
+選択範囲の矩形の上端または下端をドラッグすることでも拡縮ができます。

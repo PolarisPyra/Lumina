@@ -1,0 +1,86 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+gpui = "0.2.2"
+margrete-model = { path = "crates/margrete-model" }
+margrete-format = { path = "crates/margrete-format" }
+margrete-edit = { path = "crates/margrete-edit" }
+margrete-script = { path = "crates/margrete-script" }
+margrete-extension = { path = "crates/margrete-extension" }
+margrete-audio = { path = "crates/margrete-audio" }
+margrete-image = { path = "crates/margrete-image" }
+umiguri = { path = "crates/umiguri" }
+# The original links lua5.3.0.dll; the vendored 5.3 build keeps script semantics identical.
+mlua = { version = "0.12", features = ["lua53", "vendored"] }
+# Audio output and decoding in place of BASS. MP3, Ogg Vorbis and WAV are what BASS plays
+# itself; FLAC and AAC (MP4) cover what Windows Media Foundation added for the original.
+rodio = { version = "0.23", default-features = false, features = ["playback", "mp3", "vorbis", "wav", "flac", "mp4"] }
+# Metadata tag reading (MusicBrainz Picard tags across FLAC, MP3, OGG, M4A, WAV); already pulled by rodio.
+symphonia = { version = "0.5.5", default-features = false, features = ["flac", "mp3", "ogg", "wav", "isomp4"] }
+# BPM detection via parallel multi-estimator fusion + learned octave router (Tools > BPM Analyze).
+open-bpm = { git = "https://github.com/fabriziosalmi/open-bpm", default-features = false }
+# Chart to image: tiny-skia stands in for GDI+ drawing and PNG encoding, swash for its text.
+tiny-skia = "0.11"
+swash = "0.2"
+
+[workspace.lints.rust]
+ambiguous_negative_literals = "warn"
+missing_debug_implementations = "warn"
+redundant_imports = "warn"
+redundant_lifetimes = "warn"
+trivial_numeric_casts = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+unused_lifetimes = "warn"
+
+[workspace.lints.clippy]
+complexity = { level = "warn", priority = -1 }
+correctness = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+allow_attributes_without_reason = "warn"
+clone_on_ref_ptr = "warn"
+empty_structs_with_brackets = "warn"
+if_then_some_else_none = "warn"
+map_err_ignore = "warn"
+undocumented_unsafe_blocks = "warn"
+# The file formats are fixed-width binary; narrowing casts are checked where they matter.
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+module_name_repetitions = "allow"
+# Docs use the game's own note names (ExTAP, AIR-SLIDE), which are not code identifiers.
+doc_markdown = "allow"
+
+# xattr 0.2.3 (pulled in by gpui -> zed-async-tar) references libc::ENOATTR, which
+# current libc no longer defines for Linux. Vendored copy maps it to ENODATA.
+[patch.crates-io]
+xattr = { path = "vendor/xattr-0.2.3" }
+# GPUI 0.2.2 with one addition, `invert_background()`: the splitter tracker inverts what is
+# under it (GDI's PATINVERT) and GPUI has no other way to do that. See vendor/README.md.
+gpui = { path = "vendor/gpui-0.2.2" }
+
+# Keep interactive 60 FPS performance even in dev builds by optimizing GPUI, audio, and layout
+# dependencies while keeping workspace crates fast to recompile.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.package.umiguri]
+opt-level = 3
+
+# Release builds are what frame times are judged by: whole-program inlining across the gpui,
+# umiguri and app crates is worth the longer link.
+[profile.release]
+lto = "thin"
+codegen-units = 1

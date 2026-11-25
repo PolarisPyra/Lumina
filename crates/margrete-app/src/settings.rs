@@ -1,0 +1,518 @@
+//! The preferences Margrete keeps between runs, and its list of recent files.
+//!
+//! Margrete reads them from the registry under `HKCU\Software\inonote\Margrete2_<lang>` when it
+//! starts (`FUN_1400bf290`, called from `InitInstance`) and writes them back when its main
+//! window closes (`FUN_1400be0b0`, the `SaveState` override). The port keeps the same keys and
+//! values in an INI file, [`profile_file`], in Margrete's data folder (see [`data_dir`]): the
+//! registry keys become sections, integers are written in decimal, strings as they are and
+//! binary values as hex. See `docs/editing.md` (Preferences) for what each key does.
+
+// Rust guideline compliant 2026-10-09
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::{env, fs, io};
+
+/// The file of the profile in the data folder: Margrete's registry key name,
+/// `"Margrete2_" + lang` with the code of the display language ([`crate::i18n::code`]).
+pub(crate) fn profile_file() -> String {
+    format!("Margrete2_{}.ini", crate::i18n::code())
+}
+
+/// The registry key of the preferences.
+const SETTINGS: &str = "Settings";
+/// The section of the embedded UMIGURI game settings.
+const UMIGURI: &str = "Umiguri";
+/// The registry key of the recent files, MFC's `CRecentFileList`, with values `File1`, `File2`…
+const RECENT_FILES: &str = "Recent File List";
+/// The registry key of the message boxes whose "Don't show this message again" box was ticked,
+/// a value of 1 named by each box's GUID (`CWinAppEx::GetInt`, under its `Workspace` key).
+const DONT_SHOW: &str = "Workspace\\DontShowMeThisDialogAgain";
+/// The GUID of the notice that a new chart plays without its music (`FUN_1400e1640`).
+const UNSAVED_NOTICE: &str = "{2C5E29DA-E20F-4E21-AC44-61FC29AEFB6A}";
+/// What `ConfVersion` is written as. Margrete reads 0 when the key is missing, which makes its
+/// main window start with the default layout of the toolbars.
+const CONF_VERSION: i32 = 1;
+
+/// The preferences, with the defaults Margrete reads when a key is missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools, reason = "the flags are Margrete's own preferences, each a key of its own")]
+pub(crate) struct Settings {
+    /// `ConfVersion`, 0 on the first run.
+    pub conf_version: i32,
+    /// `LockToolbars`: the toolbars cannot be moved.
+    pub lock_toolbars: bool,
+    /// `PlaybackRate`: the position of the play speed control.
+    pub playback_rate: i32,
+    /// `MRUFiles`: how many recent files File > Open Recent lists, from 1 to 16 in the
+    /// Preferences dialog.
+    pub mru_files: i32,
+    /// `PrettyUgc`: export `.ugc` pretty printed.
+    pub pretty_ugc: bool,
+    /// `EnableAntialias`.
+    pub enable_antialias: bool,
+    /// `GhostNote`.
+    pub ghost_note: bool,
+    /// `ForceFixedJudgment`.
+    pub force_fixed_judgment: bool,
+    /// `ConvertNextChart`: the remembered answer to the compatibility question, 0 to ask, 1 to
+    /// convert and anything else to leave the chart alone.
+    pub convert_next_chart: i32,
+    /// `DefaultNotesDesigner`: the designer of a new chart.
+    pub default_notes_designer: String,
+    /// `UmiguriAppDir`: the folder of UMIGURI.
+    pub umiguri_app_dir: String,
+    /// `PlayVolumeBGM`.
+    pub play_volume_bgm: i32,
+    /// `PlayVolumeNote`.
+    pub play_volume_note: i32,
+    /// `PlayVolumeMet`.
+    pub play_volume_met: i32,
+    /// `PlayHighPerformance`.
+    pub play_high_performance: bool,
+    /// `PlayHighResTimer`.
+    pub play_high_res_timer: bool,
+    /// `LastProofreadItems`, a binary value.
+    pub last_proofread_items: Vec<u8>,
+    /// `LastProofreadTemplateIndex`.
+    pub last_proofread_template_index: i32,
+    /// `Plugins`: the names of the enabled plugins, each followed by `;`.
+    pub plugins: String,
+    /// The notice that a new chart plays without its music is not shown again.
+    pub hide_unsaved_notice: bool,
+    /// The recent files, most recent first, as many as `mru_files` said when the program
+    /// started.
+    pub recent_files: Vec<String>,
+    /// Embedded UMIGURI in-game settings (note speed, mirror, timing, field wall/lines, SE volumes, keymap).
+    pub umiguri: umiguri::UmiguriSettings,
+    /// Last custom snap numerator entered in the Snap grid interval dialog.
+    pub custom_snap_numerator: String,
+    /// Last custom snap denominator entered in the Snap grid interval dialog.
+    pub custom_snap_denominator: String,
+    /// Last active snap tick interval (0 means editor default).
+    pub snap_tick: i32,
+}
+
+impl Default for Settings {
+    /// The values Margrete reads from an empty registry key (`FUN_1400bf290`).
+    fn default() -> Self {
+        Self {
+            conf_version: 0,
+            lock_toolbars: false,
+            playback_rate: 0,
+            mru_files: 10,
+            pretty_ugc: false,
+            enable_antialias: true,
+            ghost_note: false,
+            force_fixed_judgment: true,
+            convert_next_chart: 0,
+            default_notes_designer: String::new(),
+            umiguri_app_dir: String::new(),
+            play_volume_bgm: 10,
+            play_volume_note: 10,
+            play_volume_met: 10,
+            play_high_performance: true,
+            play_high_res_timer: false,
+            last_proofread_items: Vec::new(),
+            last_proofread_template_index: 0,
+            plugins: String::new(),
+            hide_unsaved_notice: false,
+            recent_files: Vec::new(),
+            umiguri: umiguri::UmiguriSettings::default(),
+            custom_snap_numerator: "1".into(),
+            custom_snap_denominator: "4".into(),
+            snap_tick: 0,
+        }
+    }
+}
+
+impl Settings {
+    /// Reads the profile in `dir`, or gives the defaults when there is none.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of reading the file, other than its absence.
+    pub fn load(dir: &Path) -> io::Result<Self> {
+        match fs::read_to_string(dir.join(profile_file())) {
+            Ok(text) => Ok(Self::parse(&text)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Writes the profile to `dir`, creating the folder when needed.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of creating the folder or writing the file.
+    pub fn save(&self, dir: &Path) -> io::Result<()> {
+        fs::create_dir_all(dir)?;
+        crate::shell::replace_file(&dir.join(profile_file()), self.to_text().as_bytes())
+    }
+
+    /// The settings in the text of a profile. A key that is missing or not a number where one
+    /// is expected reads as its default, as `GetProfileInt` gives.
+    fn parse(text: &str) -> Self {
+        let profile = Profile::parse(text);
+        let defaults = Self::default();
+        let int = |key, default| profile.get(SETTINGS, key).and_then(|v| v.trim().parse().ok()).unwrap_or(default);
+        let flag = |key, default: bool| int(key, i32::from(default)) != 0;
+        let string = |key| profile.get(SETTINGS, key).unwrap_or_default().to_owned();
+        let mru_files = int("MRUFiles", defaults.mru_files);
+        // MFC's `CRecentFileList::ReadList` reads `File1` to `FileN`, N being the count at start.
+        let recent_files = (1..=mru_files)
+            .filter_map(|n| profile.get(RECENT_FILES, &format!("File{n}")))
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned)
+            .collect();
+        Self {
+            conf_version: int("ConfVersion", defaults.conf_version),
+            lock_toolbars: flag("LockToolbars", defaults.lock_toolbars),
+            playback_rate: int("PlaybackRate", defaults.playback_rate),
+            mru_files,
+            pretty_ugc: flag("PrettyUgc", defaults.pretty_ugc),
+            enable_antialias: flag("EnableAntialias", defaults.enable_antialias),
+            ghost_note: flag("GhostNote", defaults.ghost_note),
+            force_fixed_judgment: flag("ForceFixedJudgment", defaults.force_fixed_judgment),
+            convert_next_chart: int("ConvertNextChart", defaults.convert_next_chart),
+            default_notes_designer: string("DefaultNotesDesigner"),
+            umiguri_app_dir: string("UmiguriAppDir"),
+            play_volume_bgm: int("PlayVolumeBGM", defaults.play_volume_bgm),
+            play_volume_note: int("PlayVolumeNote", defaults.play_volume_note),
+            play_volume_met: int("PlayVolumeMet", defaults.play_volume_met),
+            play_high_performance: flag("PlayHighPerformance", defaults.play_high_performance),
+            play_high_res_timer: flag("PlayHighResTimer", defaults.play_high_res_timer),
+            last_proofread_items: profile.get(SETTINGS, "LastProofreadItems").and_then(from_hex).unwrap_or_default(),
+            last_proofread_template_index: int("LastProofreadTemplateIndex", defaults.last_proofread_template_index),
+            plugins: string("Plugins"),
+            hide_unsaved_notice: profile.get(DONT_SHOW, UNSAVED_NOTICE).and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(0)
+                != 0,
+            recent_files,
+            umiguri: umiguri::UmiguriSettings::parse_from(|k| profile.get(UMIGURI, k)),
+            custom_snap_numerator: {
+                let s = string("CustomSnapNumerator");
+                if s.is_empty() { defaults.custom_snap_numerator } else { s }
+            },
+            custom_snap_denominator: {
+                let s = string("CustomSnapDenominator");
+                if s.is_empty() { defaults.custom_snap_denominator } else { s }
+            },
+            snap_tick: int("SnapTick", defaults.snap_tick),
+        }
+    }
+
+    /// The text of the profile, with the keys in the order Margrete writes them.
+    fn to_text(&self) -> String {
+        let ints = [
+            ("ConfVersion", CONF_VERSION),
+            ("LockToolbars", i32::from(self.lock_toolbars)),
+            ("PlaybackRate", self.playback_rate),
+            ("MRUFiles", self.mru_files),
+            ("PrettyUgc", i32::from(self.pretty_ugc)),
+            ("EnableAntialias", i32::from(self.enable_antialias)),
+            ("GhostNote", i32::from(self.ghost_note)),
+            ("ForceFixedJudgment", i32::from(self.force_fixed_judgment)),
+            ("ConvertNextChart", self.convert_next_chart),
+        ];
+        let mut text = format!("[{SETTINGS}]\n");
+        for (key, value) in ints {
+            writeln!(text, "{key}={value}").expect("writing to a String cannot fail");
+        }
+        writeln!(text, "DefaultNotesDesigner={}", self.default_notes_designer).expect("writing to a String cannot fail");
+        writeln!(text, "UmiguriAppDir={}", self.umiguri_app_dir).expect("writing to a String cannot fail");
+        let ints = [
+            ("PlayVolumeBGM", self.play_volume_bgm),
+            ("PlayVolumeNote", self.play_volume_note),
+            ("PlayVolumeMet", self.play_volume_met),
+            ("PlayHighPerformance", i32::from(self.play_high_performance)),
+            ("PlayHighResTimer", i32::from(self.play_high_res_timer)),
+        ];
+        for (key, value) in ints {
+            writeln!(text, "{key}={value}").expect("writing to a String cannot fail");
+        }
+        writeln!(text, "LastProofreadItems={}", to_hex(&self.last_proofread_items)).expect("writing to a String cannot fail");
+        writeln!(text, "LastProofreadTemplateIndex={}", self.last_proofread_template_index)
+            .expect("writing to a String cannot fail");
+        writeln!(text, "Plugins={}", self.plugins).expect("writing to a String cannot fail");
+        if self.snap_tick > 0 {
+            writeln!(text, "SnapTick={}", self.snap_tick).expect("writing to a String cannot fail");
+        }
+        if self.custom_snap_numerator != "1" || self.custom_snap_denominator != "4" {
+            writeln!(text, "CustomSnapNumerator={}", self.custom_snap_numerator).expect("writing to a String cannot fail");
+            writeln!(text, "CustomSnapDenominator={}", self.custom_snap_denominator).expect("writing to a String cannot fail");
+        }
+        writeln!(text, "\n[{RECENT_FILES}]").expect("writing to a String cannot fail");
+        for (n, path) in self.recent_files.iter().enumerate() {
+            writeln!(text, "File{}={path}", n + 1).expect("writing to a String cannot fail");
+        }
+        // Margrete writes the value only when the box is ticked and never removes it.
+        if self.hide_unsaved_notice {
+            writeln!(text, "\n[{DONT_SHOW}]\n{UNSAVED_NOTICE}=1").expect("writing to a String cannot fail");
+        }
+        text.push('\n');
+        text.push_str(&self.umiguri.to_ini_section());
+        text
+    }
+}
+
+/// How many characters a recent file shows in the menu, MFC's `nMaxDispLen` (`FUN_140167924`).
+const RECENT_FILE_LENGTH: usize = 30;
+
+impl Settings {
+    /// Puts `path` first in the recent files, keeping at most `count` (MFC's
+    /// `CRecentFileList::Add`, called when a document gets its file on Open, Save and Save As).
+    pub fn add_recent_file(&mut self, path: &str, count: usize) {
+        self.recent_files.retain(|recent| recent != path);
+        self.recent_files.insert(0, path.to_owned());
+        self.recent_files.truncate(count);
+    }
+}
+
+/// The menu entry of the recent file `path` at `index`: its number and the path, by its name
+/// alone when it is in the folder `current`, shortened to [`RECENT_FILE_LENGTH`] characters
+/// (MFC's `CRecentFileList::GetDisplayName` and `UpdateMenu`). MFC makes the number the
+/// mnemonic, which the port does not show.
+pub(crate) fn recent_file_label(index: usize, path: &str, current: Option<&Path>) -> String {
+    let path = Path::new(path);
+    let shown = match (path.parent(), path.file_name()) {
+        (Some(folder), Some(name)) if Some(folder) == current => name.to_string_lossy().into_owned(),
+        _ => path.to_string_lossy().into_owned(),
+    };
+    format!("{} {}", index + 1, abbreviate(&shown, RECENT_FILE_LENGTH))
+}
+
+/// `path` shortened to `max` characters as MFC's `AfxAbbreviatePath` does: the root and the
+/// first folder, "/...", and as many of the last folders as fit before the file name, or the
+/// file name alone when even one does not fit. A Windows path starts from a drive (`C:\charts`),
+/// a Linux path from `/` (`/home`).
+fn abbreviate(path: &str, max: usize) -> String {
+    let chars: Vec<char> = path.chars().collect();
+    if chars.len() <= max {
+        return path.to_owned();
+    }
+    let name_at = chars.iter().rposition(|&c| c == '/').map_or(0, |at| at + 1);
+    let name: String = chars[name_at..].iter().collect();
+    let next_separator = |from: usize| (from + 1..chars.len()).find(|&at| chars[at] == '/');
+    // The separator after the root, and after the first folder when the file is not in the root.
+    let root = (chars.first() == Some(&'/')).then_some(0);
+    let volume = root.and_then(|root| if name_at > root + 1 { next_separator(root) } else { Some(root) });
+    let Some(volume) = volume.filter(|&volume| volume + 5 + name.chars().count() <= max) else {
+        return name;
+    };
+    let mut rest = volume;
+    while volume + 4 + (chars.len() - rest) > max {
+        let Some(next) = next_separator(rest) else { return name };
+        rest = next;
+    }
+    let head: String = chars[..volume].iter().collect();
+    let tail: String = chars[rest..].iter().collect();
+    format!("{head}/...{tail}")
+}
+
+/// Margrete's data folder: `%APPDATA%\inonote\Margrete`, or the `config` folder next to the
+/// program when Windows has no application data folder (`InitInstance`, `FUN_1400bd390`).
+///
+/// The port uses `$XDG_CONFIG_HOME/inonote/Margrete`, with `~/.config` when the variable is not
+/// set, and the `config` folder next to the program when neither is known.
+pub(crate) fn data_dir() -> PathBuf {
+    let base = env::var_os("XDG_CONFIG_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").filter(|dir| !dir.is_empty()).map(|home| PathBuf::from(home).join(".config")));
+    match base {
+        Some(base) => base.join("inonote").join("Margrete"),
+        None => env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("config"))).unwrap_or_default(),
+    }
+}
+
+/// The folder Margrete keeps its `data`, `i18n`, `plugins` and `scripts` in: the program's
+/// folder (`FUN_140095950`).
+///
+/// The port reads `$MARGRETE_APP_DIR` first, then checks the executable's folder and its
+/// ancestors (plus the current working directory and its ancestors) for a folder containing
+/// `data/tap.wav`, so a dev build under `margrete-rs/target/debug` automatically finds the
+/// shipped Margrete assets in the parent folder.
+pub(crate) fn app_dir() -> PathBuf {
+    if let Some(dir) = env::var_os("MARGRETE_APP_DIR").filter(|dir| !dir.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    let exe_dir = env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
+    if let Some(found) = exe_dir.as_deref().and_then(find_app_dir) {
+        return found;
+    }
+    if let Ok(cwd) = env::current_dir()
+        && let Some(found) = find_app_dir(&cwd)
+    {
+        return found;
+    }
+    exe_dir.unwrap_or_default()
+}
+
+/// Walks `start` and up to 4 parent directories looking for a Margrete program directory
+/// containing `data/tap.wav` (or `data/met2.wav` / `data/note_icons.png`).
+fn find_app_dir(start: &Path) -> Option<PathBuf> {
+    start
+        .ancestors()
+        .take(5)
+        .find(|dir| {
+            let data = dir.join("data");
+            data.join("tap.wav").is_file() || data.join("met2.wav").is_file() || data.join("note_icons.png").is_file()
+        })
+        .map(Path::to_path_buf)
+}
+
+/// The values of an INI text by section and key. Lines that are neither a `[section]` nor a
+/// `key=value` are skipped, and a later value of a key replaces an earlier one.
+#[derive(Debug, Default)]
+pub(crate) struct Profile<'a> {
+    values: HashMap<(&'a str, &'a str), &'a str>,
+}
+
+impl<'a> Profile<'a> {
+    pub(crate) fn parse(text: &'a str) -> Self {
+        let mut values = HashMap::new();
+        let mut section = "";
+        for line in text.lines() {
+            if let Some(name) = line.trim().strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+                section = name;
+            } else if let Some((key, value)) = line.split_once('=') {
+                values.insert((section, key.trim()), value);
+            }
+        }
+        Self { values }
+    }
+
+    pub(crate) fn get(&self, section: &str, key: &str) -> Option<&'a str> {
+        self.values.get(&(section, key)).copied()
+    }
+}
+
+/// `bytes` as upper-case hex, two digits each.
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut text, byte| {
+        write!(text, "{byte:02X}").expect("writing to a String cannot fail");
+        text
+    })
+}
+
+/// The bytes of a hex text, or `None` when it is not one.
+fn from_hex(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim();
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len()).step_by(2).map(|at| text.get(at..at + 2).and_then(|pair| u8::from_str_radix(pair, 16).ok())).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Settings, abbreviate, find_app_dir, profile_file, recent_file_label};
+
+    #[test]
+    fn an_empty_profile_gives_margretes_defaults() {
+        let settings = Settings::parse("");
+        assert_eq!(settings, Settings::default());
+        assert_eq!(settings.mru_files, 10);
+        assert!(settings.enable_antialias && settings.force_fixed_judgment && settings.play_high_performance);
+        assert_eq!((settings.play_volume_bgm, settings.play_volume_note, settings.play_volume_met), (10, 10, 10));
+    }
+
+    #[test]
+    fn written_settings_read_back_the_same() {
+        let settings = Settings {
+            conf_version: 1,
+            lock_toolbars: true,
+            playback_rate: 7,
+            mru_files: 3,
+            convert_next_chart: 2,
+            default_notes_designer: "Designer = name".into(),
+            last_proofread_items: vec![0, 1, 0xab],
+            plugins: "a.dll;b.dll;".into(),
+            hide_unsaved_notice: true,
+            recent_files: vec!["/charts/a.mgxc".into(), "/charts/b.mgxc".into()],
+            umiguri: umiguri::UmiguriSettings {
+                scroll_speed: 1050,
+                mirror: true,
+                auto_play: true,
+                field_wall: 4,
+                vol_tap: 7,
+                ..umiguri::UmiguriSettings::default()
+            },
+            ..Settings::default()
+        };
+        assert_eq!(Settings::parse(&settings.to_text()), settings);
+    }
+
+    #[test]
+    fn conf_version_is_always_written_as_1() {
+        assert!(Settings::default().to_text().contains("\nConfVersion=1\n"));
+    }
+
+    #[test]
+    fn recent_files_beyond_the_count_and_empty_entries_are_dropped() {
+        let text = "[Settings]\nMRUFiles=2\n[Recent File List]\nFile1=\nFile2=/b.mgxc\nFile3=/c.mgxc\n";
+        assert_eq!(Settings::parse(text).recent_files, ["/b.mgxc"]);
+    }
+
+    #[test]
+    fn a_value_that_is_not_a_number_reads_as_the_default() {
+        let settings = Settings::parse("[Settings]\nMRUFiles=many\nEnableAntialias=0\nLastProofreadItems=xyz\n");
+        assert_eq!(settings.mru_files, 10);
+        assert!(!settings.enable_antialias);
+        assert_eq!(settings.last_proofread_items, Vec::<u8>::new());
+    }
+
+    #[test]
+    fn long_paths_are_shortened_as_mfc_does() {
+        // The cases of re/wine/shots/orig-open-recent.png as Linux paths. The root is "/" where
+        // Windows has "C:\", so one more folder fits after "/...".
+        assert_eq!(abbreviate("/home/very long folder name here/another folder/song.mgxc", 30), "/home/.../song.mgxc");
+        assert_eq!(abbreviate("/x/y/z/w/v/u/t/s/r/q/p/o/n/m/l/k/chart.mgxc", 30), "/x/.../p/o/n/m/l/k/chart.mgxc");
+        assert_eq!(
+            abbreviate("/c/a_file_name_longer_than_thirty_chars_xx.mgxc", 30),
+            "a_file_name_longer_than_thirty_chars_xx.mgxc"
+        );
+        assert_eq!(abbreviate("/c/a.mgxc", 30), "/c/a.mgxc");
+    }
+
+    #[test]
+    fn a_recent_file_in_the_current_folder_shows_its_name() {
+        let here = std::path::Path::new("/c/game");
+        assert_eq!(recent_file_label(4, "/c/game/here.mgxc", Some(here)), "5 here.mgxc");
+        assert_eq!(recent_file_label(9, "/c/b10.mgxc", Some(here)), "10 /c/b10.mgxc");
+    }
+
+    #[test]
+    fn an_added_recent_file_goes_first_once() {
+        let mut settings = Settings { recent_files: vec!["/a".into(), "/b".into(), "/c".into()], ..Settings::default() };
+        settings.add_recent_file("/c", 3);
+        assert_eq!(settings.recent_files, ["/c", "/a", "/b"]);
+        settings.add_recent_file("/d", 3);
+        assert_eq!(settings.recent_files, ["/d", "/c", "/a"]);
+    }
+
+    #[test]
+    fn save_then_load_round_trips_through_the_file() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-scratch/settings-round-trip");
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(Settings::load(&dir).expect("a missing profile reads as the defaults"), Settings::default());
+        let settings = Settings { conf_version: 1, convert_next_chart: 1, ..Settings::default() };
+        settings.save(&dir).expect("saves");
+        assert!(dir.join(profile_file()).is_file());
+        assert_eq!(Settings::load(&dir).expect("loads"), settings);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn find_app_dir_discovers_ancestor_with_data_samples() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-scratch/find-app-dir");
+        let nested = root.join("margrete-rs/target/debug");
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::create_dir_all(root.join("data")).expect("create data dir");
+        std::fs::create_dir_all(&nested).expect("create nested dir");
+        std::fs::write(root.join("data/tap.wav"), b"RIFF").expect("write marker");
+        assert_eq!(find_app_dir(&nested), Some(root.clone()));
+        std::fs::remove_dir_all(&root).ok();
+    }
+}

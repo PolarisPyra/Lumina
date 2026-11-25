@@ -1,0 +1,14 @@
+[package]
+name = "umiguri"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gpui.workspace = true
+image = "0.25"
+margrete-edit.workspace = true
+margrete-model.workspace = true
+
+[lints]
+workspace = true

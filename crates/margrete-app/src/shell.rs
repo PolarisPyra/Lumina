@@ -1,0 +1,4908 @@
+//! The main window: menu bar, toolbars, chart view and status bar.
+
+// Rust guideline compliant 2026-10-09
+
+#![expect(clippy::cast_precision_loss, reason = "pixel coordinates are far below the 2^24 limit of f32")]
+
+use std::cell::{Cell, RefCell};
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use std::{fmt, fs, iter, mem};
+
+use gpui::{
+    AnyWindowHandle, App, AsyncWindowContext, Bounds, ClipboardItem, CursorStyle, Div, ExternalPaths, FocusHandle, Focusable,
+    Hsla, Image, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point, PromptLevel, Rgba, ScrollDelta, ScrollWheelEvent,
+    SharedString, Task, WeakEntity, Window, canvas, div, fill, img, invert_background, point, prelude::*, px, rgb, size, svg,
+};
+use margrete_audio::{Engine, MusicTags};
+use margrete_edit::adjust::{self, Target};
+use margrete_edit::combo::{ComboCount, Rules, combo_points};
+use margrete_edit::long::{self, Joint};
+use margrete_edit::{History, NotePath, Object, Selection, attributes, clipboard, events, ops, repeat, transform};
+use margrete_format::{FormatError, mgxc, sus, ugc};
+use margrete_model::{Chart, DEFAULT_BPM, FIELD_LANES, LongAttr, Note, NoteKind, ObjectId, SONG_ID_PREFIX, Tick, UNTITLED_TITLE};
+
+use crate::air_shapes;
+use crate::brush;
+use crate::patterns;
+use crate::slide_presets;
+use crate::command_line;
+use crate::curved_slide::{self, CurvePreset, CurvedSlide, CurvedSlides, Handle, Pointer, Recipes, SampledPoint};
+use crate::hit::{self, Hit, ImageEnd};
+use crate::i18n;
+use crate::layout::{Layout, MAX_ZOOM, ViewState, bottom_margin, zoom_divisor};
+use crate::menus::{ACCELERATORS, Key};
+use crate::note_filter::NoteFilter;
+use crate::pen::{self, Grip, NoteType, Pen};
+use crate::reference_images;
+use crate::scrollbar::{self, Part, ScrollBar};
+use crate::settings::{self, Settings};
+use crate::single_instance;
+use crate::split;
+use crate::timeline::{self, Drag};
+use crate::view_cursor::{CursorFade, ViewCursor};
+
+use playback::PlayFrom;
+use toolbar::{ComboList, Toolbar};
+
+mod bookmark_dialog;
+mod bookmarks_dialog;
+mod bpm_dialog;
+mod compat_dialog;
+mod curve_dialog;
+mod extension_dialog;
+mod extensions;
+mod image_dialog;
+mod menubar;
+mod notice_dialog;
+mod panes;
+mod playback;
+mod preference_dialog;
+pub(crate) mod prompt;
+mod property_dialog;
+mod script_dialog;
+mod snap_dialog;
+mod split_view;
+mod toolbar;
+mod value_dialog;
+
+/// The end of the window title (`FUN_1400e89a0`).
+const APP_TITLE: &str = "Margrete 1.9.3";
+/// Name of a chart that has no file yet (MFC's string 61443).
+const UNTITLED: u16 = 61443;
+/// Extension Save As adds to a name without one (string 128, the document template).
+const CHART_EXTENSION: &str = "mgxc";
+/// Extension File > Export / Export As adds to a name without one (`DAT_140393c10`).
+const UGC_EXTENSION: &str = "ugc";
+/// The question before a modified chart is closed (MFC's string 61699).
+const ASK_TO_SAVE: u16 = 61699;
+/// The report of a failed save (MFC's string 61698).
+const FAILED_TO_SAVE: u16 = 61698;
+/// Export prompts (strings 352, 353, 384; `FUN_1400de740`, `FUN_1400d0640`).
+const EXPORT_FAILED: u16 = 352;
+const SONG_ID_REQUIRED: u16 = 353;
+const EXPORT_SUCCEEDED: u16 = 384;
+/// Status bar text while nothing else is reported (string 57345).
+const READY: u16 = 57345;
+/// Title line of the Calculate Combo report (string 387).
+const COMBO_REPORT: u16 = 387;
+/// The notice after View > Language chooses another language; Margrete has it in English only,
+/// outside the resources (`FUN_1400eaea0`).
+const LANGUAGE_CHANGED: &str = "Changed the display language.\nRestart this app for the changes to take effect";
+
+/// Fixed tick step for `Ctrl+Up` / `Ctrl+Down` cursor movement (`FUN_1400de170`, 1 beat = 480 ticks).
+const CURSOR_KEY_STEP: i32 = 480;
+/// Ticks the pointer snaps to in a new view, an eighth of a 4/4 bar (`DAT_1404066d0`).
+const DEFAULT_SNAP: i32 = 240;
+/// Zoom level of a new view. Provisional, see `docs/rendering.md` §6.
+const DEFAULT_ZOOM: i32 = 2;
+/// Pixels within which a dragged Curved SLIDE anchor snaps to the begin or end of a slide.
+const SNAP_PIXELS: f32 = 8.0;
+/// Wheel units of one notch (`WHEEL_DELTA`).
+const WHEEL_NOTCH: i32 = 120;
+/// Lines GPUI reports for one wheel notch on Linux (its `SCROLL_LINES`, under X11 and Wayland).
+pub(super) const LINES_PER_NOTCH: f32 = 3.0;
+/// The key that, held, makes the wheel step through the note types (`VK_TAB`).
+const TAB: &str = "tab";
+/// Ticks one wheel unit scrolls at zoom level 0 (`FUN_1400e3060`).
+const WHEEL_TICKS: i32 = 4;
+/// Wheel units of a pixel of smooth scrolling, so that a notch is 48 pixels as at zoom level 0.
+const WHEEL_PIXEL: f32 = 2.5;
+/// The snaps Shift+wheel and the Division dropdown step through, in ticks (`1/3` .. `1/1920`).
+const SNAPS: [i32; 17] = [640, 480, 320, 240, 160, 120, 80, 60, 40, 30, 20, 15, 10, 5, 4, 2, 1];
+/// How often a drag outside the view scrolls it (60 FPS smooth scrolling).
+const EDGE_INTERVAL: Duration = Duration::from_millis(16);
+/// Minimum interval between idle hover hit-tests (~60 FPS) so 1000 Hz mice don't saturate CPU.
+const HOVER_INTERVAL: Duration = Duration::from_millis(16);
+/// How often a held scroll bar button is looked at again (timer `0x6002`, 60 ms).
+const REPEAT_INTERVAL: Duration = Duration::from_millis(60);
+/// Intervals a scroll bar button is held for before it repeats.
+const REPEAT_DELAY: u32 = 5;
+
+/// Width and height of one image of a toolbar bitmap.
+const ICON: (f32, f32) = (16.0, 15.0);
+
+/// What the left mouse button does in the chart view (`DAT_1404066cc`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tool {
+    /// Places notes; the tool of a new view.
+    Pen,
+    /// Drags out a rectangle and selects what lies inside.
+    Select,
+    /// Deletes the note or event under a click, or what a dragged rectangle selects.
+    Eraser,
+    /// Attribute Editing Mode: a click on a note opens the popup of its attributes (menu 509).
+    Attribute,
+}
+
+/// A drag of the tap-run brush ([`brush`]): the press and the pointer, as fractional lane and
+/// snapped tick.
+#[derive(Debug, Clone, Copy)]
+struct BrushDrag {
+    from: (f32, i32),
+    to: (f32, i32),
+}
+
+/// A drag of the Select tool (`CMouseActionSelect2`) or the Eraser (`CMouseActionEraseNotes2`).
+#[derive(Debug, Clone, Copy)]
+struct Marquee {
+    /// Whether the Eraser drags, which deletes on release.
+    erase: bool,
+    /// Whether Shift was held when the drag began, to select attached notes on their own.
+    each: bool,
+    /// Lane and snapped tick where the drag began.
+    start: (f32, i32),
+    /// Lane and snapped tick under the pointer.
+    end: (f32, i32),
+}
+
+impl Marquee {
+    /// The dragged-out region, once the pointer has left both the lane and the tick it began at.
+    fn region(&self) -> Option<ops::Region> {
+        #[expect(clippy::float_cmp, reason = "Margrete compares the two lanes exactly")]
+        let moved = self.start.0 != self.end.0 && self.start.1 != self.end.1;
+        moved.then(|| ops::Region {
+            // Truncated toward zero, as Margrete converts the lanes (`FUN_14000e680`).
+            lanes: (self.start.0.min(self.end.0) as i32, self.start.0.max(self.end.0) as i32 + 1),
+            ticks: (Tick(self.start.1.min(self.end.1)), Tick(self.start.1.max(self.end.1))),
+        })
+    }
+
+    /// The dragged-out pixel rectangle `(left, top, right, bottom)` for event-label containment
+    /// (`FUN_14000e680`).
+    fn pixel_rect(&self, layout: &Layout) -> (i32, i32, i32, i32) {
+        let left = layout.x(f64::from(self.start.0.min(self.end.0)) / 16.0) as i32;
+        let right = layout.x(f64::from(self.start.0.max(self.end.0)) / 16.0) as i32;
+        let top = layout.y(self.start.1.max(self.end.1));
+        let bottom = layout.y(self.start.1.min(self.end.1));
+        (left, top, right, bottom)
+    }
+}
+
+/// A drag of the selection by its frame (`CMouseActionMoveSelection2`).
+#[derive(Debug, Clone, Copy)]
+struct Carry {
+    /// Lane and snapped tick where the drag began.
+    start: (f32, i32),
+    /// Lanes the selection may move by, to the left and to the right, before it leaves the field.
+    lanes: (f32, f32),
+    /// First tick of the selection; it cannot move below tick 0.
+    first: i32,
+    /// Lanes and ticks dragged so far.
+    by: (i32, i32),
+}
+
+impl Carry {
+    /// The drag with the pointer at lane and snapped tick `at` (`FUN_1400a7f50`).
+    fn to(self, at: (f32, i32)) -> Self {
+        // Not `clamp`: Margrete applies the left limit first, and the limits can cross when the
+        // selection is wider than the field.
+        let lanes = (at.0 - self.start.0).max(self.lanes.0).min(self.lanes.1);
+        Self { by: (lanes as i32, (at.1 - self.start.1).max(-self.first)), ..self }
+    }
+}
+
+/// A drag of a handle of the selection frame, which scales the selection in time
+/// (`MargreteViewMouseActionResizeSelection2`, `FUN_1400a9250`).
+#[derive(Debug, Clone, Copy)]
+struct Stretch {
+    /// First and last tick of the selection (`FUN_140010320`).
+    span: (i32, i32),
+    /// Whether the bottom handle is held; it holds the last tick in place, the top one the first.
+    bottom: bool,
+    /// Scale so far.
+    scale: f32,
+}
+
+impl Stretch {
+    /// The tick the scale holds in place (view `+0x10c`).
+    fn anchor(self) -> i32 {
+        if self.bottom { self.span.1 } else { self.span.0 }
+    }
+
+    /// The drag with the pointer at snapped tick `tick` (`FUN_1400a9340`).
+    ///
+    /// The scale is kept while the handle would reach or pass the other end of the selection.
+    fn to(self, tick: i32) -> Self {
+        let (first, last) = self.span;
+        let scale = if self.bottom {
+            let by = tick - last;
+            (by < 0).then(|| by as f32 / (first - last) as f32)
+        } else {
+            let by = tick - first;
+            (by >= 1).then(|| by as f32 / (last - first) as f32)
+        };
+        Self { scale: scale.unwrap_or(self.scale), ..self }
+    }
+
+    /// How the selection's highlights are drawn meanwhile.
+    fn drag(self) -> Drag {
+        Drag { anchor: self.anchor(), scale: self.scale, ..Drag::default() }
+    }
+}
+
+/// A drag of one note with the Pen tool (`CMouseActionResizeNote`, `CMouseActionMoveNote`).
+#[derive(Debug)]
+struct Stroke {
+    /// The note being dragged.
+    note: NotePath,
+    grip: Grip,
+}
+
+/// A drag of a reference image with the Pen tool (`CMouseActionReferenceImageMove`,
+/// `CMouseActionReferenceImageResize`).
+#[derive(Debug, Clone, Copy)]
+struct ImageDrag {
+    /// Index of the image.
+    index: usize,
+    /// The end being dragged, or `None` when the middle handle moves the whole image.
+    end: Option<ImageEnd>,
+    /// Pixels between the pointer and the row of the dragged edge when the drag began; the
+    /// bottom edge for the middle handle.
+    offset: i32,
+}
+
+/// A drag of the scroll bar thumb (`CMouseActionScrollVert`).
+#[derive(Debug, Clone, Copy)]
+struct ThumbDrag {
+    /// Horizontal pixel of the press.
+    press_x: i32,
+    /// How far below the top of the thumb it was pressed.
+    grab: i32,
+    /// Scroll position before the press.
+    saved: i32,
+}
+
+/// The commands of the main menu that are implemented.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Command {
+    New,
+    Open,
+    Import,
+    /// File > Import Music...: chooses an audio file, applies its path to Chart Property and
+    /// fills metadata from MusicBrainz Picard / audio tags.
+    ImportMusic,
+    Save,
+    SaveAs,
+    /// File > Chart Property (`P`, 32776): opens the Basic Info / Comments sheet.
+    ChartProperty,
+    /// Tools > Preference (32904): opens the General / Play preferences dialog.
+    Preferences,
+    /// UMIGURI > Start sync (33033): toggles the native embedded UMIGURI Play pane.
+    ToggleUmiguriPlay,
+    /// UMIGURI > Settings / Chose game directory location... (33036): opens UMIGURI settings.
+    UmiguriSettings,
+    /// File > Export (`F5`, 32783) or Export As... (32901): writes the chart as `.ugc`.
+    Export {
+        save_as: bool,
+    },
+    /// Opens the recent file at this place of File > Open Recent (`ID_FILE_MRU_FILE1` + n).
+    OpenRecent(usize),
+    /// Chooses the language at this place of View > Language (command 8050 + n, `FUN_1400eb1f0`).
+    ChooseLanguage(usize),
+    Quit,
+    ZoomIn,
+    ZoomOut,
+    ToggleControlNotes,
+    /// View > Display SLIDE judging area (`33051`).
+    ToggleSlideJudgingArea,
+    /// Shows or hides the status bar (`ID_VIEW_STATUS_BAR`).
+    ToggleStatusBar,
+    /// Edit > Disable SLIDE-BEGIN Linking: whether the Pen tool moves the begin of a SLIDE or
+    /// AIR-CRUSH alone.
+    ToggleBeginLinking,
+    /// Edit > Move Selected Notes to Current Timeline (`Ctrl+T`, 32830).
+    MoveToTimeline,
+    /// Transform > Flip Horizontally (`H`, 32843).
+    FlipHorizontally,
+    /// Transform > Flip Vertically (`V`, 32844).
+    FlipVertically,
+    /// Transform > Merge SLIDE - Step (`J`, 32845) or Control (`Shift+J`, 32846).
+    MergeSlides(Joint),
+    /// Transform > Split SLIDE (`K`, 32848).
+    SplitSlides,
+    /// Transform > Convert SLIDE to AIR-SLIDE (`G`, 32941).
+    SlidesToAirSlides,
+    /// Transform > Convert AIR-SLIDE to SLIDE (33023).
+    AirSlidesToSlides,
+    /// Transform > Merge AIR-CRUSH (32948).
+    MergeAirCrushes,
+    /// Transform > Split AIR-CRUSH (33053).
+    SplitAirCrushes,
+    /// Transform > Scale Time (`L`, 32850): opens dialog 329.
+    ScaleTime,
+    Undo,
+    Redo,
+    Delete,
+    /// Edit > Cut: copies the selection, then deletes it.
+    Cut,
+    /// Edit > Copy, and Copy Events (Ctrl+Shift+C), which Margrete routes to the same handler
+    /// (`FUN_1400df1c0`).
+    Copy,
+    /// Edit > Paste, or Paste Flipped (`FUN_1400df2c0`).
+    Paste {
+        flipped: bool,
+    },
+    /// Edit > Paste (Preserve Timelines): preserves both lanes and each event's/note's timeline.
+    PasteExact {
+        flipped: bool,
+    },
+    /// Measure > Insert Measure: inserts an empty measure at the cursor's bar.
+    InsertMeasure,
+    /// Measure > Delete Measure: deletes the measure at the cursor's bar.
+    DeleteMeasure,
+    /// Measure > Duplicate Measure: duplicates the measure at the cursor's bar.
+    DuplicateMeasure,
+    SelectAll,
+    Unselect,
+    Tool(Tool),
+    NoteType(NoteType),
+    /// Opens the Script SLIDE dialog on the script of this key, or the first one.
+    ScriptSlide(Option<&'static str>),
+    /// Runs the command of the extension at this place of the folder listing.
+    Extension(usize),
+    /// Opens the Manage extentions dialog (570).
+    ManageExtensions,
+    /// Tools > Calculate Combo: reports the combo of the chart by note type.
+    CalculateCombo,
+    /// File > Convert Chart to Image: opens dialog 496.
+    ConvertToImage,
+    /// File > New window: starts another Margrete beside this one.
+    NewWindow,
+    /// Opens Insert BPM change event (316), Insert scroll speed change event (318) or Insert
+    /// note speed change event (515).
+    InsertValue(value_dialog::Kind),
+    /// Opens Insert time signature event (317).
+    InsertTimeSignature,
+    /// Insert > Breaking Marker: adds or removes the marker of the cursor's bar.
+    ToggleBreakingMarker,
+    /// Insert > Insert Bookmark at Cursor Position: opens Insert Bookmark (536).
+    InsertBookmark,
+    /// Insert > Edit Bookmarks: opens Edit Bookmark (535).
+    EditBookmarks,
+    /// Insert > Reference Image: asks for an image and puts it at the cursor.
+    InsertReferenceImage,
+    /// Insert > Curved Scroll Speed Change Event: opens dialog 585.
+    InsertSpeedCurve,
+    /// Insert > Curved SLIDE: adds a Curved SLIDE at the cursor, to place before it is
+    /// committed.
+    InsertCurvedSlide,
+    /// Edit Curve (Bézier) in the chart context menu: lifts the `SLIDE` or `AIR-SLIDE` with this
+    /// id into the Curved SLIDE editor.
+    EditCurve(ObjectId),
+    /// Fill Along Slide in the chart context menu: puts a note of the Pen's short note type
+    /// (`TAP` when another type is chosen) at each snap step along the `SLIDE` with this id,
+    /// over its lanes there.
+    FillAlongSlide(ObjectId),
+    /// Simplify Slides in the chart context menu: refits the selected `SLIDE`s and
+    /// `AIR-SLIDE`s, or the one with this id when none is selected, with fewer notes where
+    /// both edges stay within a lane of the old ones.
+    SimplifySlides(ObjectId),
+    /// Repeat Selection, Repeat Mirrored and Linked Repeat in the chart context menu: puts
+    /// `count` copies of the measures the selection spans after them; see
+    /// [`margrete_edit::repeat`].
+    Repeat { count: u32, mirrored: bool, linked: bool },
+    /// Unlink Repeats in the chart context menu: stops keeping linked repeats equal.
+    UnlinkRepeats,
+    /// Tap-Run Brush > pattern in the chart context menu: the pattern of the brush ([`brush`]).
+    BrushPattern(brush::Pattern),
+    /// Tap-Run Brush > Step in the chart context menu: the lane step of the brush.
+    BrushStep(i32),
+    /// Tap-Run Brush > Taper in the chart context menu: whether the brush narrows along a run.
+    ToggleBrushTaper,
+    /// Slide Presets in the chart context menu: SLIDEs of a shape at the right-click
+    /// ([`slide_presets`]).
+    SlidePreset(slide_presets::Preset),
+    /// AIR Shapes > shape in the chart context menu: AIR-CRUSH art at the right-click
+    /// ([`air_shapes`]).
+    AirShape(air_shapes::Shape),
+    /// Context-menu Flat Outlines: puts a 2D `height = 0` AIR-CRUSH outline flat on the playfield.
+    FlatOutline(air_shapes::Shape),
+    /// AIR Shapes > Import Outline... in the chart context menu: asks for an SVG or image and
+    /// traces its outline as AIR-CRUSHes at the right-click ([`air_shapes::outline`]).
+    ImportOutline,
+    /// Save Selection as Pattern... in the chart context menu: asks for a name and saves the
+    /// selection in the pattern library ([`patterns`]).
+    SavePattern,
+    /// Stamp Pattern > name in the chart context menu: pastes this saved pattern at the
+    /// right-click, mirrored and scaled in time as the options below the names say.
+    StampPattern(usize),
+    /// Stamp Pattern > Mirrored in the chart context menu: whether stamps are mirrored.
+    ToggleStampMirrored,
+    /// Stamp Pattern > Time ×N in the chart context menu: stamps are scaled in time by this / 100.
+    StampScale(i32),
+    /// Play > Play from Cursor Position, Play from Start, or the Play at Speed button.
+    Play(PlayFrom),
+    /// Play > Metronome: whether the metronome ticks the beats while playing.
+    ToggleMetronome,
+    /// Play > Fix Cursor to Bottom: whether the view keeps the play line near its bottom.
+    ToggleFixCursor,
+    /// View > Split View: shows a second chart view beside the first, or closes it.
+    ToggleSplit,
+    /// F6 and Shift+F6 (`ID_NEXT_PANE`, `ID_PREV_PANE`): activates the other chart view.
+    NextPane,
+    /// View > Toolbars and Docking Windows: shows or hides a docking pane.
+    TogglePane(panes::PaneKind),
+    /// An entry of the open attribute popup, by its id in menu 509.
+    Attribute(u16),
+    /// Tools > BPM Analyze: estimates the BGM's tempo using `open-bpm`.
+    BpmAnalyze,
+}
+
+impl Command {
+    /// The command behind a Margrete command identifier, if it is implemented.
+    fn from_id(id: u16) -> Option<Self> {
+        match id {
+            57600 => Some(Self::New),
+            57601 => Some(Self::Open),
+            32782 => Some(Self::Import),
+            57603 => Some(Self::Save),
+            57604 => Some(Self::SaveAs),
+            32776 => Some(Self::ChartProperty),
+            32783 => Some(Self::Export { save_as: false }),
+            32901 => Some(Self::Export { save_as: true }),
+            57665 => Some(Self::Quit),
+            32786 => Some(Self::ZoomIn),
+            32787 => Some(Self::ZoomOut),
+            32841 => Some(Self::ToggleControlNotes),
+            33051 => Some(Self::ToggleSlideJudgingArea),
+            59393 => Some(Self::ToggleStatusBar),
+            32829 => Some(Self::ToggleBeginLinking),
+            32830 => Some(Self::MoveToTimeline),
+            32843 => Some(Self::FlipHorizontally),
+            32844 => Some(Self::FlipVertically),
+            32845 => Some(Self::MergeSlides(Joint::Step)),
+            32846 => Some(Self::MergeSlides(Joint::Control)),
+            32848 => Some(Self::SplitSlides),
+            32941 => Some(Self::SlidesToAirSlides),
+            33023 => Some(Self::AirSlidesToSlides),
+            32948 => Some(Self::MergeAirCrushes),
+            33053 => Some(Self::SplitAirCrushes),
+            32850 => Some(Self::ScaleTime),
+            57643 => Some(Self::Undo),
+            57644 => Some(Self::Redo),
+            57632 => Some(Self::Delete),
+            57635 => Some(Self::Cut),
+            57634 | 32924 => Some(Self::Copy),
+            57637 => Some(Self::Paste { flipped: false }),
+            32826 => Some(Self::Paste { flipped: true }),
+            57642 => Some(Self::SelectAll),
+            32827 => Some(Self::Unselect),
+            32790 => Some(Self::Tool(Tool::Pen)),
+            32791 => Some(Self::Tool(Tool::Select)),
+            32792 => Some(Self::Tool(Tool::Eraser)),
+            32837 => Some(Self::Tool(Tool::Attribute)),
+            32944 => Some(Self::ScriptSlide(Some("zigzag"))),
+            32990 => Some(Self::ScriptSlide(None)),
+            33045 => Some(Self::ManageExtensions),
+            32938 => Some(Self::CalculateCombo),
+            33004 => Some(Self::BpmAnalyze),
+            32955 => Some(Self::ConvertToImage),
+            32904 => Some(Self::Preferences),
+            33033 => Some(Self::ToggleUmiguriPlay),
+            33036 => Some(Self::UmiguriSettings),
+            33024 => Some(Self::NewWindow),
+            32852 => Some(Self::InsertValue(value_dialog::Kind::Bpm)),
+            32856 => Some(Self::InsertValue(value_dialog::Kind::ScrollSpeed)),
+            32999 => Some(Self::InsertValue(value_dialog::Kind::NoteSpeed)),
+            32858 => Some(Self::InsertTimeSignature),
+            32956 => Some(Self::ToggleBreakingMarker),
+            33010 => Some(Self::InsertBookmark),
+            33011 => Some(Self::EditBookmarks),
+            33041 => Some(Self::InsertReferenceImage),
+            33058 => Some(Self::InsertSpeedCurve),
+            32860 => Some(Self::InsertCurvedSlide),
+            32775 => Some(Self::Play(PlayFrom::Cursor)),
+            32831 => Some(Self::Play(PlayFrom::Start)),
+            33020 => Some(Self::Play(PlayFrom::CursorAtSpeed)),
+            32899 => Some(Self::ToggleMetronome),
+            32940 => Some(Self::ToggleFixCursor),
+            32933 => Some(Self::ToggleSplit),
+            57680 | 57681 => Some(Self::NextPane),
+            _ => NoteType::from_id(id).map(Self::NoteType),
+        }
+    }
+}
+
+/// The window of an open dialog, which the main window waits on.
+#[derive(Clone, Copy)]
+struct DialogWindow(AnyWindowHandle);
+
+impl fmt::Debug for DialogWindow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("DialogWindow").field(&self.0.window_id()).finish()
+    }
+}
+
+/// The main window of the editor.
+#[derive(Debug)]
+#[expect(clippy::struct_excessive_bools, reason = "independent switches, each one of Margrete's globals")]
+pub struct Shell {
+    chart: Rc<Chart>,
+    selection: Selection,
+    history: History,
+    /// Linked repeats [`record`] keeps equal; kept for the session only.
+    links: Vec<repeat::Link>,
+    path: Option<PathBuf>,
+    /// Last `.ugc` export path for this chart (`FUN_1400de740`, document `+0x198`).
+    export_path: Option<PathBuf>,
+    zoom: i32,
+    scroll: i32,
+    /// Ticks the scroll bar reaches above the start of the chart; grows as the view nears its end.
+    scroll_range: i32,
+    /// Part of the scroll bar under the pointer.
+    bar_part: Option<Part>,
+    thumb: Option<ThumbDrag>,
+    /// Repeats the click of a held scroll bar button; dropping it stops the repeats.
+    repeat: Option<Task<()>>,
+    /// Scrolls the view while a drag is outside it; dropping it stops the scrolling.
+    edge_scroll: Option<Task<()>>,
+    /// Wheel units not acted on yet (view `+0x3e0`).
+    wheel: i32,
+    /// Whether Tab is held, which Margrete reads with `GetKeyState` when the wheel turns.
+    tab_held: bool,
+    /// Where the pointer was seen last.
+    pointer_at: Point<Pixels>,
+    /// Cursor of the active view, from where the pointer was seen last ([`Self::update_hover`]).
+    hover: ViewCursor,
+    /// When idle hover hit-testing last ran, to cap it at ~60 Hz on high-polling mice.
+    last_hover_check: Instant,
+    /// The note under the pointer in the chart view while the Front View is shown, whose
+    /// nodes the Front View frames (port only).
+    hover_note: Option<NotePath>,
+    /// The cursor under the pointer and the fade into it.
+    cursor_fade: RefCell<CursorFade>,
+    control_notes: bool,
+    /// View > Display SLIDE judging area (`33051`); off at start.
+    slide_judging_area: bool,
+    /// Translucent preview note under the pointer when `GhostNote` is enabled.
+    ghost_note: Option<timeline::GhostNote>,
+    /// Active click-to-place preset state (Slide Presets & AIR Shapes).
+    preset_placer: Option<PresetPlacer>,
+    /// Bumped on direct in-progress chart mutations outside [`History`] (drags, file loads).
+    chart_mut_gen: u64,
+    /// Cached spatial note index keyed by [`Self::chart_version`].
+    note_index_cache: RefCell<(u64, Rc<timeline::NoteIndex>)>,
+    status_bar: bool,
+    /// Disable SLIDE-BEGIN Linking (`DAT_1404066da`); off at start and not saved.
+    unlink_begins: bool,
+    tool: Tool,
+    note_type: NoteType,
+    /// Width in lanes of the next note the Pen tool creates.
+    note_width: i32,
+    /// Tick of the cursor line, where Paste puts the copied objects.
+    cursor: i32,
+    snap: i32,
+    /// Timeline being edited, which the Pen puts notes on and whose scroll speeds are shown
+    /// (`DAT_1404066d4`).
+    timeline: i32,
+    /// The open drop-down list of a combo box of the Edit toolbar.
+    combo: Option<ComboList>,
+    /// The open dialog, Snap grid interval or the compatibility question, which the window
+    /// waits on.
+    dialog: Option<DialogWindow>,
+    /// Open in-window BPM Analyzer modal (`Tools > BPM Analyze`).
+    bpm_dialog: Option<gpui::Entity<bpm_dialog::BpmDialog>>,
+    /// The scripts of `scripts/slide` next to the program, read when the window opens.
+    scripts: Rc<[margrete_script::Script]>,
+    /// The compatibility question to ask once the window is drawn, titled with the file name.
+    question: Option<String>,
+    /// The extensions of the `plugins` folder, read when the window opens.
+    extensions: Vec<extensions::Record>,
+    /// Message boxes to show once the window is drawn: their level, text and detail.
+    alerts: Vec<(PromptLevel, String, Option<String>)>,
+    /// The preferences, read when the window opens and written when it goes away.
+    settings: Settings,
+    /// The folder of the preferences.
+    settings_dir: PathBuf,
+    /// How many recent files File > Open Recent keeps: `MRUFiles` as it was when the program
+    /// started, as MFC sizes its `CRecentFileList` once.
+    recent_count: usize,
+    marquee: Option<Marquee>,
+    /// Settings of the tap-run brush.
+    brush: brush::Brush,
+    /// The tap-run brush drag under way.
+    brushing: Option<BrushDrag>,
+    carry: Option<Carry>,
+    stretch: Option<Stretch>,
+    stroke: Option<Stroke>,
+    /// The chart before the left button was pressed in the view, while the edits of the press
+    /// and its drag wait to become one undo step on release (Margrete's open transaction).
+    pressed: Option<Rc<Chart>>,
+    /// The left button went down in the view with the Pen or the Select tool and is still down
+    /// (view state `+0x138`); the edit commands are greyed meanwhile.
+    pen_or_select_held: bool,
+    /// The selection was last built by Ctrl-click rather than by a drag or Select All (view
+    /// state `+0x11c`). Copy then leaves the cursor out of the copy origin.
+    selection_by_toggle: bool,
+    /// The event label the Eraser was pressed on (`CMouseActionEraseEvent`).
+    erased_event: Option<Object>,
+    /// The event label being dragged vertically to a new tick (`MargreteViewMouseActionMoveEvent`).
+    event_drag: Option<Object>,
+    /// The reference image the Eraser was pressed on (`CMouseActionReferenceImageErase`).
+    erased_image: Option<usize>,
+    image_drag: Option<ImageDrag>,
+    /// Curved SLIDEs not committed yet (document `+0x200`).
+    curved_slides: CurvedSlides,
+    /// How the Curved SLIDEs committed this session were built, to lift them again exactly.
+    recipes: Recipes,
+    /// The Curved SLIDE handle being dragged (`CMouseActionCurvedSlideHandle`): the object's
+    /// index, the handle and where in the handle it was pressed.
+    curved_drag: Option<(usize, Handle, (i32, i32))>,
+    /// The active Curved SLIDEs as they were when a `Ctrl` drag of a begin or end anchor started
+    /// moving or stretching them together.
+    curved_group: Option<Vec<CurvedSlide>>,
+    /// The reference image handle under the pointer while no button is held.
+    hot_image: Option<(usize, Option<ImageEnd>)>,
+    /// Bitmaps of the reference images, filled while the view is painted.
+    image_cache: Rc<RefCell<reference_images::Cache>>,
+    /// Where the chart view was painted last, to map the pointer into it.
+    view_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// The other chart view while View > Split View shows two.
+    split: Option<split_view::Split>,
+    menu: menubar::MenuState,
+    attribute_menu: Option<menubar::AttributeMenu>,
+    context_menu: Option<menubar::ContextMenu>,
+    /// Lane and snapped tick of the last right-click on the chart, where Slide Presets go.
+    menu_point: (f32, i32),
+    /// Names of the saved patterns, read when the context menu opens ([`patterns`]).
+    patterns: Vec<String>,
+    /// Whether Stamp Pattern mirrors, and its time scale in percent.
+    stamp: (bool, i32),
+    message: SharedString,
+    /// The window title last set, to set it again only when it changes.
+    shown_title: String,
+    /// The docked toolbars: Standard, Edit, Notes and Play at Speed.
+    toolbars: [Toolbar; 4],
+    /// The images of bitmap 326, shown only in the menus.
+    menu_images: Toolbar,
+    /// Takes the keys of the window, for the accelerators.
+    focus: FocusHandle,
+    /// The sound output, opened on the first playback.
+    engine: Option<Engine>,
+    playback: Option<playback::Playback>,
+    /// Play > Metronome (`DAT_1404066dc`); off at start and not saved.
+    metronome: bool,
+    /// Play > Fix Cursor to Bottom; off at start and not saved.
+    fix_cursor: bool,
+    /// The play command to run once the window is drawn, after the notice that an unsaved
+    /// chart plays without music.
+    notice: Option<PlayFrom>,
+    /// The play speed control's thumb being dragged: where it was pressed and its position then.
+    speed_drag: Option<(f32, i32)>,
+    /// Left edge of the play speed slider track in window coordinates, for track clicks.
+    speed_track_x: Rc<Cell<f32>>,
+    /// The playback volume control's thumb being dragged: where it was pressed and its level then.
+    volume_drag: Option<(f32, i32)>,
+    /// The docking panes.
+    panes: panes::Panes,
+    /// View > Visible Notes: which note kinds the chart view lets the user reach; not saved.
+    note_filter: NoteFilter,
+    /// The languages of View > Language.
+    languages: Vec<i18n::Entry>,
+    /// The code `conf` names: the display language until View > Language chooses another.
+    chosen_language: String,
+    /// Removes the single-instance IPC socket when the primary window closes.
+    ipc_guard: Option<single_instance::SocketGuard>,
+}
+
+impl Shell {
+    /// Creates the window content, showing the chart at `path` or a new chart.
+    #[expect(clippy::too_many_lines, reason = "initializes all shell state fields")]
+    pub fn new(
+        path: Option<&Path>,
+        ipc: Option<single_instance::Listener>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let settings_dir = settings::data_dir();
+        // `InitInstance` chooses the language before it reads the preferences, whose key the
+        // language names.
+        let languages = i18n::init(&settings::app_dir(), &settings_dir);
+        let (settings, settings_error) = match Settings::load(&settings_dir) {
+            Ok(settings) => (settings, None),
+            Err(error) => (Settings::default(), Some(error)),
+        };
+        // Margrete writes its preferences when its main window closes (`FUN_1400be0b0`). The
+        // window may be gone before the program quits, so both write them.
+        // The window sees no key going up while another one is active.
+        cx.observe_window_activation(window, |this, window, _| {
+            if !window.is_window_active() {
+                this.tab_held = false;
+            }
+        })
+        .detach();
+        cx.on_release(|this, _| {
+            if let Some(guard) = this.ipc_guard.as_mut() {
+                guard.cleanup();
+            }
+            this.save_settings();
+        })
+        .detach();
+        cx.on_app_quit(|this, _| {
+            if let Some(guard) = this.ipc_guard.as_mut() {
+                guard.cleanup();
+            }
+            this.save_settings();
+            async {}
+        })
+        .detach();
+        let ipc_guard = ipc.map(|listener| {
+            let (rx, guard) = listener.start();
+            cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    match rx.try_recv() {
+                        Ok(open_path) => {
+                            Self::open_external_path(this.clone(), cx, open_path).await;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            cx.background_executor().timer(Duration::from_millis(50)).await;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                    }
+                }
+            })
+            .detach();
+            guard
+        });
+        let mut shell = Self {
+            chart: Rc::new(new_chart(&settings.default_notes_designer)),
+            selection: Selection::default(),
+            history: History::default(),
+            links: Vec::new(),
+            scripts: margrete_script::load_scripts(&settings::app_dir().join("scripts").join("slide")).unwrap_or_default().into(),
+            path: None,
+            export_path: None,
+            zoom: DEFAULT_ZOOM,
+            scroll: 0,
+            // Margrete's first value is not known; any value up to 1.5 views behaves the same.
+            scroll_range: 0,
+            bar_part: None,
+            thumb: None,
+            repeat: None,
+            edge_scroll: None,
+            wheel: 0,
+            tab_held: false,
+            pointer_at: Point::default(),
+            hover: ViewCursor::Arrow,
+            last_hover_check: Instant::now(),
+            hover_note: None,
+            cursor_fade: RefCell::default(),
+            control_notes: true,
+            slide_judging_area: false,
+            ghost_note: None,
+            preset_placer: None,
+            chart_mut_gen: 1,
+            note_index_cache: RefCell::new((u64::MAX, Rc::new(timeline::NoteIndex::default()))),
+            unlink_begins: false,
+            status_bar: true,
+            tool: Tool::Pen,
+            note_type: NoteType::Tap,
+            note_width: pen::DEFAULT_WIDTH,
+            cursor: 0,
+            snap: if settings.snap_tick > 0 { settings.snap_tick } else { DEFAULT_SNAP },
+            timeline: 0,
+            combo: None,
+            dialog: None,
+            bpm_dialog: None,
+            question: None,
+            extensions: extensions::find(&settings.plugins),
+            alerts: Vec::new(),
+            recent_count: usize::try_from(settings.mru_files).unwrap_or(0),
+            settings,
+            settings_dir,
+            marquee: None,
+            brush: brush::Brush::default(),
+            brushing: None,
+            erased_event: None,
+            event_drag: None,
+            erased_image: None,
+            image_drag: None,
+            curved_slides: CurvedSlides::default(),
+            recipes: Recipes::default(),
+            curved_drag: None,
+            curved_group: None,
+            hot_image: None,
+            image_cache: Rc::default(),
+            carry: None,
+            stretch: None,
+            stroke: None,
+            pressed: None,
+            pen_or_select_held: false,
+            selection_by_toggle: false,
+            view_bounds: Rc::default(),
+            split: None,
+            menu: menubar::MenuState::default(),
+            attribute_menu: None,
+            context_menu: None,
+            menu_point: (0.0, 0),
+            patterns: Vec::new(),
+            stamp: (false, 100),
+            message: i18n::string(READY).into(),
+            shown_title: String::new(),
+            toolbars: Self::init_toolbars(),
+            focus: cx.focus_handle(),
+            menu_images: Toolbar::new(include_bytes!("../assets/toolbar_edit.png"), &toolbar::MENU_IMAGES),
+            engine: None,
+            playback: None,
+            metronome: false,
+            fix_cursor: false,
+            notice: None,
+            speed_drag: None,
+            speed_track_x: Rc::default(),
+            volume_drag: None,
+            panes: panes::Panes::default(),
+            note_filter: NoteFilter::default(),
+            languages,
+            chosen_language: i18n::code().to_owned(),
+            ipc_guard,
+        };
+        if let Some(error) = settings_error {
+            shell.message = format!("Cannot read the preferences in {}: {error}", shell.settings_dir.display()).into();
+        }
+        // Margrete loads the enabled plugins as it starts.
+        shell.load_extensions();
+        if let Some(path) = path {
+            shell.load(path);
+        }
+        shell
+    }
+
+    fn init_toolbars() -> [Toolbar; 4] {
+        [
+            Toolbar::new(include_bytes!("../assets/toolbar_standard.png"), &toolbar::STANDARD),
+            Toolbar::new(include_bytes!("../assets/toolbar_tools.png"), &toolbar::EDIT),
+            Toolbar::new(include_bytes!("../assets/toolbar_notes.png"), &toolbar::NOTES),
+            Toolbar::new(include_bytes!("../assets/toolbar_play.png"), &toolbar::PLAY_AT_SPEED),
+        ]
+    }
+
+    /// View > Language (`FUN_1400eaea0`): when the language at `index` is not the chosen one,
+    /// writes its code to `conf` and tells that it takes effect at the next start. Margrete
+    /// does not check the write; the port tells on standard error when it fails.
+    fn choose_language(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(language) = self.languages.get(index) else { return };
+        if language.code == self.chosen_language {
+            return;
+        }
+        self.chosen_language.clone_from(&language.code);
+        if let Err(error) = i18n::write_conf_code(&self.settings_dir, &self.chosen_language) {
+            eprintln!("Cannot write the language to {}: {error}", self.settings_dir.join(i18n::CONF_FILE).display());
+        }
+        drop(window.prompt(PromptLevel::Info, LANGUAGE_CHANGED, None, &["OK"], cx));
+    }
+
+    /// Writes the preferences, telling on standard error when that fails, as the window is gone
+    /// by then.
+    fn save_settings(&mut self) {
+        self.settings.snap_tick = self.snap;
+        if let Err(error) = self.settings.save(&self.settings_dir) {
+            eprintln!("Cannot write the preferences in {}: {error}", self.settings_dir.display());
+        }
+    }
+
+    fn show(&mut self, chart: Chart, path: Option<PathBuf>) {
+        self.stop_playback();
+        self.chart = Rc::new(chart);
+        self.bump_chart();
+        self.selection.clear();
+        self.history.clear();
+        self.links.clear();
+        self.path = path;
+        self.export_path = None;
+        self.scroll = 0;
+        self.scroll_range = 0;
+        self.thumb = None;
+        self.repeat = None;
+        // Where the cursor was when the chart was saved (`FUN_1400dc440`).
+        self.cursor = self.chart.meta.ctck;
+        // Each view of the frame gets the new chart the same way.
+        if let Some(split) = self.split.as_mut() {
+            split.other.selection.clear();
+            split.other.scroll = 0;
+            split.other.scroll_range = 0;
+            split.other.cursor = self.chart.meta.ctck;
+            split.other.hot_image = None;
+        }
+        self.marquee = None;
+        self.preset_placer = None;
+        self.brushing = None;
+        self.erased_event = None;
+        self.erased_image = None;
+        self.image_drag = None;
+        // OnNewDocument and the open of a file (`FUN_1400d3670`) drop them.
+        self.curved_slides.take();
+        self.curved_drag = None;
+        self.curved_group = None;
+        self.recipes.clear();
+        self.hot_image = None;
+        self.carry = None;
+        self.stretch = None;
+        self.stroke = None;
+        self.pressed = None;
+        self.message = i18n::string(READY).into();
+    }
+
+    /// Opens the chart at `path`, choosing the reader by the file extension.
+    ///
+    /// A `.mgxc` file becomes the document's file. An imported `.ugc` or `.sus` file does not:
+    /// Margrete reads it into a new untitled document (`FUN_1400bfba0`), so Save asks for a name.
+    /// The document's file becomes the first recent file. Tells whether the chart was read.
+    fn load(&mut self, path: &Path) -> bool {
+        match read_chart(path) {
+            Ok((chart, imported)) => {
+                self.show(chart, (!imported).then(|| path.to_path_buf()));
+                if !imported {
+                    self.add_recent_file(path);
+                    self.read_sidecar(path);
+                }
+                let name = path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+                self.offer_conversion(name);
+                true
+            }
+            Err(error) => {
+                self.message = format!("{}: {error}", path.display()).into();
+                false
+            }
+        }
+    }
+
+    /// Takes the Curved SLIDE recipes from the sidecar of the chart at `path`, if it has one;
+    /// a sidecar that cannot be read is reported in the status bar and otherwise ignored.
+    fn read_sidecar(&mut self, path: &Path) {
+        let sidecar = curved_slide::sidecar_path(path);
+        if !sidecar.exists() {
+            return;
+        }
+        let loaded = std::fs::read_to_string(&sidecar)
+            .map_err(|error| error.to_string())
+            .and_then(|text| self.recipes.load_sidecar(&self.chart.notes, &text, self.snap));
+        if let Err(error) = loaded {
+            self.message = format!("{}: {error}", sidecar.display()).into();
+        }
+    }
+
+    /// Writes the Curved SLIDE recipes next to the chart saved at `path`, or removes a stale
+    /// sidecar when there are none. A failure is reported in the status bar, as the chart
+    /// itself is saved.
+    fn write_sidecar(&mut self, path: &Path) {
+        let sidecar = curved_slide::sidecar_path(path);
+        let written = match self.recipes.to_sidecar(&self.chart.notes) {
+            Some(text) => replace_file(&sidecar, text.as_bytes()),
+            None if sidecar.exists() => std::fs::remove_file(&sidecar),
+            None => Ok(()),
+        };
+        if let Err(error) = written {
+            self.message = format!("{}: {error}", sidecar.display()).into();
+        }
+    }
+
+    /// Puts `path` first in File > Open Recent. A path that is not valid Unicode is kept with
+    /// its invalid bytes replaced, as the preferences are text.
+    fn add_recent_file(&mut self, path: &Path) {
+        self.settings.add_recent_file(&path.to_string_lossy(), self.recent_count);
+    }
+
+    /// The name of the document: its file name, or "Untitled" (string 61443).
+    fn document_name(&self) -> String {
+        self.path.as_deref().and_then(Path::file_name).map_or(i18n::string(UNTITLED).into(), |n| n.to_string_lossy().into_owned())
+    }
+
+    /// The window title, with a star while the chart has unsaved changes (`FUN_1400e89a0`).
+    fn title(&self) -> String {
+        let star = if self.history.is_modified() { " *" } else { "" };
+        format!("{}{star} - {APP_TITLE}", self.document_name())
+    }
+
+    /// Writes the chart to `path` as `.mgxc`, whatever its extension, and makes it the
+    /// document's file. The chart remembers the cursor (`CTCK`), as Margrete's `Serialize`
+    /// does before it writes.
+    fn write(&mut self, path: &Path) -> io::Result<()> {
+        Rc::make_mut(&mut self.chart).meta.ctck = self.cursor;
+        replace_file(path, &mgxc::write(&self.chart))?;
+        self.write_sidecar(path);
+        self.path = Some(path.to_path_buf());
+        // MFC's `CDocument::DoSave` gives the document its path again, which adds it to the
+        // recent files, after Save as well as Save As.
+        self.add_recent_file(path);
+        self.history.mark_saved();
+        Ok(())
+    }
+
+    /// Asks whether to save a modified chart before it is closed, as MFC's
+    /// `CDocument::SaveModified`: Yes saves, No goes on, Cancel stops. Resolves to whether to
+    /// go on.
+    async fn save_modified(this: WeakEntity<Self>, cx: &mut AsyncWindowContext) -> bool {
+        let asked = this.update_in(cx, |this, window, cx| {
+            this.history.is_modified().then(|| {
+                let question = i18n::string(ASK_TO_SAVE).replace("%1", &this.document_name());
+                window.prompt(PromptLevel::Info, &question, None, &["Save", "Don't save", "Cancel"], cx)
+            })
+        });
+        match asked {
+            Ok(None) => true,
+            Ok(Some(answer)) => match answer.await {
+                Ok(0) => Self::file_save(this, cx).await,
+                Ok(1) => true,
+                _ => false,
+            },
+            Err(_) => false,
+        }
+    }
+
+    /// File > Save (MFC's `CDocument::DoFileSave`): saves to the document's file, or asks for a
+    /// name when it has none, or when the file is gone or read-only. Resolves to whether the
+    /// chart was saved.
+    async fn file_save(this: WeakEntity<Self>, cx: &mut AsyncWindowContext) -> bool {
+        let Ok(path) = this.read_with(cx, |this, _| this.path.clone()) else { return false };
+        let writable = path.filter(|path| fs::metadata(path).is_ok_and(|meta| !meta.permissions().readonly()));
+        Self::save(this, cx, writable).await
+    }
+
+    /// Saves the chart to `path`, asking for a name first when there is none (MFC's
+    /// `CDocument::DoSave`); reports a failure. Resolves to whether the chart was saved.
+    async fn save(this: WeakEntity<Self>, cx: &mut AsyncWindowContext, path: Option<PathBuf>) -> bool {
+        let path = if let Some(path) = path {
+            path
+        } else {
+            let Ok(chosen) = this.update(cx, |this, cx| {
+                let (directory, name) = this.save_suggestion();
+                cx.prompt_for_new_path(&directory, Some(&name))
+            }) else {
+                return false;
+            };
+            let Ok(Ok(Some(path))) = chosen.await else { return false };
+            with_chart_extension(path)
+        };
+        let saved = this.update_in(cx, |this, window, cx| {
+            let result = this.write(&path);
+            cx.notify();
+            if result.is_err() {
+                // The answer changes nothing.
+                drop(window.prompt(PromptLevel::Warning, i18n::string(FAILED_TO_SAVE), None, &["OK"], cx));
+            }
+            result.is_ok()
+        });
+        saved.unwrap_or(false)
+    }
+
+    /// The folder and file name Save As starts from: the document's file, or "Untitled.mgxc"
+    /// in the working folder.
+    fn save_suggestion(&self) -> (PathBuf, String) {
+        let folder = self.path.as_deref().and_then(Path::parent).map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        let name = match self.path {
+            Some(_) => self.document_name(),
+            None => format!("{}.{CHART_EXTENSION}", i18n::string(UNTITLED)),
+        };
+        (folder, name)
+    }
+
+    /// The folder and file name Export As starts from (`FUN_1400de740`): the previous export
+    /// path, else the document's path with `.ugc`, else "Untitled.ugc" in the working folder.
+    fn export_suggestion(&self) -> (PathBuf, String) {
+        export_suggestion_for(self.export_path.as_deref(), self.path.as_deref(), i18n::string(UNTITLED))
+    }
+
+    /// File > Export (`F5`, `32783`) and Export As... (`32901`): writes the chart as `.ugc`
+    /// (`FUN_1400de740`, `FUN_1400d0640`).
+    ///
+    /// Export reuses `export_path` once set; Export As always asks for a path. An empty Song ID
+    /// aborts export with string 352/353 and opens Chart Property. Export-time proofread checks
+    /// wait on P1.
+    async fn file_export(this: WeakEntity<Self>, cx: &mut AsyncWindowContext, save_as: bool) {
+        let Ok(existing) = this.read_with(cx, |this, _| (!save_as).then(|| this.export_path.clone()).flatten()) else {
+            return;
+        };
+        let path = if let Some(path) = existing {
+            path
+        } else {
+            let Ok(chosen) = this.update(cx, |this, cx| {
+                let (directory, name) = this.export_suggestion();
+                cx.prompt_for_new_path(&directory, Some(&name))
+            }) else {
+                return;
+            };
+            let Ok(Ok(Some(path))) = chosen.await else { return };
+            with_extension(path, UGC_EXTENSION)
+        };
+        let missing_song_id = this
+            .update_in(cx, |this, window, cx| {
+                if this.chart.meta.song_id.is_empty() {
+                    let answer = window.prompt(
+                        PromptLevel::Warning,
+                        i18n::string(EXPORT_FAILED),
+                        Some(i18n::string(SONG_ID_REQUIRED)),
+                        &["OK"],
+                        cx,
+                    );
+                    return Some(answer);
+                }
+                let text = ugc::write(&this.chart, this.settings.pretty_ugc);
+                match replace_file(&path, text.as_bytes()) {
+                    Ok(()) => {
+                        this.export_path = Some(path.clone());
+                        drop(window.prompt(PromptLevel::Info, i18n::string(EXPORT_SUCCEEDED), None, &["OK"], cx));
+                    }
+                    Err(error) => {
+                        drop(window.prompt(
+                            PromptLevel::Warning,
+                            i18n::string(EXPORT_FAILED),
+                            Some(&error.to_string()),
+                            &["OK"],
+                            cx,
+                        ));
+                    }
+                }
+                cx.notify();
+                None
+            })
+            .ok()
+            .flatten();
+        if let Some(answer) = missing_song_id {
+            let _ = answer.await;
+            this.update_in(cx, |this, window, cx| {
+                this.open_chart_property(window, cx);
+                cx.notify();
+            })
+            .ok();
+        }
+    }
+
+    /// Runs `then` once the user has agreed to close the chart (see
+    /// [`save_modified`](Self::save_modified)).
+    fn close_document(
+        window: &Window,
+        cx: &Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            if Self::save_modified(this.clone(), cx).await {
+                // The window may have been closed while the question was open.
+                this.update_in(cx, |this, window, cx| {
+                    then(this, window, cx);
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// File > Import Music...: picks an audio file, stores its path in Chart Property and
+    /// fills metadata from MusicBrainz Picard / audio tags.
+    fn choose_and_import_music(window: &Window, cx: &Context<Self>) {
+        let options = PathPromptOptions { files: true, directories: false, multiple: false, prompt: None };
+        let chosen = cx.prompt_for_paths(options);
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            this.update(cx, |this, cx| {
+                this.import_music_file(&path, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Applies `audio_path` and its MusicBrainz Picard / audio tags to the current chart.
+    fn import_music_file(&mut self, audio_path: &Path, cx: &mut Context<Self>) {
+        let tags = margrete_audio::read_tags(audio_path);
+        apply_imported_music(Rc::make_mut(&mut self.chart), self.path.as_deref(), audio_path, &tags);
+        self.history.mark_modified();
+        self.load_waveform(cx);
+        let name = audio_path.file_name().map_or_else(|| audio_path.display().to_string(), |n| n.to_string_lossy().into_owned());
+        self.message = format!("Imported {name}").into();
+    }
+
+    /// Asks for a file to read, then closes the chart and reads it. Open asks for the file
+    /// first and for the changes second, as MFC's `CWinApp::OnFileOpen` does, and so does
+    /// Import (`FUN_1400ea7d0`).
+    fn choose_and_load(open: bool, window: &Window, cx: &Context<Self>) {
+        let options = PathPromptOptions { files: true, directories: false, multiple: false, prompt: None };
+        let chosen = cx.prompt_for_paths(options);
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            Self::close_and_load(this, cx, open, &path).await;
+        })
+        .detach();
+    }
+
+    /// Opens the recent file at `index` of File > Open Recent. A file that cannot be read leaves
+    /// the list (MFC's `CWinApp::OnOpenRecentFile`).
+    fn open_recent(&self, index: usize, window: &Window, cx: &Context<Self>) {
+        let Some(path) = self.settings.recent_files.get(index).map(PathBuf::from) else { return };
+        cx.spawn_in(window, async move |this, cx| {
+            if Self::close_and_load(this.clone(), cx, true, &path).await == Some(false) {
+                this.update(cx, |this, cx| {
+                    this.settings.recent_files.retain(|recent| Path::new(recent) != path);
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Brings the existing window to the front and opens a chart requested externally (single-instance
+    /// file association / CLI forwarding or drag-and-drop) without spawning a new window.
+    async fn open_external_path(this: WeakEntity<Self>, cx: &mut AsyncWindowContext, path: PathBuf) {
+        this.update_in(cx, |_, window, _| window.activate_window()).ok();
+        let _ = Self::close_and_load(this, cx, true, &path).await;
+    }
+
+    /// Closes the chart and reads the one at `path`, after Open (`open`) or Import. Resolves to
+    /// whether it was read, or `None` when nothing was tried.
+    async fn close_and_load(this: WeakEntity<Self>, cx: &mut AsyncWindowContext, open: bool, path: &Path) -> Option<bool> {
+        // Opening the document's own file again only brings it to the front
+        // (`CDocManager::OpenDocumentFile`).
+        let same = |this: &Self| this.path.as_deref().is_some_and(|own| same_file(own, path));
+        if open && this.read_with(cx, |this, _| same(this)).unwrap_or(true) {
+            return None;
+        }
+        if !Self::save_modified(this.clone(), cx).await {
+            return None;
+        }
+        this.update(cx, |this, cx| {
+            let read = this.load(path);
+            cx.notify();
+            read
+        })
+        .ok()
+    }
+
+    /// Whether the window may close now. A modified chart first asks whether to save it, and
+    /// the window closes once that is settled (MFC's `CFrameWnd::OnClose`).
+    pub fn should_close(&self, window: &Window, cx: &Context<Self>) -> bool {
+        if !self.history.is_modified() {
+            return true;
+        }
+        Self::close_document(window, cx, |_, window, _| window.remove_window());
+        false
+    }
+
+    #[expect(clippy::too_many_lines, reason = "top-level command dispatch table")]
+    fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        match command {
+            Command::New => Self::close_document(window, cx, |this, _, _| {
+                // OnNewDocument (`FUN_1400c3680`) also selects TIL 0 in the timeline combo.
+                this.timeline = 0;
+                this.show(new_chart(&this.settings.default_notes_designer), None);
+            }),
+            Command::Open => Self::choose_and_load(true, window, cx),
+            Command::Import => Self::choose_and_load(false, window, cx),
+            Command::ImportMusic => Self::choose_and_import_music(window, cx),
+            Command::OpenRecent(index) => self.open_recent(index, window, cx),
+            Command::ChooseLanguage(index) => self.choose_language(index, window, cx),
+            Command::Save => cx.spawn_in(window, async |this, cx| Self::file_save(this, cx).await).detach(),
+            Command::SaveAs => cx.spawn_in(window, async |this, cx| Self::save(this, cx, None).await).detach(),
+            Command::ChartProperty => self.open_chart_property(window, cx),
+            Command::Preferences => self.open_preference_dialog(false, window, cx),
+            Command::ToggleUmiguriPlay => {
+                self.panes.toggle(panes::PaneKind::Umiguri);
+                if self.panes.is_shown(panes::PaneKind::Umiguri) {
+                    let secs = self.playback_seconds();
+                    self.sync_umiguri_seek(secs);
+                }
+            }
+            Command::UmiguriSettings => self.open_umiguri_preferences(window, cx),
+            Command::Export { save_as } => {
+                cx.spawn_in(window, async move |this, cx| Self::file_export(this, cx, save_as).await).detach();
+            }
+            Command::Quit => Self::close_document(window, cx, |_, _, cx| cx.quit()),
+            Command::ZoomIn => self.zoom = (self.zoom + 1).min(MAX_ZOOM),
+            Command::ZoomOut => self.zoom = (self.zoom - 1).max(0),
+            Command::ToggleControlNotes => self.control_notes = !self.control_notes,
+            Command::ToggleSlideJudgingArea => self.slide_judging_area = !self.slide_judging_area,
+            Command::ToggleBeginLinking => self.unlink_begins = !self.unlink_begins,
+            Command::MoveToTimeline
+            | Command::FlipHorizontally
+            | Command::FlipVertically
+            | Command::MergeSlides(_)
+            | Command::SplitSlides
+            | Command::SlidesToAirSlides
+            | Command::AirSlidesToSlides
+            | Command::MergeAirCrushes
+            | Command::SplitAirCrushes => self.run_transform(command),
+            Command::ScaleTime => self.open_value_dialog(value_dialog::Kind::ScaleTime, window, cx),
+            Command::ToggleStatusBar => self.status_bar = !self.status_bar,
+            // The selection names objects by position, which an undone or redone edit may change.
+            Command::Undo => {
+                self.history.undo(Rc::make_mut(&mut self.chart));
+                repeat::settle(&mut self.links, &self.chart);
+                self.selection.clear();
+            }
+            Command::Redo => {
+                self.history.redo(Rc::make_mut(&mut self.chart));
+                repeat::settle(&mut self.links, &self.chart);
+                self.selection.clear();
+            }
+            Command::Delete => self.delete_selection(),
+            Command::Cut => {
+                self.copy_selection(cx);
+                self.delete_selection();
+            }
+            Command::Copy => self.copy_selection(cx),
+            Command::Paste { flipped } => self.paste(flipped, false, cx),
+            Command::PasteExact { flipped } => self.paste(flipped, true, cx),
+            Command::InsertMeasure => {
+                let bar = self.chart.events.bar_at(Tick(self.cursor));
+                self.selection.clear();
+                record(&mut self.history, &mut self.chart, &mut self.links, |chart| ops::insert_measure(chart, bar));
+            }
+            Command::DeleteMeasure => {
+                let bar = self.chart.events.bar_at(Tick(self.cursor));
+                self.selection.clear();
+                record(&mut self.history, &mut self.chart, &mut self.links, |chart| ops::delete_measure(chart, bar));
+            }
+            Command::DuplicateMeasure => {
+                let bar = self.chart.events.bar_at(Tick(self.cursor));
+                self.selection.clear();
+                record(&mut self.history, &mut self.chart, &mut self.links, |chart| ops::duplicate_measure(chart, bar));
+            }
+            Command::SelectAll => {
+                self.selection = select_all_notes(&self.chart, self.note_filter);
+                self.selection_by_toggle = false;
+            }
+            Command::Unselect => self.selection.clear(),
+            Command::Tool(tool) => self.tool = tool,
+            // Choosing a note also takes up the Pen (handler near `1400eaa50`).
+            Command::NoteType(note_type) => {
+                self.note_type = note_type;
+                self.tool = Tool::Pen;
+            }
+            Command::ScriptSlide(initial) => self.open_script_dialog(initial, window, cx),
+            Command::Extension(index) => self.invoke_extension(index, window, cx),
+            Command::ManageExtensions => self.open_extension_dialog(window, cx),
+            Command::CalculateCombo => self.calculate_combo(window, cx),
+            Command::BpmAnalyze => self.open_bpm_dialog(window, cx),
+            Command::ConvertToImage => self.open_image_dialog(window, cx),
+            Command::NewWindow => open_new_window(window, cx),
+            Command::InsertValue(kind) => self.open_value_dialog(kind, window, cx),
+            Command::InsertTimeSignature => self.open_fraction_dialog(snap_dialog::Kind::TimeSignature, None, window, cx),
+            Command::ToggleBreakingMarker => {
+                let bar = self.chart.events.bar_at(Tick(self.cursor));
+                record(&mut self.history, &mut self.chart, &mut self.links, |chart| events::toggle_breaking_marker(chart, bar));
+            }
+            Command::InsertBookmark => self.open_bookmark_dialog(window, cx),
+            Command::EditBookmarks => self.open_bookmarks_dialog(window, cx),
+            Command::InsertReferenceImage => Self::choose_reference_image(window, cx),
+            Command::InsertSpeedCurve => self.open_curve_dialog(window, cx),
+            // `FUN_1400e05c0` case `0x805c`.
+            Command::InsertCurvedSlide => self.insert_curved_slide(),
+            Command::EditCurve(id) => {
+                if let Some(slide) = curved_slide::find_path(&self.chart.notes, id).and_then(|path| self.lift_slide(&path)) {
+                    self.edit_curve(slide);
+                }
+            }
+            Command::FillAlongSlide(id) => self.fill_along_slide(id),
+            Command::SimplifySlides(id) => self.simplify_slides(id),
+            Command::Repeat { count, mirrored, linked } => self.repeat_selection(count, mirrored, linked),
+            Command::UnlinkRepeats | Command::BrushPattern(_) | Command::BrushStep(_) | Command::ToggleBrushTaper
+            | Command::ToggleStampMirrored | Command::StampScale(_) => self.set_tool(command),
+            Command::SlidePreset(_) | Command::AirShape(_) | Command::FlatOutline(_) | Command::ImportOutline => {
+                self.shape_command(command, window, cx);
+            }
+            Command::SavePattern | Command::StampPattern(_) => self.pattern_command(command, window, cx),
+            Command::Play(from) => self.play(from, cx),
+            Command::ToggleMetronome => self.metronome = !self.metronome,
+            Command::ToggleFixCursor => self.fix_cursor = !self.fix_cursor,
+            Command::TogglePane(pane) => self.panes.toggle(pane),
+            Command::ToggleSplit => self.toggle_split(window),
+            // `CView::OnNextPaneCmd` (`0x14016f1a0`) has the splitter activate its next or previous
+            // pane; of two columns, both are the other one, and an unsplit view stays active.
+            Command::NextPane => self.swap_panes(),
+            Command::Attribute(id) => self.run_attribute(id, window, cx),
+        }
+        cx.notify();
+    }
+
+    /// Runs an Edit > Move to Timeline (`FUN_1400df7c0`) or Transform command (`FUN_1400e0ac0`).
+    fn run_transform(&mut self, command: Command) {
+        match command {
+            Command::MoveToTimeline => {
+                let timeline = self.timeline;
+                record(&mut self.history, &mut self.chart, &mut self.links, |chart| {
+                    ops::move_to_timeline(chart, &self.selection, timeline);
+                });
+            }
+            Command::FlipHorizontally => {
+                record(&mut self.history, &mut self.chart, &mut self.links, |chart| {
+                    transform::flip_horizontally(chart, &self.selection);
+                });
+            }
+            Command::FlipVertically => {
+                let before = Rc::clone(&self.chart);
+                record(&mut self.history, &mut self.chart, &mut self.links, |chart| {
+                    transform::flip_vertically(chart, &self.selection);
+                });
+                self.selection.follow(&before, &self.chart);
+            }
+            Command::MergeSlides(joint) => {
+                let selection = mem::take(&mut self.selection);
+                record(&mut self.history, &mut self.chart, &mut self.links, |chart| long::merge_slides(chart, &selection, joint));
+            }
+            Command::SplitSlides => {
+                let cursor = Tick(self.cursor);
+                self.selection.clear();
+                record(&mut self.history, &mut self.chart, &mut self.links, |chart| long::split_slides(chart, cursor));
+            }
+            Command::SlidesToAirSlides => {
+                let selection = mem::take(&mut self.selection);
+                record(&mut self.history, &mut self.chart, &mut self.links, |chart| long::slides_to_air_slides(chart, &selection));
+            }
+            Command::AirSlidesToSlides => {
+                // `FUN_1400e0ac0`: only runs when nothing is selected.
+                if self.selection.is_empty() {
+                    let cursor = Tick(self.cursor);
+                    record(&mut self.history, &mut self.chart, &mut self.links, |chart| long::air_slides_to_slides(chart, cursor));
+                }
+            }
+            Command::MergeAirCrushes => {
+                let selection = mem::take(&mut self.selection);
+                record(&mut self.history, &mut self.chart, &mut self.links, |chart| long::merge_air_crushes(chart, &selection));
+            }
+            Command::SplitAirCrushes => {
+                let cursor = Tick(self.cursor);
+                self.selection.clear();
+                record(&mut self.history, &mut self.chart, &mut self.links, |chart| long::split_air_crushes(chart, cursor));
+            }
+            _ => {}
+        }
+    }
+
+    /// Tools > Calculate Combo (`FUN_1400e1880`): counts the judged points of the chart by
+    /// note type and reports them in an information box.
+    ///
+    /// Margrete ends each line with `\r\n` for its Windows message box; the port uses `\n`, leaves
+    /// out the last one and gives the counts as the detail, which sets them apart from the title
+    /// line as Windows does.
+    fn calculate_combo(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let rules = Rules::for_chart(&self.chart, self.settings.force_fixed_judgment);
+        let count = ComboCount::of(&combo_points(&self.chart, rules)).to_string();
+        drop(window.prompt(PromptLevel::Info, i18n::string(COMBO_REPORT), Some(&count), &["OK"], cx));
+    }
+
+    /// Opens the attribute popup of the note at `clicked` at `at` (`FUN_1400e2a10`).
+    fn open_attribute_menu(&mut self, clicked: NotePath, at: Point<Pixels>) {
+        let Some(note) = clicked.get(&self.chart.notes) else { return };
+        self.attribute_menu = Some(menubar::AttributeMenu {
+            at,
+            popup: attributes::Popup::of(note),
+            targets: attributes::targets(&self.selection, &clicked),
+            marks: attributes::marks(&self.chart, &clicked),
+            clicked,
+        });
+    }
+
+    /// Acts on the entry `id` of the open attribute popup (`FUN_1400e4090`): AIR-CRUSH interval
+    /// asks for the interval, every other entry changes the notes in one undo step.
+    fn run_attribute(&mut self, id: u16, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.attribute_menu.take() else { return };
+        if id == attributes::CRUSH_INTERVAL {
+            let interval = menu.clicked.get(&self.chart.notes).map_or(0, |note| note.crush_interval);
+            self.open_crush_interval_dialog(interval, menu.targets, window, cx);
+            return;
+        }
+        let interval = self.snap;
+        record(&mut self.history, &mut self.chart, &mut self.links, |chart| {
+            attributes::apply(chart, &menu.targets, &menu.clicked, id, interval);
+        });
+    }
+
+    /// Asks for an image and adds it at the cursor (`FUN_1400df9f0` case `0x8111`).
+    ///
+    /// Margrete neither records an undo step nor marks the chart modified. Its dialog lists
+    /// only images; GPUI's file prompt has no filter, so any file can be chosen, and one that
+    /// cannot be decoded is kept but not drawn.
+    fn choose_reference_image(window: &Window, cx: &Context<Self>) {
+        let options = PathPromptOptions { files: true, directories: false, multiple: false, prompt: None };
+        let chosen = cx.prompt_for_paths(options);
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            this.update(cx, |this, cx| {
+                if let Some(text) = path.to_str() {
+                    let tick = Tick(this.cursor);
+                    events::add_reference_image(Rc::make_mut(&mut this.chart), tick, text.to_owned());
+                } else {
+                    // The chart stores the path as text.
+                    this.message =
+                        format!("Cannot use {} as a reference image: the path is not valid UTF-8", path.display()).into();
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Edit > Copy: puts the selection on the clipboard as `MGCF0` text (`FUN_1400df1c0`).
+    ///
+    /// Margrete uses its own clipboard format, `Margrete.ChuniChart.mgxc`; GPUI offers only
+    /// plain text, so the same text goes on the clipboard as plain text.
+    fn copy_selection(&self, cx: &mut Context<Self>) {
+        let cursor = (!self.selection_by_toggle).then_some(Tick(self.cursor));
+        if let Some(text) = clipboard::copy(&self.chart, &self.selection, cursor) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    /// Edit > Paste: adds the clipboard objects at the cursor, mirrored when `flipped`
+    /// (`FUN_1400df2c0`).
+    ///
+    /// Text that is not an `MGCF0` chart is ignored, as Margrete ignores other formats. The
+    /// selection keeps naming the same objects.
+    fn paste(&mut self, flipped: bool, preserve_timelines: bool, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else { return };
+        let Ok(clip) = clipboard::parse(&text) else { return };
+        let (cursor, timeline) = (Tick(self.cursor), self.timeline);
+        let mut inserted = Vec::new();
+        record(&mut self.history, &mut self.chart, &mut self.links, |chart| {
+            inserted = if preserve_timelines {
+                ops::paste_exact(chart, clip, cursor, flipped)
+            } else {
+                ops::paste(chart, clip, cursor, timeline, flipped)
+            };
+        });
+        self.selection.shift_for_inserted(&inserted);
+    }
+
+    /// Edit > Delete.
+    fn delete_selection(&mut self) {
+        let selection = mem::take(&mut self.selection);
+        record(&mut self.history, &mut self.chart, &mut self.links, |chart| ops::delete(chart, &selection));
+    }
+
+    /// Whether `command` can run now; Margrete greys the menu entry and the button otherwise.
+    fn is_enabled(&self, command: Command) -> bool {
+        match command {
+            Command::Undo => self.history.can_undo(),
+            Command::Redo => self.history.can_redo(),
+            // `FUN_1400dd4e0`; Margrete also greys them while playing (view state `+0x30`).
+            Command::Delete
+            | Command::Cut
+            | Command::Copy
+            | Command::MoveToTimeline
+            | Command::FlipHorizontally
+            | Command::FlipVertically
+            | Command::MergeSlides(_)
+            | Command::SlidesToAirSlides
+            | Command::MergeAirCrushes
+            | Command::ScaleTime => !self.selection.is_empty() && !self.pen_or_select_held && !self.playing(),
+            // `FUN_1400dd430`, and `FUN_1400dd580`, which also needs Margrete's clipboard format;
+            // see `paste`.
+            Command::SelectAll
+            | Command::Unselect
+            | Command::Paste { .. }
+            | Command::PasteExact { .. }
+            | Command::InsertMeasure
+            | Command::DeleteMeasure
+            | Command::DuplicateMeasure
+            | Command::ChartProperty
+            | Command::SplitSlides
+            | Command::AirSlidesToSlides
+            | Command::SplitAirCrushes => !self.pen_or_select_held,
+            Command::ZoomIn => self.zoom < MAX_ZOOM,
+            Command::ZoomOut => self.zoom > 0,
+            _ => true,
+        }
+    }
+
+    /// Runs the command of an accelerator, unless it is disabled, which MFC checks too
+    /// (`CWnd::OnCommand`). While a menu is open, Esc closes the menus and other keys do
+    /// nothing, as Windows translates no accelerators while it tracks a menu.
+    /// While the Snap grid interval dialog is open, the window takes no keys.
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == TAB {
+            self.tab_held = true;
+        }
+        if self.menus_open() {
+            if event.keystroke.key == "escape" {
+                self.close_menus();
+                cx.notify();
+            }
+            return;
+        }
+        if self.dialog.is_some() || self.bpm_dialog.is_some() {
+            return;
+        }
+        if self.umiguri_key_down(&event.keystroke) {
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if let Some(list) = self.combo {
+            self.list_key(list, &event.keystroke.key, window, cx);
+            cx.notify();
+            return;
+        }
+        if self.preset_placer_key(&event.keystroke) {
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if self.curved_slide_key(&event.keystroke) {
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if self.brush_key(&event.keystroke) {
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if let Some(command) = accelerator(&event.keystroke).and_then(Command::from_id)
+            && self.is_enabled(command)
+        {
+            self.run(command, window, cx);
+            cx.stop_propagation();
+        } else if self.view_key(&event.keystroke) {
+            self.update_hover(self.pointer_at, event.keystroke.modifiers, cx);
+            cx.notify();
+            cx.stop_propagation();
+        }
+    }
+
+    /// A key while the drop-down list `list` is open, which takes them all, as the list has the
+    /// focus: Up and Down move the highlight, Enter chooses its entry and Esc closes the list.
+    fn list_key(&mut self, list: ComboList, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match key {
+            "up" => self.combo = Some(ComboList { hot: list.hot.saturating_sub(1), ..list }),
+            "down" => self.combo = Some(ComboList { hot: (list.hot + 1).min(list.control.entries() - 1), ..list }),
+            "enter" => self.choose(list.control, list.hot, window, cx),
+            "escape" => self.combo = None,
+            _ => {}
+        }
+    }
+
+    /// Keys for interactive preset placement: `G` grid line, `C` 2-lane cell center, `V` divider,
+    /// `S` sub-cell center, `F` field center, `D` 2D/3D, `[`/`]` scale, `M` horizontal mirror,
+    /// `Enter` place at cursor, `Esc` cancel.
+    fn preset_placer_key(&mut self, keystroke: &Keystroke) -> bool {
+        let Some(mut placer) = self.preset_placer.clone() else { return false };
+        let m = keystroke.modifiers;
+        if m.control || m.alt || m.platform {
+            return false;
+        }
+        let next_align = match keystroke.key.as_str() {
+            "g" => Some(PresetAlign::GridLine),
+            "c" => Some(PresetAlign::CellCenter),
+            "v" => Some(PresetAlign::Divider),
+            "s" => Some(PresetAlign::SubCellCenter),
+            "f" => Some(PresetAlign::FieldCenter),
+            "[" => {
+                placer.scale = (((placer.scale * 10.0).round() - 1.0) / 10.0).clamp(0.25, 2.5);
+                self.preset_placer = Some(placer);
+                return true;
+            }
+            "]" => {
+                placer.scale = (((placer.scale * 10.0).round() + 1.0) / 10.0).clamp(0.25, 2.5);
+                self.preset_placer = Some(placer);
+                return true;
+            }
+            "m" => {
+                placer.mirrored = !placer.mirrored;
+                self.preset_placer = Some(placer);
+                return true;
+            }
+            "d" => {
+                if let PendingPreset::Air { shape, flat } = placer.preset {
+                    placer.preset = PendingPreset::Air { shape, flat: !flat };
+                    self.preset_placer = Some(placer);
+                    return true;
+                }
+                return false;
+            }
+            "enter" => {
+                let (lane, tick) = snap_preset_anchor(
+                    placer.lane,
+                    self.cursor.max(0),
+                    self.snap,
+                    placer.align,
+                    self.chart.meta.extended_field,
+                );
+                placer.lane = lane;
+                placer.tick = tick;
+                self.commit_preset(&placer);
+                self.preset_placer = None;
+                return true;
+            }
+            "escape" => {
+                self.preset_placer = None;
+                self.message = i18n::string(READY).into();
+                return true;
+            }
+            _ => return false,
+        };
+        if let Some(align) = next_align {
+            placer.align = align;
+            let (raw_lane, raw_tick) = self.pointer(self.pointer_at);
+            let (lane, tick) =
+                snap_preset_anchor(raw_lane, raw_tick, self.snap, placer.align, self.chart.meta.extended_field);
+            placer.lane = lane;
+            placer.tick = tick;
+            self.preset_placer = Some(placer);
+        }
+        true
+    }
+
+    /// A key for the Curved SLIDE editor, taken before the accelerators while it is open;
+    /// `false` for any other. `R` stays the accelerator, to lift or add slides.
+    fn curved_slide_key(&mut self, keystroke: &Keystroke) -> bool {
+        let m = keystroke.modifiers;
+        !self.curved_slides.is_empty() && !m.control && !m.alt && !m.platform && self.curved_action(&keystroke.key, m.shift)
+    }
+
+    /// Applies the Curved SLIDE editor action of `key` (with `shift`) to every active slide;
+    /// `false` when `key` has none.
+    fn curved_action(&mut self, key: &str, shift: bool) -> bool {
+        match key {
+            "enter" => self.commit_curved_slides(),
+            "v" => {
+                let slides = self.curved_slides.slides();
+                let lo = slides.iter().map(CurvedSlide::min_tick).min().unwrap_or_default();
+                let hi = slides.iter().map(|s| s.begin_tick().max(s.end_tick())).max().unwrap_or_default();
+                for s in self.curved_slides.slides_mut() {
+                    s.reverse_time(lo + hi);
+                }
+            }
+            _ => {
+                let each: fn(&mut CurvedSlide) = match (key, shift) {
+                    ("1", _) => |s| s.apply_preset(CurvePreset::SCurve),
+                    ("2", _) => |s| s.apply_preset(CurvePreset::EaseIn),
+                    ("3", _) => |s| s.apply_preset(CurvePreset::EaseOut),
+                    ("4", _) => |s| s.apply_preset(CurvePreset::Linear),
+                    ("5", false) => |s| s.wave(1),
+                    ("5", true) | ("%", _) => |s| s.wave(-1),
+                    ("s", _) => CurvedSlide::cycle_step_mode,
+                    ("m", _) => CurvedSlide::toggle_twin,
+                    ("c", _) => CurvedSlide::add_copy,
+                    ("e", _) => CurvedSlide::toggle_edge_mode,
+                    ("h", _) => CurvedSlide::flip_lanes,
+                    ("]", _) => CurvedSlide::extend,
+                    ("+" | "=" | "a", _) => |s| {
+                        s.insert_anchor_midpoint();
+                    },
+                    ("-" | "backspace", _) => |s| {
+                        s.remove_last_interior_anchor();
+                    },
+                    _ => return false,
+                };
+                self.curved_slides.slides_mut().iter_mut().for_each(each);
+            }
+        }
+        true
+    }
+
+    /// Handles a key the chart view takes itself (`FUN_1400de170`); `false` for any other.
+    ///
+    /// Up and Down scroll by a line, as `WM_VSCROLL` `SB_LINEUP` and `SB_LINEDOWN` do, and with
+    /// Ctrl move the cursor. Margrete reads Shift, Ctrl and Alt and ignores the other modifiers.
+    fn view_key(&mut self, keystroke: &Keystroke) -> bool {
+        let up = match keystroke.key.as_str() {
+            "up" => true,
+            "down" => false,
+            "escape" => {
+                if !self.curved_slides.is_empty() {
+                    self.curved_slides.take();
+                    self.curved_drag = None;
+                    self.curved_group = None;
+                } else if self.any_drag_active() {
+                    self.cancel_drag();
+                } else {
+                    self.selection.clear();
+                    self.selection_by_toggle = false;
+                }
+                self.tool = Tool::Pen;
+                return true;
+            }
+            _ => return false,
+        };
+        let held = keystroke.modifiers;
+        match (held.control, held.shift || held.alt) {
+            (false, false) => self.click_bar(if up { Part::Up } else { Part::Down }),
+            (true, false) => self.move_cursor(up),
+            _ => {}
+        }
+        true
+    }
+
+    /// Moves the cursor one beat (`480` ticks, `FUN_1400de170`) up or down and scrolls to keep it
+    /// in view; moving up grows the scroll range as scrolling does.
+    fn move_cursor(&mut self, up: bool) {
+        let (cursor, scroll) = cursor_stepped(self.cursor, up, CURSOR_KEY_STEP, &self.layout(), bottom_margin(self.zoom));
+        self.cursor = cursor;
+        if let Some(scroll) = scroll {
+            self.scroll = scroll.max(0);
+        }
+        if up {
+            self.scroll_range = scrollbar::grown(self.scroll_range, &self.layout());
+        }
+        if self.playback.is_none() {
+            let secs = self.chart.events.seconds_at(Tick(self.cursor.max(0)));
+            self.sync_umiguri_seek(secs);
+        }
+    }
+
+    /// Esc while a mouse button is held: drops the drag in progress (`FUN_1400e63f0`).
+    ///
+    /// Margrete rolls back the undo transaction the press opened, so the chart returns to how it
+    /// was before the press and no undo step is added. A thumb drag puts the view back
+    /// (`FUN_1400abfe0`). The button is still down, but the rest of the drag does nothing.
+    fn cancel_drag(&mut self) {
+        self.repeat = None;
+        self.edge_scroll = None;
+        if let Some(thumb) = self.thumb.take() {
+            self.scroll_to(thumb.saved);
+        }
+        self.stroke = None;
+        self.event_drag = None;
+        self.image_drag = None;
+        self.curved_drag = None;
+        self.curved_group = None;
+        self.panes.finish();
+        if let Some(before) = self.pressed.take() {
+            self.chart = before;
+        }
+        self.carry = None;
+        self.stretch = None;
+        self.marquee = None;
+        self.preset_placer = None;
+        self.brushing = None;
+        self.erased_event = None;
+        self.erased_image = None;
+    }
+
+    fn is_checked(&self, command: Command) -> bool {
+        match command {
+            Command::ToggleControlNotes => self.control_notes,
+            Command::ToggleSlideJudgingArea => self.slide_judging_area,
+            Command::ToggleStatusBar => self.status_bar,
+            Command::ToggleBeginLinking => self.unlink_begins,
+            Command::ToggleMetronome => self.metronome,
+            Command::ToggleFixCursor => self.fix_cursor,
+            Command::TogglePane(pane) => self.panes.is_shown(pane),
+            // `0x1400eabe0`: checked while the splitter has two columns.
+            Command::ToggleSplit => self.split.is_some(),
+            Command::Tool(tool) => self.tool == tool,
+            Command::NoteType(note_type) => self.note_type == note_type,
+            _ => false,
+        }
+    }
+
+    /// Layout of the chart view as it was last painted.
+    fn layout(&self) -> Layout {
+        self.layout_in(self.view_bounds.get(), self.zoom, self.scroll)
+    }
+
+    /// Layout of a chart view painted in `bounds` at `zoom` and `scroll`.
+    fn layout_in(&self, bounds: Bounds<Pixels>, zoom: i32, scroll: i32) -> Layout {
+        Layout::new(ViewState {
+            width: f32::from(bounds.size.width) as i32,
+            height: f32::from(bounds.size.height) as i32,
+            zoom,
+            scroll,
+            extended_field: self.chart.meta.extended_field,
+        })
+    }
+
+    /// The scroll bar of the chart view as it was last painted.
+    fn scroll_bar(&self) -> ScrollBar {
+        let width = f32::from(self.view_bounds.get().size.width) as i32;
+        ScrollBar::new(width, &self.layout(), self.scroll, self.scroll_range)
+    }
+
+    /// Scrolls to `scroll`, extending the scroll range when the view nears its end.
+    fn scroll_to(&mut self, scroll: i32) {
+        self.scroll = scroll.max(0);
+        self.scroll_range = scrollbar::grown(self.scroll_range, &self.layout());
+    }
+
+    /// Left button pressed on `part` of the scroll bar (`FUN_1400aba80`, `FUN_1400abc00`).
+    ///
+    /// A held arrow button or track repeats its click (`FUN_1400ddf60`).
+    fn press_bar(&mut self, part: Part, (x, y): (i32, i32), cx: &mut Context<Self>) {
+        if part == Part::Thumb {
+            self.thumb = Some(ThumbDrag { press_x: x, grab: y - self.scroll_bar().thumb.1, saved: self.scroll });
+            return;
+        }
+        self.click_bar(part);
+        let mut held = 0;
+        self.repeat = Some(Self::every(REPEAT_INTERVAL, cx, move |shell, cx| {
+            held += 1;
+            if held > REPEAT_DELAY {
+                shell.repeat_bar(part, cx);
+            }
+        }));
+    }
+
+    /// Calls `tick` every `interval` until the returned task is dropped.
+    fn every(
+        interval: Duration,
+        cx: &mut Context<Self>,
+        mut tick: impl FnMut(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(interval).await;
+                if this.update(cx, &mut tick).is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    /// Scrolls the view smoothly at 60 FPS when the drag in progress is above or below it.
+    fn scroll_at_edge(&mut self, cx: &mut Context<Self>) {
+        let (_, y) = self.view_pixel(self.pointer_at);
+        let height = self.layout().height;
+        let Some(part) = scrollbar::edge_part(y, height) else { return };
+        let overshoot = if y < 0 { -y } else { y - height };
+        let speed = 1.0 + (overshoot as f32 / 48.0).min(2.5);
+        let base = (self.scroll_bar().stepped(Part::Up).unwrap_or(self.scroll) - self.scroll).abs().max(1);
+        let step = ((base as f32 / 9.0) * speed).round().max(1.0) as i32;
+        let next = match part {
+            Part::Up => self.scroll + step,
+            Part::Down => (self.scroll - step).max(0),
+            _ => return,
+        };
+        if next == self.scroll {
+            return;
+        }
+        self.scroll_to(next);
+        if self.marquee.is_some() {
+            let at = self.pointer(self.pointer_at);
+            self.marquee = self.marquee.map(|marquee| Marquee { end: at, ..marquee });
+        } else if let Some(carry) = self.carry {
+            self.carry = Some(carry.to(self.pointer(self.pointer_at)));
+        } else if let Some(stretch) = self.stretch {
+            self.stretch = Some(stretch.to(self.pointer(self.pointer_at).1));
+        } else if self.stroke.is_some() {
+            self.drag_note(self.pointer_at);
+        }
+        cx.notify();
+    }
+
+    /// Scrolls by a line for an arrow button and by a view for the track.
+    fn click_bar(&mut self, part: Part) {
+        if let Some(scroll) = self.scroll_bar().stepped(part) {
+            self.scroll_to(scroll);
+        }
+    }
+
+    /// Clicks the held `part` again; the track only while the thumb has not reached the pointer.
+    fn repeat_bar(&mut self, part: Part, cx: &mut Context<Self>) {
+        let (x, y) = self.view_pixel(self.pointer_at);
+        if matches!(part, Part::Up | Part::Down) || self.scroll_bar().part_at(x, y) == Some(part) {
+            self.click_bar(part);
+            cx.notify();
+        }
+    }
+
+    /// Moves the view with the dragged thumb (`FUN_1400abc90`).
+    fn drag_thumb(&mut self, thumb: ThumbDrag, position: Point<Pixels>) {
+        let (x, y) = self.view_pixel(position);
+        self.scroll = self.scroll_bar().dragged(thumb.press_x, thumb.grab, x, y).unwrap_or(thumb.saved).max(0);
+    }
+
+    /// Pixel of the chart view under `position`.
+    fn view_pixel(&self, position: Point<Pixels>) -> (i32, i32) {
+        let origin = self.view_bounds.get().origin;
+        (f32::from(position.x - origin.x) as i32, f32::from(position.y - origin.y) as i32)
+    }
+
+    /// Unclamped fractional lane (`FUN_140010460` `+0x0c`) and snapped tick under `position`, a
+    /// point in the window.
+    fn pointer(&self, position: Point<Pixels>) -> (f32, i32) {
+        let layout = self.layout();
+        let (x, y) = self.view_pixel(position);
+        (layout.raw_lane_at(x), self.chart.events.snap_tick(Tick(layout.tick_at(y)), self.snap).0)
+    }
+
+    /// Left button pressed in the chart view (`FUN_1400e5f60`).
+    ///
+    /// The mouse actions are asked in Margrete's order and the first that applies takes the click.
+    #[expect(clippy::too_many_lines, reason = "dispatches Margrete's mouse-action priority chain")]
+    fn on_view_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.pointer_at = event.position;
+        // `FUN_1400b07f0` sets it before asking the mouse actions, the scroll bar among them.
+        self.pen_or_select_held = matches!(self.tool, Tool::Pen | Tool::Select);
+        let (x, y) = self.view_pixel(event.position);
+        // ScrollVert comes first; it leaves the bar outside its buttons and track to the others.
+        if let Some(part) = self.scroll_bar().part_at(x, y).filter(|&part| part != Part::Bar) {
+            self.press_bar(part, (x, y), cx);
+            cx.notify();
+            return;
+        }
+        // While playing, the view takes only the scroll bar; which of Margrete's mouse actions
+        // stay usable then is not known.
+        if self.playing() {
+            return;
+        }
+        if let Some(mut placer) = self.preset_placer.take() {
+            let (raw_lane, raw_tick) = self.pointer(event.position);
+            let (lane, tick) = snap_preset_anchor(raw_lane, raw_tick, self.snap, placer.align, self.chart.meta.extended_field);
+            placer.lane = lane;
+            placer.tick = tick;
+            self.commit_preset(&placer);
+            cx.notify();
+            return;
+        }
+        self.edge_scroll = Some(Self::every(EDGE_INTERVAL, cx, Self::scroll_at_edge));
+        self.pressed = Some(Rc::clone(&self.chart));
+        let control = event.modifiers.control;
+        let attribute = self.tool == Tool::Attribute;
+        let layout = self.layout();
+        // Attribute Editing Mode asks for notes alone, as a Ctrl+click does (`FUN_1400e2a10`).
+        let found = self.hit_at(event.position, control || attribute);
+        let on_frame = matches!(found, Some(Hit::Frame | Hit::FrameTop | Hit::FrameBottom));
+        if let Some(object) = found.as_ref().and_then(Hit::object).filter(|_| control && !attribute) {
+            ops::toggle(&self.chart, &mut self.selection, &object);
+            self.selection_by_toggle = true;
+        } else if matches!(found, Some(Hit::Frame)) {
+            self.carry = Some(self.begin_carry(self.pointer(event.position)));
+        } else if self.click_curved_slide(found.as_ref(), &layout, y, event) {
+            self.pressed = None;
+        } else if let Some(stroke) =
+            self.height_stroke(found.as_ref(), y, event.modifiers).filter(|_| self.tool == Tool::Pen && event.click_count == 1)
+        {
+            // Alt+drag on an AIR-SLIDE or AIR-CRUSH node sets its height; a double click still
+            // lifts a slide below.
+            self.selection.clear();
+            self.stroke = Some(stroke);
+        } else if let Some(path) = self.slide_hit(found.as_ref()).filter(|_| self.tool == Tool::Pen && event.modifiers.alt) {
+            // Alt+Double-Click lifts the slide into the Curved SLIDE editor; its first click does
+            // nothing.
+            self.pressed = None;
+            if event.click_count == 2
+                && let Some(slide) = self.lift_slide(&path)
+            {
+                self.edit_curve(slide);
+            }
+        } else if let Some(Hit::Note(path)) = found.as_ref().filter(|_| attribute) {
+            // The popup's entries make their own undo steps. The popup takes the release, which
+            // the view then misses, so the press ends here.
+            self.pressed = None;
+            self.edge_scroll = None;
+            self.open_attribute_menu(path.clone(), event.position);
+        } else if self.tool == Tool::Pen && event.click_count == 2 && self.switch_note(found.as_ref()) {
+            // NoteDblClk took the double click.
+            self.selection.clear();
+        } else if let Some(Hit::Event(object)) = found.as_ref().filter(|_| self.tool == Tool::Pen && event.click_count == 2) {
+            // NoteDblClk on an event label; the dialog sets the event as its own history step.
+            self.selection.clear();
+            self.pressed = None;
+            self.open_event_dialog(object, window, cx);
+        } else if let Some(Hit::Body(crush)) =
+            found.as_ref().filter(|_| self.tool == Tool::Pen && event.modifiers.shift && self.on_air_crush(found.as_ref()))
+        {
+            // MoveAirCrushInterval (`FUN_1400a7490`).
+            self.selection.clear();
+            self.stroke = Some(Stroke { note: crush.clone(), grip: Grip::Interval });
+        } else if self.tool == Tool::Pen
+            && event.modifiers.alt
+            && found.is_none()
+            && (layout.field.0..=layout.field.1).contains(&x)
+        {
+            // Alt+drag on empty space in Pen mode paints a tap-run brush.
+            self.selection.clear();
+            let at = self.pointer(event.position);
+            self.brushing = Some(BrushDrag { from: at, to: at });
+            self.paint_brush();
+        } else if self.tool == Tool::Pen
+            && (pen::applies(self.note_type, &self.chart, found.as_ref(), (layout.field.0..=layout.field.1).contains(&x))
+                || matches!(found, Some(Hit::Body(_) | Hit::SideBody(_))))
+        {
+            self.selection.clear();
+            let applies = pen::applies(self.note_type, &self.chart, found.as_ref(), (layout.field.0..=layout.field.1).contains(&x));
+            let shift = (!applies && matches!(found, Some(Hit::Body(_)))).then_some(event.modifiers.shift);
+            self.insert_note(found.as_ref(), (x, y), shift);
+        } else if let Some((note, grip)) = (self.tool == Tool::Pen).then(|| self.grip(found.as_ref(), x, y)).flatten() {
+            self.selection.clear();
+            self.stroke = Some(Stroke { note, grip });
+        } else if let Some(Hit::Event(object)) = found.as_ref().filter(|_| self.tool == Tool::Pen) {
+            self.selection.clear();
+            self.event_drag = Some(object.clone());
+        } else if let Some(Hit::Event(object)) = found.as_ref().filter(|_| self.tool == Tool::Eraser) {
+            self.erased_event = Some(object.clone());
+        } else if let Some(&Hit::ImageBody(index)) = found.as_ref().filter(|_| self.tool == Tool::Eraser) {
+            self.erased_image = Some(index);
+        } else if let Some(drag) = found.as_ref().filter(|_| self.tool == Tool::Pen).and_then(|hit| self.grab_image(hit, y)) {
+            // Margrete changes reference images outside its transactions, so this drag makes
+            // no undo step.
+            self.pressed = None;
+            self.image_drag = Some(drag);
+        } else if self.tool == Tool::Eraser || (self.tool == Tool::Select && !on_frame) {
+            let at = self.pointer(event.position);
+            self.cursor = at.1;
+            self.marquee = Some(Marquee { erase: self.tool == Tool::Eraser, each: event.modifiers.shift, start: at, end: at });
+            if !control {
+                self.selection.clear();
+            }
+        } else if let Some(bottom) = found.as_ref().and_then(|hit| match hit {
+            Hit::FrameTop => Some(false),
+            Hit::FrameBottom => Some(true),
+            _ => None,
+        }) {
+            self.stretch = self.begin_stretch(bottom);
+        } else if !attribute {
+            // `FUN_1400e5f60`: clicking where no action applies clears selection unless in Attribute mode.
+            self.selection.clear();
+        }
+        cx.notify();
+    }
+
+    /// Right button released on the chart view (`WM_RBUTTONUP`, `0x1400e2fe0`): opens menu 119
+    /// (+ Note Type submenu) at the pointer unless Shift is held or playback is running.
+    fn on_view_right_up(&mut self, event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if event.modifiers.shift || self.playing() {
+            return;
+        }
+        if self.preset_placer.take().is_some() {
+            self.message = i18n::string(READY).into();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        self.close_menus();
+        self.combo = None;
+        let slide = self.slide_under(event.position).and_then(|path| Some(path.get(&self.chart.notes)?.id));
+        self.menu_point = self.pointer(event.position);
+        self.patterns = patterns::list(&patterns::dir(&self.settings_dir));
+        self.context_menu = Some(menubar::ContextMenu { at: event.position, slide });
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// Handles a left-click when Curved SLIDEs are active (handle or ribbon drag, symmetry toggle,
+    /// Alt+click anchor removal, Shift/double-click anchor insertion, or outside click to commit).
+    fn click_curved_slide(&mut self, found: Option<&Hit>, layout: &Layout, y: i32, event: &MouseDownEvent) -> bool {
+        if let Some(&Hit::CurvedSlide { index, handle, offset }) = found {
+            if let Handle::Anchor(anchor_idx) = handle
+                && event.modifiers.alt
+            {
+                if let Some(slide) = self.curved_slides.get_mut(index) {
+                    slide.remove_anchor(anchor_idx);
+                }
+            } else if matches!(handle, Handle::Ribbon(..)) && (event.modifiers.shift || event.click_count == 2) {
+                let tick = self.chart.events.snap_tick(Tick(layout.tick_at(y)), self.snap).0;
+                if let Some(slide) = self.curved_slides.get_mut(index) {
+                    slide.insert_anchor_at(tick);
+                }
+            } else if let (Handle::CopyBegin(copy) | Handle::CopyEnd(copy), true) = (handle, event.modifiers.alt) {
+                if let Some(slide) = self.curved_slides.get_mut(index) {
+                    slide.remove_copy(copy);
+                }
+            } else if handle.drags() {
+                self.curved_drag = Some((index, handle, offset));
+                let last = self.curved_slides.slides().get(index).map_or(0, |s| s.anchors.len() - 1);
+                let ends = matches!(handle, Handle::Anchor(i) if i == 0 || i == last);
+                self.curved_group = (ends && event.modifiers.control).then(|| self.curved_slides.slides().to_vec());
+            } else if let Some(slide) = self.curved_slides.get_mut(index) {
+                slide.toggle(handle);
+            }
+            return true;
+        }
+        if self.curved_slides.is_empty() {
+            return false;
+        }
+        if event.modifiers.shift || event.click_count == 2 {
+            let tick = self.chart.events.snap_tick(Tick(layout.tick_at(y)), self.snap).0;
+            for slide in self.curved_slides.slides_mut() {
+                if slide.insert_anchor_at(tick).is_some() {
+                    break;
+                }
+            }
+        } else {
+            self.commit_curved_slides();
+        }
+        true
+    }
+
+    /// Insert > Curved SLIDE (`R`): lifts every selected slide, else (with nothing selected)
+    /// the slide under the pointer, else adds a new Curved SLIDE at the cursor.
+    fn insert_curved_slide(&mut self) {
+        let lifted = if self.selection.is_empty() {
+            self.slide_under(self.pointer_at).and_then(|path| self.lift_slide(&path)).into_iter().collect()
+        } else {
+            self.lift_slides(&self.selected_slides())
+        };
+        if lifted.is_empty() {
+            self.curved_slides.push(CurvedSlide::new(self.cursor));
+        }
+        for slide in lifted {
+            self.edit_curve(slide);
+        }
+    }
+
+    /// Opens the lifted `slide` in the Curved SLIDE editor.
+    fn edit_curve(&mut self, slide: CurvedSlide) {
+        self.selection.clear();
+        self.curved_slides.push(slide);
+    }
+
+    /// Puts a short note at each snap step strictly inside the `SLIDE` with id `id`, over the
+    /// lanes it covers there, as one undo step. The note is of the Pen's type when that is a
+    /// `TAP`, `ExTAP`, `FLICK` or `DAMAGE`, else a `TAP`.
+    fn fill_along_slide(&mut self, id: ObjectId) {
+        let Some(slide) = curved_slide::find_path(&self.chart.notes, id).and_then(|path| path.get(&self.chart.notes)).cloned() else {
+            return;
+        };
+        let (begin, Some(end)) = (slide.tick.0, slide.children.last()) else { return };
+        if slide.kind != NoteKind::Slide {
+            return;
+        }
+        let note_type = if matches!(self.note_type, NoteType::ExTap | NoteType::Flick | NoteType::Damage) { self.note_type } else { NoteType::Tap };
+        let (snap, timeline, end) = (self.snap.max(1), self.timeline, end.tick.0);
+        let mut ticks = Vec::new();
+        let mut tick = begin;
+        loop {
+            tick = self.chart.events.snap_tick(Tick(tick + snap), snap).0.max(tick + 1);
+            if tick >= end {
+                break;
+            }
+            ticks.push(tick);
+        }
+        record(&mut self.history, &mut self.chart, &mut self.links, |chart| {
+            for &tick in &ticks {
+                let Some((left, width)) = curved_slide::slide_span_at(&slide, tick) else { continue };
+                let width = (width.round() as i32).clamp(1, FIELD_LANES);
+                let pen = Pen { note_type, width, snap, timeline };
+                #[expect(clippy::cast_precision_loss, reason = "widths are small")]
+                let lane = left.round() + width as f32 * 0.5;
+                pen::place(chart, &pen, None, lane, tick);
+            }
+        });
+    }
+
+    /// Unlink Repeats, Tap-Run Brush > pattern, Step and Taper, and Stamp Pattern > Mirrored and
+    /// Time ×N in the chart context menu.
+    fn set_tool(&mut self, command: Command) {
+        match command {
+            Command::BrushPattern(pattern) => self.brush.pattern = pattern,
+            Command::BrushStep(step) => self.brush.step = step,
+            Command::UnlinkRepeats => self.links.clear(),
+            Command::ToggleBrushTaper => self.brush.taper = !self.brush.taper,
+            Command::ToggleStampMirrored => self.stamp.0 = !self.stamp.0,
+            Command::StampScale(percent) => self.stamp.1 = percent,
+            _ => {}
+        }
+    }
+
+    /// Save Selection as Pattern... and Stamp Pattern > name in the chart context menu.
+    fn pattern_command(&mut self, command: Command, window: &Window, cx: &mut Context<Self>) {
+        let dir = patterns::dir(&self.settings_dir);
+        match command {
+            Command::SavePattern => {
+                let Some(text) = clipboard::copy(&self.chart, &self.selection, None) else { return };
+                if let Err(error) = fs::create_dir_all(&dir) {
+                    self.message = format!("Cannot make {}: {error}", dir.display()).into();
+                    return;
+                }
+                let chosen = cx.prompt_for_new_path(&dir, Some("Pattern"));
+                cx.spawn_in(window, async move |this, cx| {
+                    let Ok(Ok(Some(path))) = chosen.await else { return };
+                    let path = patterns::with_extension(path);
+                    this.update(cx, |this, cx| {
+                        this.message = match fs::write(&path, text) {
+                            Ok(()) => format!("Saved pattern {}", path.display()),
+                            Err(error) => format!("Cannot save {}: {error}", path.display()),
+                        }
+                        .into();
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+            Command::StampPattern(index) => {
+                let (mirrored, percent) = self.stamp;
+                let Some(name) = self.patterns.get(index).cloned() else { return };
+                let mut clip = match patterns::load(&dir, &name) {
+                    Ok(clip) => clip,
+                    Err(error) => {
+                        self.message = format!("Cannot read pattern {name}: {error}").into();
+                        return;
+                    }
+                };
+                patterns::scale(&mut clip, percent);
+                let (cursor, timeline) = (Tick(self.menu_point.1.max(0)), self.timeline);
+                let mut inserted = Vec::new();
+                record(&mut self.history, &mut self.chart, &mut self.links, |chart| {
+                    inserted = ops::paste(chart, clip, cursor, timeline, mirrored);
+                });
+                self.selection.shift_for_inserted(&inserted);
+                self.message = format!("Stamped {name}").into();
+            }
+            _ => {}
+        }
+    }
+
+    /// Where AIR shapes go: the last right-click, or `tick` and `lane` when given.
+    fn air_place(&self, tick: Option<i32>, lane: Option<f64>) -> air_shapes::Place {
+        let (menu_lane, menu_tick) = self.menu_point;
+        let tick = tick.unwrap_or(menu_tick).max(0);
+        let events = &self.chart.events;
+        let bar = events.bar_at(Tick(tick));
+        let length = events.bar_tick(bar + 1).0 - events.bar_tick(bar).0;
+        air_shapes::Place {
+            lane: lane.unwrap_or(f64::from(menu_lane)),
+            tick,
+            length,
+            snap: self.snap.max(1),
+            width: self.note_width,
+            extended: self.chart.meta.extended_field,
+        }
+    }
+
+    /// Adds `crushes`, each as its points, as AIR-CRUSHes on the current timeline in one undo
+    /// step, and says `what` was added.
+    fn place_crushes(&mut self, crushes: &[Vec<SampledPoint>], what: &str) {
+        let timeline = self.timeline;
+        record(&mut self.history, &mut self.chart, &mut self.links, |chart| {
+            for points in crushes {
+                Self::place_slide(chart, None, points, (NoteKind::AirCrush, LongAttr::End), timeline, margrete_model::ExAttr::None);
+            }
+        });
+        let points: usize = crushes.iter().map(Vec::len).sum();
+        self.message = format!("{what}: {} AIR-CRUSH, {points} points", crushes.len()).into();
+    }
+
+    /// Slide Presets, AIR Shapes and Import Outline of the chart context menu.
+    ///
+    /// Slide Presets and AIR Shapes enter interactive click-to-place mode with a live translucent
+    /// preview and cell-center / lane-grid / field-center alignment controls.
+    fn shape_command(&mut self, command: Command, window: &Window, cx: &Context<Self>) {
+        match command {
+            Command::SlidePreset(preset) => self.begin_preset_placement(PendingPreset::Slide(preset)),
+            Command::AirShape(shape) => self.begin_preset_placement(PendingPreset::Air { shape, flat: false }),
+            Command::FlatOutline(shape) => self.begin_preset_placement(PendingPreset::Air { shape, flat: true }),
+            Command::ImportOutline => self.choose_outline(window, cx),
+            _ => {}
+        }
+    }
+
+    /// Starts interactive placement for `preset`, pre-snapped to integer grid lines (`1..=15`) so
+    /// every 2-lane cell center (`1, 3, 5, 7, 9, 11, 13, 15`), bright cell divider (`2, 4, 6, 8,
+    /// 10, 12, 14`), and field center (`8`) aligns cleanly on the grid without half-lane drift.
+    fn begin_preset_placement(&mut self, preset: PendingPreset) {
+        let align = PresetAlign::GridLine;
+        let (lane, tick) =
+            snap_preset_anchor(self.menu_point.0, self.menu_point.1, self.snap, align, self.chart.meta.extended_field);
+        let label = preset.label();
+        self.preset_placer = Some(PresetPlacer { preset, align, lane, tick, scale: 1.0, mirrored: false });
+        self.message = format!(
+            "{label}: click to place ([ / ] or Wheel: Scale, M: Mirror, G/C/V/S/F: Align, D: 2D/3D, Enter: At Cursor)"
+        )
+        .into();
+    }
+
+    /// Computes `(is_air, paths)` for `placer`, applying its live `scale` and `mirrored` settings.
+    fn build_preset_paths(&self, placer: &PresetPlacer) -> (bool, Vec<Vec<SampledPoint>>) {
+        let tick = placer.tick.max(0);
+        let events = &self.chart.events;
+        let bar = events.bar_at(Tick(tick));
+        let length = events.bar_tick(bar + 1).0 - events.bar_tick(bar).0;
+        let (is_air, raw_paths) = match &placer.preset {
+            PendingPreset::Slide(preset) => {
+                let place = slide_presets::Place {
+                    lane: placer.lane,
+                    tick,
+                    length,
+                    snap: self.snap.max(1),
+                    width: self.note_width,
+                };
+                (false, slide_presets::build(*preset, place))
+            }
+            PendingPreset::Air { shape, flat } => {
+                let place = air_shapes::Place {
+                    lane: f64::from(placer.lane),
+                    tick,
+                    length,
+                    snap: self.snap.max(1),
+                    width: self.note_width,
+                    extended: self.chart.meta.extended_field,
+                };
+                (true, air_shapes::build_with_mode(*shape, place, *flat))
+            }
+            PendingPreset::Imported { mask, .. } => {
+                let place = air_shapes::Place {
+                    lane: f64::from(placer.lane),
+                    tick,
+                    length,
+                    snap: self.snap.max(1),
+                    width: self.note_width,
+                    extended: self.chart.meta.extended_field,
+                };
+                (true, air_shapes::outline_flat(mask, place, air_shapes::IMPORT_BUDGET))
+            }
+        };
+        let paths = transform_preset_paths(
+            raw_paths,
+            placer.lane,
+            tick,
+            placer.scale,
+            placer.mirrored,
+            self.chart.meta.extended_field,
+        );
+        (is_air, paths)
+    }
+
+    /// Commits `placer` at its exact snapped `(lane, tick)` with its live scale and mirror in one undo step.
+    fn commit_preset(&mut self, placer: &PresetPlacer) {
+        self.menu_point = (placer.lane, placer.tick);
+        let (is_air, paths) = self.build_preset_paths(placer);
+        let label = placer.preset.label();
+        if is_air {
+            self.place_crushes(&paths, &label);
+        } else {
+            let timeline = self.timeline;
+            record(&mut self.history, &mut self.chart, &mut self.links, |chart| {
+                for points in &paths {
+                    Self::place_slide(
+                        chart,
+                        None,
+                        points,
+                        (NoteKind::Slide, LongAttr::End),
+                        timeline,
+                        margrete_model::ExAttr::None,
+                    );
+                }
+            });
+            self.message = format!("{label}: {} SLIDE", paths.len()).into();
+        }
+    }
+
+    /// Builds the live preview geometry for `placer`.
+    fn build_preset_preview(&self, placer: &PresetPlacer) -> timeline::PresetPreview {
+        let tick = placer.tick.max(0);
+        let (is_air, paths) = self.build_preset_paths(placer);
+        timeline::PresetPreview { anchor_lane: placer.lane, anchor_tick: tick, is_air, paths }
+    }
+
+    /// A freehand stroke `(lane, height)` drawn in the Front View, added at the cursor.
+    pub(super) fn place_freehand(&mut self, stroke: &[(f64, f64)]) {
+        if let Some(points) = air_shapes::freehand(stroke, self.air_place(Some(self.cursor), None)) {
+            self.place_crushes(&[points], "Freehand");
+        }
+    }
+
+    /// Traces (2D) Presets > Import SVG / Image Outline...: asks for an SVG or image and routes
+    /// its flat 2D AIR-CRUSH outline through [`PresetPlacer`] for live preview, alignment,
+    /// scaling, and mirroring before committing.
+    fn choose_outline(&self, window: &Window, cx: &Context<Self>) {
+        let place = self.air_place(None, None);
+        let options = PathPromptOptions { files: true, directories: false, multiple: false, prompt: None };
+        let chosen = cx.prompt_for_paths(options);
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            this.update(cx, |this, cx| {
+                match air_shapes::Mask::load(&path) {
+                    Ok(mask) => {
+                        if air_shapes::outline_flat(&mask, place, air_shapes::IMPORT_BUDGET).is_empty() {
+                            this.message = format!("No outline found in {}", path.display()).into();
+                        } else {
+                            let name = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("SVG / Image Outline")
+                                .to_owned();
+                            this.begin_preset_placement(PendingPreset::Imported {
+                                name: format!("{name} (2D)").into(),
+                                mask: Rc::new(mask),
+                            });
+                        }
+                    }
+                    Err(error) => this.message = format!("Cannot trace {}: {error}", path.display()).into(),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Refits the selected slides, or the one with id `id` when none is selected, with fewer
+    /// notes where [`CurvedSlide::simplify`] finds a close fit, as one undo step; each refit
+    /// slide keeps its curve as a recipe.
+    fn simplify_slides(&mut self, id: ObjectId) {
+        let mut paths = self.selected_slides();
+        if paths.is_empty() {
+            paths.extend(curved_slide::find_path(&self.chart.notes, id));
+        }
+        let hidden = self.curved_slides.hidden();
+        let slides: Vec<(ObjectId, CurvedSlide)> = paths
+            .iter()
+            .filter_map(|path| path.get(&self.chart.notes))
+            .filter(|note| !hidden.contains(&note.id))
+            .filter_map(|note| Some((note.id, CurvedSlide::simplify(note, self.snap)?)))
+            .collect();
+        let timeline = self.timeline;
+        record(&mut self.history, &mut self.chart, &mut self.links, |chart| {
+            for (_, slide) in &slides {
+                Self::place_slide(chart, slide.replacing, slide.elements(), (slide.kind, slide.end_attr), timeline, margrete_model::ExAttr::None);
+            }
+        });
+        for (id, slide) in &slides {
+            self.recipes.record(slide, *id, &[]);
+        }
+        if !slides.is_empty() {
+            self.selection.clear();
+        }
+        self.message = format!("Simplified {} of {} slides", slides.len(), paths.len()).into();
+    }
+
+    /// Moves the tap-run brush's end to `position`; returns whether it changed.
+    fn drag_brush(&mut self, position: Point<Pixels>) -> bool {
+        let Some(drag) = self.brushing else { return false };
+        let to = self.pointer(position);
+        #[expect(clippy::float_cmp, reason = "exact change detection on pointer position")]
+        let moved = to.0 != drag.to.0 || to.1 != drag.to.1;
+        if moved {
+            self.brushing = Some(BrushDrag { to, ..drag });
+            self.paint_brush();
+        }
+        moved
+    }
+
+    /// Redraws the tap-run brush's notes on the chart as it was at the press, and tells its
+    /// settings and keys in the status bar.
+    fn paint_brush(&mut self) {
+        let (Some(drag), Some(before)) = (self.brushing, self.pressed.as_ref()) else { return };
+        let snap = self.snap.max(1);
+        let (first, last) = (drag.from.1.min(drag.to.1), drag.from.1.max(drag.to.1));
+        let mut ticks = vec![first];
+        let mut tick = first;
+        loop {
+            tick = before.events.snap_tick(Tick(tick + snap), snap).0.max(tick + 1);
+            if tick > last {
+                break;
+            }
+            ticks.push(tick);
+        }
+        if drag.to.1 < drag.from.1 {
+            ticks.reverse();
+        }
+        let note_type = if matches!(self.note_type, NoteType::ExTap | NoteType::Flick | NoteType::Damage) { self.note_type } else { NoteType::Tap };
+        let mut chart = Chart::clone(before);
+        for stamp in self.brush.run(&ticks, drag.from.0, drag.to.0, self.note_width) {
+            let pen = Pen { note_type, width: stamp.width, snap, timeline: self.timeline };
+            #[expect(clippy::cast_precision_loss, reason = "lanes are small")]
+            let lane = stamp.x as f32 + stamp.width as f32 * 0.5;
+            pen::place(&mut chart, &pen, None, lane, stamp.tick);
+        }
+        self.chart = Rc::new(chart);
+        let brush = self.brush;
+        let japanese = matches!(i18n::language(), i18n::Language::Japanese);
+        let (english, japanese_label) = brush.pattern.label();
+        self.message = if japanese {
+            format!(
+                "{japanese_label}・{}個・ステップ{}・幅{}{} — Space: パターン, [ ]: ステップ, T: 先細り, Ctrl+ホイール: 幅",
+                ticks.len(),
+                brush.step,
+                self.note_width,
+                if brush.taper { "・先細り" } else { "" }
+            )
+        } else {
+            format!(
+                "{english}: {} notes, step {}, width {}{} — Space: pattern, [ ]: step, T: taper, Ctrl+wheel: width",
+                ticks.len(),
+                brush.step,
+                self.note_width,
+                if brush.taper { ", taper" } else { "" }
+            )
+        }
+        .into();
+    }
+
+    /// Keys of the tap-run brush while it drags: Space for the next pattern, `[` and `]` for the
+    /// lane step, T for the taper. Returns whether the key was one.
+    fn brush_key(&mut self, keystroke: &Keystroke) -> bool {
+        if self.brushing.is_none() {
+            return false;
+        }
+        match keystroke.key.as_str() {
+            "space" => self.brush.pattern = self.brush.pattern.next(),
+            "[" => self.brush.step = (self.brush.step - 1).max(1),
+            "]" => self.brush.step = (self.brush.step + 1).min(brush::MAX_STEP),
+            "t" => self.brush.taper = !self.brush.taper,
+            _ => return false,
+        }
+        self.paint_brush();
+        true
+    }
+
+    /// Runs [`Command::Repeat`]: repeats the measures the selection spans `count` times, linked
+    /// when asked; see [`margrete_edit::repeat`].
+    fn repeat_selection(&mut self, count: u32, mirrored: bool, linked: bool) {
+        let before = Rc::clone(&self.chart);
+        let selection = &self.selection;
+        let mut made = None;
+        // A new link replaces what its measures held, which the other links must not carry over.
+        let links: &mut [repeat::Link] = if linked { &mut [] } else { &mut self.links };
+        record(&mut self.history, &mut self.chart, links, |chart| {
+            if linked {
+                made = repeat::link(chart, selection, count, mirrored);
+            } else {
+                repeat::repeat(chart, selection, count, mirrored);
+            }
+        });
+        if let Some(link) = made {
+            let (start, end) = link.range();
+            // A link over measures another link covers would fight it; the new one wins.
+            self.links.retain(|old| old.range().1 <= start || end <= old.range().0);
+            self.links.push(link);
+        }
+        self.selection.follow(&before, &self.chart);
+        self.message = format!("Repeated {count} times{}", if linked { ", linked" } else { "" }).into();
+    }
+
+    /// The begins of the `SLIDE`s and `AIR-SLIDE`s that the selected notes belong to, once each.
+    fn selected_slides(&self) -> Vec<NotePath> {
+        let mut begins: Vec<NotePath> = Vec::new();
+        for begin in self.selection.notes().filter_map(|path| self.slide_begin(path)) {
+            if !begins.contains(&begin) {
+                begins.push(begin);
+            }
+        }
+        begins
+    }
+
+    /// The begin of the `SLIDE` or `AIR-SLIDE` that the note at `path` belongs to, if any.
+    fn slide_begin(&self, path: &NotePath) -> Option<NotePath> {
+        (1..=path.0.len()).rev().map(|len| NotePath(path.0[..len].to_vec())).find(|prefix| {
+            prefix
+                .get(&self.chart.notes)
+                .is_some_and(|n| matches!(n.kind, NoteKind::Slide | NoteKind::AirSlide) && n.long_attr == LongAttr::Begin)
+        })
+    }
+
+    /// The stroke of an Alt+drag on the AIR-SLIDE or AIR-CRUSH node `found` hits at row `y`,
+    /// which sets its height (port only); Shift held leaves the height unsnapped.
+    fn height_stroke(&self, found: Option<&Hit>, y: i32, modifiers: Modifiers) -> Option<Stroke> {
+        let Some(Hit::Note(path)) = found.filter(|_| modifiers.alt) else { return None };
+        let note = path.get(&self.chart.notes)?;
+        let grip = Grip::Height { from: (y, note.height), free: modifiers.shift };
+        matches!(note.kind, NoteKind::AirSlide | NoteKind::AirCrush).then(|| Stroke { note: path.clone(), grip })
+    }
+
+    /// The begin of the `SLIDE` or `AIR-SLIDE` that `hit` is on, if any.
+    fn slide_hit(&self, hit: Option<&Hit>) -> Option<NotePath> {
+        match hit? {
+            Hit::Note(path) | Hit::Body(path) | Hit::SideNode(path) | Hit::SideBody(path) => self.slide_begin(path),
+            _ => None,
+        }
+    }
+
+    /// The begin of the `SLIDE` or `AIR-SLIDE` under `position`, a point in the window, unless it
+    /// is being re-edited already.
+    fn slide_under(&self, position: Point<Pixels>) -> Option<NotePath> {
+        if !self.view_bounds.get().contains(&position) {
+            return None;
+        }
+        let path = self.slide_hit(self.hit_at(position, true).as_ref())?;
+        let id = path.get(&self.chart.notes)?.id;
+        (!self.curved_slides.hidden().contains(&id)).then_some(path)
+    }
+
+    /// The `SLIDE` or `AIR-SLIDE` beginning at `path` as a Curved SLIDE: rebuilt from its recipe
+    /// when it has one that still matches, else fitted to its notes. `None` when it, or a copy
+    /// its recipe links, is being re-edited already.
+    fn lift_slide(&self, path: &NotePath) -> Option<CurvedSlide> {
+        self.lift_slides(std::slice::from_ref(path)).pop()
+    }
+
+    /// The slides beginning at `paths` as Curved SLIDEs, as [`Self::lift_slide`] lifts each,
+    /// leaving out any whose notes another one (or the editor) holds already.
+    fn lift_slides(&self, paths: &[NotePath]) -> Vec<CurvedSlide> {
+        let mut taken = self.curved_slides.hidden();
+        let mut lifted = Vec::new();
+        for note in paths.iter().filter_map(|path| path.get(&self.chart.notes)) {
+            let Some(slide) = self.recipes.lift(&self.chart.notes, note.id).or_else(|| CurvedSlide::from_note(note)) else {
+                continue;
+            };
+            if slide.replaced().all(|id| !taken.contains(&id)) {
+                taken.extend(slide.replaced());
+                lifted.push(slide);
+            }
+        }
+        lifted
+    }
+
+    /// Builds a `SLIDE` or `AIR-SLIDE` root `Note` from sampled Bézier points.
+    fn build_slide_note(
+        points: &[SampledPoint],
+        kind: NoteKind,
+        end_attr: LongAttr,
+        timeline: i32,
+        ex_attr: margrete_model::ExAttr,
+        end_attachments: Vec<Note>,
+    ) -> Option<Note> {
+        let [first, rest @ .., last] = points else { return None };
+        let make = |pt: &SampledPoint, long_attr| {
+            let mut n = Note::new(kind, long_attr, Tick(pt.tick), pt.x, pt.width);
+            n.height = pt.height;
+            n.timeline = timeline;
+            n
+        };
+        let mut begin = make(first, LongAttr::Begin);
+        begin.ex_attr = ex_attr;
+        begin.children.extend(rest.iter().map(|pt| make(pt, if pt.step { LongAttr::Step } else { LongAttr::Control })));
+        let mut end = make(last, end_attr);
+        end.children = end_attachments;
+        begin.children.push(end);
+        Some(begin)
+    }
+
+    /// Turns every Curved SLIDE into a SLIDE (or AIR-SLIDE) in one undo step and drops them
+    /// (`FUN_1400a0a20`). Lifted notes and their copies are updated in place, keeping their ids,
+    /// timeline, EX attribute and any AIR notes attached to the end; a copy removed is deleted.
+    /// Each committed slide's recipe is kept to lift it again exactly.
+    fn commit_curved_slides(&mut self) {
+        self.refresh_curved_slides();
+        let slides = self.curved_slides.take();
+        let default_timeline = self.timeline;
+        let mut placed = Vec::with_capacity(slides.len());
+        record(&mut self.history, &mut self.chart, &mut self.links, |chart| {
+            for (index, slide) in slides.iter().enumerate() {
+                let Some((primary, timeline, ex_attr)) = Self::place_slide(
+                    chart,
+                    slide.replacing,
+                    slide.elements(),
+                    (slide.kind, slide.end_attr),
+                    default_timeline,
+                    margrete_model::ExAttr::None,
+                ) else {
+                    continue;
+                };
+                let attrs = (NoteKind::Slide, slide.end_attr);
+                let copies: Vec<Option<ObjectId>> = (slide.copies.iter().zip(slide.copy_elements()))
+                    .map(|(copy, points)| Self::place_slide(chart, copy.replacing, points, attrs, timeline, ex_attr).map(|(id, ..)| id))
+                    .collect();
+                for &id in &slide.discarded {
+                    if let Some(path) = curved_slide::find_path(&chart.notes, id) {
+                        ops::erase(chart, &path);
+                    }
+                }
+                placed.push((index, primary, copies));
+            }
+        });
+        for (index, primary, copies) in placed {
+            self.recipes.record(&slides[index], primary, &copies);
+        }
+    }
+
+    /// Puts the slide made of `points` with `(kind, end_attr)` into `chart`, in place of the note
+    /// `id` if it is still there (keeping its id, timeline, EX attribute and the notes attached
+    /// to its end), else as a new note on `timeline` with `ex_attr`.
+    ///
+    /// Returns the note's id, timeline and EX attribute, or `None` for fewer than two points.
+    fn place_slide(
+        chart: &mut Chart,
+        id: Option<ObjectId>,
+        points: &[SampledPoint],
+        (kind, end_attr): (NoteKind, LongAttr),
+        timeline: i32,
+        ex_attr: margrete_model::ExAttr,
+    ) -> Option<(ObjectId, i32, margrete_model::ExAttr)> {
+        if points.len() < 2 {
+            return None;
+        }
+        if let Some(path) = id.and_then(|id| curved_slide::find_path(&chart.notes, id))
+            && let Some(existing) = path.get_mut(&mut chart.notes)
+        {
+            let (timeline, ex_attr) = (existing.timeline, existing.ex_attr);
+            let end_attachments = existing.children.last_mut().map(|end| std::mem::take(&mut end.children)).unwrap_or_default();
+            let mut rebuilt = Self::build_slide_note(points, kind, end_attr, timeline, ex_attr, end_attachments)?;
+            rebuilt.id = existing.id;
+            *existing = rebuilt;
+            return Some((existing.id, timeline, ex_attr));
+        }
+        let note = Self::build_slide_note(points, kind, end_attr, timeline, ex_attr, Vec::new())?;
+        let id = note.id;
+        chart.notes.push(note);
+        Some((id, timeline, ex_attr))
+    }
+
+    /// Builds the points of the Curved SLIDEs that changed.
+    fn refresh_curved_slides(&mut self) {
+        self.curved_slides.refresh(self.snap);
+    }
+
+    /// Moves the dragged handle of a Curved SLIDE to the pointer, less where in the handle it
+    /// was pressed (`FUN_1400a0c60`).
+    ///
+    /// An anchor snaps to the begin or end of a nearby slide unless `Alt` is held; a `Ctrl` drag
+    /// of a begin or end anchor moves or stretches every active slide together.
+    fn drag_curved_slide(&mut self, index: usize, handle: Handle, offset: (i32, i32), position: Point<Pixels>, modifiers: Modifiers) {
+        let layout = self.layout();
+        let (x, y) = self.view_pixel(position);
+        let (x, y) = (x - offset.0, y - offset.1);
+        let raw_tick = layout.tick_at(y);
+        let tick = self.chart.events.snap_tick(Tick(raw_tick), self.snap).0;
+        #[expect(clippy::cast_precision_loss, reason = "pixels and ticks fit in f32")]
+        let mut pointer = Pointer {
+            lane: layout.lane_at(x),
+            raw_lane: layout.raw_lane_at(x),
+            tick,
+            raw_tick: raw_tick as f32,
+            alt: modifiers.alt,
+            shift: modifiers.shift,
+            aspect: (layout.lanes.1 - layout.lanes.0) as f32 / FIELD_LANES as f32 * layout.span as f32 / layout.height as f32,
+        };
+        if matches!(handle, Handle::Anchor(_)) && !modifiers.alt
+            && let Some((lane, tick)) = self.anchor_snap(index, &layout, &pointer)
+        {
+            (pointer.lane, pointer.raw_lane, pointer.tick) = (lane, lane, tick);
+        }
+        if let Some(group) = &self.curved_group {
+            let slides = Self::transform_group(group, index, handle, &pointer);
+            self.curved_slides.take();
+            for slide in slides {
+                self.curved_slides.push(slide);
+            }
+        } else if let Some(slide) = self.curved_slides.get_mut(index) {
+            slide.drag(handle, pointer);
+        }
+    }
+
+    /// `group` with slide `index`'s begin anchor moved to the pointer `p`, taking the others
+    /// along, or its end anchor there, stretching them all from its begin.
+    #[expect(clippy::cast_precision_loss, reason = "ticks and lanes fit in f32")]
+    fn transform_group(group: &[CurvedSlide], index: usize, handle: Handle, p: &Pointer) -> Vec<CurvedSlide> {
+        let mut slides = group.to_vec();
+        let Some(origin) = group.get(index) else { return slides };
+        let (first, last) = (&origin.anchors[0], &origin.anchors[origin.anchors.len() - 1]);
+        if handle == Handle::Anchor(0) {
+            let dx = (p.lane.ceil() as i32).clamp(0, FIELD_LANES - first.width) - first.x;
+            for slide in &mut slides {
+                slide.shift(p.tick - first.tick, dx);
+            }
+        } else if last.tick != first.tick && (p.tick - first.tick).signum() == (last.tick - first.tick).signum() {
+            let sy = (p.tick - first.tick) as f32 / (last.tick - first.tick) as f32;
+            let (begin, end) = (first.center().0, last.center().0);
+            let x = ((p.raw_lane + 0.5) as i32).clamp(0, FIELD_LANES - last.width);
+            let center = x as f32 + last.width as f32 * 0.5;
+            let sx = if (end - begin).abs() < 1.0 { 1.0 } else { (center - begin) / (end - begin) };
+            for slide in &mut slides {
+                slide.scale((first.tick, begin), (sx, sy));
+            }
+        }
+        slides
+    }
+
+    /// The `(lane, tick)` of the begin or end of a slide within `SNAP_PIXELS` of the pointer `p`
+    /// dragging an anchor of Curved SLIDE `index`, in the chart or among the other active ones.
+    #[expect(clippy::cast_precision_loss, reason = "lanes, ticks and pixels fit in f32")]
+    fn anchor_snap(&self, index: usize, layout: &Layout, p: &Pointer) -> Option<(f32, i32)> {
+        let hidden = self.curved_slides.hidden();
+        let mut ends = Vec::new();
+        slide_ends(&self.chart.notes, &hidden, &mut ends);
+        for (_, slide) in self.curved_slides.slides().iter().enumerate().filter(|&(i, _)| i != index) {
+            ends.extend([slide.anchors[0].x, slide.anchors[slide.anchors.len() - 1].x].into_iter().zip([slide.begin_tick(), slide.end_tick()]));
+        }
+        let lane_px = (layout.lanes.1 - layout.lanes.0) as f32 / FIELD_LANES as f32;
+        let tick_px = layout.height as f32 / layout.span as f32;
+        ends.into_iter()
+            .map(|(x, tick)| ((p.raw_lane - x as f32).abs() * lane_px, (p.raw_tick - tick as f32).abs() * tick_px, x, tick))
+            .filter(|&(dx, dy, ..)| dx <= SNAP_PIXELS && dy <= SNAP_PIXELS)
+            .min_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)))
+            .map(|(.., x, tick)| (x as f32, tick))
+    }
+
+    /// How a press of the Pen tool at view row `y` on `hit` holds a reference image
+    /// (`FUN_1400ab680`, `FUN_1400ab520`), or `None` when `hit` is not on one.
+    fn grab_image(&self, hit: &Hit, y: i32) -> Option<ImageDrag> {
+        let (index, end) = match *hit {
+            Hit::ImageBody(index) => (index, None),
+            Hit::ImageEdge(index, end) => (index, Some(end)),
+            _ => return None,
+        };
+        let image = self.chart.events.reference_images.get(index)?;
+        let layout = self.layout();
+        let edge = if end == Some(ImageEnd::Top) { image.tick.0 + image.param } else { image.tick.0 };
+        Some(ImageDrag { index, end, offset: y - layout.y(edge) })
+    }
+
+    /// Moves or resizes the reference image held by the Pen tool (`FUN_1400ab6a0`,
+    /// `FUN_1400ab540`).
+    fn drag_image(&mut self, drag: ImageDrag, position: Point<Pixels>) {
+        let (_, y) = self.view_pixel(position);
+        let tick = self.chart.events.snap_tick(Tick(self.layout().tick_at(y - drag.offset)), self.snap);
+        let chart = Rc::make_mut(&mut self.chart);
+        match drag.end {
+            None => events::move_reference_image(chart, drag.index, tick),
+            Some(end) => events::resize_reference_image(chart, drag.index, tick, end == ImageEnd::Top),
+        }
+        self.bump_chart();
+    }
+
+    /// Switches the note under a double click of the Pen tool to its other form
+    /// (`FUN_1400ac090`, `FUN_1400ac1f0`); `false` if NoteDblClk does not apply.
+    ///
+    /// A double-clicked event label opens its dialog instead, see [`Self::open_event_dialog`].
+    fn switch_note(&mut self, found: Option<&Hit>) -> bool {
+        let Some(Hit::Note(note)) = found else { return false };
+        let snap = self.snap;
+        let switched = ops::switch(Rc::make_mut(&mut self.chart), note, snap);
+        if switched {
+            self.bump_chart();
+        }
+        switched
+    }
+
+    /// Opens the dialog of the event `object` with its values (`FUN_1400ac1f0`); Confirm sets
+    /// the event at its own tick, timeline or bar.
+    fn open_event_dialog(&mut self, object: &Object, window: &Window, cx: &mut Context<Self>) {
+        use value_dialog::{Kind, Target};
+        let list = &self.chart.events;
+        let at = |tick| Target { tick, timeline: self.timeline };
+        let (kind, target, value) = match *object {
+            Object::Bpm(index) => {
+                let Some(event) = list.bpm_changes.get(index) else { return };
+                (Kind::Bpm, at(event.tick), event.bpm)
+            }
+            Object::ScrollSpeed(index) => {
+                let Some(event) = list.scroll_speeds.get(index) else { return };
+                (Kind::ScrollSpeed, Target { tick: event.tick, timeline: event.timeline }, event.speed)
+            }
+            Object::NoteSpeed(index) => {
+                let Some(event) = list.note_speeds.get(index) else { return };
+                (Kind::NoteSpeed, at(event.tick), event.speed)
+            }
+            Object::TimeSignature(index) => {
+                let event = list.time_signatures.get(index).copied();
+                if event.is_some() {
+                    self.open_fraction_dialog(snap_dialog::Kind::TimeSignature, event, window, cx);
+                }
+                return;
+            }
+            Object::Note(_) => return,
+        };
+        self.open_value_dialog_on(kind, target, value, window, cx);
+    }
+
+    /// Whether `found` is the body of an AIR-CRUSH.
+    fn on_air_crush(&self, found: Option<&Hit>) -> bool {
+        let Some(Hit::Body(begin)) = found else { return false };
+        begin.get(&self.chart.notes).is_some_and(|note| note.kind == NoteKind::AirCrush)
+    }
+
+    /// How a press of the Pen tool at the view pixel `(x, y)` holds the note under it: by an
+    /// edge or the body (ResizeNote, MoveNote) or by its side-view marker (MoveNoteSideView).
+    fn grip(&self, found: Option<&Hit>, x: i32, y: i32) -> Option<(NotePath, Grip)> {
+        let layout = self.layout();
+        match found {
+            Some(Hit::SideNode(note)) => Some((note.clone(), pen::side_hold(&self.chart, &layout, note, x, y)?)),
+            _ => pen::grip(&self.chart, &layout, found, x, y),
+        }
+    }
+
+    /// Monotonic version counter of `self.chart`, bumped on every mutation, undo/redo, or load.
+    pub(super) fn chart_version(&self) -> u64 {
+        self.history.generation().wrapping_add(self.chart_mut_gen)
+    }
+
+    /// Marks `self.chart` as directly mutated outside [`History`] (e.g. during live drags).
+    fn bump_chart(&mut self) {
+        self.chart_mut_gen = self.chart_mut_gen.wrapping_add(1);
+    }
+
+    /// Returns the cached spatial [`timeline::NoteIndex`] for `self.chart`, rebuilding it only
+    /// when [`Self::chart_version`] has advanced.
+    fn note_index(&self) -> Rc<timeline::NoteIndex> {
+        let version = self.chart_version();
+        let mut cache = self.note_index_cache.borrow_mut();
+        if cache.0 != version {
+            cache.1 = Rc::new(timeline::NoteIndex::build(&self.chart.notes));
+            cache.0 = version;
+        }
+        Rc::clone(&cache.1)
+    }
+
+    /// What is under `position` (`FUN_14000db10`); `skip_frame` looks through the selection frame.
+    fn hit_at(&self, position: Point<Pixels>, skip_frame: bool) -> Option<Hit> {
+        let layout = self.layout();
+        let (x, y) = self.view_pixel(position);
+        let scene = hit::Scene {
+            chart: &self.chart,
+            layout: &layout,
+            selection: &self.selection,
+            timeline: self.timeline,
+            group: self.note_type.hit_group(),
+            skip_frame,
+            curved_slides: self.curved_slides.slides(),
+        };
+        let filter = self.note_filter;
+        let index = self.note_index();
+        hit::hit_indexed(&scene, Some(&index), &|kind| filter.shows(kind), x, y)
+    }
+
+    /// The left lane and width a TAP, ExTAP, FLICK or DAMAGE of the Pen takes at `tick` on the
+    /// body of the `SLIDE` that `found` hits, so the note follows the slide.
+    fn slide_span_under(&self, found: Option<&Hit>, tick: i32) -> Option<(f32, i32)> {
+        if !matches!(self.note_type, NoteType::Tap | NoteType::ExTap | NoteType::Flick | NoteType::Damage) {
+            return None;
+        }
+        let Some(Hit::Body(path)) = found else { return None };
+        let note = self.slide_begin(path)?.get(&self.chart.notes)?;
+        if note.kind != NoteKind::Slide {
+            return None;
+        }
+        let (left, width) = curved_slide::slide_span_at(note, tick)?;
+        let width = (width.round() as i32).clamp(1, FIELD_LANES);
+        Some((left.round(), width))
+    }
+
+    /// Creates the note of the Pen tool under the view pixel `at` (`FUN_1400a5da0`), or the
+    /// point a click on the body of a long note of the chosen type adds (`FUN_1400a66b0`).
+    ///
+    /// `point` asks for the point and tells whether Shift is held, which makes a control point
+    /// a curve control point.
+    ///
+    /// The drag that follows moves the new note, or its end if it is a long note.
+    fn insert_note(&mut self, found: Option<&Hit>, at: (i32, i32), point: Option<bool>) {
+        let layout = self.layout();
+        let tick = self.chart.events.snap_tick(Tick(layout.tick_at(at.1)), self.snap).0;
+        let mut pen = Pen { note_type: self.note_type, width: self.note_width, snap: self.snap, timeline: self.timeline };
+        let mut lane = layout.lane_at(at.0);
+        if let Some((left, width)) = self.slide_span_under(found, tick) {
+            pen.width = width;
+            #[expect(clippy::cast_precision_loss, reason = "widths are small")]
+            let half = width as f32 * 0.5;
+            lane = left + half;
+        }
+        let chart = Rc::make_mut(&mut self.chart);
+        let placed = match (point, found) {
+            (Some(curve), Some(Hit::Body(begin))) => pen::add_point(chart, &pen, begin, curve, lane, tick),
+            (_, Some(Hit::SideBody(begin))) => pen::add_side_point(chart, &pen, begin, tick),
+            _ => pen::place(chart, &pen, found, lane, tick),
+        };
+        if placed.is_some() {
+            self.bump_chart();
+        }
+        let held = placed.and_then(|note| {
+            let grip = match found {
+                Some(Hit::SideBody(_)) => Grip::SIDE_POINT,
+                _ => pen::hold(&self.chart, &layout, &note, at.0, at.1)?,
+            };
+            Some((grip, note))
+        });
+        if let Some((grip, note)) = held {
+            self.stroke = Some(Stroke { note, grip });
+        }
+    }
+
+    /// Moves, resizes or turns the note held by the Pen tool (`FUN_1400a5770`, `FUN_1400a6b70`).
+    ///
+    /// Returns `true` if the chart actually changed (skipping redundant repaints when the pointer
+    /// stays on the same snapped lane and tick). The selection names notes by where they are, so
+    /// it is dropped when the dragged point of a long note passes another one.
+    fn drag_note(&mut self, position: Point<Pixels>) -> bool {
+        let layout = self.layout();
+        let (x, y) = self.view_pixel(position);
+        let Some(stroke) = &mut self.stroke else { return false };
+        let Some(dragged) =
+            pen::drag(Rc::make_mut(&mut self.chart), &layout, &stroke.note, stroke.grip, self.snap, self.unlink_begins, x, y)
+        else {
+            return false;
+        };
+        if let Some(width) = dragged.width {
+            self.note_width = width;
+        }
+        if dragged.path != stroke.note {
+            self.selection.clear();
+            stroke.note = dragged.path;
+        }
+        self.bump_chart();
+        true
+    }
+
+    /// Starts dragging the selection from lane and snapped tick `start` (`FUN_1400a7e90`).
+    ///
+    /// The limits come from the lanes the selected notes cover, each on its own
+    /// (`FUN_140010320`); events cover none.
+    fn begin_carry(&self, start: (f32, i32)) -> Carry {
+        let spans = self
+            .selection
+            .notes()
+            .filter_map(|path| path.get(&self.chart.notes))
+            .map(|note| if note.kind == NoteKind::Click { (0, FIELD_LANES) } else { (note.x, note.x + note.width) });
+        let (left, right) = spans.reduce(|(l, r), (left, right)| (l.min(left), r.max(right))).unwrap_or((0, 0));
+        let (min, max) = if self.chart.meta.extended_field { (-FIELD_LANES, 2 * FIELD_LANES) } else { (0, FIELD_LANES) };
+        Carry {
+            start,
+            lanes: ((min - left) as f32, (max - right) as f32),
+            first: self.selection.min_tick(&self.chart).unwrap_or(0),
+            by: (0, 0),
+        }
+    }
+
+    /// Starts scaling the selection with the frame's bottom or top handle (`FUN_1400a9250`), or
+    /// `None` when the selection covers a single tick.
+    fn begin_stretch(&self, bottom: bool) -> Option<Stretch> {
+        let span = (self.selection.min_tick(&self.chart)?, self.selection.max_tick(&self.chart)?);
+        (span.0 != span.1).then_some(Stretch { span, bottom, scale: 1.0 })
+    }
+
+    /// Left button released: ends the drag in progress.
+    fn on_up(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        // `FUN_1400b0b20`.
+        self.pen_or_select_held = false;
+        self.speed_drag = None;
+        self.volume_drag = None;
+        if let Some(stroke) = self.panes.stroke.take() {
+            self.place_freehand(&stroke);
+        }
+        self.panes.finish();
+        self.repeat = None;
+        self.edge_scroll = None;
+        if self.thumb.take().is_some() {
+            // `FUN_1400abfa0`.
+            self.scroll_to(self.scroll);
+            cx.notify();
+        }
+        // The edits of the press and the drag become one undo step; those of the release below
+        // each make their own.
+        self.stroke = None;
+        self.event_drag = None;
+        self.image_drag = None;
+        self.curved_drag = None;
+        self.curved_group = None;
+        self.brushing = None;
+        self.panes.finish();
+        if let Some(before) = self.pressed.take() {
+            if !self.links.is_empty() {
+                repeat::sync(&mut self.links, Rc::make_mut(&mut self.chart));
+            }
+            self.history.commit(&before, &self.chart);
+            cx.notify();
+        }
+        self.finish_carry(cx);
+        self.finish_stretch(cx);
+        self.finish_marquee(position, cx);
+        self.erase_event(position, cx);
+        self.erase_image(position, cx);
+    }
+
+    /// Removes the reference image the Eraser was pressed on if it is released there too
+    /// (`FUN_1400ab7d0`), without an undo step, as Margrete does.
+    fn erase_image(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(pressed) = self.erased_image.take() else { return };
+        if self.hit_at(position, false) == Some(Hit::ImageBody(pressed)) {
+            events::delete_reference_image(Rc::make_mut(&mut self.chart), pressed);
+            self.bump_chart();
+            self.hot_image = None;
+            cx.notify();
+        }
+    }
+
+    /// Deletes the event label the Eraser was pressed on if it is released there too
+    /// (`FUN_1400ab0b0`).
+    fn erase_event(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(pressed) = self.erased_event.take() else { return };
+        if self.hit_at(position, false).as_ref().and_then(Hit::object).as_ref() != Some(&pressed) {
+            return;
+        }
+        self.selection.clear();
+        record(&mut self.history, &mut self.chart, &mut self.links, |chart| ops::delete(chart, &iter::once(pressed).collect()));
+        cx.notify();
+    }
+
+    /// Moves the selection to where it was dragged (`FUN_1400a80b0`).
+    ///
+    /// Margrete beeps when the move would break a long note; the port only leaves the chart alone.
+    fn finish_carry(&mut self, cx: &mut Context<Self>) {
+        let Some(carry) = self.carry.take() else { return };
+        let selection = self.selection.clone();
+        let mut moved = None;
+        record(&mut self.history, &mut self.chart, &mut self.links, |chart| {
+            moved = ops::move_selection(chart, &selection, carry.by.0, carry.by.1);
+        });
+        if let Some(moved) = moved {
+            self.selection = moved;
+        }
+        cx.notify();
+    }
+
+    /// Scales the selection as its frame was dragged (`FUN_1400a9470`).
+    fn finish_stretch(&mut self, cx: &mut Context<Self>) {
+        let Some(stretch) = self.stretch.take() else { return };
+        let selection = self.selection.clone();
+        let mut kept = None;
+        record(&mut self.history, &mut self.chart, &mut self.links, |chart| {
+            kept = Some(ops::scale_selection(chart, &selection, stretch.anchor(), stretch.scale));
+        });
+        if let Some(kept) = kept {
+            self.selection = kept;
+        }
+        cx.notify();
+    }
+
+    /// Follows the pointer at `position` over the scroll bar and the reference images of the
+    /// active view; `true` if what is under it changed.
+    fn hover_view(&mut self, position: Point<Pixels>) -> bool {
+        let (x, y) = self.view_pixel(position);
+        let inside = self.in_active_view(position);
+        let part = self.scroll_bar().part_at(x, y).filter(|_| inside);
+        let found = self.hit_at(position, false);
+        let hot = match found {
+            Some(Hit::ImageBody(index)) => Some((index, None)),
+            Some(Hit::ImageEdge(index, end)) => Some((index, Some(end))),
+            _ => None,
+        }
+        .filter(|_| inside && matches!(self.tool, Tool::Pen | Tool::Eraser));
+        let note = match found {
+            Some(Hit::Note(path) | Hit::Body(path) | Hit::SideNode(path) | Hit::SideBody(path)) => Some(path),
+            _ => None,
+        }
+        .filter(|_| inside && self.panes.is_shown(panes::PaneKind::FrontView));
+        let changed = part != self.bar_part || hot != self.hot_image || note != self.hover_note;
+        self.hover_note = note;
+        self.bar_part = part;
+        self.hot_image = hot;
+        changed
+    }
+
+    /// Cursor of the active view with the pointer at `position` and `modifiers` held
+    /// (`FUN_1400e39b0`).
+    ///
+    /// During a drag it is the cursor of the action holding it; a drag whose action has none
+    /// keeps the cursor it began with. Otherwise the mouse actions are asked in the order a
+    /// press asks them, and the first that would take the press and has a cursor of its own
+    /// gives it; with none, the Select, Eraser and Attribute tools show their own cursors and the
+    /// Pen the arrow. MoveEvent's up-down arrow over an event label is left out, because that drag
+    /// is not ported. Playing is handled where the view is drawn.
+    fn hover_cursor(&self, position: Point<Pixels>, modifiers: Modifiers) -> ViewCursor {
+        let notes = &self.chart.notes;
+        if let Some(stroke) = &self.stroke {
+            return match stroke.grip {
+                Grip::Left | Grip::Right => ViewCursor::SizeWe,
+                Grip::Body(_) | Grip::Air(_) => stroke.note.get(notes).map_or(ViewCursor::Arrow, pen::move_cursor),
+                Grip::Side(_) => stroke.note.get(notes).map_or(ViewCursor::Arrow, pen::side_cursor),
+                Grip::Interval | Grip::Height { .. } => ViewCursor::SizeNs,
+            };
+        }
+        if self.carry.is_some() {
+            return ViewCursor::SizeAll;
+        }
+        if self.stretch.is_some() || self.event_drag.is_some() {
+            return ViewCursor::SizeNs;
+        }
+        if let Some(drag) = self.image_drag {
+            return if drag.end.is_some() { ViewCursor::SizeNs } else { ViewCursor::SizeAll };
+        }
+        let (x, y) = self.view_pixel(position);
+        let on_bar = self.scroll_bar().part_at(x, y).is_some_and(|part| part != Part::Bar);
+        if self.thumb.is_some() || self.marquee.is_some() || self.curved_drag.is_some() {
+            return self.hover;
+        }
+        if on_bar || self.preset_placer.is_some() {
+            return ViewCursor::Arrow;
+        }
+        let attribute = self.tool == Tool::Attribute;
+        let found = self.hit_at(position, modifiers.control || attribute);
+        if found.as_ref().and_then(Hit::object).is_some() && modifiers.control && !attribute {
+            return ViewCursor::SelectAdd;
+        }
+        if matches!(found, Some(Hit::Frame)) {
+            return ViewCursor::SizeAll;
+        }
+        if self.tool == Tool::Pen {
+            if modifiers.shift && self.on_air_crush(found.as_ref()) {
+                return ViewCursor::SizeNs;
+            }
+            let layout = self.layout();
+            let in_field = (layout.field.0..=layout.field.1).contains(&x);
+            let inserts = pen::applies(self.note_type, &self.chart, found.as_ref(), in_field);
+            match found.as_ref() {
+                Some(Hit::Note(path)) if inserts => return path.get(notes).map_or(ViewCursor::Arrow, pen::move_cursor),
+                Some(hit @ Hit::Note(path)) => {
+                    return match pen::grip(&self.chart, &layout, Some(hit), x, y) {
+                        Some((_, Grip::Left | Grip::Right)) => ViewCursor::SizeWe,
+                        _ => path.get(notes).map_or(ViewCursor::Arrow, pen::move_cursor),
+                    };
+                }
+                Some(Hit::SideNode(path)) => return path.get(notes).map_or(ViewCursor::Arrow, pen::side_cursor),
+                Some(Hit::Event(_) | Hit::ImageEdge(..)) => return ViewCursor::SizeNs,
+                Some(Hit::ImageBody(_)) => return ViewCursor::SizeAll,
+                _ => {}
+            }
+        }
+        if matches!(found, Some(Hit::FrameTop | Hit::FrameBottom)) && matches!(self.tool, Tool::Pen | Tool::Select) {
+            return ViewCursor::SizeNs;
+        }
+        match self.tool {
+            Tool::Pen => ViewCursor::Arrow,
+            Tool::Select => ViewCursor::Select,
+            Tool::Eraser => ViewCursor::Eraser,
+            Tool::Attribute => ViewCursor::Attribute,
+        }
+    }
+
+    /// Whether any mouse drag is currently active.
+    fn any_drag_active(&self) -> bool {
+        self.pen_or_select_held
+            || self.speed_drag.is_some()
+            || self.volume_drag.is_some()
+            || self.thumb.is_some()
+            || self.carry.is_some()
+            || self.stretch.is_some()
+            || self.stroke.is_some()
+            || self.event_drag.is_some()
+            || self.image_drag.is_some()
+            || self.curved_drag.is_some()
+            || self.marquee.is_some()
+            || self.brushing.is_some()
+            || self.erased_event.is_some()
+            || self.erased_image.is_some()
+            || self.pressed.is_some()
+            || self.panes.front_drag.is_some()
+            || self.panes.wave_drag.is_some()
+            || self.panes.dragging_layout()
+    }
+
+    fn on_drag(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.pointer_at = event.position;
+        if event.pressed_button != Some(MouseButton::Left) {
+            // The button was released where the window could not see it.
+            if self.finish_bar(window) {
+                cx.notify();
+            }
+            if self.any_drag_active() {
+                self.on_up(event.position, cx);
+            }
+            let now = Instant::now();
+            if now.duration_since(self.last_hover_check) < HOVER_INTERVAL {
+                return;
+            }
+            self.last_hover_check = now;
+            let mut changed = false;
+            self.each_view(|this| changed |= this.hover_view(event.position));
+            if changed {
+                cx.notify();
+            }
+            self.update_hover(event.position, event.modifiers, cx);
+            return;
+        }
+        if self.drag_bar(event.position, window)
+            || self.panes.drag(event.position, window.viewport_size())
+            || self.drag_panes(event.position, event.modifiers.shift)
+            || self.drag_brush(event.position)
+        {
+            cx.notify();
+        } else if let Some(press) = self.speed_drag {
+            self.drag_speed(press, event.position);
+            cx.notify();
+        } else if let Some(press) = self.volume_drag {
+            self.drag_volume(press, event.position);
+            cx.notify();
+        } else if let Some(thumb) = self.thumb {
+            let before = self.scroll;
+            self.drag_thumb(thumb, event.position);
+            if self.scroll != before {
+                cx.notify();
+            }
+        } else if let Some(carry) = self.carry {
+            let next = carry.to(self.pointer(event.position));
+            if next.by != carry.by {
+                self.carry = Some(next);
+                cx.notify();
+            }
+        } else if let Some(stretch) = self.stretch {
+            let next = stretch.to(self.pointer(event.position).1);
+            if (next.scale - stretch.scale).abs() > f32::EPSILON {
+                self.stretch = Some(next);
+                cx.notify();
+            }
+        } else if self.stroke.is_some() {
+            if self.drag_note(event.position) {
+                cx.notify();
+            }
+        } else if let Some(object) = self.event_drag.clone() {
+            let tick = self.pointer(event.position).1;
+            if let Some(moved) = events::move_event(Rc::make_mut(&mut self.chart), &object, Tick(tick)) {
+                if moved != object {
+                    self.selection.clear();
+                    self.event_drag = Some(moved);
+                }
+                self.bump_chart();
+                cx.notify();
+            }
+        } else if let Some(drag) = self.image_drag {
+            self.drag_image(drag, event.position);
+            cx.notify();
+        } else if let Some((index, handle, offset)) = self.curved_drag {
+            self.drag_curved_slide(index, handle, offset, event.position, event.modifiers);
+            self.bump_chart();
+            cx.notify();
+        } else if let Some(marquee) = self.marquee {
+            let at = self.pointer(event.position);
+            #[expect(clippy::float_cmp, reason = "exact change detection on pointer position")]
+            if at.0 != marquee.end.0 || at.1 != marquee.end.1 {
+                self.marquee = Some(Marquee { end: at, ..marquee });
+                cx.notify();
+            }
+        }
+        // Only recompute hover cursor during drags whose cursor can actually change.
+        if self.stroke.is_some() {
+            self.update_hover(event.position, event.modifiers, cx);
+        }
+    }
+
+    /// Sets the cursor of each view for the pointer at `position` with `modifiers` held.
+    ///
+    /// Windows asks the view under the pointer for its cursor on every move, and the view under
+    /// a drag is the one holding it, so while dragging both views show the drag's cursor.
+    fn update_hover(&mut self, position: Point<Pixels>, modifiers: Modifiers, cx: &mut Context<Self>) {
+        let dragging = self.stroke.is_some()
+            || self.event_drag.is_some()
+            || self.carry.is_some()
+            || self.stretch.is_some()
+            || self.image_drag.is_some()
+            || self.thumb.is_some()
+            || self.marquee.is_some()
+            || self.curved_drag.is_some();
+        let mut changed = false;
+        if dragging {
+            let active = self.hover_cursor(position, modifiers);
+            self.each_view(|this| {
+                changed |= active != this.hover;
+                this.hover = active;
+            });
+        } else {
+            self.each_view(|this| {
+                let hover = this.hover_cursor(position, modifiers);
+                changed |= hover != this.hover;
+                this.hover = hover;
+            });
+        }
+        if !self.playing()
+            && self.view_bounds.get().contains(&position)
+            && let Some((align, cur_lane, cur_tick)) = self.preset_placer.as_ref().map(|p| (p.align, p.lane, p.tick))
+        {
+            let (raw_lane, raw_tick) = self.pointer(position);
+            let (lane, tick) = snap_preset_anchor(raw_lane, raw_tick, self.snap, align, self.chart.meta.extended_field);
+            if (lane - cur_lane).abs() > f32::EPSILON || tick != cur_tick {
+                if let Some(p) = self.preset_placer.as_mut() {
+                    p.lane = lane;
+                    p.tick = tick;
+                }
+                changed = true;
+            }
+        }
+        let ghost = if !dragging
+            && !self.playing()
+            && self.preset_placer.is_none()
+            && self.settings.ghost_note
+            && self.tool == Tool::Pen
+        {
+            self.compute_ghost_note(position)
+        } else {
+            None
+        };
+        if ghost != self.ghost_note {
+            self.ghost_note = ghost;
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Computes the hovered ghost preview note when `position` lies over the active note lanes.
+    fn compute_ghost_note(&self, position: Point<Pixels>) -> Option<timeline::GhostNote> {
+        if !self.view_bounds.get().contains(&position) {
+            return None;
+        }
+        let (x, _) = self.view_pixel(position);
+        let layout = self.layout();
+        if x < layout.lanes.0 || x > layout.lanes.1 {
+            return None;
+        }
+        let (lane, tick) = self.pointer(position);
+        ghost_note_for(self.note_type, self.note_width, lane, tick, self.snap)
+    }
+
+    /// Left button released: selects what the drag went over (`FUN_1400a7ae0`).
+    ///
+    /// The Eraser then deletes the selection, or with nothing selected the note under the
+    /// pointer (`FUN_1400aaa00`).
+    fn finish_marquee(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(marquee) = self.marquee.take() else { return };
+        self.selection_by_toggle = false;
+        if let Some(region) = marquee.region() {
+            let filter = self.note_filter;
+            let inside = ops::select_region(&self.chart, |kind| filter.shows(kind), region, marquee.each);
+            self.selection.extend(inside.iter().cloned());
+            if filter.events() {
+                let layout = self.layout();
+                let rect = marquee.pixel_rect(&layout);
+                self.selection.extend(hit::events_in_rect(&self.chart, &layout, self.timeline, rect));
+            }
+        }
+        if marquee.erase {
+            if !self.selection.is_empty() {
+                self.delete_selection();
+            } else if let Some(Hit::Note(note)) = self.hit_at(position, false) {
+                record(&mut self.history, &mut self.chart, &mut self.links, |chart| ops::erase(chart, &note));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Wheel turned over the chart view (`FUN_1400e3060`).
+    ///
+    /// Plain, it scrolls the viewport without moving the playhead cursor (matching Margrete). With
+    /// Ctrl a notch zooms about the pointer (or resizes a dragged note's width), with Shift it
+    /// picks the next snap, with Tab alone the next note type; Ctrl and Shift together do nothing.
+    fn on_wheel(&mut self, event: &ScrollWheelEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let (control, shift) = (event.modifiers.control, event.modifiers.shift);
+        // The platform turns a wheel with Shift held into a sideways one.
+        let units = wheel_units(event.delta, shift);
+        self.wheel += units as i32;
+        if !control && !shift && !self.tab_held {
+            if self.preset_placer.is_some() {
+                if self.wheel.abs() >= WHEEL_NOTCH {
+                    let up = mem::take(&mut self.wheel) > 0;
+                    if let Some(placer) = self.preset_placer.as_mut() {
+                        let step = if up { 1.0 } else { -1.0 };
+                        placer.scale = (((placer.scale * 10.0).round() + step) / 10.0).clamp(0.25, 2.5);
+                    }
+                    cx.notify();
+                }
+                return;
+            }
+            let divisor = zoom_divisor(self.zoom);
+            let ticks = self.wheel * WHEEL_TICKS / divisor;
+            self.wheel -= ticks * divisor / WHEEL_TICKS;
+            self.scroll_to(self.scroll + ticks);
+        } else if self.wheel.abs() >= WHEEL_NOTCH {
+            let up = mem::take(&mut self.wheel) > 0;
+            if control && !shift && self.brushing.is_some() {
+                self.note_width = (self.note_width + if up { 1 } else { -1 }).clamp(1, FIELD_LANES);
+            } else if control && !shift {
+                if !self.resize_dragged_note_width(up) {
+                    self.zoom_about(event.position, up);
+                }
+            } else if !control && shift {
+                self.snap = snap_stepped(self.snap, up);
+            } else if !control {
+                self.note_type = self.note_type.stepped(up);
+            }
+        }
+        // The width or snap may have changed under the brush.
+        self.paint_brush();
+        cx.notify();
+    }
+
+    /// `Ctrl + Mouse Wheel` while dragging a note (`FUN_1400e3060` lines 335-452): resizes the
+    /// dragged note's width by +/-1 lane. Returns `true` if a note drag handled the wheel event.
+    fn resize_dragged_note_width(&mut self, wider: bool) -> bool {
+        let Some(stroke) = &mut self.stroke else { return false };
+        let Some((cur_x, cur_width, is_slide_begin)) = stroke.note.get(&self.chart.notes).map(|n| {
+            (
+                n.x,
+                n.width,
+                matches!(n.kind, NoteKind::Slide | NoteKind::AirSlide) && n.long_attr == margrete_model::LongAttr::Begin,
+            )
+        }) else {
+            return false;
+        };
+        let max_lanes = if self.chart.meta.extended_field { 2 * FIELD_LANES } else { FIELD_LANES };
+        let new_width = (cur_width + if wider { 1 } else { -1 }).clamp(1, FIELD_LANES);
+        let new_x = cur_x.min(max_lanes - new_width);
+        let linked = !(self.unlink_begins && is_slide_begin);
+        let target = Target { x: Some(new_x), width: Some(new_width), ..Target::default() };
+        if let Some(moved) = adjust::move_note(Rc::make_mut(&mut self.chart), &stroke.note, target, linked) {
+            if let Some(note) = moved.get(&self.chart.notes) {
+                self.note_width = note.width;
+            }
+            if moved != stroke.note {
+                self.selection.clear();
+                stroke.note = moved;
+            }
+            self.bump_chart();
+        }
+        true
+    }
+
+    /// Zooms in or out by a level, keeping the tick under `position` where it is.
+    fn zoom_about(&mut self, position: Point<Pixels>, closer: bool) {
+        let (_, y) = self.view_pixel(position);
+        let tick = self.layout().tick_at(y);
+        let zoom = (self.zoom + if closer { 1 } else { -1 }).clamp(0, MAX_ZOOM);
+        if zoom == self.zoom {
+            return;
+        }
+        self.zoom = zoom;
+        if let Some(scroll) = self.layout().scroll_showing(tick, y, zoom_divisor(zoom)) {
+            self.scroll = scroll.max(0);
+        }
+    }
+
+    /// The chart view, or the two views and the bar between them while split.
+    fn render_timeline(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let (Some(split), Some((left, right))) = (self.split.as_ref(), self.columns(window)) else {
+            return self.render_view(None, window, cx).flex_1();
+        };
+        let (left_pane, right_pane) = if split.right_active {
+            (self.render_view(Some(&split.other), window, cx), self.render_view(None, window, cx))
+        } else {
+            (self.render_view(None, window, cx), self.render_view(Some(&split.other), window, cx))
+        };
+        // Each view has its own border; the 3 pixels between them are the frame's.
+        let border = split::BORDER as f32;
+        let bar = div()
+            .absolute()
+            .top(px(border))
+            .bottom(px(border))
+            .left(px(split::bar_x(left) as f32))
+            .w(px(split::GAP as f32))
+            .occlude()
+            .cursor(CursorStyle::ResizeColumn)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.on_bar_down(event.click_count, window);
+                    cx.notify();
+                }),
+            );
+        let origin = split.tracker + split::BORDER;
+        let tracker = split.drag.then(|| {
+            div()
+                .absolute()
+                .top(px(border))
+                .bottom(px(border))
+                .left(px(split.tracker as f32))
+                .w(px(split::TRACKER as f32))
+                .child(canvas(|_, _, _| (), move |bounds, (), window, _| paint_tracker(bounds, origin, window)).size_full())
+        });
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .relative()
+            .child(left_pane.flex_none().w(px((left + 2 * split::BORDER) as f32)).when(left == 0, Styled::invisible))
+            .when(right > 0, |splitter| {
+                splitter.child(div().w(px((split::GAP - 2 * split::BORDER) as f32))).child(right_pane.flex_1().min_w_0())
+            })
+            .child(bar)
+            .children(tracker)
+    }
+
+    /// A chart view: the active one, or with `inactive` the other one of a split window, which
+    /// shows no drag in progress and becomes active when a button is pressed in it.
+    #[expect(clippy::too_many_lines, reason = "assembles timeline options, canvas, curved-slide HUD, and pointer handlers")]
+    fn render_view(&self, inactive: Option<&split_view::Pane>, window: &Window, cx: &mut Context<Self>) -> Div {
+        let chart = Rc::clone(&self.chart);
+        let active = inactive.is_none();
+        let (selection, zoom, scroll, scroll_range, cursor, view_bounds) = match inactive {
+            None => (&self.selection, self.zoom, self.scroll, self.scroll_range, self.line_tick(), &self.view_bounds),
+            Some(pane) => {
+                (&pane.selection, pane.zoom, pane.scroll, pane.scroll_range, self.line_tick_at(pane.cursor), &pane.view_bounds)
+            }
+        };
+        let selection = selection.clone();
+        let marquee = self.marquee.filter(|m| active && m.region().is_some()).map(|m| [m.start, m.end]);
+        let drag = match (self.carry, self.stretch) {
+            _ if !active => Drag::default(),
+            (Some(carry), _) => Drag { lanes: carry.by.0, ticks: carry.by.1, ..Drag::default() },
+            (None, Some(stretch)) => stretch.drag(),
+            (None, None) => Drag::default(),
+        };
+        let layout = self.layout_in(view_bounds.get(), zoom, scroll);
+        let options = timeline::Options {
+            cursor,
+            timeline: self.timeline,
+            // `FUN_1400189a0` skips the control points while playing.
+            control_notes: self.control_notes && !self.playing(),
+            slide_judging_area: self.slide_judging_area,
+            ghost_note: active.then_some(self.ghost_note).flatten(),
+            marquee,
+            drag,
+            scroll: (scroll, scroll_range),
+            bar_part: match inactive {
+                None => self.bar_part.or(self.thumb.map(|_| Part::Thumb)),
+                Some(pane) => pane.bar_part,
+            },
+            hot_image: inactive.map_or(self.hot_image, |pane| pane.hot_image),
+            filter: self.note_filter,
+            linked: (self.panes.front_hover.as_ref())
+                .and_then(|path| timeline::object_rect(&self.chart, &layout, &Object::Note(path.clone()), Drag::default())),
+        };
+        let image_cache = Rc::clone(&self.image_cache);
+        let icons = self.render_curved_slide_icons(&layout);
+        let bounds = view_bounds.get();
+        let view_bounds = Rc::clone(view_bounds);
+        let curved_slides: Rc<[CurvedSlide]> = self.curved_slides.slides().into();
+        let hidden: Rc<[ObjectId]> = self.curved_slides.hidden().into();
+        let preset_preview = active.then(|| self.preset_placer.as_ref().map(|p| self.build_preset_preview(p))).flatten();
+        let note_index = self.note_index();
+        let view = canvas(
+            |_, _, _| (),
+            move |bounds, (), window, cx| {
+                view_bounds.set(bounds);
+                let state = ViewState {
+                    width: f32::from(bounds.size.width) as i32,
+                    height: f32::from(bounds.size.height) as i32,
+                    zoom,
+                    scroll,
+                    extended_field: chart.meta.extended_field,
+                };
+                let images = image_cache.borrow_mut().images(&chart);
+                let layout = Layout::new(state);
+                timeline::paint(
+                    &chart,
+                    Some(&note_index),
+                    &images,
+                    &curved_slides,
+                    &hidden,
+                    preset_preview.as_ref(),
+                    &selection,
+                    &layout,
+                    options,
+                    bounds,
+                    window,
+                    cx,
+                );
+            },
+        );
+        // While playing, only ScrollVert asks for a cursor; elsewhere the view shows `IDC_NO`.
+        let on_bar = active && self.bar_part.is_some_and(|part| part != Part::Bar);
+        let cursor = match self.playing() {
+            true if !on_bar => ViewCursor::NotAllowed,
+            true => ViewCursor::Arrow,
+            false => inactive.map_or(self.hover, |pane| pane.hover),
+        };
+        // Only the view under the pointer shows its cursor, so only its cursor fades.
+        let mut fade = self.cursor_fade.borrow_mut();
+        let style = if bounds.contains(&self.pointer_at) {
+            let (style, fading) = fade.style(cursor, window.scale_factor(), Instant::now());
+            if fading {
+                window.request_animation_frame();
+            }
+            style
+        } else {
+            fade.still(cursor, window.scale_factor())
+        };
+        let hud = active.then(|| self.render_preset_placer_hud(cx).or_else(|| self.render_curved_slide_hud(cx))).flatten();
+        let view_div = div()
+            .min_h_0()
+            .border_2()
+            .border_color(rgb(menubar::MENU_BORDER))
+            .cursor(style)
+            .child(div().relative().size_full().overflow_hidden().child(view.size_full()).children(icons).children(hud));
+        if active {
+            view_div
+                .on_scroll_wheel(cx.listener(Self::on_wheel))
+                .on_mouse_down(MouseButton::Left, cx.listener(Self::on_view_down))
+                .on_mouse_up(MouseButton::Right, cx.listener(Self::on_view_right_up))
+        } else {
+            // A press in a view activates it and goes on to it (`MA_ACTIVATE`). Windows gives the
+            // wheel to the window under the pointer, which stays inactive.
+            view_div
+                .on_scroll_wheel(cx.listener(|this, event, window, cx| {
+                    this.swap_panes();
+                    this.on_wheel(event, window, cx);
+                    this.swap_panes();
+                }))
+                .on_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.swap_panes();
+                    if event.button == MouseButton::Left {
+                        this.on_view_down(event, window, cx);
+                    }
+                    cx.notify();
+                }))
+                .on_mouse_up(MouseButton::Right, cx.listener(Self::on_view_right_up))
+        }
+    }
+
+    /// The toolbar images in the symmetry boxes of the Curved SLIDEs (`FUN_1400a1130`), over
+    /// a chart view laid out as `layout`, as it draws them with `CMFCToolBarImages::Draw`.
+    fn render_curved_slide_icons(&self, layout: &Layout) -> Vec<Div> {
+        self.curved_slides
+            .slides()
+            .iter()
+            .flat_map(|slide| timeline::curved_slide_icons(slide, layout).collect::<Vec<_>>())
+            .filter_map(|(id, (x, y))| {
+                let icon = self.menu_icon(id)?;
+                Some(icon.render(false, rgb(menubar::TEXT.0)).absolute().left(px(x as f32)).top(px(y as f32)))
+            })
+            .collect()
+    }
+
+    /// Renders one clickable pill button inside the Curved SLIDE HUD bar.
+    fn hud_pill(label: String, active: bool, cx: &mut Context<Self>, on_click: impl Fn(&mut Self) + 'static) -> Div {
+        let bg = if active { rgb(0x002d_5f8a) } else { rgb(0x0033_3333) };
+        let border = if active { rgb(0x0040_b8ff) } else { rgb(0x0052_5252) };
+        div()
+            .px_2()
+            .py(px(3.0))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .rounded(px(2.0))
+            .text_color(rgb(0x00f0_f0f0))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(0x0042_4242)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    on_click(this);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(label)
+    }
+
+    /// Floating HUD toolbar shown at the top of the active chart view while placing a Slide Preset
+    /// or AIR Shape, letting the user snap to Auto 0.5-lane, 4-lane Cell Center, Sub-Cell Center,
+    /// Field Center, or place at the red cursor line.
+    fn render_preset_placer_hud(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let placer = self.preset_placer.as_ref()?;
+        let scale_pct = (placer.scale * 100.0).round() as i32;
+        let coords = format!(
+            "{} | Lane {:.1} | Tick {} | {scale_pct}%{}",
+            placer.preset.label(),
+            placer.lane,
+            placer.tick,
+            if placer.mirrored { " | Mirrored" } else { "" }
+        );
+        let cur_align = placer.align;
+        let cur_mirrored = placer.mirrored;
+        let align_pill = |label: &'static str, align: PresetAlign, cx: &mut Context<Self>| {
+            Self::hud_pill(label.to_owned(), cur_align == align, cx, move |this| {
+                let (raw_lane, raw_tick) = this.pointer(this.pointer_at);
+                let (l, t) = snap_preset_anchor(raw_lane, raw_tick, this.snap, align, this.chart.meta.extended_field);
+                if let Some(p) = this.preset_placer.as_mut() {
+                    p.align = align;
+                    (p.lane, p.tick) = (l, t);
+                }
+            })
+        };
+        let mode_pill = match &placer.preset {
+            PendingPreset::Air { flat, .. } => Some(Self::hud_pill(
+                if *flat { "2D (D)" } else { "3D (D)" }.to_owned(),
+                *flat,
+                cx,
+                |this| {
+                    if let Some(p) = this.preset_placer.as_mut()
+                        && let PendingPreset::Air { shape, flat } = p.preset
+                    {
+                        p.preset = PendingPreset::Air { shape, flat: !flat };
+                    }
+                },
+            )),
+            PendingPreset::Slide(_) | PendingPreset::Imported { .. } => None,
+        };
+        let bar = div()
+            .px_2()
+            .py_1()
+            .bg(rgb(0x001e_1e1e))
+            .border_1()
+            .border_color(rgb(0x004a_4a4a))
+            .rounded(px(4.0))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.0))
+            .text_size(px(11.0))
+            .text_color(rgb(0x00e0_e0e0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(div().px_1().text_color(rgb(0x007c_d4ff)).child(coords))
+            .children(mode_pill)
+            .child(Self::hud_pill("Mirror (M)".to_owned(), cur_mirrored, cx, |this| {
+                if let Some(p) = this.preset_placer.as_mut() {
+                    p.mirrored = !p.mirrored;
+                }
+            }))
+            .child(Self::hud_pill("Scale - ([)".to_owned(), false, cx, |this| {
+                if let Some(p) = this.preset_placer.as_mut() {
+                    p.scale = (((p.scale * 10.0).round() - 1.0) / 10.0).clamp(0.25, 2.5);
+                }
+            }))
+            .child(Self::hud_pill("Scale + (])".to_owned(), false, cx, |this| {
+                if let Some(p) = this.preset_placer.as_mut() {
+                    p.scale = (((p.scale * 10.0).round() + 1.0) / 10.0).clamp(0.25, 2.5);
+                }
+            }))
+            .child(align_pill("Grid Line (G)", PresetAlign::GridLine, cx))
+            .child(align_pill("Cell Center (C)", PresetAlign::CellCenter, cx))
+            .child(align_pill("Divider (V)", PresetAlign::Divider, cx))
+            .child(align_pill("Sub-Cell (S)", PresetAlign::SubCellCenter, cx))
+            .child(align_pill("Field Center (F)", PresetAlign::FieldCenter, cx))
+            .child(Self::hud_pill("At Cursor (↵)".to_owned(), true, cx, |this| {
+                if let Some(mut p) = this.preset_placer.take() {
+                    let (lane, tick) = snap_preset_anchor(
+                        p.lane,
+                        this.cursor.max(0),
+                        this.snap,
+                        p.align,
+                        this.chart.meta.extended_field,
+                    );
+                    p.lane = lane;
+                    p.tick = tick;
+                    this.commit_preset(&p);
+                }
+            }))
+            .child(Self::hud_pill("Cancel (Esc)".to_owned(), false, cx, |this| {
+                this.preset_placer = None;
+                this.message = i18n::string(READY).into();
+            }));
+        Some(div().absolute().top(px(8.0)).left_0().right_0().flex().justify_center().child(bar))
+    }
+
+    /// Floating HUD toolbar shown at the top of the active chart view while editing a Curved SLIDE
+    /// or AIR-SLIDE, providing one-click access to presets, anchor insertion, step mode, and twin
+    /// mirroring.
+    fn render_curved_slide_hud(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let first = self.curved_slides.slides().first()?;
+        let is_air = first.kind == NoteKind::AirSlide;
+        let step_label = match first.step_interval.filter(|_| first.step_mode == crate::curved_slide::StepMode::Snap) {
+            Some(interval) => format!("Step: {} {interval} (S)", first.step_mode.label()),
+            None => format!("Step: {} (S)", first.step_mode.label()),
+        };
+        let step_active = first.step_mode != crate::curved_slide::StepMode::None;
+        let twin_on = first.has_twin();
+        let copy_count = first.copies.len();
+        let anchor_count = first.anchors.len();
+
+        let presets = [
+            ("S-Curve (1)", CurvePreset::SCurve),
+            ("Ease-In (2)", CurvePreset::EaseIn),
+            ("Ease-Out (3)", CurvePreset::EaseOut),
+            ("Linear (4)", CurvePreset::Linear),
+        ];
+        let mut bar = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .bg(rgb(0x001f_1f1f))
+            .border_1()
+            .border_color(rgb(0x004a_4a4a))
+            .rounded(px(3.0))
+            .text_size(px(11.0))
+            .shadow_md()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .pr_1()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(if is_air { rgb(0x00ff_ee00) } else { rgb(0x0040_b8ff) })
+                    .child(match (is_air, first.replacing.is_some()) {
+                        (true, false) => "Bézier AIR-SLIDE",
+                        (true, true) => "Bézier AIR-SLIDE (re-edit)",
+                        (false, false) => "Bézier SLIDE",
+                        (false, true) => "Bézier SLIDE (re-edit)",
+                    }),
+            );
+        for (label, preset) in presets {
+            bar = bar.child(Self::hud_pill(label.to_string(), false, cx, move |this| {
+                for s in this.curved_slides.slides_mut() {
+                    s.apply_preset(preset);
+                }
+            }));
+        }
+        let pill = |label: String, active: bool, key: &'static str, shift: bool, cx: &mut Context<Self>| {
+            Self::hud_pill(label, active, cx, move |this| {
+                this.curved_action(key, shift);
+            })
+        };
+        bar = bar
+            .child(pill("Wave (5)".to_string(), false, "5", false, cx))
+            .child(pill(format!("+ Anchor ({anchor_count})"), false, "a", false, cx))
+            .child(pill(step_label, step_active, "s", false, cx));
+        if !is_air {
+            bar = bar.child(pill("Twin (M)".to_string(), twin_on, "m", false, cx)).child(pill(
+                format!("Copy (C) {copy_count}"),
+                copy_count > 0,
+                "c",
+                false,
+                cx,
+            ));
+        }
+        bar = bar
+            .child(pill("Edge (E)".to_string(), first.edge_mode, "e", false, cx))
+            .child(pill("Extend (])".to_string(), false, "]", false, cx))
+            .child(pill("Flip (H)".to_string(), false, "h", false, cx))
+            .child(pill("Reverse (V)".to_string(), false, "v", false, cx))
+            .child(pill("Commit (↵)".to_string(), true, "enter", false, cx))
+            .child(Self::hud_pill("Cancel (Esc)".to_string(), false, cx, |this| {
+                this.curved_slides.take();
+                this.curved_drag = None;
+                this.curved_group = None;
+            }));
+
+        Some(div().absolute().top(px(8.0)).left_0().right_0().flex().justify_center().child(bar))
+    }
+}
+
+impl Focusable for Shell {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for Shell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = self.title();
+        if title != self.shown_title {
+            window.set_window_title(&title);
+            self.shown_title = title;
+        }
+        self.load_waveform(cx);
+        if let Some(from) = self.notice.take() {
+            cx.defer_in(window, move |this, window, cx| this.open_notice_dialog(from, window, cx));
+        }
+        if let Some(name) = self.question.take() {
+            cx.defer_in(window, move |this, window, cx| this.open_compat_dialog(name, window, cx));
+        }
+        if !self.alerts.is_empty() {
+            cx.defer_in(window, |this, window, cx| this.show_alerts(window, cx));
+        }
+        self.refresh_curved_slides();
+        self.refresh_other_pane();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(menubar::BAR))
+            .text_color(rgb(menubar::TEXT.0))
+            .text_size(px(12.0))
+            .font_family(crate::fonts::UI_FONT)
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, cx| {
+                if event.keystroke.key == TAB {
+                    this.tab_held = false;
+                }
+                if this.umiguri_key_up(&event.keystroke) {
+                    cx.notify();
+                }
+            }))
+            // On the whole window, so that a drag goes on outside the chart view.
+            .on_mouse_move(cx.listener(Self::on_drag))
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
+                this.update_hover(this.pointer_at, event.modifiers, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                    if this.finish_bar(window) {
+                        cx.notify();
+                    }
+                    this.on_up(event.position, cx);
+                }),
+            )
+            .on_drop(cx.listener(|_this, paths: &ExternalPaths, window, cx| {
+                if let Some(path) = dropped_chart_path(paths.paths()) {
+                    cx.spawn_in(window, async move |this, cx| {
+                        Self::open_external_path(this, cx, path).await;
+                    })
+                    .detach();
+                }
+            }))
+            .child(self.render_menu_bar(cx))
+            .child(self.render_toolbars(cx))
+            .child(self.render_dock(window, cx))
+            .when(self.status_bar, |root| root.child(self.render_status_bar()))
+            .children(self.render_menu_dismiss(cx))
+            .children(self.render_attribute_menu(cx))
+            .children(self.render_context_menu(cx))
+            .children(self.render_combo_dismiss(cx))
+            .children(self.render_dialog_cover())
+            .children(self.bpm_dialog.clone())
+    }
+}
+
+/// The image of a command in a toolbar or menu.
+#[derive(Debug, Clone)]
+enum Icon {
+    /// The `index`th of the `count` images of a toolbar bitmap.
+    Bitmap(Arc<Image>, usize, usize),
+    /// A Phosphor icon, by asset path ([`crate::icons`]).
+    Phosphor(&'static str),
+}
+
+impl Icon {
+    /// The icon in a box of [`ICON`]'s size, at half opacity if `disabled`, as the dark visual
+    /// manager draws disabled images in toolbars and menus. A Phosphor icon takes `color`.
+    fn render(self, disabled: bool, color: Rgba) -> Div {
+        let cell = div().relative().w(px(ICON.0)).h(px(ICON.1));
+        match self {
+            Self::Bitmap(image, index, count) => cell.overflow_hidden().child(
+                img(image)
+                    .absolute()
+                    .left(px(-ICON.0 * index as f32))
+                    .top_0()
+                    .w(px(ICON.0 * count as f32))
+                    .h(px(ICON.1))
+                    .when(disabled, |strip| strip.opacity(0.5)),
+            ),
+            Self::Phosphor(path) => cell.flex().items_center().justify_center().child(
+                svg().path(path).size(px(ICON.0)).flex_none().text_color(Hsla::from(color).opacity(if disabled {
+                    0.5
+                } else {
+                    1.0
+                })),
+            ),
+        }
+    }
+}
+
+/// The wheel turn of `delta` in `WHEEL_DELTA` units, up positive; `sideways` reads its
+/// horizontal part.
+fn wheel_units(delta: ScrollDelta, sideways: bool) -> f32 {
+    match delta {
+        ScrollDelta::Lines(lines) => (if sideways { lines.x } else { lines.y }) / LINES_PER_NOTCH * WHEEL_NOTCH as f32,
+        ScrollDelta::Pixels(pixels) => f32::from(if sideways { pixels.x } else { pixels.y }) * WHEEL_PIXEL,
+    }
+}
+
+/// The command accelerator table 128 gives `keystroke`: its first entry with the key and exactly
+/// the modifiers held, as `TranslateAccelerator` matches them, or for a typed character, the
+/// first entry with that character while neither Ctrl nor Alt is held.
+fn accelerator(keystroke: &Keystroke) -> Option<u16> {
+    let held = &keystroke.modifiers;
+    if held.platform {
+        return None;
+    }
+    let typed = keystroke.key_char.as_deref();
+    ACCELERATORS
+        .iter()
+        .find(|accelerator| match accelerator.key {
+            Key::Virtual(key) => {
+                key == keystroke.key
+                    && (accelerator.ctrl, accelerator.shift, accelerator.alt) == (held.control, held.shift, held.alt)
+            }
+            Key::Character(character) => !held.control && !held.alt && typed == Some(character),
+        })
+        .map(|accelerator| accelerator.id)
+}
+
+/// Cursor after Ctrl+Up (`up`) or Ctrl+Down by `step` ticks, and the scroll position that shows it
+/// if it comes within `margin` ticks of an edge of the view (`FUN_1400de170`).
+///
+/// The edges are those of the view before the move. The new scroll position may be below zero.
+fn cursor_stepped(cursor: i32, up: bool, step: i32, layout: &Layout, margin: i32) -> (i32, Option<i32>) {
+    let step = step.max(1);
+    let cursor = if up { cursor + step } else { (cursor - step).max(0) };
+    let near_edge = cursor - margin <= layout.bottom_tick || layout.top_tick() <= cursor + margin;
+    (cursor, near_edge.then_some(cursor - margin))
+}
+
+/// The snap after `snap` in [`SNAPS`]: the next longer one if `coarser`, else the next shorter.
+fn snap_stepped(snap: i32, coarser: bool) -> i32 {
+    let found = if coarser {
+        SNAPS.iter().rev().find(|&&step| step > snap).or(SNAPS.first())
+    } else {
+        SNAPS.iter().find(|&&step| step < snap).or(SNAPS.last())
+    };
+    found.copied().unwrap_or(snap)
+}
+
+/// Creates the chart of File > New, with a new song id (`FUN_1400c3680`).
+///
+/// Margrete formats the 16 bytes of a `CoCreateGuid` GUID as upper-case hex after "MGC". It also
+/// sets the designer to the `DefaultNotesDesigner` preference, `designer`.
+/// Runs `edit` on the chart as one undo step, with the linked repeats it touched kept equal.
+pub(super) fn record(history: &mut History, chart: &mut Rc<Chart>, links: &mut [repeat::Link], edit: impl FnOnce(&mut Chart)) -> bool {
+    history.record(Rc::make_mut(chart), |chart| {
+        edit(chart);
+        repeat::sync(links, chart);
+    })
+}
+
+fn new_chart(designer: &str) -> Chart {
+    let mut chart = Chart::new_default();
+    designer.clone_into(&mut chart.meta.designer);
+    chart.meta.song_id = format!("{SONG_ID_PREFIX}{:X}", uuid::Uuid::new_v4().simple());
+    chart
+}
+
+/// Paints the tracker of a dragged splitter bar in `bounds`, whose top left pixel is `origin`
+/// pixels from the top left of the splitter, x and y added.
+///
+/// MFC inverts the halftone brush over it (`OnInvertTracker`, `PatBlt` with `PATINVERT`), which
+/// flips the pixels whose x + y in the splitter is odd, as measured under Wine.
+fn paint_tracker(bounds: Bounds<Pixels>, origin: i32, window: &mut Window) {
+    let (width, height) = (f32::from(bounds.size.width) as i32, f32::from(bounds.size.height) as i32);
+    for y in 0..height {
+        for x in (0..width).filter(|x| (origin + x + y) % 2 == 1) {
+            let at = bounds.origin + point(px(x as f32), px(y as f32));
+            window.paint_quad(fill(Bounds::new(at, size(px(1.0), px(1.0))), invert_background()));
+        }
+    }
+}
+
+/// Horizontal lane alignment mode for interactive Slide / Trace preset placement.
+///
+/// Margrete's 16-lane timeline draws bright `GRID_MAJOR` cell dividers at even lanes
+/// (`0, 2, 4, 6, 8, 10, 12, 14, 16`) and faint `GRID_MINOR` cell centers at odd lanes
+/// (`1, 3, 5, 7, 9, 11, 13, 15`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PresetAlign {
+    /// Every vertical grid line (`1..=15`): hits both bright cell dividers (`2, 4, 6, 8, 10, 12, 14`)
+    /// and 2-lane cell centers (`1, 3, 5, 7, 9, 11, 13, 15`) with zero half-lane drift.
+    GridLine,
+    /// Center of the hovered 2-lane major cell (`1, 3, 5, 7, 9, 11, 13, 15`).
+    CellCenter,
+    /// Bright cell divider lines (`2, 4, 6, 8, 10, 12, 14`, including exact field center `8`).
+    Divider,
+    /// Center of the hovered 1-lane sub-cell (`lane.floor() + 0.5`, e.g. `7.5`).
+    SubCellCenter,
+    /// Exact center of the playfield (`8.0`).
+    FieldCenter,
+}
+
+/// Which preset is currently being aimed on the timeline.
+#[derive(Debug, Clone)]
+enum PendingPreset {
+    Slide(slide_presets::Preset),
+    Air { shape: air_shapes::Shape, flat: bool },
+    Imported { name: SharedString, mask: Rc<air_shapes::Mask> },
+}
+
+impl PendingPreset {
+    fn label(&self) -> String {
+        let japanese = matches!(i18n::language(), i18n::Language::Japanese);
+        match self {
+            Self::Slide(p) => {
+                let (en, ja) = p.label();
+                (if japanese { ja } else { en }).clone()
+            }
+            Self::Air { shape, flat } => {
+                let (en, ja) = shape.label();
+                let base = if japanese { ja } else { en };
+                if *flat { format!("{base} (2D)") } else { format!("{base} (3D)") }
+            }
+            Self::Imported { name, .. } => name.to_string(),
+        }
+    }
+}
+
+/// Interactive click-to-place state for Slide Presets, 2D/3D Trace Presets, and imported outlines.
+#[derive(Debug, Clone)]
+struct PresetPlacer {
+    preset: PendingPreset,
+    align: PresetAlign,
+    lane: f32,
+    tick: i32,
+    scale: f32,
+    mirrored: bool,
+}
+
+/// Applies live `scale` and horizontal `mirrored` transform to preset paths around `(anchor_lane, anchor_tick)`.
+fn transform_preset_paths(
+    mut paths: Vec<Vec<SampledPoint>>,
+    anchor_lane: f32,
+    anchor_tick: i32,
+    scale: f32,
+    mirrored: bool,
+    extended: bool,
+) -> Vec<Vec<SampledPoint>> {
+    if (scale - 1.0).abs() < 1e-4 && !mirrored {
+        return paths;
+    }
+    let (min_lane, max_lane) = if extended { (-FIELD_LANES, 2 * FIELD_LANES) } else { (0, FIELD_LANES) };
+    for path in &mut paths {
+        let mut prev_tick = None;
+        for pt in path.iter_mut() {
+            let center = pt.x as f32 + pt.width as f32 * 0.5;
+            let mut dx = (center - anchor_lane) * scale;
+            if mirrored {
+                dx = -dx;
+            }
+            let new_w = ((pt.width as f32 * scale).round() as i32).clamp(1, FIELD_LANES);
+            let new_x = (anchor_lane + dx - new_w as f32 * 0.5).round() as i32;
+            pt.width = new_w;
+            pt.x = new_x.clamp(min_lane, max_lane - new_w);
+            let dt = ((pt.tick - anchor_tick) as f32 * scale).round() as i32;
+            let mut new_tick = (anchor_tick + dt).max(0);
+            if let Some(prev) = prev_tick
+                && new_tick <= prev
+            {
+                new_tick = prev + 1;
+            }
+            pt.tick = new_tick;
+            prev_tick = Some(new_tick);
+            pt.height = ((pt.height as f32 * scale).round() as i32).clamp(0, margrete_model::MAX_AIR_HEIGHT);
+        }
+    }
+    paths
+}
+
+/// Snaps a raw hovered `(lane, tick)` to the chosen [`PresetAlign`] and `snap` interval.
+fn snap_preset_anchor(raw_lane: f32, raw_tick: i32, snap: i32, align: PresetAlign, extended: bool) -> (f32, i32) {
+    let step = snap.max(1);
+    let tick = (raw_tick.max(0) / step) * step;
+    let (min_lane, max_lane) = if extended {
+        (-FIELD_LANES as f32, (2 * FIELD_LANES) as f32)
+    } else {
+        (0.0, FIELD_LANES as f32)
+    };
+    let lane = match align {
+        PresetAlign::GridLine => raw_lane.round().clamp(min_lane + 1.0, max_lane - 1.0),
+        PresetAlign::CellCenter => ((raw_lane / 2.0).floor() * 2.0 + 1.0).clamp(min_lane + 1.0, max_lane - 1.0),
+        PresetAlign::Divider => ((raw_lane / 2.0).round() * 2.0).clamp(min_lane + 2.0, max_lane - 2.0),
+        PresetAlign::SubCellCenter => (raw_lane.floor() + 0.5).clamp(min_lane + 0.5, max_lane - 0.5),
+        PresetAlign::FieldCenter => FIELD_LANES as f32 * 0.5,
+    };
+    (lane, tick)
+}
+
+/// Edit > Select All (`Ctrl+A`): selects only notes passing `filter` in the note timeline,
+/// excluding global/event-track markers (BPM, TimeSignature, ScrollSpeed/TIL, NoteSpeed).
+fn select_all_notes(chart: &Chart, filter: NoteFilter) -> Selection {
+    ops::select_all(chart, |kind| filter.shows(kind), false)
+}
+
+/// Computes the snapped translucent preview note for `GhostNote` (`settings.ghost_note`).
+fn ghost_note_for(note_type: NoteType, width: i32, lane: f32, tick: i32, snap: i32) -> Option<timeline::GhostNote> {
+    use margrete_model::Direction;
+    if tick < 0 {
+        return None;
+    }
+    let step = snap.max(1);
+    let snapped_tick = (tick / step) * step;
+    let width = width.clamp(1, FIELD_LANES);
+    let x = (lane.floor() as i32 - width / 2).clamp(0, FIELD_LANES - width);
+    let (kind, direction) = match note_type {
+        NoteType::Tap => (NoteKind::Tap, Direction::None),
+        NoteType::ExTap => (NoteKind::ExTap, Direction::None),
+        NoteType::Flick => (NoteKind::Flick, Direction::None),
+        NoteType::Hold => (NoteKind::Hold, Direction::None),
+        NoteType::Slide | NoteType::SlideStep => (NoteKind::Slide, Direction::None),
+        NoteType::AirUp => (NoteKind::Air, Direction::Up),
+        NoteType::AirUpLeft => (NoteKind::Air, Direction::UpLeft),
+        NoteType::AirUpRight => (NoteKind::Air, Direction::UpRight),
+        NoteType::AirDown => (NoteKind::Air, Direction::Down),
+        NoteType::AirDownLeft => (NoteKind::Air, Direction::DownLeft),
+        NoteType::AirDownRight => (NoteKind::Air, Direction::DownRight),
+        NoteType::AirHold => (NoteKind::AirHold, Direction::None),
+        NoteType::AirSlide | NoteType::AirSlideControl => (NoteKind::AirSlide, Direction::None),
+        NoteType::AirCrush | NoteType::AirCrushControl => (NoteKind::AirCrush, Direction::None),
+        NoteType::Damage => (NoteKind::Damage, Direction::None),
+        NoteType::Click => (NoteKind::Click, Direction::None),
+    };
+    Some(timeline::GhostNote { kind, direction, x, width, tick: snapped_tick })
+}
+
+/// Picks the first chart file (`.mgxc`, `.ugc`, or `.sus`) from a list of dropped paths.
+fn dropped_chart_path(paths: &[PathBuf]) -> Option<PathBuf> {
+    paths
+        .iter()
+        .find(|path| {
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(CHART_EXTENSION) || ext.eq_ignore_ascii_case(UGC_EXTENSION) || ext.eq_ignore_ascii_case("sus"))
+        })
+        .cloned()
+}
+
+/// Reads a chart, as `.ugc` or `.sus` when the extension says so and as `.mgxc` otherwise, and
+/// tells whether it was imported from `.ugc` or `.sus`.
+fn read_chart(path: &Path) -> Result<(Chart, bool), FormatError> {
+    let bytes = fs::read(path)?;
+    let extension = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
+    match extension.as_deref() {
+        Some("ugc") => ugc::read(&bytes).map(|import| (import.chart, true)),
+        Some("sus") => sus::read(&bytes).map(|import| (import.chart, true)),
+        _ => mgxc::read(&bytes).map(|chart| (chart, false)),
+    }
+}
+
+/// Adds the `(lane, tick)` of the begin and end of every `SLIDE` and `AIR-SLIDE` among `notes`
+/// and their children, except those in `hidden`, to `ends`.
+fn slide_ends(notes: &[Note], hidden: &[ObjectId], ends: &mut Vec<(i32, i32)>) {
+    for note in notes {
+        if matches!(note.kind, NoteKind::Slide | NoteKind::AirSlide)
+            && note.long_attr == LongAttr::Begin
+            && !hidden.contains(&note.id)
+            && let Some(end) = note.children.last()
+        {
+            ends.extend([(note.x, note.tick.0), (end.x, end.tick.0)]);
+        }
+        slide_ends(&note.children, hidden, ends);
+    }
+}
+
+/// Writes `bytes` to `path`. When `path` already exists, it is overwritten in place so the inode
+/// and desktop file-manager identity stay intact (preventing a duplicate/new item from appearing
+/// on Desktop); otherwise a temporary sibling is written and renamed atomically.
+pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if path.exists() {
+        let mut file = fs::OpenOptions::new().write(true).truncate(true).open(path)?;
+        file.write_all(bytes)?;
+        return file.sync_all();
+    }
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(format!(".{}.tmp", std::process::id()));
+    let temporary = PathBuf::from(temporary);
+    let written = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
+        .and_then(|()| fs::rename(&temporary, path));
+    if written.is_err() {
+        // Nothing more can be done about a file that could not be written.
+        fs::remove_file(&temporary).ok();
+    }
+    written
+}
+
+/// Computes the `bgm_file` string to store for `audio_path`: relative to `chart_path`'s folder
+/// when inside it, or the full path otherwise so playback works even before the chart is saved.
+pub(super) fn stored_bgm_path(chart_path: Option<&Path>, audio_path: &Path) -> String {
+    chart_path
+        .and_then(Path::parent)
+        .and_then(|dir| audio_path.strip_prefix(dir).ok())
+        .map_or_else(|| audio_path.to_string_lossy().into_owned(), |rel| rel.to_string_lossy().into_owned())
+}
+
+/// Writes MusicBrainz Picard / audio metadata `tags` into `meta`, returning how many fields were
+/// updated. Missing tags leave the existing fields untouched.
+pub(super) fn apply_tags_to_meta(
+    meta: &mut margrete_model::ChartMeta,
+    audio_path: Option<&Path>,
+    tags: &MusicTags,
+    fallback_stem_if_untitled: bool,
+) -> usize {
+    let mut updated = 0;
+    if let Some(title) = &tags.title {
+        meta.title.clone_from(title);
+        updated += 1;
+    } else if fallback_stem_if_untitled
+        && (meta.title.is_empty() || meta.title == UNTITLED_TITLE)
+        && let Some(stem) = audio_path.and_then(Path::file_stem)
+    {
+        meta.title = stem.to_string_lossy().into_owned();
+        updated += 1;
+    }
+    if let Some(sort_key) = &tags.sort_key {
+        meta.sort_key.clone_from(sort_key);
+        updated += 1;
+    }
+    if let Some(artist) = &tags.artist {
+        meta.artist.clone_from(artist);
+        updated += 1;
+    }
+    if let Some(genre) = &tags.genre {
+        meta.genre.clone_from(genre);
+        updated += 1;
+    }
+    if let Some(copyright) = &tags.copyright {
+        meta.copyright.clone_from(copyright);
+        updated += 1;
+    }
+    if let Some(license) = &tags.license {
+        meta.license.clone_from(license);
+        updated += 1;
+    }
+    if let Some(comment) = &tags.comment {
+        meta.comment.clone_from(comment);
+        updated += 1;
+    }
+    if let Some(bpm) = tags.bpm {
+        meta.main_bpm = bpm;
+        updated += 1;
+    }
+    updated
+}
+
+/// If `chart` still has only the untouched default 120 BPM event at tick 0, updates it to `bpm`.
+pub(super) fn update_default_bpm_event(chart: &mut Chart, bpm: f64) {
+    if let [only] = chart.events.bpm_changes.as_mut_slice()
+        && only.tick == Tick(0)
+        && (only.bpm - DEFAULT_BPM).abs() < 1e-6
+    {
+        only.bpm = bpm;
+    }
+}
+
+/// Writes `audio_path` and `tags` (from MusicBrainz Picard / audio metadata) into `chart`.
+fn apply_imported_music(chart: &mut Chart, chart_path: Option<&Path>, audio_path: &Path, tags: &MusicTags) {
+    chart.meta.bgm_file = stored_bgm_path(chart_path, audio_path);
+    apply_tags_to_meta(&mut chart.meta, Some(audio_path), tags, true);
+    if let Some(bpm) = tags.bpm {
+        update_default_bpm_event(chart, bpm);
+    }
+}
+
+/// `path` with `.mgxc` added when it has no extension, as the Save As dialog adds the default
+/// extension of the document template.
+fn with_chart_extension(path: PathBuf) -> PathBuf {
+    with_extension(path, CHART_EXTENSION)
+}
+
+/// `path` with `extension` added when it has no extension.
+fn with_extension(path: PathBuf, extension: &str) -> PathBuf {
+    if path.extension().is_some() { path } else { path.with_extension(extension) }
+}
+
+/// Suggested folder and file name for File > Export / Export As (`FUN_1400de740`).
+fn export_suggestion_for(export_path: Option<&Path>, doc_path: Option<&Path>, untitled: &str) -> (PathBuf, String) {
+    if let Some(path) = export_path {
+        let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        let name = path.file_name().map_or_else(|| format!("{untitled}.{UGC_EXTENSION}"), |n| n.to_string_lossy().into_owned());
+        return (folder, name);
+    }
+    if let Some(path) = doc_path {
+        let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        let stem = path.file_stem().map_or_else(|| untitled.to_owned(), |s| s.to_string_lossy().into_owned());
+        return (folder, format!("{stem}.{UGC_EXTENSION}"));
+    }
+    (PathBuf::from("."), format!("{untitled}.{UGC_EXTENSION}"))
+}
+
+/// Whether `a` and `b` name the same file.
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// File > New window (`FUN_1400ea590`): starts this program again, with no chart and the
+/// position of a window 15 pixels right of and below this one on the command line.
+///
+/// Margrete keeps the new window inside the monitor's work area; the platform layer only
+/// reports the whole display, so that is used instead. Like Margrete, it reports nothing if
+/// the program cannot be started; the error goes to standard error.
+fn open_new_window(window: &Window, cx: &App) {
+    let bounds = window.bounds();
+    let edges = |b: Bounds<Pixels>| {
+        let (origin, corner) = (b.origin, b.bottom_right());
+        (f32::from(origin.x) as i32, f32::from(origin.y) as i32, f32::from(corner.x) as i32, f32::from(corner.y) as i32)
+    };
+    let area = window.display(cx).map(|display| {
+        let (_, _, right, bottom) = edges(display.bounds());
+        (right, bottom)
+    });
+    let position = command_line::new_window_position(edges(bounds), area);
+    let started = std::env::current_exe()
+        .and_then(|program| std::process::Command::new(program).args(command_line::position_args(position)).spawn());
+    match started {
+        // Reap the child when it exits, so it does not linger as a zombie.
+        Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+        Err(error) => eprintln!("Cannot start a new window: {error}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Keystroke, Modifiers};
+
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use super::{
+        Carry, Command, Stretch, accelerator, apply_imported_music, cursor_stepped, export_suggestion_for, new_chart,
+        replace_file, snap_stepped, with_chart_extension, with_extension,
+    };
+    use crate::layout::{Layout, ViewState, bottom_margin};
+
+    fn keystroke(key: &str, typed: Option<&str>, control: bool, shift: bool) -> Keystroke {
+        let modifiers = Modifiers { control, shift, ..Modifiers::default() };
+        Keystroke { modifiers, key: key.into(), key_char: typed.map(Into::into) }
+    }
+
+    #[test]
+    fn a_new_chart_gets_a_new_song_id_of_mgc_and_32_upper_case_hex_digits() {
+        let id = new_chart("").meta.song_id;
+        let digits = id.strip_prefix("MGC").expect("the id starts with MGC");
+        assert_eq!(digits.len(), 32);
+        assert!(digits.chars().all(|c| c.is_ascii_digit() || c.is_ascii_uppercase() && c.is_ascii_hexdigit()));
+        assert_ne!(id, new_chart("").meta.song_id);
+    }
+
+    #[test]
+    fn a_new_chart_is_by_the_default_notes_designer() {
+        assert_eq!(new_chart("Designer").meta.designer, "Designer");
+    }
+
+    #[test]
+    fn accelerators_need_their_exact_modifiers() {
+        assert_eq!(accelerator(&keystroke("delete", None, false, false)), Some(57632));
+        assert_eq!(accelerator(&keystroke("delete", None, true, false)), Some(32995));
+        assert_eq!(accelerator(&keystroke("delete", None, false, true)), Some(32824));
+        assert_eq!(accelerator(&keystroke("z", None, true, false)), Some(57643));
+        assert_eq!(accelerator(&keystroke("z", Some("z"), false, false)), Some(32944));
+        assert_eq!(accelerator(&keystroke("z", Some("Z"), false, true)), None);
+        assert_eq!(accelerator(&keystroke("w", Some("w"), false, false)), Some(32790));
+    }
+
+    #[test]
+    fn unhandled_edit_variants_do_nothing() {
+        // FUN_1400df6c0 and FUN_1400df380 receive these IDs but act only on Delete, Select All and Unselect.
+        for id in [32995, 32824, 32949, 32950] {
+            assert!(Command::from_id(id).is_none(), "{id}");
+        }
+    }
+
+    #[test]
+    fn copy_events_is_copy() {
+        // Both reach FUN_1400df1c0 through the message map, which does not tell them apart.
+        assert_eq!(Command::from_id(32924), Command::from_id(57634));
+        assert_eq!(Command::from_id(57634), Some(Command::Copy));
+        assert_eq!(Command::from_id(32826), Some(Command::Paste { flipped: true }));
+    }
+
+    #[test]
+    fn character_accelerators_match_the_typed_character() {
+        assert_eq!(accelerator(&keystroke("/", Some("/"), false, false)), Some(32933));
+        assert_eq!(accelerator(&keystroke("7", Some("/"), false, true)), Some(32933));
+        assert_eq!(accelerator(&keystroke("/", Some("/"), true, false)), None);
+    }
+
+    #[test]
+    fn the_cursor_moves_by_the_current_snap_and_the_view_follows_it_near_an_edge() {
+        // Zoom level 0, 600 pixels high: ticks 0 to 6000 with the scroll position at 480.
+        let layout = Layout::new(ViewState { width: 800, height: 600, zoom: 0, scroll: 480, extended_field: false });
+        let margin = bottom_margin(0);
+        assert_eq!(cursor_stepped(960, true, 480, &layout, margin), (1440, None));
+        assert_eq!(cursor_stepped(960, true, 240, &layout, margin), (1200, None));
+        assert_eq!(cursor_stepped(960, false, 120, &layout, margin), (840, None));
+        assert_eq!(cursor_stepped(5040, true, 480, &layout, margin), (5520, Some(5040)));
+        assert_eq!(cursor_stepped(960, false, 480, &layout, margin), (480, Some(0)));
+        assert_eq!(cursor_stepped(240, false, 480, &layout, margin), (0, Some(-480)));
+    }
+
+    #[test]
+    fn the_wheel_steps_through_the_snaps_and_stops_at_the_ends() {
+        assert_eq!(snap_stepped(240, true), 320);
+        assert_eq!(snap_stepped(320, true), 480);
+        assert_eq!(snap_stepped(480, true), 640);
+        assert_eq!(snap_stepped(640, true), 640);
+        assert_eq!(snap_stepped(240, false), 160);
+        assert_eq!(snap_stepped(1, false), 1);
+        // A snap that is not in the list moves to its neighbor in the list.
+        assert_eq!(snap_stepped(96, true), 120);
+        assert_eq!(snap_stepped(96, false), 80);
+    }
+
+    #[test]
+    fn stretch_scale_follows_the_handle_until_it_crosses_the_anchor() {
+        // A selection from tick 480 to 960.
+        let top = Stretch { span: (480, 960), bottom: false, scale: 1.0 };
+        assert_eq!((top.anchor(), top.to(1440).scale), (480, 2.0));
+        assert_eq!(top.to(600).scale, 0.25);
+        // At or below the first tick the scale stays where it was.
+        assert_eq!(top.to(600).to(480).scale, 0.25);
+        let bottom = Stretch { bottom: true, ..top };
+        assert_eq!((bottom.anchor(), bottom.to(0).scale), (960, 2.0));
+        assert_eq!(bottom.to(840).to(960).scale, 0.25);
+    }
+
+    #[test]
+    fn carry_stays_in_the_field_and_above_tick_zero() {
+        // Notes on lanes 2 to 6 whose first tick is 480, grabbed at lane 3.5 and tick 960.
+        let carry = Carry { start: (3.5, 960), lanes: (-2.0, 10.0), first: 480, by: (0, 0) };
+        assert_eq!(carry.to((5.9, 1200)).by, (2, 240));
+        assert_eq!(carry.to((0.0, 0)).by, (-2, -480));
+        assert_eq!(carry.to((15.0, 960)).by, (10, 0));
+        // Lanes are cut toward zero, so the selection moves once the pointer is a whole lane away.
+        assert_eq!(carry.to((2.6, 960)).by, (0, 0));
+    }
+
+    #[test]
+    fn save_as_adds_the_chart_extension_only_when_there_is_none() {
+        assert_eq!(with_chart_extension(PathBuf::from("a/song")), Path::new("a/song.mgxc"));
+        assert_eq!(with_chart_extension(PathBuf::from("a/song.txt")), Path::new("a/song.txt"));
+        assert_eq!(with_extension(PathBuf::from("a/song"), "ugc"), Path::new("a/song.ugc"));
+        assert_eq!(with_extension(PathBuf::from("a/song.ugc"), "ugc"), Path::new("a/song.ugc"));
+    }
+
+    #[test]
+    fn export_suggestion_prefers_last_export_then_chart_stem_then_untitled() {
+        assert_eq!(
+            export_suggestion_for(Some(Path::new("/tmp/out/my.ugc")), Some(Path::new("/a/b.mgxc")), "Untitled"),
+            (PathBuf::from("/tmp/out"), "my.ugc".into())
+        );
+        assert_eq!(
+            export_suggestion_for(None, Some(Path::new("/a/song.mgxc")), "Untitled"),
+            (PathBuf::from("/a"), "song.ugc".into())
+        );
+        assert_eq!(export_suggestion_for(None, None, "Untitled"), (PathBuf::from("."), "Untitled.ugc".into()));
+    }
+
+    #[test]
+    fn chart_property_export_transform_and_timeline_commands_map_from_ids() {
+        for id in [32776, 32783, 32901, 32904, 32830, 32843, 32844, 32845, 32846, 32848, 32941, 33023, 32948, 33053, 32850] {
+            assert!(Command::from_id(id).is_some(), "command id {id} should be mapped");
+        }
+    }
+
+    #[test]
+    fn import_music_sets_path_and_applies_picard_tags() {
+        let mut chart = new_chart("");
+        let tags = margrete_audio::MusicTags {
+            title: Some("Freedom Dive".into()),
+            sort_key: Some("FREEDOM DIVE".into()),
+            artist: Some("xi".into()),
+            genre: Some("ORIGINAL".into()),
+            bpm: Some(222.22),
+            copyright: Some("(C) 2012 xi".into()),
+            license: Some("CC BY-NC".into()),
+            comment: Some("Picard tagged".into()),
+        };
+        apply_imported_music(&mut chart, Some(Path::new("/songs/fd/chart.mgxc")), Path::new("/songs/fd/audio.flac"), &tags);
+        assert_eq!(chart.meta.bgm_file, "audio.flac");
+        assert_eq!(chart.meta.title, "Freedom Dive");
+        assert_eq!(chart.meta.sort_key, "FREEDOM DIVE");
+        assert_eq!(chart.meta.artist, "xi");
+        assert_eq!(chart.meta.genre, "ORIGINAL");
+        assert_eq!(chart.meta.main_bpm, 222.22);
+        assert_eq!(chart.events.bpm_changes[0].bpm, 222.22);
+        assert_eq!(chart.meta.copyright, "(C) 2012 xi");
+        assert_eq!(chart.meta.license, "CC BY-NC");
+        assert_eq!(chart.meta.comment, "Picard tagged");
+
+        // Unsaved chart or music outside the chart's folder stores the full path and falls back to stem.
+        let mut unsaved = new_chart("");
+        apply_imported_music(&mut unsaved, None, Path::new("/music/My Track.flac"), &margrete_audio::MusicTags::default());
+        assert_eq!(unsaved.meta.bgm_file, "/music/My Track.flac");
+        assert_eq!(unsaved.meta.title, "My Track");
+    }
+
+    #[test]
+    fn a_saved_file_replaces_the_old_one_and_leaves_nothing_else() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-scratch/replace-file");
+        fs::remove_dir_all(&folder).ok();
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("chart.mgxc");
+        fs::write(&path, b"old").unwrap();
+        replace_file(&path, b"new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        // A folder that is not there fails and creates nothing.
+        assert!(replace_file(&folder.join("missing/chart.mgxc"), b"new").is_err());
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn dropped_chart_path_picks_mgxc_ugc_or_sus() {
+        let paths = vec![PathBuf::from("/music/song.flac"), PathBuf::from("/charts/Test.MGXC"), PathBuf::from("/charts/other.ugc")];
+        assert_eq!(super::dropped_chart_path(&paths), Some(PathBuf::from("/charts/Test.MGXC")));
+        assert_eq!(super::dropped_chart_path(&[PathBuf::from("/music/song.mp3")]), None);
+        assert_eq!(super::dropped_chart_path(&[PathBuf::from("/charts/a.sus")]), Some(PathBuf::from("/charts/a.sus")));
+    }
+
+    #[test]
+    fn select_all_selects_notes_only_and_excludes_events() {
+        use margrete_edit::Object;
+        use margrete_model::{
+            BpmChange, LongAttr, Note, NoteKind, NoteSpeedChange, ObjectId, ScrollSpeedChange, Tick, TimeSignature,
+        };
+
+        let mut chart = new_chart("");
+        chart.notes.push(Note::new(NoteKind::Tap, LongAttr::None, Tick(480), 0, 4));
+        chart.notes.push(Note::new(NoteKind::ExTap, LongAttr::None, Tick(960), 4, 4));
+        chart.events.bpm_changes.push(BpmChange { id: ObjectId::new(), tick: Tick(480), bpm: 180.0 });
+        chart.events.time_signatures.push(TimeSignature { id: ObjectId::new(), bar: 2, numerator: 3, denominator: 4 });
+        chart.events.scroll_speeds.push(ScrollSpeedChange {
+            id: ObjectId::new(),
+            timeline: 0,
+            tick: Tick(480),
+            speed: 1.5,
+        });
+        chart.events.note_speeds.push(NoteSpeedChange { id: ObjectId::new(), tick: Tick(480), speed: 1.25 });
+
+        let filter = crate::note_filter::NoteFilter::default();
+        assert!(filter.events(), "default filter enables events for marquee/display");
+
+        let selected = super::select_all_notes(&chart, filter);
+        assert_eq!(selected.iter().count(), 2, "Ctrl+A must select only notes, never BPM/TimeSig/HiSpeed/TIL");
+        assert!(selected.iter().all(|obj| matches!(obj, Object::Note(_))));
+    }
+
+    #[test]
+    fn ctrl_up_down_steps_by_fixed_480_ticks() {
+        assert_eq!(super::CURSOR_KEY_STEP, 480);
+        let layout = Layout::new(ViewState { width: 800, height: 600, zoom: 2, scroll: 0, extended_field: false });
+        let margin = bottom_margin(2);
+        assert_eq!(cursor_stepped(0, true, super::CURSOR_KEY_STEP, &layout, margin), (480, None));
+        assert_eq!(cursor_stepped(960, false, super::CURSOR_KEY_STEP, &layout, margin), (480, None));
+    }
+
+    #[test]
+    fn ghost_note_for_snaps_tick_clamps_lane_and_maps_types() {
+        use margrete_model::{Direction, NoteKind};
+
+        use crate::pen::NoteType;
+
+        let ghost = super::ghost_note_for(NoteType::Tap, 4, 0.2, 500, 240).expect("valid ghost");
+        assert_eq!(ghost.kind, NoteKind::Tap);
+        assert_eq!(ghost.x, 0);
+        assert_eq!(ghost.width, 4);
+        assert_eq!(ghost.tick, 480);
+
+        let air = super::ghost_note_for(NoteType::AirDownRight, 4, 15.9, 1000, 480).expect("valid air ghost");
+        assert_eq!(air.kind, NoteKind::Air);
+        assert_eq!(air.direction, Direction::DownRight);
+        assert_eq!(air.x, 12);
+        assert_eq!(air.tick, 960);
+
+        assert_eq!(super::ghost_note_for(NoteType::Tap, 4, 4.0, -10, 240), None);
+    }
+
+    #[test]
+    fn slide_judging_area_command_maps_from_id_33051() {
+        assert_eq!(Command::from_id(33051), Some(Command::ToggleSlideJudgingArea));
+    }
+
+    #[test]
+    fn snap_preset_anchor_aligns_with_grid_lines_cell_centers_dividers_and_sub_cells() {
+        use super::{PresetAlign, snap_preset_anchor};
+
+        // GridLine (default) snaps cleanly to every integer lane line (both 2-lane cell centers
+        // 1,3,5,7,9,11,13,15 and bright cell dividers 2,4,6,8,10,12,14) without .5 drift.
+        assert_eq!(snap_preset_anchor(8.35, 510, 240, PresetAlign::GridLine, false), (8.0, 480));
+        assert_eq!(snap_preset_anchor(7.65, 510, 240, PresetAlign::GridLine, false), (8.0, 480));
+        assert_eq!(snap_preset_anchor(7.2, 510, 240, PresetAlign::GridLine, false), (7.0, 480));
+        assert_eq!(snap_preset_anchor(0.01, -50, 240, PresetAlign::GridLine, false), (1.0, 0));
+        assert_eq!(snap_preset_anchor(16.9, 960, 240, PresetAlign::GridLine, false), (15.0, 960));
+
+        // CellCenter nails the 2-lane major cell centers (faint center lines): 1, 3, 5, 7, 9, 11, 13, 15.
+        assert_eq!(snap_preset_anchor(0.2, 480, 240, PresetAlign::CellCenter, false), (1.0, 480));
+        assert_eq!(snap_preset_anchor(6.8, 480, 240, PresetAlign::CellCenter, false), (7.0, 480));
+        assert_eq!(snap_preset_anchor(8.1, 480, 240, PresetAlign::CellCenter, false), (9.0, 480));
+        assert_eq!(snap_preset_anchor(15.9, 480, 240, PresetAlign::CellCenter, false), (15.0, 480));
+
+        // Divider nails bright 2-lane cell dividers: 2, 4, 6, 8, 10, 12, 14.
+        assert_eq!(snap_preset_anchor(7.4, 480, 240, PresetAlign::Divider, false), (8.0, 480));
+        assert_eq!(snap_preset_anchor(6.2, 480, 240, PresetAlign::Divider, false), (6.0, 480));
+
+        // SubCellCenter nails exact 1-lane sub-cell midpoints (k + 0.5).
+        assert_eq!(snap_preset_anchor(7.12, 510, 240, PresetAlign::SubCellCenter, false), (7.5, 480));
+        assert_eq!(snap_preset_anchor(8.88, 510, 240, PresetAlign::SubCellCenter, false), (8.5, 480));
+
+        // FieldCenter always locks to exact center of the 16-lane field (8.0).
+        assert_eq!(snap_preset_anchor(2.3, 1000, 480, PresetAlign::FieldCenter, false), (8.0, 960));
+
+        // Placed Heart at cell center (7.0), divider/field center (8.0), and sub-cell (7.5)
+        // matches the crosshair anchor center identically.
+        for anchor in [7.0_f32, 7.5, 8.0, 9.0] {
+            let halves = crate::air_shapes::build(
+                crate::air_shapes::Shape::Heart,
+                crate::air_shapes::Place { lane: f64::from(anchor), tick: 480, length: 1920, snap: 240, width: 1, extended: false },
+            );
+            let top = halves[0][0];
+            let placed_center = f64::from(top.x) + f64::from(top.width) * 0.5;
+            assert!((placed_center - f64::from(anchor)).abs() < 1e-6, "anchor={anchor}, placed={placed_center}");
+        }
+    }
+}

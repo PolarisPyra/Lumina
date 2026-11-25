@@ -1,0 +1,834 @@
+//! UMIGURI in-game settings matching `tables/settingTable.krtbl` and `ye.On.ae`.
+
+use std::fmt::Write as _;
+
+/// Default 38-key UMIGURI keyboard layout:
+/// 32 ground slider sensors (2 per lane across 16 lanes) + 6 AIR sensors (`0, O, L, P, ,, .`).
+pub const DEFAULT_KEYMAP: &str = "1AQZ2SWX3DEC4FRV5GTB6HYN7JUM8KI90OLP,.";
+
+/// Scroll speed value representing `"Sonic"` (`20.00` in `settingTable.krtbl` / `U.T1 >= 20`).
+pub const SCROLL_SPEED_SONIC: u16 = 2000;
+
+/// Minimum scroll speed (`1.00` -> `100`).
+pub const SCROLL_SPEED_MIN: u16 = 100;
+
+/// Maximum non-Sonic scroll speed (`16.00` -> `1600`).
+pub const SCROLL_SPEED_MAX_NORMAL: u16 = 1600;
+
+/// Scroll speed step (`0.25` -> `25`).
+pub const SCROLL_SPEED_STEP: u16 = 25;
+
+/// Timing offset range (`-2.0` .. `+2.0` frames at 60 FPS, stored as `-200..=200` in steps of `10`).
+pub const TIMING_OFFSET_MIN: i16 = -200;
+pub const TIMING_OFFSET_MAX: i16 = 200;
+pub const TIMING_OFFSET_STEP: i16 = 10;
+
+/// Lane guide divider lines (`fieldLines`, `_list20`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FieldLines {
+    Off = 0,
+    #[default]
+    Div2 = 1,
+    Div4 = 2,
+    Div8 = 3,
+    Div16 = 4,
+}
+
+impl FieldLines {
+    /// All choices in UMIGURI menu order.
+    pub const ALL: [Self; 5] = [Self::Off, Self::Div2, Self::Div4, Self::Div8, Self::Div16];
+
+    /// Converts from UMIGURI's numeric table value.
+    #[must_use]
+    pub const fn from_code(code: i32) -> Self {
+        match code {
+            0 => Self::Off,
+            2 => Self::Div4,
+            3 => Self::Div8,
+            4 => Self::Div16,
+            _ => Self::Div2,
+        }
+    }
+
+    /// Number of divisions across the 16-lane field, or `0` when off.
+    #[must_use]
+    pub const fn divisions(self) -> usize {
+        match self {
+            Self::Off => 0,
+            Self::Div2 => 2,
+            Self::Div4 => 4,
+            Self::Div8 => 8,
+            Self::Div16 => 16,
+        }
+    }
+
+    /// Half-width of each divider line in world units (`J.Uo`).
+    #[must_use]
+    pub const fn half_width(self) -> f64 {
+        match self {
+            Self::Off => 0.0,
+            Self::Div2 | Self::Div4 => 2.0,
+            Self::Div8 => 1.75,
+            Self::Div16 => 1.25,
+        }
+    }
+
+    /// Human-readable label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Div2 => "2 Div",
+            Self::Div4 => "4 Div",
+            Self::Div8 => "8 Div",
+            Self::Div16 => "16 Div",
+        }
+    }
+
+    /// Cycles to the next option.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Div2,
+            Self::Div2 => Self::Div4,
+            Self::Div4 => Self::Div8,
+            Self::Div8 => Self::Div16,
+            Self::Div16 => Self::Off,
+        }
+    }
+}
+
+/// On-field secondary info display (`fieldInfo`, `_list23`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FieldInfo {
+    Off = 0,
+    #[default]
+    Combo = 1,
+    ScorePlus = 2,
+    ScoreMinus = 3,
+    BorderS = 10,
+    BorderSPlus = 11,
+    BorderSS = 12,
+    BorderSSPlus = 13,
+    BorderSSS = 14,
+    BorderSSSPlus = 15,
+}
+
+impl FieldInfo {
+    /// All choices in UMIGURI menu order.
+    pub const ALL: [Self; 10] = [
+        Self::Off,
+        Self::Combo,
+        Self::ScorePlus,
+        Self::ScoreMinus,
+        Self::BorderS,
+        Self::BorderSPlus,
+        Self::BorderSS,
+        Self::BorderSSPlus,
+        Self::BorderSSS,
+        Self::BorderSSSPlus,
+    ];
+
+    /// Converts from UMIGURI's numeric table value.
+    #[must_use]
+    pub const fn from_code(code: i32) -> Self {
+        match code {
+            0 => Self::Off,
+            2 => Self::ScorePlus,
+            3 => Self::ScoreMinus,
+            10 => Self::BorderS,
+            11 => Self::BorderSPlus,
+            12 => Self::BorderSS,
+            13 => Self::BorderSSPlus,
+            14 => Self::BorderSSS,
+            15 => Self::BorderSSSPlus,
+            _ => Self::Combo,
+        }
+    }
+
+    /// Target score for rank border modes, if applicable.
+    #[must_use]
+    pub const fn border_target(self) -> Option<(&'static str, i64)> {
+        match self {
+            Self::BorderS => Some(("S BORDER", 975_000)),
+            Self::BorderSPlus => Some(("S+ BORDER", 990_000)),
+            Self::BorderSS => Some(("SS BORDER", 1_000_000)),
+            Self::BorderSSPlus => Some(("SS+ BORDER", 1_005_000)),
+            Self::BorderSSS => Some(("SSS BORDER", 1_007_500)),
+            Self::BorderSSSPlus => Some(("SSS+ BORDER", 1_009_000)),
+            _ => None,
+        }
+    }
+
+    /// Human-readable label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Combo => "Combo",
+            Self::ScorePlus => "Score (+)",
+            Self::ScoreMinus => "Score (-)",
+            Self::BorderS => "Border S",
+            Self::BorderSPlus => "Border S+",
+            Self::BorderSS => "Border SS",
+            Self::BorderSSPlus => "Border SS+",
+            Self::BorderSSS => "Border SSS",
+            Self::BorderSSSPlus => "Border SSS+",
+        }
+    }
+
+    /// Cycles to the next option.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Combo,
+            Self::Combo => Self::ScorePlus,
+            Self::ScorePlus => Self::ScoreMinus,
+            Self::ScoreMinus => Self::BorderS,
+            Self::BorderS => Self::BorderSPlus,
+            Self::BorderSPlus => Self::BorderSS,
+            Self::BorderSS => Self::BorderSSPlus,
+            Self::BorderSSPlus => Self::BorderSSS,
+            Self::BorderSSS => Self::BorderSSSPlus,
+            Self::BorderSSSPlus => Self::Off,
+        }
+    }
+}
+
+/// Judgment popup Z position (`judgeAnsPos`, `_list16`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JudgePos {
+    #[default]
+    Bottom = 0,
+    Middle = 1,
+    Top = 2,
+    Sky = 3,
+}
+
+impl JudgePos {
+    /// Converts from UMIGURI's numeric table value.
+    #[must_use]
+    pub const fn from_code(code: i32) -> Self {
+        match code {
+            1 => Self::Middle,
+            2 => Self::Top,
+            3 => Self::Sky,
+            _ => Self::Bottom,
+        }
+    }
+
+    /// World Z offset added to judgment popups (`U.H1 = [-30, -450, -860, -1500]`).
+    #[must_use]
+    pub const fn world_z(self) -> f64 {
+        match self {
+            Self::Bottom => -30.0,
+            Self::Middle => -450.0,
+            Self::Top => -860.0,
+            Self::Sky => -1500.0,
+        }
+    }
+
+    /// Human-readable label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Bottom => "Bottom",
+            Self::Middle => "Middle",
+            Self::Top => "Top",
+            Self::Sky => "Sky",
+        }
+    }
+
+    /// Cycles to the next option.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Bottom => Self::Middle,
+            Self::Middle => Self::Top,
+            Self::Top => Self::Sky,
+            Self::Sky => Self::Bottom,
+        }
+    }
+}
+
+/// FAST/LATE display mode per judgment tier (`judgeAns{Jc,J,A}Details`, `_list17..19`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JudgeDetail {
+    /// Show judgment text only (no FAST/LATE tag).
+    #[default]
+    Standard = 0,
+    /// Show judgment text + FAST/LATE.
+    AllDetails = 1,
+    /// Show FAST/LATE only (hides exact hits).
+    FastLateOnly = 2,
+    /// Hide this judgment tier completely.
+    Off = 3,
+}
+
+impl JudgeDetail {
+    /// Converts from UMIGURI's numeric table value.
+    #[must_use]
+    pub const fn from_code(code: i32) -> Self {
+        match code {
+            1 => Self::AllDetails,
+            2 => Self::FastLateOnly,
+            3 => Self::Off,
+            _ => Self::Standard,
+        }
+    }
+
+    /// Human-readable label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Judge Only",
+            Self::AllDetails => "Judge + F/L",
+            Self::FastLateOnly => "F/L Only",
+            Self::Off => "Off",
+        }
+    }
+
+    /// Cycles to the next option.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Standard => Self::AllDetails,
+            Self::AllDetails => Self::FastLateOnly,
+            Self::FastLateOnly => Self::Off,
+            Self::Off => Self::Standard,
+        }
+    }
+}
+
+/// Condition for playing the alert SE on non-JC judgments (`jTimingSeCond`, `_list15`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JudgeSeCond {
+    #[default]
+    Off = 0,
+    BelowMiss = 1,
+    BelowAttack = 2,
+    BelowJustice = 3,
+}
+
+impl JudgeSeCond {
+    /// Converts from UMIGURI's numeric table value.
+    #[must_use]
+    pub const fn from_code(code: i32) -> Self {
+        match code {
+            1 => Self::BelowMiss,
+            2 => Self::BelowAttack,
+            3 => Self::BelowJustice,
+            _ => Self::Off,
+        }
+    }
+
+    /// Human-readable label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::BelowMiss => "Miss",
+            Self::BelowAttack => "Attack & Below",
+            Self::BelowJustice => "Justice & Below",
+        }
+    }
+
+    /// Cycles to the next option.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Off => Self::BelowMiss,
+            Self::BelowMiss => Self::BelowAttack,
+            Self::BelowAttack => Self::BelowJustice,
+            Self::BelowJustice => Self::Off,
+        }
+    }
+}
+
+/// Playfield lane divider line color (`txFieldLine*.dds`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FieldLineColor {
+    /// Default UMIGURI color (`Purple` for standard difficulties, `Blue` for World's End).
+    #[default]
+    Auto = 0,
+    Purple = 1,
+    Blue = 2,
+    White = 3,
+    Green = 4,
+    Lime = 5,
+    Orange = 6,
+    Red = 7,
+    Skyblue = 8,
+    Yellow = 9,
+}
+
+impl FieldLineColor {
+    /// Converts from numeric setting code.
+    #[must_use]
+    pub const fn from_code(code: i32) -> Self {
+        match code {
+            1 => Self::Purple,
+            2 => Self::Blue,
+            3 => Self::White,
+            4 => Self::Green,
+            5 => Self::Lime,
+            6 => Self::Orange,
+            7 => Self::Red,
+            8 => Self::Skyblue,
+            9 => Self::Yellow,
+            _ => Self::Auto,
+        }
+    }
+
+    /// Parses a color name (e.g. from `#FLDCOL` / `#DIVLINECOLOR`).
+    #[must_use]
+    pub fn from_name(name: &str) -> Self {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "purple" | "violet" => Self::Purple,
+            "blue" => Self::Blue,
+            "white" => Self::White,
+            "green" => Self::Green,
+            "lime" => Self::Lime,
+            "orange" => Self::Orange,
+            "red" => Self::Red,
+            "skyblue" | "cyan" | "aqua" => Self::Skyblue,
+            "yellow" | "gold" => Self::Yellow,
+            _ => Self::Auto,
+        }
+    }
+
+    /// Human-readable label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Purple => "Purple",
+            Self::Blue => "Blue",
+            Self::White => "White",
+            Self::Green => "Green",
+            Self::Lime => "Lime",
+            Self::Orange => "Orange",
+            Self::Red => "Red",
+            Self::Skyblue => "Skyblue",
+            Self::Yellow => "Yellow",
+        }
+    }
+
+    /// Cycles to the next option.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Purple,
+            Self::Purple => Self::Blue,
+            Self::Blue => Self::White,
+            Self::White => Self::Green,
+            Self::Green => Self::Lime,
+            Self::Lime => Self::Orange,
+            Self::Orange => Self::Red,
+            Self::Red => Self::Skyblue,
+            Self::Skyblue => Self::Yellow,
+            Self::Yellow => Self::Auto,
+        }
+    }
+}
+
+/// Playfield surface texture theme (`fieldBgNext`, `fieldBgBlue`, `fieldBgDark`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FieldBgTheme {
+    /// Default UMIGURI surface (`Next` for standard difficulties, `Dark` for World's End).
+    #[default]
+    Auto = 0,
+    Next = 1,
+    Blue = 2,
+    Dark = 3,
+}
+
+impl FieldBgTheme {
+    /// Converts from numeric setting code.
+    #[must_use]
+    pub const fn from_code(code: i32) -> Self {
+        match code {
+            1 => Self::Next,
+            2 => Self::Blue,
+            3 => Self::Dark,
+            _ => Self::Auto,
+        }
+    }
+
+    /// Human-readable label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Next => "Next",
+            Self::Blue => "Blue",
+            Self::Dark => "Dark",
+        }
+    }
+
+    /// Cycles to the next option.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Next,
+            Self::Next => Self::Blue,
+            Self::Blue => Self::Dark,
+            Self::Dark => Self::Auto,
+        }
+    }
+}
+
+/// Complete UMIGURI in-game settings persisted by the chart editor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UmiguriSettings {
+    /// Hi-speed in hundredths (`100..=1600` in 25 steps, or `2000` for Sonic).
+    pub scroll_speed: u16,
+    /// Horizontal mirror of lanes and directional notes (`mirror`).
+    pub mirror: bool,
+    /// Automatic perfect play (`autoPlay`).
+    pub auto_play: bool,
+    /// Timing offset A (`jdgTimingA`): shifts visual notes + judgment together (`-200..=200`, step 10).
+    pub jdg_timing_a: i16,
+    /// Timing offset B (`jdgTimingB`): shifts judgment only relative to visual notes (`-200..=200`, step 10).
+    pub jdg_timing_b: i16,
+    /// Air timing offset (`jdgTimingAir`): shifts AIR judgment only (`-200..=200`, step 10).
+    pub jdg_timing_air: i16,
+    /// Guide sound volume (`volGuide`, `0..=10`).
+    pub vol_guide: u8,
+    /// Tap SE volume (`volTap`, `0..=10`).
+    pub vol_tap: u8,
+    /// ExTap SE volume (`volExTap`, `0..=10`).
+    pub vol_extap: u8,
+    /// Slide SE volume (`volSlide`, `0..=10`).
+    pub vol_slide: u8,
+    /// Air SE volume (`volAir`, `0..=10`).
+    pub vol_air: u8,
+    /// Flick SE volume (`volFlick`, `0..=10`).
+    pub vol_flick: u8,
+    /// Judgment alert SE condition (`jTimingSeCond`).
+    pub judge_se_cond: JudgeSeCond,
+    /// Judgment popup position (`judgeAnsPos`).
+    pub judge_pos: JudgePos,
+    /// FAST/LATE detail for JUSTICE CRITICAL (`judgeAnsJcDetails`).
+    pub judge_jc_details: JudgeDetail,
+    /// FAST/LATE detail for JUSTICE (`judgeAnsJDetails`).
+    pub judge_j_details: JudgeDetail,
+    /// FAST/LATE detail for ATTACK (`judgeAnsADetails`).
+    pub judge_a_details: JudgeDetail,
+    /// Field lane divider lines (`fieldLines`).
+    pub field_lines: FieldLines,
+    /// Field brightness (`fieldColor`, `0..=5` representing `-5..=0`; `0` is darkest, `5` is brightest).
+    pub field_color: u8,
+    /// Field wall curtain position (`fieldWall`, `0..=16`).
+    pub field_wall: u8,
+    /// On-field secondary info display (`fieldInfo`).
+    pub field_info: FieldInfo,
+    /// Lane divider line color (`txFieldLine*.dds`).
+    pub field_line_color: FieldLineColor,
+    /// Playfield surface texture theme (`fieldBgNext/Blue/Dark`).
+    pub field_bg_theme: FieldBgTheme,
+    /// 38-key keyboard layout (`keymap.current`).
+    pub keymap: String,
+}
+
+impl Default for UmiguriSettings {
+    fn default() -> Self {
+        Self {
+            scroll_speed: 700,
+            mirror: false,
+            auto_play: true,
+            jdg_timing_a: 0,
+            jdg_timing_b: 0,
+            jdg_timing_air: 0,
+            vol_guide: 5,
+            vol_tap: 5,
+            vol_extap: 5,
+            vol_slide: 5,
+            vol_air: 5,
+            vol_flick: 5,
+            judge_se_cond: JudgeSeCond::Off,
+            judge_pos: JudgePos::Bottom,
+            judge_jc_details: JudgeDetail::Standard,
+            judge_j_details: JudgeDetail::AllDetails,
+            judge_a_details: JudgeDetail::AllDetails,
+            field_lines: FieldLines::Div4,
+            field_color: 4,
+            field_wall: 0,
+            field_info: FieldInfo::Combo,
+            field_line_color: FieldLineColor::Auto,
+            field_bg_theme: FieldBgTheme::Auto,
+            keymap: DEFAULT_KEYMAP.to_owned(),
+        }
+    }
+}
+
+impl UmiguriSettings {
+    /// Effective scroll speed `T1` (`1.00..=20.00`).
+    #[must_use]
+    pub fn scroll_speed_f64(&self) -> f64 {
+        f64::from(self.scroll_speed) / 100.0
+    }
+
+    /// Whether scroll speed is set to Sonic (`>= 20.00`).
+    #[must_use]
+    pub const fn is_sonic(&self) -> bool {
+        self.scroll_speed >= SCROLL_SPEED_SONIC
+    }
+
+    /// Formatted scroll speed display string (e.g. `"7.00"` or `"SONIC"`).
+    #[must_use]
+    pub fn scroll_speed_label(&self) -> String {
+        if self.is_sonic() {
+            "SONIC".to_owned()
+        } else {
+            format!("{:.2}", self.scroll_speed_f64())
+        }
+    }
+
+    /// Steps scroll speed by `delta` notches (`-1` or `+1`) through UMIGURI's exact `_list1` table.
+    pub fn step_scroll_speed(&mut self, delta: i32) {
+        if delta > 0 {
+            if self.scroll_speed >= SCROLL_SPEED_MAX_NORMAL {
+                self.scroll_speed = SCROLL_SPEED_SONIC;
+            } else {
+                self.scroll_speed = (self.scroll_speed + SCROLL_SPEED_STEP).min(SCROLL_SPEED_MAX_NORMAL);
+            }
+        } else if delta < 0 {
+            if self.is_sonic() {
+                self.scroll_speed = SCROLL_SPEED_MAX_NORMAL;
+            } else {
+                self.scroll_speed = self.scroll_speed.saturating_sub(SCROLL_SPEED_STEP).max(SCROLL_SPEED_MIN);
+            }
+        }
+    }
+
+    /// Clamps a raw scroll speed to a valid UMIGURI step.
+    #[must_use]
+    pub const fn clamp_scroll_speed(raw: u16) -> u16 {
+        if raw >= SCROLL_SPEED_SONIC {
+            SCROLL_SPEED_SONIC
+        } else if raw <= SCROLL_SPEED_MIN {
+            SCROLL_SPEED_MIN
+        } else {
+            let snapped = ((raw + SCROLL_SPEED_STEP / 2) / SCROLL_SPEED_STEP) * SCROLL_SPEED_STEP;
+            if snapped > SCROLL_SPEED_MAX_NORMAL {
+                SCROLL_SPEED_MAX_NORMAL
+            } else {
+                snapped
+            }
+        }
+    }
+
+    /// UMIGURI's exact hi-speed divisor `i` (seconds per `Pg = 1.0`, i.e., `Z = -5120`, line 9445):
+    /// `T1 <= 10 ? 7 / T1 : 7 / ((T1 - 10)^2 + 10)`.
+    #[must_use]
+    pub fn hi_speed_divisor(&self) -> f64 {
+        let t1 = self.scroll_speed_f64().clamp(1.0, 20.0);
+        if t1 <= 10.0 {
+            7.0 / t1
+        } else {
+            7.0 / ((t1 - 10.0) * (t1 - 10.0) + 10.0)
+        }
+    }
+
+    /// Visual offset `U.E1` in seconds (`-jdgTimingA / 6000 - 1/60`, or `0` in AutoPlay).
+    #[must_use]
+    pub fn visual_offset_secs(&self) -> f64 {
+        if self.auto_play {
+            0.0
+        } else {
+            -f64::from(self.jdg_timing_a) / 6000.0 - 1.0 / 60.0
+        }
+    }
+
+    /// Ground judgment offset `U.I1` in seconds (`-(jdgTimingA + jdgTimingB) / 6000 - 1/60`, or `0` in AutoPlay).
+    #[must_use]
+    pub fn judge_offset_secs(&self) -> f64 {
+        if self.auto_play {
+            0.0
+        } else {
+            -f64::from(self.jdg_timing_a) / 6000.0 - f64::from(self.jdg_timing_b) / 6000.0 - 1.0 / 60.0
+        }
+    }
+
+    /// Additional AIR judgment offset `U.dI` in seconds (`-jdgTimingAir / 6000`, or `0` in AutoPlay).
+    #[must_use]
+    pub fn air_judge_offset_secs(&self) -> f64 {
+        if self.auto_play {
+            0.0
+        } else {
+            -f64::from(self.jdg_timing_air) / 6000.0
+        }
+    }
+
+    /// Field wall normalized progress `U.M1` (`si()`, line 6014):
+    /// `wall == 16 ? -0.02 : (15 - wall) / 15 * 0.8`.
+    #[must_use]
+    pub fn field_wall_progress(&self) -> f64 {
+        let wall = self.field_wall.min(16);
+        if wall == 16 {
+            -0.02
+        } else {
+            f64::from(15 - wall) / 15.0 * 0.8
+        }
+    }
+
+    /// Field darkness overlay opacity `U.P1 = 1.0 - fieldColor / 5.0` (line 10029).
+    #[must_use]
+    pub fn field_darkness(&self) -> f32 {
+        1.0 - f32::from(self.field_color.min(5)) / 5.0
+    }
+
+    /// Formats a timing offset (`-200..=200`) as `"-2.0"` .. `"+2.0"`.
+    #[must_use]
+    pub fn format_timing(raw: i16) -> String {
+        let frames = f64::from(raw) / 100.0;
+        if raw > 0 {
+            format!("+{frames:.1}")
+        } else {
+            format!("{frames:.1}")
+        }
+    }
+
+    /// Serializes settings into `[Umiguri]` INI key-value lines.
+    #[must_use]
+    pub fn to_ini_section(&self) -> String {
+        let mut out = String::from("[Umiguri]\n");
+        let _ = writeln!(out, "ScrollSpeed={}", self.scroll_speed);
+        let _ = writeln!(out, "Mirror={}", i32::from(self.mirror));
+        let _ = writeln!(out, "AutoPlay={}", i32::from(self.auto_play));
+        let _ = writeln!(out, "JdgTimingA={}", self.jdg_timing_a);
+        let _ = writeln!(out, "JdgTimingB={}", self.jdg_timing_b);
+        let _ = writeln!(out, "JdgTimingAir={}", self.jdg_timing_air);
+        let _ = writeln!(out, "VolGuide={}", self.vol_guide);
+        let _ = writeln!(out, "VolTap={}", self.vol_tap);
+        let _ = writeln!(out, "VolExTap={}", self.vol_extap);
+        let _ = writeln!(out, "VolSlide={}", self.vol_slide);
+        let _ = writeln!(out, "VolAir={}", self.vol_air);
+        let _ = writeln!(out, "VolFlick={}", self.vol_flick);
+        let _ = writeln!(out, "JudgeSeCond={}", self.judge_se_cond as i32);
+        let _ = writeln!(out, "JudgePos={}", self.judge_pos as i32);
+        let _ = writeln!(out, "JudgeJcDetails={}", self.judge_jc_details as i32);
+        let _ = writeln!(out, "JudgeJDetails={}", self.judge_j_details as i32);
+        let _ = writeln!(out, "JudgeADetails={}", self.judge_a_details as i32);
+        let _ = writeln!(out, "FieldLines={}", self.field_lines as i32);
+        let _ = writeln!(out, "FieldColor={}", self.field_color);
+        let _ = writeln!(out, "FieldWall={}", self.field_wall);
+        let _ = writeln!(out, "FieldInfo={}", self.field_info as i32);
+        let _ = writeln!(out, "FieldLineColor={}", self.field_line_color as i32);
+        let _ = writeln!(out, "FieldBgTheme={}", self.field_bg_theme as i32);
+        let _ = writeln!(out, "Keymap={}", self.keymap);
+        out
+    }
+
+    /// Parses settings from a key-lookup closure (e.g. from `[Umiguri]` section in Margrete's INI).
+    #[must_use]
+    pub fn parse_from<'a, F>(get: F) -> Self
+    where
+        F: Fn(&str) -> Option<&'a str>,
+    {
+        let defaults = Self::default();
+        let int = |key: &str, def: i32| get(key).and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(def);
+        let flag = |key: &str, def: bool| int(key, i32::from(def)) != 0;
+        let vol = |key: &str, def: u8| int(key, i32::from(def)).clamp(0, 10) as u8;
+        let timing = |key: &str, def: i16| {
+            let clamped = int(key, i32::from(def)).clamp(i32::from(TIMING_OFFSET_MIN), i32::from(TIMING_OFFSET_MAX));
+            ((clamped / i32::from(TIMING_OFFSET_STEP)) * i32::from(TIMING_OFFSET_STEP)) as i16
+        };
+        let keymap = get("Keymap")
+            .map(str::trim)
+            .filter(|s| s.chars().count() == 38)
+            .map_or_else(|| defaults.keymap.clone(), str::to_owned);
+        Self {
+            scroll_speed: Self::clamp_scroll_speed(int("ScrollSpeed", i32::from(defaults.scroll_speed)).max(0) as u16),
+            mirror: flag("Mirror", defaults.mirror),
+            auto_play: flag("AutoPlay", defaults.auto_play),
+            jdg_timing_a: timing("JdgTimingA", defaults.jdg_timing_a),
+            jdg_timing_b: timing("JdgTimingB", defaults.jdg_timing_b),
+            jdg_timing_air: timing("JdgTimingAir", defaults.jdg_timing_air),
+            vol_guide: vol("VolGuide", defaults.vol_guide),
+            vol_tap: vol("VolTap", defaults.vol_tap),
+            vol_extap: vol("VolExTap", defaults.vol_extap),
+            vol_slide: vol("VolSlide", defaults.vol_slide),
+            vol_air: vol("VolAir", defaults.vol_air),
+            vol_flick: vol("VolFlick", defaults.vol_flick),
+            judge_se_cond: JudgeSeCond::from_code(int("JudgeSeCond", defaults.judge_se_cond as i32)),
+            judge_pos: JudgePos::from_code(int("JudgePos", defaults.judge_pos as i32)),
+            judge_jc_details: JudgeDetail::from_code(int("JudgeJcDetails", defaults.judge_jc_details as i32)),
+            judge_j_details: JudgeDetail::from_code(int("JudgeJDetails", defaults.judge_j_details as i32)),
+            judge_a_details: JudgeDetail::from_code(int("JudgeADetails", defaults.judge_a_details as i32)),
+            field_lines: FieldLines::from_code(int("FieldLines", defaults.field_lines as i32)),
+            field_color: int("FieldColor", i32::from(defaults.field_color)).clamp(0, 5) as u8,
+            field_wall: int("FieldWall", i32::from(defaults.field_wall)).clamp(0, 16) as u8,
+            field_info: FieldInfo::from_code(int("FieldInfo", defaults.field_info as i32)),
+            field_line_color: FieldLineColor::from_code(int("FieldLineColor", defaults.field_line_color as i32)),
+            field_bg_theme: FieldBgTheme::from_code(int("FieldBgTheme", defaults.field_bg_theme as i32)),
+            keymap,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hi_speed_divisor_matches_umiguri_formula() {
+        let mut s = UmiguriSettings { scroll_speed: 100, ..UmiguriSettings::default() };
+        assert!((s.hi_speed_divisor() - 7.0).abs() < 1e-9);
+        s.scroll_speed = 700;
+        assert!((s.hi_speed_divisor() - 1.0).abs() < 1e-9);
+        s.scroll_speed = 1000;
+        assert!((s.hi_speed_divisor() - 0.7).abs() < 1e-9);
+        s.scroll_speed = SCROLL_SPEED_SONIC;
+        assert!((s.hi_speed_divisor() - 7.0 / 110.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn field_wall_progress_matches_umiguri_si() {
+        let mut s = UmiguriSettings { field_wall: 0, ..UmiguriSettings::default() };
+        assert!((s.field_wall_progress() - 0.8).abs() < 1e-9);
+        s.field_wall = 15;
+        assert!((s.field_wall_progress() - 0.0).abs() < 1e-9);
+        s.field_wall = 16;
+        assert!((s.field_wall_progress() - (-0.02)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ini_round_trip_preserves_all_fields() {
+        let orig = UmiguriSettings {
+            scroll_speed: SCROLL_SPEED_SONIC,
+            mirror: true,
+            auto_play: false,
+            jdg_timing_a: -50,
+            jdg_timing_b: 120,
+            jdg_timing_air: -10,
+            vol_guide: 8,
+            vol_tap: 9,
+            vol_extap: 7,
+            vol_slide: 6,
+            vol_air: 4,
+            vol_flick: 3,
+            judge_se_cond: JudgeSeCond::BelowAttack,
+            judge_pos: JudgePos::Top,
+            judge_jc_details: JudgeDetail::AllDetails,
+            judge_j_details: JudgeDetail::FastLateOnly,
+            judge_a_details: JudgeDetail::Off,
+            field_lines: FieldLines::Div16,
+            field_color: 2,
+            field_wall: 9,
+            field_info: FieldInfo::BorderSSS,
+            field_line_color: FieldLineColor::Skyblue,
+            field_bg_theme: FieldBgTheme::Blue,
+            keymap: DEFAULT_KEYMAP.to_owned(),
+        };
+        let ini = orig.to_ini_section();
+        let parsed = UmiguriSettings::parse_from(|key| {
+            ini.lines().find_map(|line| {
+                let (k, v) = line.split_once('=')?;
+                (k.trim() == key).then_some(v)
+            })
+        });
+        assert_eq!(parsed, orig);
+    }
+}

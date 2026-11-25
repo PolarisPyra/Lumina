@@ -1,0 +1,25 @@
+[package]
+name = "margrete-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "margrete"
+path = "src/main.rs"
+
+[dependencies]
+gpui.workspace = true
+image = "0.25"
+resvg = { version = "0.45", default-features = false }
+margrete-audio.workspace = true
+margrete-edit.workspace = true
+margrete-extension.workspace = true
+margrete-format.workspace = true
+margrete-image.workspace = true
+margrete-model.workspace = true
+margrete-script.workspace = true
+umiguri.workspace = true
+uuid = { version = "1.29.2", features = ["v4"] }
+
+[lints]
+workspace = true

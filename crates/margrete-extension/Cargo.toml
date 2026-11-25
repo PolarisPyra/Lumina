@@ -1,0 +1,14 @@
+[package]
+name = "margrete-extension"
+description = "Lua extensions for Margrete: the extension catalog and the plugin SDK API mirrored in Lua."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+margrete-model.workspace = true
+margrete-edit.workspace = true
+mlua.workspace = true
+
+[lints]
+workspace = true

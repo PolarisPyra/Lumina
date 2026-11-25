@@ -1,0 +1,12 @@
+[package]
+name = "margrete-script"
+description = "Lua script SLIDE support for Margrete: script headers, the script catalog and the runner."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mlua.workspace = true
+
+[lints]
+workspace = true

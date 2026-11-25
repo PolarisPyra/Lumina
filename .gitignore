@@ -1,0 +1,6 @@
+target/
+re/tools/.venv/
+re/ghidra/
+re/wine/prefix/
+re/wine/proton/
+re/wine/game/

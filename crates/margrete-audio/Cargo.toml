@@ -1,0 +1,16 @@
+[package]
+name = "margrete-audio"
+description = "Chart playback for Margrete: the schedule of sounds and status changes, its clock, and audio output."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+margrete-model.workspace = true
+margrete-edit.workspace = true
+rodio.workspace = true
+symphonia.workspace = true
+open-bpm.workspace = true
+
+[lints]
+workspace = true
