@@ -1,10 +1,10 @@
 # Reverse-engineering workspace
 
 Evidence for `docs/formats.md`, `docs/feature-inventory.md` and `docs/parity-checklist.md`.
-Everything under `out/` is derived from the original Margrete 1.9.3 files in the parent folder
-(`../../Margrete.exe`, `../../i18n/en_US.dll`) and can be regenerated with the commands below.
+Everything under `out/` is derived from the original Margrete 1.9.3 files in `wine/game/`
+(`wine/game/Margrete.exe`, `wine/game/i18n/en_US.dll`) and can be regenerated with the commands below.
 The originals are never modified. `original-sha256.txt` records their hashes. Check them with
-`cd ../.. && sha256sum -c margrete-rs/re/original-sha256.txt`.
+`cd wine/game && sha256sum -c ../../original-sha256.txt`.
 
 ## Layout
 
@@ -22,7 +22,7 @@ The originals are never modified. `original-sha256.txt` records their hashes. Ch
 
 ## Regenerating
 
-All commands run from this directory (`margrete-rs/re`).
+All commands run from this directory (`re/`).
 
 1. **Python environment** (once):
 
@@ -47,7 +47,7 @@ All commands run from this directory (`margrete-rs/re`).
 3. **Ghidra project** (once, takes several minutes):
 
    ```sh
-   /opt/ghidra/support/analyzeHeadless ghidra Margrete -import ../../Margrete.exe -overwrite
+   /opt/ghidra/support/analyzeHeadless ghidra Margrete -import wine/game/Margrete.exe -overwrite
    ```
 
 4. **Decompiles**. Run with `-process Margrete.exe -noanalysis` against the project from step 3:
@@ -68,8 +68,8 @@ All commands run from this directory (`margrete-rs/re`).
    `DecompileByString` finds functions through references to a string. When Ghidra has no
    reference to a string (`MGCF0`, `FMTVER`, `SPDMOD`), find the code through an immediate
    operand instead. Search the exe for the 4-byte constant, for example
-   `grep -obUaP 'MGXC' ../../Margrete.exe`, then map the file offset to an address with
-   `tools/.venv/bin/python -I tools/off2va.py ../../Margrete.exe <offset>` and pass that
+   `grep -obUaP 'MGXC' wine/game/Margrete.exe`, then map the file offset to an address with
+   `tools/.venv/bin/python -I tools/off2va.py wine/game/Margrete.exe <offset>` and pass that
    address to `DecompileByAddr`.
 
 ## Rules
@@ -87,12 +87,12 @@ function, which is how the clipboard caller `FUN_1400ced10` was found. `f64`, `f
 the double, float or 64-bit value at each address (dialog 585 below):
 
 ```sh
-tools/.venv/bin/python -I tools/peek.py ../../Margrete.exe str 1403512d8 1403513f0
-tools/.venv/bin/python -I tools/peek.py ../../Margrete.exe calls 140056390
+tools/.venv/bin/python -I tools/peek.py wine/game/Margrete.exe str 1403512d8 1403513f0
+tools/.venv/bin/python -I tools/peek.py wine/game/Margrete.exe calls 140056390
 ```
 
 `setprecision(5)` was identified by disassembling the manipulator `1400f20e0`, which stores its argument at `ios_base+0x20`:
-`objdump -d --start-address=0x1400f20e0 --stop-address=0x1400f20e8 ../../Margrete.exe`.
+`objdump -d --start-address=0x1400f20e0 --stop-address=0x1400f20e8 wine/game/Margrete.exe`.
 
 The tab-separated arguments in the `DecompileByString` command above contain a literal TAB.
 
@@ -106,7 +106,7 @@ them, for reading long handlers.
 `docs/editing.md` cites the functions in these files:
 
 ```sh
-tools/.venv/bin/python -I tools/msgmap.py ../../Margrete.exe out/en_US/menus.txt > out/command_handlers.tsv
+tools/.venv/bin/python -I tools/msgmap.py wine/game/Margrete.exe out/en_US/menus.txt > out/command_handlers.tsv
 $H -postScript DecompileByAddr.java out/decomp_edit_handlers.c 1400e0ac0 1400df6c0 1400df1c0 1400df2c0 1400df380 1400e0940 1400df7c0
 $H -postScript DecompileByAddr.java out/decomp_edit_workers.c 1400ca3c0 140010320 1400ca880 1400cb2b0 1400cbaf0 1400ce940 \
    1400cc4f0 1400cd680 1400cce30 1400cdf50 1400c5f30 1400cf7a0 1400c7be0 14000e560 1400df670 1400f0560 1400f0600 1400cfeb0 140048f50
@@ -119,7 +119,7 @@ $H -postScript DecompileByAddr.java out/decomp_event_set.c 1400c8ef0 1400c9480
 ```
 
 The undo limit was read from the allocation site with
-`objdump -d --start-address=0x1400d3800 --stop-address=0x1400d3850 ../../Margrete.exe`
+`objdump -d --start-address=0x1400d3800 --stop-address=0x1400d3850 wine/game/Margrete.exe`
 (`mov QWORD PTR [rax+0x8],0x7ff`).
 
 ### `.ugc` export
@@ -134,7 +134,7 @@ $H -postScript DecompileByAddr.java out/decomp_ugc_export_callers.c 14004396d 14
 $H -postScript DecompileByAddr.java out/decomp_ugc_writer.c 14007a23e
 $H -postScript DecompileByAddr.java out/decomp_ugc_writer_notes.c 14007b6c0 14007ce40 14007d130
 $H -postScript DecompileByAddr.java out/decomp_variation.c 14004b000
-objdump -d -M intel --start-address=0x14007b6c0 --stop-address=0x14007ce40 ../../Margrete.exe > out/ugc_writer_notes.asm
+objdump -d -M intel --start-address=0x14007b6c0 --stop-address=0x14007ce40 wine/game/Margrete.exe > out/ugc_writer_notes.asm
 ```
 
 The slide outline cache `FUN_140048f50` is in `out/decomp_edit_workers.c` (see *Edit commands*).
@@ -145,7 +145,7 @@ The slide outline cache `FUN_140048f50` is in `out/decomp_edit_workers.c` (see *
 `crates/margrete-format/src/ugc/read/` and `crates/margrete-format/src/fixup.rs` cite these
 files. The importer `FUN_14007d5e0` was reached from the File > Import Other Format File handler
 `FUN_1400d1150`. Its callees were listed with
-`tools/.venv/bin/python -I tools/peek.py ../../Margrete.exe calls 0x14007d5e0`. The version 4+
+`tools/.venv/bin/python -I tools/peek.py wine/game/Margrete.exe calls 0x14007d5e0`. The version 4+
 line parsers `FUN_140087180` and `FUN_1400896f0` are already in `out/decomp_mgxc.c`.
 
 ```sh
@@ -162,7 +162,7 @@ $H -postScript DecompileByAddr.java out/decomp_split_helpers.c 140008910 140059d
 $H -postScript DecompileByAddr.java out/decomp_ugc_import_open.c 14007d4d0 140002ef0 1400037b0 140063ba0 140064720
 $H -postScript DecompileByAddr.java out/decomp_crush_helpers.c 140064590 140063aa0
 $H -postScript DecompileByAddr.java out/decomp_load_fixups.c 14004da40 14004a8b0 14004a930 1400cfeb0 14008cde0
-objdump -d -M intel --start-address=0x140063ba0 --stop-address=0x140064590 ../../Margrete.exe > out/crush_fix.asm
+objdump -d -M intel --start-address=0x140063ba0 --stop-address=0x140064590 wine/game/Margrete.exe > out/crush_fix.asm
 ```
 
 Some parts of the AIR-CRUSH upgrade `FUN_140063ba0` come from `out/crush_fix.asm`, because the
@@ -173,9 +173,9 @@ of 0.5 and then to an integer, and adds ±1.0 if a half was left over. Its const
 with:
 
 ```sh
-objdump -d -M intel --start-address=0x1402ad884 --stop-address=0x1402ad8ec ../../Margrete.exe
-objdump -s --start-address=0x14039880c --stop-address=0x140398810 ../../Margrete.exe   # -1.0f
-objdump -s --start-address=0x140398620 --stop-address=0x140398624 ../../Margrete.exe   # 1.0f
+objdump -d -M intel --start-address=0x1402ad884 --stop-address=0x1402ad8ec wine/game/Margrete.exe
+objdump -s --start-address=0x14039880c --stop-address=0x140398810 wine/game/Margrete.exe   # -1.0f
+objdump -s --start-address=0x140398620 --stop-address=0x140398624 wine/game/Margrete.exe   # 1.0f
 ```
 
 ### `.sus` import
@@ -229,7 +229,7 @@ $H -postScript DecompileByAddr.java out/decomp_view_resize.c 1400a6a30 1400a6b50
 # Helpers of the move-note command 1400c48d0: children after a tick, subtree in range, shift subtree
 $H -postScript DecompileByAddr.java out/decomp_doc_move.c 1400c4ff0 1400c4ef0 1400c5060
 # Disable SLIDE-BEGIN Linking (32829): the handler 1400eaa90 only flips DAT_1404066da, so its
-# readers were found with `objdump -d -M intel ../../Margrete.exe | grep "# 0x1404066da"` and
+# readers were found with `objdump -d -M intel wine/game/Margrete.exe | grep "# 0x1404066da"` and
 # decompiled by an address inside each (Pen move, Pen resize, a WM_MOUSEMOVE handler, wheel)
 $H -postScript DecompileByAddr.java out/decomp_slide_link.c 1400a59e2 1400a6c89 1400b056f 1400e34ac
 # InsertLongChild: a Pen click on the body of a long note adds a point
@@ -253,7 +253,7 @@ $H -postScript DecompileByAddr.java out/decomp_view_vscroll.c 1400dda10 1400ddf6
 $H -postScript DecompileByAddr.java out/decomp_doc_marks.c 1400d074b 1400d0925 1400d16bc 1400d2fa6 1400c35d6
 $H -postScript DecompileByAddr.java out/decomp_marker_tick.c 14004ab60
 # The scroll bar painter passes its coordinates as floats, which the decompiler drops
-objdump -d -M intel --start-address=0x1400182a0 --stop-address=0x140018b00 ../../Margrete.exe > out/view_scrollbar.asm
+objdump -d -M intel --start-address=0x1400182a0 --stop-address=0x140018b00 wine/game/Margrete.exe > out/view_scrollbar.asm
 ```
 
 The handlers of a mouse action are the entries of its vtable (8 bytes each, read from the exe
@@ -281,14 +281,14 @@ registers). They were read from the disassembly, and the constant tables from `.
 
 ```sh
 # Grid layer, bookmarks, event labels (label and line coordinates)
-objdump -d -M intel --start-address=0x140011130 --stop-address=0x1400137e0 ../../Margrete.exe
+objdump -d -M intel --start-address=0x140011130 --stop-address=0x1400137e0 wine/game/Margrete.exe
 # Pointer mapping (the pointer's y and the lane clamp are float arguments)
-objdump -d -M intel --start-address=0x1400104d0 --stop-address=0x140010700 ../../Margrete.exe
+objdump -d -M intel --start-address=0x1400104d0 --stop-address=0x140010700 wine/game/Margrete.exe
 # AIR-CRUSH body layer
-objdump -d -M intel --start-address=0x140016760 --stop-address=0x140016e10 ../../Margrete.exe
+objdump -d -M intel --start-address=0x140016760 --stop-address=0x140016e10 wine/game/Margrete.exe
 # AIR-CRUSH color table and the float constants around it
-objdump -s --start-address=0x140348d20 --stop-address=0x140348d60 ../../Margrete.exe
-objdump -s --start-address=0x140398600 --stop-address=0x140398820 ../../Margrete.exe
+objdump -s --start-address=0x140348d20 --stop-address=0x140348d60 wine/game/Margrete.exe
+objdump -s --start-address=0x140398600 --stop-address=0x140398820 wine/game/Margrete.exe
 ```
 
 Files of `margrete-app` that are generated from the resources of step 2:
@@ -347,7 +347,7 @@ combo panes unless a chart is playing, was found by its format strings:
 
 ```sh
 $H -postScript DecompileByString.java out/decomp_status_panes.c "BPM %.2f" "TIL %d" "COMBO %d"
-tools/.venv/bin/python -I tools/peek.py ../../Margrete.exe str 14034796c   # the blank text: ''
+tools/.venv/bin/python -I tools/peek.py wine/game/Margrete.exe str 14034796c   # the blank text: ''
 ```
 
 The Division and timeline combo boxes (`docs/rendering.md` §8) are filled by the toolbar setup
@@ -387,7 +387,7 @@ $H -postScript DecompileByAddr.java out/decomp_event_dialog_ok.c 14003ac50 14003
 $H -postScript DecompileByAddr.java out/decomp_event_parse.c 1402ad1bc 1402ad80c 1402ad848 1402a8c84 1400c0ae0
 $H -postScript DecompileByAddr.java out/decomp_event_beat_insert.c 140048540
 $H -postScript DecompileByAddr.java out/decomp_event_set.c 1400c8ef0 1400c9480
-tools/.venv/bin/python -I tools/peek.py ../../Margrete.exe str 140347924   # first denominator entry
+tools/.venv/bin/python -I tools/peek.py wine/game/Margrete.exe str 140347924   # first denominator entry
 ```
 
 The constants 1e7, -1e7 and 1.0 (`DAT_140398778`, `DAT_140398848`, `DAT_140398678`) were read
@@ -627,9 +627,9 @@ class name. Slot 8 of each vftable is the "applies" test, slot 12 the button rel
 Erase action's `FUN_1400ab7d0`) and slot 17 the drag (`FUN_1400ab540`, `FUN_1400ab6a0`):
 
 ```sh
-tools/.venv/bin/python -I tools/rtti.py ../../Margrete.exe vftables MargreteViewMouseActionReferenceImageMove \
+tools/.venv/bin/python -I tools/rtti.py wine/game/Margrete.exe vftables MargreteViewMouseActionReferenceImageMove \
     MargreteViewMouseActionReferenceImageResize MargreteViewMouseActionReferenceImageErase
-tools/.venv/bin/python -I tools/rtti.py ../../Margrete.exe name 0x140394058
+tools/.venv/bin/python -I tools/rtti.py wine/game/Margrete.exe name 0x140394058
 ```
 
 The port's shots open a chart with an image at tick 480. The first run hovers the bottom
@@ -719,11 +719,11 @@ $H -postScript DecompileByAddr.java out/decomp_dlg_curve_logic.c 14003b250 14000
     14003c400 14003c6a0 14003c870
 $H -postScript DecompileByAddr.java out/decomp_dlg_curve_canvas.c 14003bcc0 1400045c0 140004430
 tools/.venv/bin/python -I tools/mfc_tables.py msgmap 0x14034d030
-tools/.venv/bin/python -I tools/peek.py ../../Margrete.exe f64 140398678 140398750 1403986e8   # 1, 1920, 30
-tools/.venv/bin/python -I tools/peek.py ../../Margrete.exe f32 140398794 140398690 140398620 140398758  # 30, 2, 1, 5
-tools/.venv/bin/python -I tools/peek.py ../../Margrete.exe u64 1403f2820   # first template's name
-tools/.venv/bin/python -I tools/peek.py ../../Margrete.exe f64 1403f2828 1403f2830 1403f2838 1403f2840
-tools/.venv/bin/python -I tools/peek.py ../../Margrete.exe str 14034cf00 14034796c 14034d018  # InSine, '', %d
+tools/.venv/bin/python -I tools/peek.py wine/game/Margrete.exe f64 140398678 140398750 1403986e8   # 1, 1920, 30
+tools/.venv/bin/python -I tools/peek.py wine/game/Margrete.exe f32 140398794 140398690 140398620 140398758  # 30, 2, 1, 5
+tools/.venv/bin/python -I tools/peek.py wine/game/Margrete.exe u64 1403f2820   # first template's name
+tools/.venv/bin/python -I tools/peek.py wine/game/Margrete.exe f64 1403f2828 1403f2830 1403f2838 1403f2840
+tools/.venv/bin/python -I tools/peek.py wine/game/Margrete.exe str 14034cf00 14034796c 14034d018  # InSine, '', %d
 ```
 
 Step the template addresses by 0x28 for the other 11 entries; the table ends at `0x1403f2a28`.
@@ -746,7 +746,7 @@ $H -postScript DecompileByAddr.java out/decomp_curved_slide_lua.c 1400a2c80
 $H -postScript DecompileByAddr.java out/decomp_curved_slide_actions.c 1400a09e0 1400a09f0 1400a0a20 1400a0b20 \
     1400a0b30 1400a0b50 1400a0c40 1400a0c60
 $H -postScript DecompileByAddr.java out/decomp_curved_slide_reg.c 1400a0e20 1400a1000
-tools/.venv/bin/python -I tools/peek.py ../../Margrete.exe f32 14039860c   # 0.5, the end's lane rounding
+tools/.venv/bin/python -I tools/peek.py wine/game/Margrete.exe f32 14039860c   # 0.5, the end's lane rounding
 ```
 
 The port's shots: `MARGRETE_APP_DIR=$PWD/../.. wine/shot-port.sh key:r shot:curved-slide
@@ -760,7 +760,7 @@ reference shot.
 from `re/`:
 
 ```sh
-tools/.venv/bin/python -I tools/peek.py ../../Margrete.exe u64 140395d00 140395d08 140395d10 \
+tools/.venv/bin/python -I tools/peek.py wine/game/Margrete.exe u64 140395d00 140395d08 140395d10 \
     140395d20 140395d28 140395d30 140395d80 140395d88 140395d90 140395da0 140395da8 140395db0
 $H -postScript DecompileByAddr.java out/decomp_edit_noops.c 1400df6c0 1400df380
 ```
@@ -782,7 +782,7 @@ $H -postScript DecompileByAddr.java out/decomp_play_command.c 1400e1640
 ```
 
 Ghidra decompiles only `1400dd580` of the update-UI three; read the other two with
-`objdump -d --no-show-raw-insn -M intel --start-address=0x1400dd430 --stop-address=0x1400dd580 ../../Margrete.exe`.
+`objdump -d --no-show-raw-insn -M intel --start-address=0x1400dd430 --stop-address=0x1400dd580 wine/game/Margrete.exe`.
 The Copy handler `FUN_1400df1c0` is in `out/decomp_edit_handlers.c`. The `+0x11c` writes are at
 `0x1400a54ab` (set), `0x1400a7cb1` and `0x1400df5da` (clear). `decomp_play_command.c` shows
 that the play commands use the global `DAT_1404067e9`, not `+0x30`.
@@ -944,8 +944,8 @@ dialog; `tools/xclick.py DISPLAY windows` lists the windows it lays out.
 
 ```
 $H -postScript DecompileByAddr.java out/decomp_split_view.c 1400eabe0 1400ead30
-objdump -d -M intel --start-address=0x1400eabe0 --stop-address=0x1400eac30 ../../Margrete.exe
-objdump -d -M intel --start-address=0x1400e9b20 --stop-address=0x1400e9c40 ../../Margrete.exe
+objdump -d -M intel --start-address=0x1400eabe0 --stop-address=0x1400eac30 wine/game/Margrete.exe
+objdump -d -M intel --start-address=0x1400e9b20 --stop-address=0x1400e9c40 wine/game/Margrete.exe
 ```
 
 Ghidra has no function at the update handler `0x1400eabe0`, so it is read with `objdump`, as is

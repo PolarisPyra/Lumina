@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
 # Runs the original Margrete in a sandbox owned by this folder, to compare the port against it.
 #
-#   run-original.sh setup        snapshot hashes, copy Proton's Wine and the game, make the prefix
+#   run-original.sh setup        snapshot hashes, copy Proton's Wine, make the prefix (game/ must hold the originals)
 #   run-original.sh ver          triage: `wine cmd /c ver` in the prefix
 #   run-original.sh run [args]   start Margrete in a headless X server on display :77
 #   run-original.sh shot FILE    screenshot display :77 into FILE
 #   run-original.sh stop         stop Margrete, Wine and the X server
 #   run-original.sh check        compare Steam's compatibility tools and the game with the snapshot
-#   run-original.sh --uninstall  remove everything this script created (only inside this folder)
+#   run-original.sh --uninstall  remove the prefix, Proton copy and snapshot (keeps game/ and shots/)
 #
 # Nothing is written outside this folder: Wine runs from a copy of GE-Proton's `files/`, the
 # prefix is `prefix/`, the game is a copy in `game/`, and AeDebug is off so crashes do not hang.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-GAME_SRC="$(cd "$HERE/../../.." && pwd)"
+GAME_SRC="$HERE/game"  # originals live only here (gitignored)
 TOOLS="$HOME/.local/share/Steam/compatibilitytools.d"
 PROTON="$TOOLS/GE-Proton11-11-x86_64/files"
 DISPLAY_NUM=77
@@ -47,10 +47,7 @@ setup)
     game_hashes >"$HERE/snapshot/game.sha256"
     tools_hashes >"$HERE/snapshot/compatibilitytools.sha256"
     [ -d "$HERE/proton" ] || cp -a "$PROTON" "$HERE/proton"
-    mkdir -p "$HERE/game"
-    for f in Margrete.exe bass.dll lua5.3.0.dll ThirdpartyLicense.txt data i18n plugins scripts; do
-        cp -a "$GAME_SRC/$f" "$HERE/game/"
-    done
+    [ -f "$GAME_SRC/Margrete.exe" ] || { echo "missing $GAME_SRC/Margrete.exe: put the original 1.9.3 files there" >&2; exit 1; }
     "$WINE" wineboot -i
     "$WINE" reg add 'HKLM\Software\Microsoft\Windows NT\CurrentVersion\AeDebug' /v Auto /t REG_SZ /d 0 /f
     "$WINE" reg add 'HKLM\Software\Wow6432Node\Microsoft\Windows NT\CurrentVersion\AeDebug' /v Auto /t REG_SZ /d 0 /f
@@ -85,8 +82,9 @@ check)
 --uninstall)
     "$HERE/proton/bin/wineserver" -k 2>/dev/null || true
     [ -f "$HERE/xvfb.pid" ] && kill "$(cat "$HERE/xvfb.pid")" 2>/dev/null || true
-    rm -rf "$HERE/prefix" "$HERE/proton" "$HERE/game" "$HERE/snapshot" "$HERE/shots" "$HERE/xvfb.pid"
-    echo "removed prefix, proton, game, snapshot and shots from $HERE"
+    # game/ holds the only copy of the originals and shots/ the reference exports: both are kept.
+    rm -rf "$HERE/prefix" "$HERE/proton" "$HERE/snapshot" "$HERE/xvfb.pid"
+    echo "removed prefix, proton and snapshot from $HERE (game/ and shots/ kept)"
     ;;
 *)
     sed -n '2,10p' "$0"

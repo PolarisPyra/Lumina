@@ -14,7 +14,7 @@ import sys
 
 import pefile
 
-EXE = "../../Margrete.exe"
+EXE = "wine/game/Margrete.exe"
 
 
 def main() -> None:
