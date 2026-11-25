@@ -24,7 +24,10 @@ use crate::camera::{
 };
 use crate::chart::{CompiledChart, CompiledNote, PathNode, PlayNoteKind};
 use crate::dds::{Texture, WrapMode};
-use crate::engine::{GameEngine, HitEffectKind, HitFlash, Judgment, LaneGlowKind, NoteState, TimingDetail};
+use crate::engine::{
+    GameEngine, HitEffectKind, HitFlash, Judgment, LaneGlowKind, NoteState, PopupEvent,
+    TimingDetail,
+};
 use crate::input::InputState;
 use crate::raster::{BlendMode, Framebuffer, RendererCache, Vertex};
 use crate::settings::{FieldBgTheme, FieldInfo, FieldLineColor, UmiguriSettings};
@@ -95,6 +98,7 @@ pub fn render_3d_scene(
     settings: &UmiguriSettings,
 ) {
     let assets = UmiguriAssets::get();
+    assets.prewarm(chart);
     let hi_div = settings.hi_speed_divisor();
     let visual_time = engine.current_time + settings.visual_offset_secs();
     let wall_pg = settings.field_wall_progress();
@@ -364,8 +368,10 @@ fn frame_cache_key(
     h | 1
 }
 
-/// The largest 16:9 rectangle centred in `bounds`: UMIGURI renders to a fixed 1920×1080 canvas
-/// and letterboxes or pillarboxes it when the window has another shape.
+/// The view rectangle inside `bounds`. UMIGURI renders a fixed 1920×1080 canvas; a pane wider
+/// than 16:9 is pillarboxed, while a taller one (up to 1:2) is filled: the framebuffer grows upward (see
+/// [`Framebuffer::update_camera`]) so the field keeps its 16:9 framing at the bottom and the sky
+/// extends above it instead of black bars.
 fn fit_16_9(bounds: Bounds<Pixels>) -> Bounds<Pixels> {
     let bw = f32::from(bounds.size.width).max(1.0);
     let bh = f32::from(bounds.size.height).max(1.0);
@@ -2988,152 +2994,253 @@ fn paint_extap_hit_fx(fb: &mut Framebuffer, assets: &'static UmiguriAssets, f: &
     }
 }
 
-#[expect(clippy::too_many_lines, reason = "renders UMIGURI's 60f FLICK hit VFX with V-flipped fxFlick.dds bands")]
+/// UMIGURI's flick-FX slant (`O(y) = -100/233 * y`), steeper than [`slant_j`].
+fn slant_o(y: f32) -> f32 {
+    (-100.0 / 233.0) * y
+}
+
+/// Draws a UMIGURI-ordered quad (`v0` TL, `v1` TR, `v2` BL, `v3` BR; triangles `0,1,2` / `2,1,3`).
+fn draw_js_quad(fb: &mut Framebuffer, tex: &'static Texture, q: [Vertex; 4], tint: [f32; 4]) {
+    fb.draw_quad_textured(
+        [q[0], q[1], q[3], q[2]],
+        tex,
+        (WrapMode::Clamp, WrapMode::Clamp),
+        BlendMode::Additive,
+        tint,
+    );
+}
+
+/// One `fxStar` particle of UMIGURI's flick burst.
+struct FlickStar {
+    begin: f32,
+    x: f32,
+    y: f32,
+    speed: f32,
+}
+
+/// Exact port of UMIGURI's FLICK hit effect (effect kinds 3 = left, 4 = right; 60 frames).
+///
+/// UVs are converted with `v = 1 - v_js` because `dds.rs` keeps rows in file order.
+#[expect(
+    clippy::too_many_lines,
+    clippy::many_single_char_names,
+    clippy::similar_names,
+    reason = "transcribes UMIGURI's 5-batch FLICK hit effect verbatim, keeping its variable names"
+)]
 fn paint_flick_hit_fx(fb: &mut Framebuffer, assets: &'static UmiguriAssets, f: &HitFlash, cx: f32, frames: f32, left: bool) {
-    if frames >= 60.0 {
+    let g = frames;
+    if !(0.0..60.0).contains(&g) {
         return;
     }
-    let clamp = (WrapMode::Clamp, WrapMode::Clamp);
+    let d = cx;
     let dir = if left { -1.0_f32 } else { 1.0_f32 };
-    let t = (frames / 60.0).clamp(0.0, 1.0);
-    let seed = ((f.lane_center * 100.0) as u32).wrapping_mul(0x9e37_79b9);
+    let u: [f32; 4] = std::array::from_fn(|i| d + dir * (-60.0 + 40.0 * i as f32));
+    let white = |a: f32| [1.0, 1.0, 1.0, a];
+    let flick = &assets.fx_flick;
 
-    // `fxTapBg` (30f) + `fxTapGlowing` (15f) + blue `fxBall`.
-    if frames < 30.0 {
-        let bt = (frames / 30.0).clamp(0.0, 1.0);
-        let ba = (1.0 - bt.powi(2)).max(0.0) * 0.75;
-        fb.draw_quad_textured(
-            [
-                Vertex::new([cx - 220.0, 2.0, -110.0], [0.0, 0.0]),
-                Vertex::new([cx + 220.0, 2.0, -110.0], [1.0, 0.0]),
-                Vertex::new([cx + 220.0, 2.0, 110.0], [1.0, 1.0]),
-                Vertex::new([cx - 220.0, 2.0, 110.0], [0.0, 1.0]),
-            ],
-            &assets.fx_ball,
-            clamp,
-            BlendMode::Additive,
-            [0.14, 0.72, 1.0, ba],
-        );
-        let bg_a = if frames < 4.0 { frames / 4.0 } else { (1.0 - (frames - 4.0) / 26.0).max(0.0) };
-        let ease = 1.0 - (1.0 - bt).powi(3);
-        let hx = 176.0 * 1.25 * ease;
-        let hz = 80.0 * 0.875 * ease;
-        fb.draw_quad_textured(
-            [
-                Vertex::new([cx - hx, 1.0, -hz], [0.0, 0.0]),
-                Vertex::new([cx + hx, 1.0, -hz], [1.0, 0.0]),
-                Vertex::new([cx + hx, 1.0, hz], [1.0, 1.0]),
-                Vertex::new([cx - hx, 1.0, hz], [0.0, 1.0]),
-            ],
-            &assets.fx_tap_bg,
-            clamp,
-            BlendMode::Additive,
-            [0.45, 0.92, 1.0, bg_a * 0.8],
-        );
-    }
-    if frames < 15.0 {
-        let gt = (frames / 15.0).clamp(0.0, 1.0);
-        let ga = (1.0 - gt.powi(2)).max(0.0);
-        let h_y = 280.0 * (0.4 + 0.6 * (1.0 - (1.0 - gt).powi(3)));
-        let z_top = (-100.0 / 233.0) * h_y;
-        fb.draw_quad_textured(
-            [
-                Vertex::new([cx - 130.0, h_y, z_top], [0.0, 1.0]),
-                Vertex::new([cx + 130.0, h_y, z_top], [1.0, 1.0]),
-                Vertex::new([cx + 130.0, 0.0, 0.0], [1.0, 0.0]),
-                Vertex::new([cx - 130.0, 0.0, 0.0], [0.0, 0.0]),
-            ],
-            &assets.fx_tap_glowing,
-            clamp,
-            BlendMode::Additive,
-            [0.55, 0.95, 1.0, ga * 0.85],
-        );
-    }
-
-    // `fxFlick.dds` is uncompressed ARGB8888 (`v_dds = 1.0 - v_js`):
-    // pillars = `v_dds [0.758..1.0]`, streaks = `[0.508..0.75]`, sweep head = `[0.0..0.258]`.
+    // Seeded particle table (UMIGURI rolls `Math.random()` once when the effect spawns).
+    let mut seed = ((f.lane_center * 100.0) as u32).wrapping_mul(0x9e37_79b9)
+        ^ (f.width as u32).wrapping_mul(0x85eb_ca6b);
+    let mut rnd = || {
+        seed = seed.wrapping_add(0x6d2b_79f5);
+        hash01(seed)
+    };
+    let mut stars: Vec<FlickStar> = Vec::with_capacity(60);
     for i in 0..4 {
-        let local = frames - i as f32 * 2.5;
-        if !(0.0..20.0).contains(&local) {
+        let n = (2 * (3 * (3 - i) + 9)) as f32;
+        for _ in 0..12 {
+            let begin = n + (12.0 * rnd()).floor();
+            let x = u[i as usize] + rnd() * 80.0 - 40.0;
+            let y = 12.0 * rnd();
+            let speed = 0.5 * rnd() + 0.5;
+            stars.push(FlickStar { begin, x, y, speed });
+        }
+    }
+    for _ in 0..12 {
+        let begin = 18.0 + (12.0 * rnd()).floor();
+        let x = u[0] + rnd() * 40.0 - 20.0;
+        let y = 12.0 * rnd();
+        let speed = 0.5 * rnd() + 1.0;
+        stars.push(FlickStar { begin, x, y, speed });
+    }
+
+    // Batch 1: `fxFlick` pillars (`v_js 0..0.2421875`), front sweep and horizontal streaks.
+    let mut e = 0.0_f32;
+    for (t, &x) in u.iter().enumerate() {
+        let n = 3.0 * t as f32;
+        if g < n || g >= n + 30.0 {
             continue;
         }
-        let lt = (local / 20.0).clamp(0.0, 1.0);
-        let la = (1.0 - lt.powi(2)).max(0.0) * 0.92;
-        let ox = cx + dir * (-60.0 + i as f32 * 52.0 + lt * 110.0);
-        let h_y = (320.0 + i as f32 * 35.0) * (0.4 + 0.6 * (1.0 - (1.0 - lt).powi(3)));
-        let hw = 34.0;
-        let z_top = slant_j(f64::from(h_y)) as f32;
-        fb.draw_quad_textured(
+        e = (g - n) / 30.0;
+        let i = 160.0 - 40.0 * e.powi(5);
+        let a = slant_o(i);
+        draw_js_quad(
+            fb,
+            flick,
             [
-                Vertex::new([ox - hw, h_y, z_top], [0.0, 1.0]),
-                Vertex::new([ox + hw, h_y, z_top], [1.0, 1.0]),
-                Vertex::new([ox + hw, 0.0, 0.0], [1.0, 0.758]),
-                Vertex::new([ox - hw, 0.0, 0.0], [0.0, 0.758]),
+                Vertex::new([x - 40.0, i, a], [1.0, 0.757_812_5]),
+                Vertex::new([x + 40.0, i, a], [0.0, 0.757_812_5]),
+                Vertex::new([x - 40.0, 0.0, 0.0], [1.0, 1.0]),
+                Vertex::new([x + 40.0, 0.0, 0.0], [0.0, 1.0]),
             ],
-            &assets.fx_flick,
-            clamp,
-            BlendMode::Additive,
-            [0.45, 0.92, 1.0, la],
+            white(1.0 - e),
         );
     }
-
-    // Sweeping head quad (`v_dds = [0.0..0.258]`) + 4 horizontal streaks (`v_dds = [0.508..0.75]`).
-    if frames < 24.0 {
-        let st = (frames / 24.0).clamp(0.0, 1.0);
-        let sa = (1.0 - st.powi(2)).max(0.0);
-        let hx = cx + dir * (st * 260.0);
-        let (u_l, u_r) = if left { (1.0, 0.0) } else { (0.0, 1.0) };
-        fb.draw_quad_textured(
-            [
-                Vertex::new([hx - 140.0, 160.0, slant_j(160.0) as f32], [u_l, 0.258]),
-                Vertex::new([hx + 140.0, 160.0, slant_j(160.0) as f32], [u_r, 0.258]),
-                Vertex::new([hx + 140.0, 0.0, 0.0], [u_r, 0.0]),
-                Vertex::new([hx - 140.0, 0.0, 0.0], [u_l, 0.0]),
-            ],
-            &assets.fx_flick,
-            clamp,
-            BlendMode::Additive,
-            [0.7, 0.96, 1.0, sa],
-        );
-        for k in 0..4_u32 {
-            let ky = 30.0 + k as f32 * 42.0;
-            let kz = slant_j(f64::from(ky)) as f32;
-            let kx = cx + dir * (40.0 + k as f32 * 35.0 + st * 220.0);
-            fb.draw_quad_textured(
+    if g < 30.0 {
+        let mut i = 50.0_f32;
+        let mut a = slant_o(i);
+        let l = (1.0 - (g / 25.0).powi(5)).max(0.0);
+        let mut s = u[0];
+        let streak = |fb: &mut Framebuffer, i: f32, a: f32, s: f32, color: [f32; 4]| {
+            let o = 0.125 * (s - u[0]).abs();
+            let (x0, x1) = if left {
+                (s - 90.0, u[0] + 90.0 + o)
+            } else {
+                (u[0] - 90.0 - o, s + 90.0)
+            };
+            draw_js_quad(
+                fb,
+                flick,
                 [
-                    Vertex::new([kx - 90.0, ky + 18.0, kz], [u_l, 0.75]),
-                    Vertex::new([kx + 90.0, ky + 18.0, kz], [u_r, 0.75]),
-                    Vertex::new([kx + 90.0, ky - 18.0, kz], [u_r, 0.508]),
-                    Vertex::new([kx - 90.0, ky - 18.0, kz], [u_l, 0.508]),
+                    Vertex::with_color([x0, i, a], [0.0, 0.507_812_5], color),
+                    Vertex::with_color([x1, i, a], [1.0, 0.507_812_5], color),
+                    Vertex::with_color([x0, -i, -a], [0.0, 0.75], color),
+                    Vertex::with_color([x1, -i, -a], [1.0, 0.75], color),
                 ],
-                &assets.fx_flick,
-                clamp,
-                BlendMode::Additive,
-                if k == 0 { [0.25, 0.78, 1.0, sa] } else { [1.0, 1.0, 1.0, sa * 0.85] },
+                [1.0; 4],
+            );
+        };
+        for pass in 0..2 {
+            // Front sweep (`v_js 0.7421875..1`); the second pass mirrors it below the judge line
+            // using the `i`/`a` left over from the streak loop, as UMIGURI does.
+            let (top_y, top_z) = if pass == 0 {
+                (i, a)
+            } else {
+                (-0.5 * i, -0.5 * a)
+            };
+            let k = (g / 15.0).min(1.0);
+            let (xs, us) = if left {
+                let s = (u[0] - 10.0) + ((u[3] - 40.0) - (u[0] - 10.0)) * k;
+                ([s + 30.0, u[0] + 30.0, s, u[0]], [0.0, 1.0])
+            } else {
+                let s = (u[0] + 10.0) + ((u[3] + 40.0) - (u[0] + 10.0)) * k;
+                ([u[0] - 30.0, s - 30.0, u[0], s], [1.0, 0.0])
+            };
+            draw_js_quad(
+                fb,
+                flick,
+                [
+                    Vertex::with_color([xs[0], top_y, top_z], [us[0], 0.257_812_5], white(0.0)),
+                    Vertex::with_color([xs[1], top_y, top_z], [us[1], 0.257_812_5], white(0.0)),
+                    Vertex::with_color([xs[2], 0.0, 0.0], [us[0], 0.0], white(l)),
+                    Vertex::with_color([xs[3], 0.0, 0.0], [us[1], 0.0], white(l)),
+                ],
+                [1.0; 4],
+            );
+            // Horizontal streaks (`v_js 0.25..0.4921875`) at +-40 and +-80.
+            for k in 0..2 {
+                i = 40.0 + 40.0 * k as f32;
+                a = slant_o(i);
+                s = u[0] + (u[3] - u[0]) * e.min(1.0);
+                streak(fb, i, a, s, white(0.5 * l));
+            }
+        }
+        // Blue outer streak at +-110.
+        let l2 = if e <= 0.75 {
+            0.75
+        } else {
+            0.75 * (1.0 - (e - 0.75) / 0.25)
+        };
+        streak(fb, 110.0, slant_o(110.0), s, [0.0, 0.0, 1.0, l2]);
+    }
+
+    // Batch 2: `fxTapWave` rings, 4 per pillar.
+    for (pi, &x) in u.iter().enumerate() {
+        let n = 3.0 * pi as f32;
+        for t in 0..4 {
+            let e = ((g - n - 4.0 * t as f32) / 30.0).clamp(0.0, 1.0);
+            if e <= 0.0 || e >= 1.0 {
+                continue;
+            }
+            let o = 1.5 * (1.0 - (1.0 - e).powi(3));
+            let l = (1.0 - e).powi(2);
+            let r = 45.0 * o;
+            draw_js_quad(
+                fb,
+                &assets.fx_tap_wave,
+                [
+                    Vertex::new([x - r, 1.0, -r], [0.0, 1.0]),
+                    Vertex::new([x + r, 1.0, -r], [1.0, 1.0]),
+                    Vertex::new([x - r, 1.0, r], [0.0, 0.0]),
+                    Vertex::new([x + r, 1.0, r], [1.0, 0.0]),
+                ],
+                white((2.0 * l).min(1.0)),
             );
         }
     }
 
-    // Falling cyan `fxStar` particles sweeping in flick direction.
-    let sa = (1.0 - t).powi(2) * 0.9;
-    for i in 0..16_u32 {
-        let h0 = hash01(seed ^ i.wrapping_mul(0x27d4_eb2d));
-        let h1 = hash01(seed ^ i.wrapping_mul(0x1656_67b1));
-        let sx = cx + dir * (20.0 + h0 * 240.0) * t;
-        let sy = (40.0 + h1 * 210.0) * (1.0 - 0.35 * t * t);
-        let sz = slant_j(f64::from(sy)) as f32;
-        let r = (10.0 + h0 * 12.0) * (1.0 - 0.35 * t);
-        fb.draw_quad_textured(
+    // Batch 3: `fxTapBg` floor glow.
+    if g < 30.0 {
+        let k = 1.0 - (1.0 - g / 30.0).powi(3);
+        let hx = 176.0 * 1.25 * k;
+        let hz = 80.0 * 0.875 * k;
+        let op = if g < 4.0 {
+            g / 4.0
+        } else {
+            (1.0 - (g - 4.0) / 26.0).max(0.0)
+        };
+        draw_js_quad(
+            fb,
+            &assets.fx_tap_bg,
             [
-                Vertex::new([sx - r, sy + r, sz], [0.0, 0.0]),
-                Vertex::new([sx + r, sy + r, sz], [1.0, 0.0]),
-                Vertex::new([sx + r, sy - r, sz], [1.0, 1.0]),
-                Vertex::new([sx - r, sy - r, sz], [0.0, 1.0]),
+                Vertex::new([d - hx, 1.0, -hz], [0.0, 1.0]),
+                Vertex::new([d + hx, 1.0, -hz], [1.0, 1.0]),
+                Vertex::new([d - hx, 1.0, hz], [0.0, 0.0]),
+                Vertex::new([d + hx, 1.0, hz], [1.0, 0.0]),
             ],
+            white(op),
+        );
+    }
+
+    // Batch 4: `fxTapGlowing` fan.
+    if g < 15.0 {
+        let op = (std::f32::consts::FRAC_PI_2 * (g / 15.0)).cos();
+        let top_z = slant_o(280.0);
+        draw_js_quad(
+            fb,
+            &assets.fx_tap_glowing,
+            [
+                Vertex::new([d - 130.0, 280.0, top_z], [0.0, 0.0]),
+                Vertex::new([d + 130.0, 280.0, top_z], [1.0, 0.0]),
+                Vertex::new([d - 130.0, 0.0, 0.0], [0.0, 1.0]),
+                Vertex::new([d + 130.0, 0.0, 0.0], [1.0, 1.0]),
+            ],
+            white(op),
+        );
+    }
+
+    // Batch 5: falling cyan `fxStar` particles.
+    for p in &stars {
+        if g < p.begin || g >= p.begin + 30.0 {
+            continue;
+        }
+        let e = (g - p.begin) / 30.0;
+        let y = -80.0 * e * p.speed + 30.0 - p.y;
+        let (y_top, y_bot) = (10.0 + y, y - 10.0);
+        let (z_top, z_bot) = (
+            slant_j(f64::from(y_top)) as f32,
+            slant_j(f64::from(y_bot)) as f32,
+        );
+        draw_js_quad(
+            fb,
             &assets.fx_star,
-            clamp,
-            BlendMode::Additive,
-            [0.45, 0.95, 1.0, sa],
+            [
+                Vertex::new([p.x - 10.0, y_top, z_top], [0.0, 0.0]),
+                Vertex::new([p.x + 10.0, y_top, z_top], [1.0, 0.0]),
+                Vertex::new([p.x - 10.0, y_bot, z_bot], [0.0, 1.0]),
+                Vertex::new([p.x + 10.0, y_bot, z_bot], [1.0, 1.0]),
+            ],
+            [0.25, 0.75, 1.0, 0.75 * (1.0 - e.powi(3))],
         );
     }
 }
@@ -3631,64 +3738,79 @@ fn ease_circ_out(t: f32) -> f32 {
 }
 
 fn paint_judge_popups(fb: &mut Framebuffer, assets: &'static UmiguriAssets, engine: &GameEngine, settings: &UmiguriSettings) {
-    let base_z = settings.judge_pos.world_z() as f32;
-    let clamp = (WrapMode::Clamp, WrapMode::Clamp);
-
-    for p in &engine.popups {
-        let r = (p.age * 60.0) as f32;
-        if r >= 30.0 {
-            continue;
+    // UMIGURI `Xl` draws in four passes: air behind, ground behind, air, ground.
+    for (air, behind) in [(true, true), (false, true), (true, false), (false, false)] {
+        for p in engine.popups.iter().filter(|p| p.is_air == air && p.behind == behind) {
+            paint_judge_popup(fb, assets, p, settings);
         }
-        let Some([px, py, pw, ph]) = judge_answer_rect(p.judgment, p.detail, p.show_judge, false, p.is_air) else {
-            continue;
-        };
-        let x = lane_left_x(p.lane_center) as f32;
-        let h_off = 466.0 * (p.height as f32 / 160.0) * 0.5;
-        let (w_half, h_half, y_center, alpha, z_off) = if p.is_air {
-            let y = if r <= 8.0 {
-                123.0 + 120.0 * ease_circ_out(r / 8.0)
-            } else if r >= 19.0 {
-                let u = ((r - 19.0) / 10.0).clamp(0.0, 1.0);
-                243.0 + 80.0 * (1.0 - (1.0 - u).powi(2))
-            } else {
-                243.0
-            } + h_off;
-            let a = if r <= 10.0 {
-                ease_circ_out(r / 10.0)
-            } else if r >= 21.0 {
-                let u = ((r - 21.0) / 8.0).clamp(0.0, 1.0);
-                1.0 - (1.0 - (1.0 - u).powi(3))
-            } else {
-                1.0
-            };
-            (158.4 * 0.5, 111.41 * 0.5, y, a, -160.0 + base_z)
-        } else {
-            let y = 113.0 * ease_circ_out(r / 30.0) + 120.0 + h_off;
-            let a = if r <= 20.0 {
-                ease_circ_out(r / 20.0)
-            } else {
-                1.0 - ease_circ_out((r - 20.0) / 9.0)
-            };
-            (175.5 * 0.5, 66.555 * 0.5, y, a, base_z)
-        };
-
-        let y_top = y_center + h_half;
-        let y_bot = y_center - h_half;
-        let z_top = (-100.0 / 233.0) * y_top + z_off;
-        let z_bot = (-100.0 / 233.0) * y_bot + z_off;
-        let u0 = px / 1024.0;
-        let u1 = (px + pw) / 1024.0;
-        let v0 = py / 1024.0;
-        let v1 = (py + ph) / 1024.0;
-
-        let quad = [
-            Vertex::new([x - w_half, y_top, z_top], [u0, v0]),
-            Vertex::new([x + w_half, y_top, z_top], [u1, v0]),
-            Vertex::new([x + w_half, y_bot, z_bot], [u1, v1]),
-            Vertex::new([x - w_half, y_bot, z_bot], [u0, v1]),
-        ];
-        fb.draw_quad_textured(quad, &assets.judge_answer, clamp, BlendMode::Alpha, [1.0, 1.0, 1.0, alpha.clamp(0.0, 1.0)]);
     }
+}
+
+fn paint_judge_popup(fb: &mut Framebuffer, assets: &'static UmiguriAssets, popup: &PopupEvent, settings: &UmiguriSettings) {
+    let frame = (popup.age * 60.0) as f32;
+    if frame >= 30.0 {
+        return;
+    }
+    let Some([px, py, pw, ph]) =
+        judge_answer_rect(popup.judgment, popup.detail, popup.show_judge, popup.show_fast_late, popup.is_air)
+    else {
+        return;
+    };
+    let base_z = settings.judge_pos.world_z() as f32;
+    let x = lane_left_x(popup.lane_center) as f32;
+    // `(E0 * G0 / 16) * 0.5`, with `G0 = height / 10`.
+    let h_off = 466.0 * (popup.height as f32 / 160.0) * 0.5;
+    let (w_half, h_half, y_center, alpha, z_off) = if popup.is_air {
+        let y_pos = if frame <= 8.0 {
+            123.0 + 120.0 * ease_circ_out(frame / 8.0)
+        } else if frame >= 19.0 {
+            let u = ((frame - 19.0) / 10.0).clamp(0.0, 1.0);
+            243.0 + 80.0 * (1.0 - (1.0 - u).powi(2))
+        } else {
+            243.0
+        } + h_off;
+        let fade = if frame <= 10.0 {
+            ease_circ_out(frame / 10.0)
+        } else if frame >= 21.0 {
+            let u = (frame - 21.0) / 8.0;
+            1.0 - (1.0 - (1.0 - u).powi(3))
+        } else {
+            1.0
+        };
+        let behind = if popup.behind { 120.0 } else { 0.0 };
+        let depth = -160.0 - behind + base_z;
+        (158.4 * 0.5, 131.069 * 0.85 * 0.5, y_pos, fade, depth)
+    } else {
+        let y_pos = 113.0 * ease_circ_out(frame / 30.0) + 120.0 + h_off;
+        let fade = if frame <= 20.0 {
+            ease_circ_out(frame / 20.0)
+        } else {
+            // `1 - Ql((r - 20) / 9)`; `Ql` is unclamped, so the last frame keeps a sliver of alpha.
+            let u = (frame - 20.0) / 9.0 - 1.0;
+            1.0 - (1.0 - u * u).max(0.0).sqrt()
+        };
+        let behind = if popup.behind { 280.0 } else { 0.0 };
+        let depth = base_z - behind;
+        (175.5 * 0.5, 78.3 * 0.85 * 0.5, y_pos, fade, depth)
+    };
+
+    let y_top = y_center + h_half;
+    let y_bot = y_center - h_half;
+    let z_top = (-100.0 / 233.0) * y_top + z_off;
+    let z_bot = (-100.0 / 233.0) * y_bot + z_off;
+    let u0 = px / 1024.0;
+    let u1 = (px + pw) / 1024.0;
+    let v0 = py / 1024.0;
+    let v1 = (py + ph) / 1024.0;
+
+    let quad = [
+        Vertex::new([x - w_half, y_top, z_top], [u0, v0]),
+        Vertex::new([x + w_half, y_top, z_top], [u1, v0]),
+        Vertex::new([x + w_half, y_bot, z_bot], [u1, v1]),
+        Vertex::new([x - w_half, y_bot, z_bot], [u0, v1]),
+    ];
+    let clamp = (WrapMode::Clamp, WrapMode::Clamp);
+    fb.draw_quad_textured(quad, &assets.judge_answer, clamp, BlendMode::Alpha, [1.0, 1.0, 1.0, alpha.clamp(0.0, 1.0)]);
 }
 
 // ---------------------------------------------------------------------------

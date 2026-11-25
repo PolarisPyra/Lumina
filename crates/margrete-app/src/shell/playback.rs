@@ -13,7 +13,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use gpui::{Context, Task};
+use gpui::{Context, Task, Window};
 use margrete_audio::{Engine, Music, Schedule, Session, Volumes};
 use margrete_edit::combo::Rules;
 use margrete_model::{Chart, Note, Tick};
@@ -244,10 +244,31 @@ impl Shell {
 
     /// A tick of the timer (`FUN_14000b470`).
     fn advance_playback(&mut self, cx: &mut Context<Self>) {
+        if self.step_playback() {
+            cx.notify();
+        }
+    }
+
+    /// Advances playback to the current time from inside `render` and asks for the next display
+    /// frame. The 120 Hz timer alone beats against a 120 Hz display and drops 10–20% of frames;
+    /// stepping once per frame callback keeps playback in lockstep with vsync. The timer still
+    /// runs, so audio cues stay on time while the window isn't presenting frames. Only the 3D view
+    /// animates every frame; without it the timer's repaints suffice and cost far less CPU.
+    pub(super) fn advance_playback_frame(&mut self, window: &mut Window) {
+        if self.playback.is_some() && self.panes.is_shown(PaneKind::Umiguri) {
+            self.step_playback();
+            if self.playback.is_some() {
+                window.request_animation_frame();
+            }
+        }
+    }
+
+    /// Steps audio cues, the 3D view and the play line to now; returns whether to repaint.
+    fn step_playback(&mut self) -> bool {
         let (metronome, high_performance) = (self.metronome, self.settings.play_high_performance);
         let umiguri_open = self.panes.is_shown(PaneKind::Umiguri);
         let (step, dt, visual_time) = {
-            let Some(playback) = &mut self.playback else { return };
+            let Some(playback) = &mut self.playback else { return false };
             let now = Instant::now();
             let dt = now.duration_since(playback.last_step).as_secs_f64();
             playback.last_step = now;
@@ -285,9 +306,7 @@ impl Shell {
             // Notification 7.
             self.each_view(|this| this.keep_in_view(this.cursor));
         }
-        if step.refresh || step.status_changed || step.finished || umiguri_open {
-            cx.notify();
-        }
+        step.refresh || step.status_changed || step.finished || umiguri_open
     }
 
     /// Scrolls with the play line (notification 3): with Fix Cursor to Bottom on, the line

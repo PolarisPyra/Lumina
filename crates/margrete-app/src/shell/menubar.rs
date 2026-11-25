@@ -291,8 +291,8 @@ impl Shell {
         rows
     }
 
-    /// The Tap-Run Brush submenu of the context menu: the brush's patterns, lane steps and taper.
-    /// Pen+Alt drags the brush.
+    /// The Note Brush submenu of the context menu: the brush's patterns, lane steps, taper,
+    /// mirror and overlap handling. Pen+Alt drags the brush, Eraser+Alt the erase brush.
     fn brush_row(&self) -> Row {
         let japanese = matches!(i18n::language(), i18n::Language::Japanese);
         let entry = |label: String, mark, command| {
@@ -316,7 +316,11 @@ impl Shell {
         rows.push(Row::Separator);
         let taper = if japanese { "先細り" } else { "Taper" };
         rows.push(entry(taper.to_owned(), if brush.taper { Mark::Check } else { Mark::None }, Command::ToggleBrushTaper));
-        let label = if japanese { "タップ連打ブラシ (ペン+Alt ドラッグ)" } else { "Tap-Run Brush (Pen+Alt Drag)" };
+        let mirrored = if japanese { "左右反転 (M)" } else { "Mirrored (M)" };
+        rows.push(entry(mirrored.to_owned(), if brush.mirrored { Mark::Check } else { Mark::None }, Command::ToggleBrushMirrored));
+        let replace = if japanese { "重なるノーツを置換" } else { "Replace Overlapping Notes" };
+        rows.push(entry(replace.to_owned(), if brush.replace { Mark::Check } else { Mark::None }, Command::ToggleBrushReplace));
+        let label = if japanese { "ノーツブラシ (ペン+Alt ドラッグ)" } else { "Note Brush (Pen+Alt Drag)" };
         Row::Entry(Entry { label: label.into(), shortcut: None, icon: None, mark: Mark::None, enabled: true, command: None, nested: Some(rows) })
     }
 

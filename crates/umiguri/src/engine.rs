@@ -161,6 +161,7 @@ impl Default for LaneGlow {
 
 /// Floating judgment popup (`K()`, `k.Xl`, 0.5s lifetime = 30 frames @ 60fps).
 #[derive(Debug, Clone, Copy)]
+#[expect(clippy::struct_excessive_bools, reason = "popup flags mirror UMIGURI judge-answer fields")]
 pub struct PopupEvent {
     pub lane_center: f64,
     pub is_air: bool,
@@ -169,6 +170,8 @@ pub struct PopupEvent {
     pub detail: TimingDetail,
     pub show_judge: bool,
     pub show_fast_late: bool,
+    /// UMIGURI `_r`: drawn behind the regular popups (air-long chains and AIR-CRUSH), pushed back in z.
+    pub behind: bool,
     pub age: f64,
 }
 
@@ -230,6 +233,8 @@ pub struct NoteState {
     pub flick_last_pos: Option<f64>,
     /// FLICK stage 2: accumulated travel distance (`UI`).
     pub flick_travel: f64,
+    /// FLICK stage 2: sensor centroid at first contact; the slash direction is measured from it.
+    pub flick_origin: Option<f64>,
 }
 
 impl Default for NoteState {
@@ -247,6 +252,7 @@ impl Default for NoteState {
             flick_tapped: false,
             flick_last_pos: None,
             flick_travel: 0.0,
+            flick_origin: None,
         }
     }
 }
@@ -745,7 +751,7 @@ impl GameEngine {
                             self.set_lane_glow(note.lane, note.width, LaneGlowKind::JusticeCritical);
                         }
                         PlayNoteKind::Flick(dir) => {
-                            let fx = flick_effect_kind(dir);
+                            let fx = flick_effect_kind(dir, note.lane, note.width);
                             self.record_judge(
                                 note,
                                 Judgment::JusticeCritical,
@@ -1334,7 +1340,7 @@ impl GameEngine {
                 }
                 PlayNoteKind::Flick(dir) => {
                     let fw = &windows.flick;
-                    let fx = flick_effect_kind(dir);
+                    let mut fx = flick_effect_kind(dir, note.lane, note.width);
                     // Stage 1: initial tap.
                     if !self.states[idx].flick_tapped {
                         if delta < fw.tap_late {
@@ -1366,12 +1372,19 @@ impl GameEngine {
                         let mut slashed = false;
                         if count > 0 {
                             let centroid = sum / (count as f64);
+                            let origin = *self.states[idx].flick_origin.get_or_insert(centroid);
                             if let Some(prev) = self.states[idx].flick_last_pos
                                 && (centroid - prev).abs() > 1e-6
                             {
                                 self.states[idx].flick_travel += (centroid - prev).abs();
                                 if self.states[idx].flick_travel >= fw.slashes[w_idx] {
                                     slashed = true;
+                                    // UMIGURI picks the burst direction from the swipe (`GI = B < Aw`).
+                                    fx = if centroid < origin {
+                                        HitEffectKind::FlickLeft
+                                    } else {
+                                        HitEffectKind::FlickRight
+                                    };
                                 }
                             }
                             self.states[idx].flick_last_pos = Some(centroid);
@@ -1381,6 +1394,7 @@ impl GameEngine {
                             let right_edge = note.lane + note.width == 16 && (input.falling(30) || input.falling(31));
                             if left_edge || right_edge {
                                 slashed = true;
+                                fx = HitEffectKind::FlickRight;
                             }
                         }
 
@@ -1478,7 +1492,9 @@ impl GameEngine {
         sounds: &mut Vec<SoundEvent>,
     ) {
         let center = f64::from(note.lane) + f64::from(note.width) * 0.5;
-        self.record_tick_judge(center, f64::from(note.width), note.height, is_air, j, detail, fx, settings, sounds);
+        let chains_air_long = matches!(note.kind, PlayNoteKind::Air { chains_air_long: true, .. });
+        let hit = TickHit { lane_center: center, width: f64::from(note.width), height: note.height, is_air };
+        self.record_hit(hit, j, detail, fx, chains_air_long, settings, sounds);
     }
 
     #[expect(clippy::too_many_arguments, reason = "records judgment counters, popup, flash, and alert SE")]
@@ -1494,6 +1510,22 @@ impl GameEngine {
         settings: &UmiguriSettings,
         sounds: &mut Vec<SoundEvent>,
     ) {
+        let hit = TickHit { lane_center, width, height, is_air };
+        self.record_hit(hit, j, detail, fx, false, settings, sounds);
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "records judgment counters, popup, flash, and alert SE")]
+    fn record_hit(
+        &mut self,
+        hit: TickHit,
+        j: Judgment,
+        detail: TimingDetail,
+        fx: HitEffectKind,
+        chains_air_long: bool,
+        settings: &UmiguriSettings,
+        sounds: &mut Vec<SoundEvent>,
+    ) {
+        let TickHit { lane_center, width, height, is_air } = hit;
         self.summary.judged += 1;
         match j {
             Judgment::JusticeCritical => {
@@ -1549,23 +1581,37 @@ impl GameEngine {
             JudgeDetail::Off => (false, false),
         };
         if show_judge || show_fast_late {
+            // Popup style per UMIGURI's `K(kind, fl, isAir, behind, x, height)` call sites: AIR-HOLD
+            // sustain ticks and AIR-CRUSH use the ground popup pushed behind; only AIR-CRUSH keeps its
+            // height; AIR-ACTIONs and AIR notes chaining into an air long use the air popup.
+            let (popup_air, behind, popup_height) = match fx {
+                HitEffectKind::AirHoldTick => (false, true, 0),
+                HitEffectKind::AirCrush => (false, true, height),
+                HitEffectKind::AirAction | HitEffectKind::AirActionEnd => (true, true, 0),
+                HitEffectKind::AirUp | HitEffectKind::AirDown => (true, chains_air_long, 0),
+                _ => (false, false, 0),
+            };
             self.popups.push(PopupEvent {
                 lane_center,
-                is_air,
-                height,
+                is_air: popup_air,
+                height: popup_height,
                 judgment: j,
                 detail,
                 show_judge,
                 show_fast_late,
+                behind,
                 age: 0.0,
             });
-            if self.popups.len() > 24 {
+            // UMIGURI's popup buffer holds 5120 vertices (1280 quads).
+            if self.popups.len() > 1280 {
                 self.popups.remove(0);
             }
         }
 
         // Hit burst flash for non-miss hits (plus DAMAGE shock burst on hit).
-        if j != Judgment::Miss || fx == HitEffectKind::Damage {
+        // UMIGURI shows no FLICK burst for ATTACK (`o < _e`).
+        let flick_attack = j == Judgment::Attack && matches!(fx, HitEffectKind::FlickLeft | HitEffectKind::FlickRight);
+        if (j != Judgment::Miss && !flick_attack) || fx == HitEffectKind::Damage {
             let color = match j {
                 Judgment::JusticeCritical => 0xFF_D740,
                 Judgment::Justice => 0xFF_8C1A,
@@ -1580,10 +1626,28 @@ impl GameEngine {
     }
 }
 
-const fn flick_effect_kind(dir: Direction) -> HitEffectKind {
-    match dir {
-        Direction::Left | Direction::UpLeft | Direction::DownLeft => HitEffectKind::FlickLeft,
-        _ => HitEffectKind::FlickRight,
+/// Where a judged note or long-note tick sits on the field.
+#[derive(Debug, Clone, Copy)]
+struct TickHit {
+    lane_center: f64,
+    width: f64,
+    height: i32,
+    is_air: bool,
+}
+
+/// Burst direction for an autoplayed FLICK. Explicit directions win; otherwise UMIGURI's auto rule
+/// sends 4-wide flicks in lanes `0..4`/`8..12` and anything centred left of the middle to the left.
+fn flick_effect_kind(dir: Direction, lane: i32, width: i32) -> HitEffectKind {
+    let left = match dir {
+        Direction::Left | Direction::UpLeft | Direction::DownLeft => true,
+        Direction::Right | Direction::UpRight | Direction::DownRight => false,
+        _ if width == 4 => lane < 4 || (8..12).contains(&lane),
+        _ => f64::from(lane) + f64::from(width) * 0.5 < 8.0,
+    };
+    if left {
+        HitEffectKind::FlickLeft
+    } else {
+        HitEffectKind::FlickRight
     }
 }
 

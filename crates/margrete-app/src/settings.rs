@@ -92,6 +92,9 @@ pub(crate) struct Settings {
     pub custom_snap_denominator: String,
     /// Last active snap tick interval (0 means editor default).
     pub snap_tick: i32,
+    /// `BrushPattern`, `BrushStep`, `BrushTaper`, `BrushMirrored` and `BrushReplace`: the note
+    /// brush's settings (port only).
+    pub brush: crate::brush::Brush,
 }
 
 impl Default for Settings {
@@ -123,6 +126,7 @@ impl Default for Settings {
             custom_snap_numerator: "1".into(),
             custom_snap_denominator: "4".into(),
             snap_tick: 0,
+            brush: crate::brush::Brush::default(),
         }
     }
 }
@@ -199,6 +203,13 @@ impl Settings {
                 if s.is_empty() { defaults.custom_snap_denominator } else { s }
             },
             snap_tick: int("SnapTick", defaults.snap_tick),
+            brush: crate::brush::Brush {
+                pattern: crate::brush::Pattern::from_index(int("BrushPattern", 0)),
+                step: int("BrushStep", defaults.brush.step).clamp(1, crate::brush::MAX_STEP),
+                taper: flag("BrushTaper", defaults.brush.taper),
+                mirrored: flag("BrushMirrored", defaults.brush.mirrored),
+                replace: flag("BrushReplace", defaults.brush.replace),
+            },
         }
     }
 
@@ -241,6 +252,17 @@ impl Settings {
         if self.custom_snap_numerator != "1" || self.custom_snap_denominator != "4" {
             writeln!(text, "CustomSnapNumerator={}", self.custom_snap_numerator).expect("writing to a String cannot fail");
             writeln!(text, "CustomSnapDenominator={}", self.custom_snap_denominator).expect("writing to a String cannot fail");
+        }
+        let brush = self.brush;
+        let ints = [
+            ("BrushPattern", i32::try_from(brush.pattern.index()).unwrap_or(0)),
+            ("BrushStep", brush.step),
+            ("BrushTaper", i32::from(brush.taper)),
+            ("BrushMirrored", i32::from(brush.mirrored)),
+            ("BrushReplace", i32::from(brush.replace)),
+        ];
+        for (key, value) in ints {
+            writeln!(text, "{key}={value}").expect("writing to a String cannot fail");
         }
         writeln!(text, "\n[{RECENT_FILES}]").expect("writing to a String cannot fail");
         for (n, path) in self.recent_files.iter().enumerate() {

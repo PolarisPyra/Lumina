@@ -53,13 +53,32 @@ impl Texture {
     /// Decodes a `.dds` byte slice into straight RGBA8. Returns a 1×1 transparent fallback if malformed.
     #[must_use]
     pub fn from_dds(bytes: &[u8]) -> Self {
-        if bytes.len() < 128 || &bytes[0..4] != b"DDS " {
+        let Some((width, height, rgba)) = Self::decode_dds(bytes) else {
             return Self::fallback();
+        };
+        let mips = build_mip_chain(width, height, &rgba);
+        Self { width, height, rgba, mips }
+    }
+
+    /// As [`Self::from_dds`] without the mipmap chain, for textures only drawn by 2D sprite blits,
+    /// which never sample mip levels (saves a third of the decoded size).
+    #[must_use]
+    pub fn from_dds_2d(bytes: &[u8]) -> Self {
+        let Some((width, height, rgba)) = Self::decode_dds(bytes) else {
+            return Self::fallback();
+        };
+        Self { width, height, rgba, mips: Vec::new() }
+    }
+
+    /// Decodes a `.dds` byte slice into `(width, height, rgba)`, or `None` if malformed.
+    fn decode_dds(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+        if bytes.len() < 128 || &bytes[0..4] != b"DDS " {
+            return None;
         }
         let height = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
         let width = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
         if width == 0 || height == 0 {
-            return Self::fallback();
+            return None;
         }
         let pf_flags = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]);
         let fourcc = &bytes[84..88];
@@ -71,7 +90,7 @@ impl Texture {
             match fourcc {
                 b"DXT1" => decode_dxt1(data, width as usize, height as usize, &mut rgba),
                 b"DXT5" => decode_dxt5(data, width as usize, height as usize, &mut rgba),
-                _ => return Self::fallback(),
+                _ => return None,
             }
         } else if bpp == 24 {
             let count = (width as usize) * (height as usize);
@@ -100,11 +119,10 @@ impl Texture {
                 rgba[d + 3] = data[s + 3];
             }
         } else {
-            return Self::fallback();
+            return None;
         }
 
-        let mips = build_mip_chain(width, height, &rgba);
-        Self { width, height, rgba, mips }
+        Some((width, height, rgba))
     }
 
     #[must_use]

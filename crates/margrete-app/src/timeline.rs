@@ -290,7 +290,9 @@ impl NoteIndex {
 ///
 /// `images` holds the bitmap of each reference image of `chart`, in order. The images of the
 /// symmetry boxes of `curved_slides` are left to the caller, see [`curved_slide_icons`].
-/// The notes `hidden` (being re-edited as Curved SLIDEs) are left out, but for the selection.
+/// The notes `hidden` (being re-edited as Curved SLIDEs) are left out, but for the selection;
+/// `ghosts` are drawn translucent over the chart, the marked ones under a red box (the note
+/// brush's notes while it drags).
 #[expect(clippy::too_many_arguments, reason = "everything the original reads from its view and document")]
 pub fn paint(
     chart: &Chart,
@@ -299,6 +301,7 @@ pub fn paint(
     curved_slides: &[CurvedSlide],
     hidden: &[ObjectId],
     preset_preview: Option<&PresetPreview>,
+    ghosts: &[(GhostNote, bool)],
     selection: &Selection,
     layout: &Layout,
     options: Options,
@@ -340,7 +343,15 @@ pub fn paint(
         }
         painter.height_labels();
         painter.direction_labels(shown, &visible);
-        painter.ghost_note();
+        if let Some(ghost) = options.ghost_note {
+            painter.ghost(ghost);
+        }
+        for &(ghost, marked) in ghosts {
+            painter.ghost(ghost);
+            if marked {
+                painter.ghost_mark(ghost);
+            }
+        }
         if let Some(preview) = preset_preview {
             painter.preset_preview(preview);
         }
@@ -1540,9 +1551,29 @@ impl Painter<'_> {
         }
     }
 
-    /// Translucent preview of the note the Pen tool will place at the hovered lane/tick (`GhostNote`).
-    fn ghost_note(&mut self) {
-        let Some(ghost) = self.options.ghost_note else { return };
+    /// Red box over `ghost`: a note brush note that lands on another, or one the erase brush
+    /// removes.
+    fn ghost_mark(&mut self, ghost: GhostNote) {
+        if !self.layout.shows(ghost.tick) {
+            return;
+        }
+        let y = self.layout.y(ghost.tick) as f32;
+        let left = self.layout.x(f64::from(ghost.x) / 16.0).round() as f32 + 1.0;
+        let right = self.layout.x(f64::from(ghost.x + ghost.width) / 16.0).round() as f32 - 1.0;
+        let frame = self.outline(left, y - NOTE_HALF_HEIGHT - 1.0, right, y + NOTE_HALF_HEIGHT + 1.0);
+        self.window.paint_quad(quad(
+            frame,
+            px(NOTE_RADIUS),
+            colorref(palette::CURSOR, 0.35),
+            px(2.0),
+            color(palette::CURSOR),
+            BorderStyle::default(),
+        ));
+    }
+
+    /// Translucent preview of a note: the one the Pen tool will place at the hovered lane/tick
+    /// (`GhostNote`), or one of the note brush's.
+    fn ghost(&mut self, ghost: GhostNote) {
         if !self.layout.shows(ghost.tick) {
             return;
         }

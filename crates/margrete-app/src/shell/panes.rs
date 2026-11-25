@@ -395,6 +395,8 @@ pub(super) struct Panes {
     pub(super) umiguri: Rc<RefCell<UmiguriPane>>,
     /// Whether the user has manually resized the UMIGURI divider (kept for backward compatibility).
     umiguri_custom_size: bool,
+    /// Whether the UMIGURI quick-controls strip is shown (toggled with `F8`; hidden by default).
+    pub(super) umiguri_controls_shown: bool,
     /// Last painted bounds of the UMIGURI 16:9 canvas.
     umiguri_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// The music file the Waveform pane shows, and its samples once decoded.
@@ -423,6 +425,7 @@ impl Default for Panes {
             overview_bounds: Rc::default(),
             umiguri: Rc::new(RefCell::new(UmiguriPane::default())),
             umiguri_custom_size: false,
+            umiguri_controls_shown: false,
             umiguri_bounds: Rc::default(),
             wave: None,
             wave_bounds: Rc::default(),
@@ -529,15 +532,15 @@ impl Shell {
         let extent = px(self.panes.sizes[pane.index()]);
         if pane == PaneKind::Umiguri {
             // Match `render_view`'s outer border and full height so top/bottom boundaries align pixel-for-pixel.
-            // Default to a 1:1.8 split (~36% chart editor so the 664px AIR trace side view stays visible
-            // on 1080p+, ~64% UMIGURI playfield) until the user drags the divider.
+            // Default to a 1:1.6 split (~38% chart editor, ~62% UMIGURI playfield) until the user drags
+            // the divider.
             return div()
                 .map(|d| {
                     if self.panes.umiguri_custom_size {
                         d.flex_shrink().w(extent)
                     } else {
                         let mut d = d.flex_1();
-                        d.style().flex_grow = Some(1.8);
+                        d.style().flex_grow = Some(1.6);
                         d
                     }
                 })
@@ -1035,7 +1038,12 @@ impl Shell {
 
     fn render_umiguri(&self, cx: &mut Context<Self>) -> Div {
         let (game, controls) = self.render_umiguri_parts(cx);
-        div().size_full().flex().flex_col().child(game.flex_1().min_h_0()).child(controls)
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(game.flex_1().min_h_0())
+            .when(self.panes.umiguri_controls_shown, |d| d.child(controls))
     }
 
     /// Adds a point under the Front View pointer `position` at the cursor and starts dragging

@@ -7,7 +7,7 @@
 #![expect(clippy::cast_precision_loss, reason = "viewport dimensions are small")]
 #![expect(clippy::many_single_char_names, reason = "standard 3D rasterizer vertex/barycentric math")]
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
@@ -149,6 +149,24 @@ impl std::fmt::Debug for PreparedTri {
     }
 }
 
+/// Persistent band-rasterization workers (2–4), created on first use.
+///
+/// Returns `None` when the pool can't be built; callers then rasterize serially.
+fn raster_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        // Measured on 16 cores at 960x540: 8 workers saved 0.2 ms of scene time over 4 but spent
+        // 0.9 ms more CPU per frame waking and idling. Two still cut the serial scene time by a third.
+        let threads = std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).clamp(2, 4));
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("umiguri-raster-{i}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
 impl Framebuffer {
     /// Creates a new framebuffer sized to `(width, height)`.
     #[must_use]
@@ -226,28 +244,30 @@ impl Framebuffer {
         let width = self.width;
         let height = self.height;
         let tris = &self.tri_queue;
-        let num_threads = if height < 64 || tris.len() < 16 {
-            1
+        let pool = if height < 64 || tris.len() < 16 {
+            None
         } else {
-            std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 8))
+            raster_pool()
         };
-
-        if num_threads <= 1 {
+        let Some(pool) = pool else {
             let band_y1 = height as i32;
             for tri in tris {
                 raster_prepared(&mut self.bgra, width, 0, band_y1, *tri);
             }
             return;
-        }
+        };
 
-        let rows_per_band = (height as usize).div_ceil(num_threads);
+        // Four bands per worker so idle workers steal the busy lane-field rows.
+        let num_bands = pool.current_num_threads() * 4;
+        let rows_per_band = (height as usize).div_ceil(num_bands);
         let row_bytes = (width as usize) * 4;
-        std::thread::scope(|s| {
-            for (band_idx, band_bgra) in self.bgra.chunks_mut(rows_per_band * row_bytes).enumerate() {
+        let bgra = &mut self.bgra;
+        pool.scope(|s| {
+            for (band_idx, band_bgra) in bgra.chunks_mut(rows_per_band * row_bytes).enumerate() {
                 let band_y0 = (band_idx * rows_per_band) as i32;
                 let band_rows = band_bgra.len() / row_bytes;
                 let band_y1 = band_y0 + band_rows as i32;
-                s.spawn(move || {
+                s.spawn(move |_| {
                     for tri in tris {
                         if tri.max_y < band_y0 || tri.min_y >= band_y1 {
                             continue;
@@ -509,29 +529,16 @@ impl Framebuffer {
             if a == 0 {
                 continue;
             }
-            let inv_a = 255 - a;
-            let blue_a = u32::from(rgb[2]) * a;
-            let green_a = u32::from(rgb[1]) * a;
-            let red_a = u32::from(rgb[0]) * a;
+            let src_a =
+                bgr_lanes(u32::from(rgb[2]), u32::from(rgb[1]), u32::from(rgb[0])) * u64::from(a);
+            let inv_a = u64::from(255 - a);
             let off = y * row_bytes;
             let (b0, b1) = self.field_spans.get(y).copied().unwrap_or((0, 0));
             if b0 < b1 {
-                for dst in self.bgra[off..off + b0].as_chunks_mut::<4>().0 {
-                    dst[0] = div255(blue_a + u32::from(dst[0]) * inv_a);
-                    dst[1] = div255(green_a + u32::from(dst[1]) * inv_a);
-                    dst[2] = div255(red_a + u32::from(dst[2]) * inv_a);
-                }
-                for dst in self.bgra[off + b1..off + row_bytes].as_chunks_mut::<4>().0 {
-                    dst[0] = div255(blue_a + u32::from(dst[0]) * inv_a);
-                    dst[1] = div255(green_a + u32::from(dst[1]) * inv_a);
-                    dst[2] = div255(red_a + u32::from(dst[2]) * inv_a);
-                }
+                tint_row(&mut self.bgra[off..off + b0], src_a, inv_a);
+                tint_row(&mut self.bgra[off + b1..off + row_bytes], src_a, inv_a);
             } else {
-                for dst in self.bgra[off..off + row_bytes].as_chunks_mut::<4>().0 {
-                    dst[0] = div255(blue_a + u32::from(dst[0]) * inv_a);
-                    dst[1] = div255(green_a + u32::from(dst[1]) * inv_a);
-                    dst[2] = div255(red_a + u32::from(dst[2]) * inv_a);
-                }
+                tint_row(&mut self.bgra[off..off + row_bytes], src_a, inv_a);
             }
         }
     }
@@ -992,7 +999,7 @@ impl Framebuffer {
                     }
                     let off = (row_off + px as usize) * 4;
                     blend_fast(
-                        &mut self.bgra[off..off + 4],
+                        pixel_mut(&mut self.bgra, off),
                         u32::from(sample[0]),
                         u32::from(sample[1]),
                         u32::from(sample[2]),
@@ -1020,7 +1027,7 @@ impl Framebuffer {
                     }
                     let off = (row_off + px as usize) * 4;
                     blend_fast(
-                        &mut self.bgra[off..off + 4],
+                        pixel_mut(&mut self.bgra, off),
                         u32::from(sample[0]),
                         u32::from(sample[1]),
                         u32::from(sample[2]),
@@ -1073,7 +1080,7 @@ impl Framebuffer {
                     continue;
                 }
                 let off = (row_off + px as usize) * 4;
-                blend_fast(&mut self.bgra[off..off + 4], r, g, b, a, BlendMode::Alpha);
+                blend_fast(pixel_mut(&mut self.bgra, off), r, g, b, a, BlendMode::Alpha);
             }
         }
     }
@@ -1329,11 +1336,7 @@ fn raster_prepared_textured(
                                     *dst = [px[2], px[1], px[0], 255];
                                 } else {
                                     let a = u32::from(sa);
-                                    let inv_a = 255 - a;
-                                    dst[0] = div255(u32::from(px[2]) * a + u32::from(dst[0]) * inv_a);
-                                    dst[1] = div255(u32::from(px[1]) * a + u32::from(dst[1]) * inv_a);
-                                    dst[2] = div255(u32::from(px[0]) * a + u32::from(dst[2]) * inv_a);
-                                    dst[3] = 255;
+                                blend_over(dst, bgr_lanes(u32::from(px[2]), u32::from(px[1]), u32::from(px[0])), a);
                                 }
                             }
                         }
@@ -1352,11 +1355,7 @@ fn raster_prepared_textured(
                                 if alpha == 0 {
                                     continue;
                                 }
-                                let inv_a = 255 - alpha;
-                                dst[0] = div255(u32::from(px[2]) * alpha + u32::from(dst[0]) * inv_a);
-                                dst[1] = div255(u32::from(px[1]) * alpha + u32::from(dst[1]) * inv_a);
-                                dst[2] = div255(u32::from(px[0]) * alpha + u32::from(dst[2]) * inv_a);
-                                dst[3] = 255;
+                            blend_over(dst, bgr_lanes(u32::from(px[2]), u32::from(px[1]), u32::from(px[0])), alpha);
                             }
                         }
                         (BlendMode::Alpha, false, _) => {
@@ -1377,11 +1376,7 @@ fn raster_prepared_textured(
                                 let sr = ((u32::from(px[0]) * ur) >> 8).min(255);
                                 let sg = ((u32::from(px[1]) * ug) >> 8).min(255);
                                 let sb = ((u32::from(px[2]) * ub) >> 8).min(255);
-                                let inv_a = 255 - alpha;
-                                dst[0] = div255(sb * alpha + u32::from(dst[0]) * inv_a);
-                                dst[1] = div255(sg * alpha + u32::from(dst[1]) * inv_a);
-                                dst[2] = div255(sr * alpha + u32::from(dst[2]) * inv_a);
-                                dst[3] = 255;
+                            blend_over(dst, bgr_lanes(sb, sg, sr), alpha);
                             }
                         }
                         (BlendMode::Additive, true, true) => {
@@ -1395,10 +1390,7 @@ fn raster_prepared_textured(
                                 if a == 0 {
                                     continue;
                                 }
-                                dst[0] = (u32::from(dst[0]) + div255_u32(u32::from(px[2]) * a)).min(255) as u8;
-                                dst[1] = (u32::from(dst[1]) + div255_u32(u32::from(px[1]) * a)).min(255) as u8;
-                                dst[2] = (u32::from(dst[2]) + div255_u32(u32::from(px[0]) * a)).min(255) as u8;
-                                dst[3] = 255;
+                            blend_add(dst, bgr_lanes(u32::from(px[2]), u32::from(px[1]), u32::from(px[0])), a);
                             }
                         }
                         (BlendMode::Additive, true, false) => {
@@ -1416,10 +1408,7 @@ fn raster_prepared_textured(
                                 if alpha == 0 {
                                     continue;
                                 }
-                                dst[0] = (u32::from(dst[0]) + div255_u32(u32::from(px[2]) * alpha)).min(255) as u8;
-                                dst[1] = (u32::from(dst[1]) + div255_u32(u32::from(px[1]) * alpha)).min(255) as u8;
-                                dst[2] = (u32::from(dst[2]) + div255_u32(u32::from(px[0]) * alpha)).min(255) as u8;
-                                dst[3] = 255;
+                            blend_add(dst, bgr_lanes(u32::from(px[2]), u32::from(px[1]), u32::from(px[0])), alpha);
                             }
                         }
                         (BlendMode::Additive, false, _) => {
@@ -1440,10 +1429,7 @@ fn raster_prepared_textured(
                                 let sr = ((u32::from(px[0]) * ur) >> 8).min(255);
                                 let sg = ((u32::from(px[1]) * ug) >> 8).min(255);
                                 let sb = ((u32::from(px[2]) * ub) >> 8).min(255);
-                                dst[0] = (u32::from(dst[0]) + div255_u32(sb * alpha)).min(255) as u8;
-                                dst[1] = (u32::from(dst[1]) + div255_u32(sg * alpha)).min(255) as u8;
-                                dst[2] = (u32::from(dst[2]) + div255_u32(sr * alpha)).min(255) as u8;
-                                dst[3] = 255;
+                            blend_add(dst, bgr_lanes(sb, sg, sr), alpha);
                             }
                         }
                     }
@@ -1471,11 +1457,7 @@ fn raster_prepared_textured(
                                 if alpha == 0 {
                                     continue;
                                 }
-                                let inv_a = 255 - alpha;
-                                dst[0] = div255(u32::from(px[2]) * alpha + u32::from(dst[0]) * inv_a);
-                                dst[1] = div255(u32::from(px[1]) * alpha + u32::from(dst[1]) * inv_a);
-                                dst[2] = div255(u32::from(px[0]) * alpha + u32::from(dst[2]) * inv_a);
-                                dst[3] = 255;
+                            blend_over(dst, bgr_lanes(u32::from(px[2]), u32::from(px[1]), u32::from(px[0])), alpha);
                             }
                         }
                         (BlendMode::Alpha, false) => {
@@ -1496,11 +1478,7 @@ fn raster_prepared_textured(
                                 let sr = ((u32::from(px[0]) * ur) >> 8).min(255);
                                 let sg = ((u32::from(px[1]) * ug) >> 8).min(255);
                                 let sb = ((u32::from(px[2]) * ub) >> 8).min(255);
-                                let inv_a = 255 - alpha;
-                                dst[0] = div255(sb * alpha + u32::from(dst[0]) * inv_a);
-                                dst[1] = div255(sg * alpha + u32::from(dst[1]) * inv_a);
-                                dst[2] = div255(sr * alpha + u32::from(dst[2]) * inv_a);
-                                dst[3] = 255;
+                            blend_over(dst, bgr_lanes(sb, sg, sr), alpha);
                             }
                         }
                         (BlendMode::Additive, _) => {
@@ -1527,10 +1505,7 @@ fn raster_prepared_textured(
                                         ((u32::from(px[2]) * ub) >> 8).min(255),
                                     )
                                 };
-                                dst[0] = (u32::from(dst[0]) + div255_u32(sb * alpha)).min(255) as u8;
-                                dst[1] = (u32::from(dst[1]) + div255_u32(sg * alpha)).min(255) as u8;
-                                dst[2] = (u32::from(dst[2]) + div255_u32(sr * alpha)).min(255) as u8;
-                                dst[3] = 255;
+                            blend_add(dst, bgr_lanes(sb, sg, sr), alpha);
                             }
                         }
                     }
@@ -1774,29 +1749,72 @@ const fn div255(x: u32) -> u8 {
 }
 
 #[inline]
-fn blend_fast(dst: &mut [u8], sr: u32, sg: u32, sb: u32, a: u32, blend: BlendMode) {
+fn blend_fast(dst: &mut [u8; 4], sr: u32, sg: u32, sb: u32, a: u32, blend: BlendMode) {
     match blend {
-        BlendMode::Alpha => {
-            if a == 255 {
-                dst[0] = sb as u8;
-                dst[1] = sg as u8;
-                dst[2] = sr as u8;
-                dst[3] = 255;
-            } else {
-                let inv_a = 255 - a;
-                dst[0] = div255(sb * a + u32::from(dst[0]) * inv_a);
-                dst[1] = div255(sg * a + u32::from(dst[1]) * inv_a);
-                dst[2] = div255(sr * a + u32::from(dst[2]) * inv_a);
-                dst[3] = 255;
-            }
-        }
-        BlendMode::Additive => {
-            dst[0] = (u32::from(dst[0]) + div255_u32(sb * a)).min(255) as u8;
-            dst[1] = (u32::from(dst[1]) + div255_u32(sg * a)).min(255) as u8;
-            dst[2] = (u32::from(dst[2]) + div255_u32(sr * a)).min(255) as u8;
-            dst[3] = 255;
-        }
+        BlendMode::Alpha if a == 255 => *dst = [sb as u8, sg as u8, sr as u8, 255],
+        BlendMode::Alpha => blend_over(dst, bgr_lanes(sb, sg, sr), a),
+        BlendMode::Additive => blend_add(dst, bgr_lanes(sb, sg, sr), a),
     }
+}
+
+/// Blends a premultiplied constant colour (`src_a`, lanes from [`bgr_lanes`] times alpha) over
+/// every pixel of `row`, keeping each pixel's alpha byte.
+#[inline]
+fn tint_row(row: &mut [u8], src_a: u64, inv_a: u64) {
+    for dst in row.as_chunks_mut::<4>().0 {
+        let d = bgr_lanes(u32::from(dst[0]), u32::from(dst[1]), u32::from(dst[2]));
+        let x = div255_lanes(src_a + d * inv_a);
+        *dst = [x as u8, (x >> 16) as u8, (x >> 32) as u8, dst[3]];
+    }
+}
+
+/// The BGRA pixel at byte offset `off`.
+#[inline]
+fn pixel_mut(bgra: &mut [u8], off: usize) -> &mut [u8; 4] {
+    bgra[off..off + 4]
+        .as_mut_array()
+        .expect("a 4-byte range is a pixel")
+}
+
+/// Mask of the three 16-bit colour lanes used by [`bgr_lanes`].
+const LANES: u64 = 0x00FF_00FF_00FF;
+
+/// Packs B, G, R (each `<= 255`) into separate 16-bit lanes so one multiply scales all three
+/// channels; products up to `255 * 255` stay inside their lane.
+#[inline]
+const fn bgr_lanes(b: u32, g: u32, r: u32) -> u64 {
+    b as u64 | (g as u64) << 16 | (r as u64) << 32
+}
+
+/// [`div255_u32`] applied to every lane at once (each lane `<= 65025`); bit-identical per channel.
+#[inline]
+const fn div255_lanes(x: u64) -> u64 {
+    let t = x + 0x0080_0080_0080;
+    ((t + ((t >> 8) & LANES)) >> 8) & LANES
+}
+
+/// Writes the low byte of each lane back as B, G, R with an opaque alpha.
+#[inline]
+const fn store_lanes(dst: &mut [u8; 4], x: u64) {
+    *dst = [x as u8, (x >> 16) as u8, (x >> 32) as u8, 255];
+}
+
+/// `dst = (src * a + dst * (255 - a)) / 255` per channel, rounded as [`div255`].
+#[inline]
+fn blend_over(dst: &mut [u8; 4], src: u64, a: u32) {
+    let a = u64::from(a);
+    let d = bgr_lanes(u32::from(dst[0]), u32::from(dst[1]), u32::from(dst[2]));
+    store_lanes(dst, div255_lanes(src * a + d * (255 - a)));
+}
+
+/// `dst = min(255, dst + src * a / 255)` per channel, rounded as [`div255_u32`].
+#[inline]
+fn blend_add(dst: &mut [u8; 4], src: u64, a: u32) {
+    let d = bgr_lanes(u32::from(dst[0]), u32::from(dst[1]), u32::from(dst[2]));
+    let sum = d + div255_lanes(src * u64::from(a));
+    // A lane above 255 has bit 8 set; spreading it over the low byte saturates that channel.
+    let over = (sum >> 8) & 0x0001_0001_0001;
+    store_lanes(dst, sum | (over * 0xFF));
 }
 
 /// Clips a triangle against the near plane `clip.w >= 1.0` (prevents behind-camera inversion).

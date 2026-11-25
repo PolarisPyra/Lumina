@@ -54,7 +54,14 @@ pub enum PlayNoteKind {
     Damage,
     Hold,
     Slide,
-    Air { down: bool, dir: Direction, inverted: bool, on_flick: bool },
+    Air {
+        down: bool,
+        dir: Direction,
+        inverted: bool,
+        on_flick: bool,
+        /// `gw`: an AIR-HOLD/AIR-SLIDE starts on this AIR note (its judge popup is drawn behind).
+        chains_air_long: bool,
+    },
     AirHold { inverted: bool },
     AirSlide { inverted: bool },
     AirCrush { color: u8, head_judged: bool },
@@ -141,6 +148,7 @@ pub struct BarLine {
 }
 
 /// Compiled UMIGURI chart ready for real-time gameplay and 3D rendering.
+#[expect(clippy::struct_excessive_bools, reason = "independent chart-wide facts the renderer branches on")]
 #[derive(Debug, Clone)]
 pub struct CompiledChart {
     pub notes: Vec<CompiledNote>,
@@ -154,6 +162,10 @@ pub struct CompiledChart {
     /// `true` when the chart uses non-unit scroll speeds (`TIL`) or note speed mods (`SPDMOD`),
     /// disabling simple chronological time-window culling in the renderer.
     pub has_scroll_mods: bool,
+    /// Whether any DAMAGE note exists (its FX textures are decoded before playback reaches one).
+    pub has_damage: bool,
+    /// Whether any AIR-CRUSH note exists (as `has_damage`, for the AIR-CRUSH textures).
+    pub has_air_crush: bool,
     tracks: Vec<TimelineTrack>,
     default_timeline: i32,
 }
@@ -233,8 +245,21 @@ impl CompiledChart {
 
         let has_scroll_mods = !chart.events.scroll_speeds.is_empty() || !chart.events.note_speeds.is_empty();
         let default_timeline = chart.meta.main_timeline;
+        let has_damage = notes.iter().any(|n| n.kind == PlayNoteKind::Damage);
+        let has_air_crush = notes.iter().any(|n| matches!(n.kind, PlayNoteKind::AirCrush { .. }));
 
-        Self { notes, bar_lines, total_notes, easy_tap, end_time, has_scroll_mods, tracks, default_timeline }
+        Self {
+            notes,
+            bar_lines,
+            total_notes,
+            easy_tap,
+            end_time,
+            has_scroll_mods,
+            has_damage,
+            has_air_crush,
+            tracks,
+            default_timeline,
+        }
     }
 
     /// Evaluates the integrated scroll-speed timeline at `time` on `timeline`.
@@ -477,11 +502,21 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
             let down = matches!(note.direction, Direction::Down | Direction::DownLeft | Direction::DownRight);
             let inverted = note.ex_attr == ExAttr::Invert;
             let dir = mirror_direction(note.direction, mirror);
+            let chains_air_long = note
+                .children
+                .iter()
+                .any(|c| matches!(c.kind, NoteKind::AirHold | NoteKind::AirSlide) && c.long_attr == LongAttr::Begin);
             let id = *next_id;
             *next_id += 1;
             out.push(CompiledNote {
                 id,
-                kind: PlayNoteKind::Air { down, dir, inverted, on_flick: parent_kind == Some(NoteKind::Flick) },
+                kind: PlayNoteKind::Air {
+                    down,
+                    dir,
+                    inverted,
+                    on_flick: parent_kind == Some(NoteKind::Flick),
+                    chains_air_long,
+                },
                 tick: note.tick.0,
                 time,
                 lane,

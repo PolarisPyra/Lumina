@@ -192,7 +192,7 @@ const MAIN_MENU_EN: &[Menu] = &[
             Item::Separator,
             Item::Command { label: "Convert to image...", id: 32955, shortcut: None },
             Item::Separator,
-            Item::Command { label: "Quit", id: 57665, shortcut: None },
+            Item::Command { label: "Quit", id: 57665, shortcut: Some("Meta+Q") },
         ],
     },
     Menu {

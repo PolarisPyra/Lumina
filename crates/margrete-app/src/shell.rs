@@ -88,6 +88,8 @@ const SONG_ID_REQUIRED: u16 = 353;
 const EXPORT_SUCCEEDED: u16 = 384;
 /// Status bar text while nothing else is reported (string 57345).
 const READY: u16 = 57345;
+/// File > Quit (`ID_APP_EXIT`).
+const QUIT_ID: u16 = 57665;
 /// Title line of the Calculate Combo report (string 387).
 const COMBO_REPORT: u16 = 387;
 /// The notice after View > Language chooses another language; Margrete has it in English only,
@@ -102,6 +104,9 @@ const DEFAULT_SNAP: i32 = 240;
 const DEFAULT_ZOOM: i32 = 2;
 /// Pixels within which a dragged Curved SLIDE anchor snaps to the begin or end of a slide.
 const SNAP_PIXELS: f32 = 8.0;
+/// How far the pointer may travel between pressing and releasing on an event label and still
+/// count as a click, which opens the label's dialog instead of moving the event.
+const CLICK_SLOP: f32 = 4.0;
 /// Wheel units of one notch (`WHEEL_DELTA`).
 const WHEEL_NOTCH: i32 = 120;
 /// Lines GPUI reports for one wheel notch on Linux (its `SCROLL_LINES`, under X11 and Wayland).
@@ -139,12 +144,13 @@ enum Tool {
     Attribute,
 }
 
-/// A drag of the tap-run brush ([`brush`]): the press and the pointer, as fractional lane and
-/// snapped tick.
+/// A drag of the note brush ([`brush`]): the press and the pointer, as fractional lane and
+/// snapped tick, and whether it is the erase brush (Eraser+Alt).
 #[derive(Debug, Clone, Copy)]
 struct BrushDrag {
     from: (f32, i32),
     to: (f32, i32),
+    erase: bool,
 }
 
 /// A drag of the Select tool (`CMouseActionSelect2`) or the Eraser (`CMouseActionEraseNotes2`).
@@ -408,12 +414,16 @@ enum Command {
     Repeat { count: u32, mirrored: bool, linked: bool },
     /// Unlink Repeats in the chart context menu: stops keeping linked repeats equal.
     UnlinkRepeats,
-    /// Tap-Run Brush > pattern in the chart context menu: the pattern of the brush ([`brush`]).
+    /// Note Brush > pattern in the chart context menu: the pattern of the brush ([`brush`]).
     BrushPattern(brush::Pattern),
-    /// Tap-Run Brush > Step in the chart context menu: the lane step of the brush.
+    /// Note Brush > Step in the chart context menu: the lane step of the brush.
     BrushStep(i32),
-    /// Tap-Run Brush > Taper in the chart context menu: whether the brush narrows along a run.
+    /// Note Brush > Taper in the chart context menu: whether the brush narrows along a run.
     ToggleBrushTaper,
+    /// Note Brush > Mirrored in the chart context menu: whether the run is flipped.
+    ToggleBrushMirrored,
+    /// Note Brush > Replace Overlapping Notes in the chart context menu.
+    ToggleBrushReplace,
     /// Slide Presets in the chart context menu: SLIDEs of a shape at the right-click
     /// ([`slide_presets`]).
     SlidePreset(slide_presets::Preset),
@@ -465,7 +475,7 @@ impl Command {
             32776 => Some(Self::ChartProperty),
             32783 => Some(Self::Export { save_as: false }),
             32901 => Some(Self::Export { save_as: true }),
-            57665 => Some(Self::Quit),
+            QUIT_ID => Some(Self::Quit),
             32786 => Some(Self::ZoomIn),
             32787 => Some(Self::ZoomOut),
             32841 => Some(Self::ToggleControlNotes),
@@ -623,10 +633,15 @@ pub struct Shell {
     /// started, as MFC sizes its `CRecentFileList` once.
     recent_count: usize,
     marquee: Option<Marquee>,
-    /// Settings of the tap-run brush.
+    /// Settings of the note brush.
     brush: brush::Brush,
-    /// The tap-run brush drag under way.
+    /// The note brush drag under way.
     brushing: Option<BrushDrag>,
+    /// The points the note brush's pointer went through, as fractional lane and snapped tick.
+    brush_path: Vec<(f32, i32)>,
+    /// The chart the note brush's release will leave, and its notes drawn as ghosts meanwhile,
+    /// each with whether it is marked (it lands on a note, or the erase brush removes it).
+    brush_preview: Option<(Rc<Chart>, BrushGhosts)>,
     carry: Option<Carry>,
     stretch: Option<Stretch>,
     stroke: Option<Stroke>,
@@ -643,6 +658,9 @@ pub struct Shell {
     erased_event: Option<Object>,
     /// The event label being dragged vertically to a new tick (`MargreteViewMouseActionMoveEvent`).
     event_drag: Option<Object>,
+    /// The event label pressed and not yet dragged past [`CLICK_SLOP`], with where it was pressed;
+    /// releasing it there opens the label's dialog.
+    event_click: Option<(Object, Point<Pixels>)>,
     /// The reference image the Eraser was pressed on (`CMouseActionReferenceImageErase`).
     erased_image: Option<usize>,
     image_drag: Option<ImageDrag>,
@@ -813,13 +831,16 @@ impl Shell {
             extensions: extensions::find(&settings.plugins),
             alerts: Vec::new(),
             recent_count: usize::try_from(settings.mru_files).unwrap_or(0),
+            brush: settings.brush,
             settings,
             settings_dir,
             marquee: None,
-            brush: brush::Brush::default(),
             brushing: None,
+            brush_path: Vec::new(),
+            brush_preview: None,
             erased_event: None,
             event_drag: None,
+            event_click: None,
             erased_image: None,
             image_drag: None,
             curved_slides: CurvedSlides::default(),
@@ -900,6 +921,7 @@ impl Shell {
     /// by then.
     fn save_settings(&mut self) {
         self.settings.snap_tick = self.snap;
+        self.settings.brush = self.brush;
         if let Err(error) = self.settings.save(&self.settings_dir) {
             eprintln!("Cannot write the preferences in {}: {error}", self.settings_dir.display());
         }
@@ -931,6 +953,8 @@ impl Shell {
         self.marquee = None;
         self.preset_placer = None;
         self.brushing = None;
+        self.brush_path.clear();
+        self.brush_preview = None;
         self.erased_event = None;
         self.erased_image = None;
         self.image_drag = None;
@@ -1403,7 +1427,12 @@ impl Shell {
             Command::FillAlongSlide(id) => self.fill_along_slide(id),
             Command::SimplifySlides(id) => self.simplify_slides(id),
             Command::Repeat { count, mirrored, linked } => self.repeat_selection(count, mirrored, linked),
-            Command::UnlinkRepeats | Command::BrushPattern(_) | Command::BrushStep(_) | Command::ToggleBrushTaper
+            Command::UnlinkRepeats
+            | Command::BrushPattern(_)
+            | Command::BrushStep(_)
+            | Command::ToggleBrushTaper
+            | Command::ToggleBrushMirrored
+            | Command::ToggleBrushReplace
             | Command::ToggleStampMirrored | Command::StampScale(_) => self.set_tool(command),
             Command::SlidePreset(_) | Command::AirShape(_) | Command::FlatOutline(_) | Command::ImportOutline => {
                 self.shape_command(command, window, cx);
@@ -1630,6 +1659,16 @@ impl Shell {
             return;
         }
         if self.dialog.is_some() || self.bpm_dialog.is_some() {
+            return;
+        }
+        // `F8` shows/hides the UMIGURI quick-controls strip while the 3D view is open.
+        if event.keystroke.key == "f8"
+            && !event.keystroke.modifiers.modified()
+            && self.panes.is_shown(panes::PaneKind::Umiguri)
+        {
+            self.panes.umiguri_controls_shown ^= true;
+            cx.notify();
+            cx.stop_propagation();
             return;
         }
         if self.umiguri_key_down(&event.keystroke) {
@@ -1863,6 +1902,7 @@ impl Shell {
         }
         self.stroke = None;
         self.event_drag = None;
+        self.event_click = None;
         self.image_drag = None;
         self.curved_drag = None;
         self.curved_group = None;
@@ -1875,6 +1915,8 @@ impl Shell {
         self.marquee = None;
         self.preset_placer = None;
         self.brushing = None;
+        self.brush_path.clear();
+        self.brush_preview = None;
         self.erased_event = None;
         self.erased_image = None;
     }
@@ -1943,16 +1985,26 @@ impl Shell {
     }
 
     /// Calls `tick` every `interval` until the returned task is dropped.
+    ///
+    /// Ticks are scheduled against fixed deadlines, so time spent in `tick` and in rendering
+    /// doesn't stretch the period (a plain sleep-after-tick loop drifted to ~90 Hz at 120 Hz).
+    /// After a stall the schedule restarts from now instead of firing a burst of catch-up ticks.
     fn every(
         interval: Duration,
         cx: &mut Context<Self>,
         mut tick: impl FnMut(&mut Self, &mut Context<Self>) + 'static,
     ) -> Task<()> {
         cx.spawn(async move |this, cx| {
+            let mut deadline = Instant::now() + interval;
             loop {
-                cx.background_executor().timer(interval).await;
+                cx.background_executor().timer(deadline.saturating_duration_since(Instant::now())).await;
                 if this.update(cx, &mut tick).is_err() {
                     break;
+                }
+                deadline += interval;
+                let now = Instant::now();
+                if deadline < now {
+                    deadline = now + interval;
                 }
             }
         })
@@ -2094,7 +2146,9 @@ impl Shell {
         } else if self.tool == Tool::Pen && event.click_count == 2 && self.switch_note(found.as_ref()) {
             // NoteDblClk took the double click.
             self.selection.clear();
-        } else if let Some(Hit::Event(object)) = found.as_ref().filter(|_| self.tool == Tool::Pen && event.click_count == 2) {
+        } else if let Some(Hit::Event(object)) =
+            found.as_ref().filter(|_| matches!(self.tool, Tool::Pen | Tool::Select) && event.click_count == 2)
+        {
             // NoteDblClk on an event label; the dialog sets the event as its own history step.
             self.selection.clear();
             self.pressed = None;
@@ -2105,15 +2159,17 @@ impl Shell {
             // MoveAirCrushInterval (`FUN_1400a7490`).
             self.selection.clear();
             self.stroke = Some(Stroke { note: crush.clone(), grip: Grip::Interval });
-        } else if self.tool == Tool::Pen
-            && event.modifiers.alt
-            && found.is_none()
+        } else if event.modifiers.alt
             && (layout.field.0..=layout.field.1).contains(&x)
+            && ((self.tool == Tool::Pen && found.is_none())
+                || (self.tool == Tool::Eraser && !matches!(found, Some(Hit::Event(_) | Hit::ImageBody(_)))))
         {
-            // Alt+drag on empty space in Pen mode paints a tap-run brush.
+            // Alt+drag on empty space in Pen mode paints a note brush; with the Eraser anywhere
+            // on the field, the erase brush.
             self.selection.clear();
             let at = self.pointer(event.position);
-            self.brushing = Some(BrushDrag { from: at, to: at });
+            self.brushing = Some(BrushDrag { from: at, to: at, erase: self.tool == Tool::Eraser });
+            self.brush_path = vec![at];
             self.paint_brush();
         } else if self.tool == Tool::Pen
             && (pen::applies(self.note_type, &self.chart, found.as_ref(), (layout.field.0..=layout.field.1).contains(&x))
@@ -2126,9 +2182,12 @@ impl Shell {
         } else if let Some((note, grip)) = (self.tool == Tool::Pen).then(|| self.grip(found.as_ref(), x, y)).flatten() {
             self.selection.clear();
             self.stroke = Some(Stroke { note, grip });
-        } else if let Some(Hit::Event(object)) = found.as_ref().filter(|_| self.tool == Tool::Pen) {
+        } else if let Some(Hit::Event(object)) = found.as_ref().filter(|_| matches!(self.tool, Tool::Pen | Tool::Select)) {
+            // The port also takes the label with the Select tool; a click without a drag opens
+            // its dialog on release, a drag moves the event.
             self.selection.clear();
             self.event_drag = Some(object.clone());
+            self.event_click = Some((object.clone(), event.position));
         } else if let Some(Hit::Event(object)) = found.as_ref().filter(|_| self.tool == Tool::Eraser) {
             self.erased_event = Some(object.clone());
         } else if let Some(&Hit::ImageBody(index)) = found.as_ref().filter(|_| self.tool == Tool::Eraser) {
@@ -2281,7 +2340,7 @@ impl Shell {
         });
     }
 
-    /// Unlink Repeats, Tap-Run Brush > pattern, Step and Taper, and Stamp Pattern > Mirrored and
+    /// Unlink Repeats, Note Brush > pattern, Step and Taper, and Stamp Pattern > Mirrored and
     /// Time ×N in the chart context menu.
     fn set_tool(&mut self, command: Command) {
         match command {
@@ -2289,6 +2348,8 @@ impl Shell {
             Command::BrushStep(step) => self.brush.step = step,
             Command::UnlinkRepeats => self.links.clear(),
             Command::ToggleBrushTaper => self.brush.taper = !self.brush.taper,
+            Command::ToggleBrushMirrored => self.brush.mirrored = !self.brush.mirrored,
+            Command::ToggleBrushReplace => self.brush.replace = !self.brush.replace,
             Command::ToggleStampMirrored => self.stamp.0 = !self.stamp.0,
             Command::StampScale(percent) => self.stamp.1 = percent,
             _ => {}
@@ -2559,7 +2620,7 @@ impl Shell {
         self.message = format!("Simplified {} of {} slides", slides.len(), paths.len()).into();
     }
 
-    /// Moves the tap-run brush's end to `position`; returns whether it changed.
+    /// Moves the note brush's end to `position`; returns whether it changed.
     fn drag_brush(&mut self, position: Point<Pixels>) -> bool {
         let Some(drag) = self.brushing else { return false };
         let to = self.pointer(position);
@@ -2567,15 +2628,20 @@ impl Shell {
         let moved = to.0 != drag.to.0 || to.1 != drag.to.1;
         if moved {
             self.brushing = Some(BrushDrag { to, ..drag });
+            self.brush_path.push(to);
             self.paint_brush();
         }
         moved
     }
 
-    /// Redraws the tap-run brush's notes on the chart as it was at the press, and tells its
-    /// settings and keys in the status bar.
+    /// Redraws the note brush's notes as ghosts over the chart as it was at the press, works out
+    /// the chart its release leaves, and tells its settings and keys in the status bar.
     fn paint_brush(&mut self) {
-        let (Some(drag), Some(before)) = (self.brushing, self.pressed.as_ref()) else { return };
+        let (Some(drag), Some(before)) = (self.brushing, self.pressed.clone()) else { return };
+        if drag.erase {
+            self.paint_erase_brush(drag, &before);
+            return;
+        }
         let snap = self.snap.max(1);
         let (first, last) = (drag.from.1.min(drag.to.1), drag.from.1.max(drag.to.1));
         let mut ticks = vec![first];
@@ -2590,42 +2656,159 @@ impl Shell {
         if drag.to.1 < drag.from.1 {
             ticks.reverse();
         }
-        let note_type = if matches!(self.note_type, NoteType::ExTap | NoteType::Flick | NoteType::Damage) { self.note_type } else { NoteType::Tap };
-        let mut chart = Chart::clone(before);
-        for stamp in self.brush.run(&ticks, drag.from.0, drag.to.0, self.note_width) {
+        // Short notes are brushed as they are; an AIR goes onto a TAP; anything else becomes a TAP.
+        let air = matches!(
+            self.note_type,
+            NoteType::AirUp
+                | NoteType::AirUpLeft
+                | NoteType::AirUpRight
+                | NoteType::AirDown
+                | NoteType::AirDownLeft
+                | NoteType::AirDownRight
+        );
+        let (note_type, unsupported) = match self.note_type {
+            kind @ (NoteType::Tap | NoteType::ExTap | NoteType::Flick | NoteType::Damage) => (kind, false),
+            _ => (NoteType::Tap, !air),
+        };
+        let field = if before.meta.extended_field { (-FIELD_LANES, 2 * FIELD_LANES) } else { (0, FIELD_LANES) };
+        let path: Vec<f32> = ticks.iter().map(|&tick| brush::lane_on_path(&self.brush_path, tick)).collect();
+        let stamps = self.brush.run(&ticks, drag.from.0, drag.to.0, &path, self.note_width, field);
+        let ghost_of = |note_type, stamp: &brush::Stamp| {
+            ghost_note_for(note_type, stamp.width, 0.0, stamp.tick, 1)
+                .map(|ghost| timeline::GhostNote { x: stamp.x, width: stamp.width, tick: stamp.tick, ..ghost })
+        };
+        let mut ghosts = Vec::new();
+        let mut placed = Vec::new();
+        let mut replaced = Vec::new();
+        let mut skipped = 0;
+        for stamp in &stamps {
+            let blocking = brush_blocking(&before, stamp);
+            let place = match &blocking {
+                BrushBlocking::Free => true,
+                BrushBlocking::Short(roots) if self.brush.replace => {
+                    replaced.extend_from_slice(roots);
+                    true
+                }
+                BrushBlocking::Short(_) | BrushBlocking::Long => false,
+            };
+            let warn = !matches!(blocking, BrushBlocking::Free);
+            skipped += usize::from(!place);
+            ghosts.extend(ghost_of(note_type, stamp).map(|ghost| (ghost, warn)));
+            if air {
+                ghosts.extend(ghost_of(self.note_type, stamp).map(|ghost| (ghost, warn)));
+            }
+            if place {
+                placed.push(*stamp);
+            }
+        }
+        let mut chart = Chart::clone(&before);
+        replaced.sort_unstable();
+        replaced.dedup();
+        for &root in replaced.iter().rev() {
+            chart.notes.remove(root);
+        }
+        for stamp in &placed {
             let pen = Pen { note_type, width: stamp.width, snap, timeline: self.timeline };
             #[expect(clippy::cast_precision_loss, reason = "lanes are small")]
             let lane = stamp.x as f32 + stamp.width as f32 * 0.5;
-            pen::place(&mut chart, &pen, None, lane, stamp.tick);
+            let tap = pen::place(&mut chart, &pen, None, lane, stamp.tick);
+            if air && let Some(tap) = tap {
+                let pen = Pen { note_type: self.note_type, ..pen };
+                pen::place(&mut chart, &pen, Some(&Hit::Note(tap)), lane, stamp.tick);
+            }
         }
-        self.chart = Rc::new(chart);
+        // The notes stay ghosts until the release adds them (see `on_up`).
+        self.brush_preview = Some((Rc::new(chart), ghosts.into()));
+        self.brush_status(placed.len(), skipped, replaced.len(), unsupported);
+    }
+
+    /// Tells the note brush's run, its settings and its keys in the status bar: `placed` notes,
+    /// `skipped` and `replaced` for the stamps that landed on notes, and whether the Pen's note
+    /// type was `unsupported` and became a TAP.
+    fn brush_status(&mut self, placed: usize, skipped: usize, replaced: usize, unsupported: bool) {
         let brush = self.brush;
         let japanese = matches!(i18n::language(), i18n::Language::Japanese);
         let (english, japanese_label) = brush.pattern.label();
+        let (taper, mirrored) = (brush.taper, brush.mirrored);
+        let clash = match (skipped, replaced) {
+            (0, 0) => String::new(),
+            (0, n) if japanese => format!("・{n}個置換"),
+            (0, n) => format!(", {n} replaced"),
+            (n, _) if japanese => format!("・{n}個スキップ"),
+            (n, _) => format!(", {n} skipped"),
+        };
         self.message = if japanese {
             format!(
-                "{japanese_label}・{}個・ステップ{}・幅{}{} — Space: パターン, [ ]: ステップ, T: 先細り, Ctrl+ホイール: 幅",
-                ticks.len(),
+                "{}{japanese_label}・{}個・ステップ{}・幅{}{}{}{clash} — Space: パターン, [ ]: ステップ, T: 先細り, M: 左右反転, Ctrl+ホイール: 幅",
+                if unsupported { "このノーツはブラシ不可、TAPで配置・" } else { "" },
+                placed,
                 brush.step,
                 self.note_width,
-                if brush.taper { "・先細り" } else { "" }
+                if taper { "・先細り" } else { "" },
+                if mirrored { "・左右反転" } else { "" },
             )
         } else {
             format!(
-                "{english}: {} notes, step {}, width {}{} — Space: pattern, [ ]: step, T: taper, Ctrl+wheel: width",
-                ticks.len(),
+                "{}{english}: {} notes, step {}, width {}{}{}{clash} — Space: pattern, [ ]: step, T: taper, M: mirror, Ctrl+wheel: width",
+                if unsupported { "This note type cannot be brushed, placing TAP. " } else { "" },
+                placed,
                 brush.step,
                 self.note_width,
-                if brush.taper { ", taper" } else { "" }
+                if taper { ", taper" } else { "" },
+                if mirrored { ", mirrored" } else { "" },
             )
         }
         .into();
     }
 
-    /// Keys of the tap-run brush while it drags: Space for the next pattern, `[` and `]` for the
-    /// lane step, T for the taper. Returns whether the key was one.
+    /// The erase brush's part of [`Self::paint_brush`]: the short notes of the timeline being
+    /// edited between the press and the pointer whose lanes meet the Pen width around the drag
+    /// path at their tick are marked, and left out of the chart the release leaves.
+    fn paint_erase_brush(&mut self, drag: BrushDrag, before: &Rc<Chart>) {
+        let (first, last) = (drag.from.1.min(drag.to.1), drag.from.1.max(drag.to.1));
+        #[expect(clippy::cast_precision_loss, reason = "widths are small")]
+        let half = self.note_width as f32 * 0.5;
+        let erased: Vec<usize> = (before.notes.iter().enumerate())
+            .filter(|(_, note)| {
+                let short = matches!(note.kind, NoteKind::Tap | NoteKind::ExTap | NoteKind::Flick | NoteKind::Damage);
+                let lane = brush::lane_on_path(&self.brush_path, note.tick.0);
+                #[expect(clippy::cast_precision_loss, reason = "lanes are small")]
+                let meets = (note.x as f32) < lane + half && lane - half < (note.x + note.width) as f32;
+                short && note.timeline == self.timeline && (first..=last).contains(&note.tick.0) && meets
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let ghosts: Rc<[(timeline::GhostNote, bool)]> = (erased.iter())
+            .map(|&index| {
+                let note = &before.notes[index];
+                let ghost = timeline::GhostNote {
+                    kind: note.kind,
+                    direction: margrete_model::Direction::None,
+                    x: note.x,
+                    width: note.width,
+                    tick: note.tick.0,
+                };
+                (ghost, true)
+            })
+            .collect();
+        let mut chart = Chart::clone(before);
+        for &index in erased.iter().rev() {
+            chart.notes.remove(index);
+        }
+        self.brush_preview = Some((Rc::new(chart), ghosts));
+        let japanese = matches!(i18n::language(), i18n::Language::Japanese);
+        self.message = if japanese {
+            format!("消去ブラシ: {}個・幅{} — Ctrl+ホイール: 幅", erased.len(), self.note_width)
+        } else {
+            format!("Erase brush: {} notes, width {} — Ctrl+wheel: width", erased.len(), self.note_width)
+        }
+        .into();
+    }
+
+    /// Keys of the note brush while it drags: Space for the next pattern, `[` and `]` for the
+    /// lane step, T for the taper, M for the mirror. Returns whether the key was one.
     fn brush_key(&mut self, keystroke: &Keystroke) -> bool {
-        if self.brushing.is_none() {
+        if self.brushing.is_none_or(|drag| drag.erase) {
             return false;
         }
         match keystroke.key.as_str() {
@@ -2633,6 +2816,7 @@ impl Shell {
             "[" => self.brush.step = (self.brush.step - 1).max(1),
             "]" => self.brush.step = (self.brush.step + 1).min(brush::MAX_STEP),
             "t" => self.brush.taper = !self.brush.taper,
+            "m" => self.brush.mirrored = !self.brush.mirrored,
             _ => return false,
         }
         self.paint_brush();
@@ -2962,6 +3146,10 @@ impl Shell {
     /// the event at its own tick, timeline or bar.
     fn open_event_dialog(&mut self, object: &Object, window: &Window, cx: &mut Context<Self>) {
         use value_dialog::{Kind, Target};
+        // The dialogs are modal: a click that lands while one is open does not open another.
+        if self.dialog.is_some() || self.bpm_dialog.is_some() {
+            return;
+        }
         let list = &self.chart.events;
         let at = |tick| Target { tick, timeline: self.timeline };
         let (kind, target, value) = match *object {
@@ -3173,10 +3361,16 @@ impl Shell {
         // each make their own.
         self.stroke = None;
         self.event_drag = None;
+        self.event_click = None;
         self.image_drag = None;
         self.curved_drag = None;
         self.curved_group = None;
-        self.brushing = None;
+        self.brush_path.clear();
+        if self.brushing.take().is_some()
+            && let Some((chart, _)) = self.brush_preview.take()
+        {
+            self.chart = chart;
+        }
         self.panes.finish();
         if let Some(before) = self.pressed.take() {
             if !self.links.is_empty() {
@@ -3336,6 +3530,10 @@ impl Shell {
                 _ => {}
             }
         }
+        // The Select tool takes event labels too (see `on_view_down`).
+        if self.tool == Tool::Select && matches!(found, Some(Hit::Event(_))) {
+            return ViewCursor::SizeNs;
+        }
         if matches!(found, Some(Hit::FrameTop | Hit::FrameBottom)) && matches!(self.tool, Tool::Pen | Tool::Select) {
             return ViewCursor::SizeNs;
         }
@@ -3427,6 +3625,14 @@ impl Shell {
                 cx.notify();
             }
         } else if let Some(object) = self.event_drag.clone() {
+            // A press stays a click, and the event stays put, until the pointer leaves the slop.
+            if let Some((_, from)) = &self.event_click {
+                let (dx, dy) = (f32::from(event.position.x - from.x), f32::from(event.position.y - from.y));
+                if dx.hypot(dy) < CLICK_SLOP {
+                    return;
+                }
+                self.event_click = None;
+            }
             let tick = self.pointer(event.position).1;
             if let Some(moved) = events::move_event(Rc::make_mut(&mut self.chart), &object, Tick(tick)) {
                 if moved != object {
@@ -3745,6 +3951,10 @@ impl Shell {
         let curved_slides: Rc<[CurvedSlide]> = self.curved_slides.slides().into();
         let hidden: Rc<[ObjectId]> = self.curved_slides.hidden().into();
         let preset_preview = active.then(|| self.preset_placer.as_ref().map(|p| self.build_preset_preview(p))).flatten();
+        let ghosts: BrushGhosts = match (&self.brush_preview, active) {
+            (Some((_, ghosts)), true) => Rc::clone(ghosts),
+            _ => Rc::from([]),
+        };
         let note_index = self.note_index();
         let view = canvas(
             |_, _, _| (),
@@ -3766,6 +3976,7 @@ impl Shell {
                     &curved_slides,
                     &hidden,
                     preset_preview.as_ref(),
+                    &ghosts,
                     &selection,
                     &layout,
                     options,
@@ -4056,6 +4267,7 @@ impl Focusable for Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.advance_playback_frame(window);
         let title = self.title();
         if title != self.shown_title {
             window.set_window_title(&title);
@@ -4102,7 +4314,13 @@ impl Render for Shell {
                     if this.finish_bar(window) {
                         cx.notify();
                     }
+                    let click = this.event_click.take();
                     this.on_up(event.position, cx);
+                    // An event label clicked without a drag opens its dialog.
+                    if let Some((object, _)) = click {
+                        this.open_event_dialog(&object, window, cx);
+                        cx.notify();
+                    }
                 }),
             )
             .on_drop(cx.listener(|_this, paths: &ExternalPaths, window, cx| {
@@ -4173,10 +4391,12 @@ fn wheel_units(delta: ScrollDelta, sideways: bool) -> f32 {
 /// The command accelerator table 128 gives `keystroke`: its first entry with the key and exactly
 /// the modifiers held, as `TranslateAccelerator` matches them, or for a typed character, the
 /// first entry with that character while neither Ctrl nor Alt is held.
+///
+/// The table has no Meta entries; Meta+Q alone is added as File > Quit.
 fn accelerator(keystroke: &Keystroke) -> Option<u16> {
     let held = &keystroke.modifiers;
     if held.platform {
-        return None;
+        return (keystroke.key == "q" && !held.control && !held.alt && !held.shift).then_some(QUIT_ID);
     }
     let typed = keystroke.key_char.as_deref();
     ACCELERATORS
@@ -4366,6 +4586,42 @@ fn snap_preset_anchor(raw_lane: f32, raw_tick: i32, snap: i32, align: PresetAlig
 /// excluding global/event-track markers (BPM, TimeSignature, ScrollSpeed/TIL, NoteSpeed).
 fn select_all_notes(chart: &Chart, filter: NoteFilter) -> Selection {
     ops::select_all(chart, |kind| filter.shows(kind), false)
+}
+
+/// The note brush's ghosts, each with whether it is marked red.
+type BrushGhosts = Rc<[(timeline::GhostNote, bool)]>;
+
+/// What a note brush stamp lands on.
+enum BrushBlocking {
+    /// Nothing.
+    Free,
+    /// Short notes only, by root index; the brush may replace them.
+    Short(Vec<usize>),
+    /// A node of a HOLD or SLIDE, which the brush never replaces.
+    Long,
+}
+
+/// What the note brush `stamp` lands on in `chart`: a TAP, ExTAP, FLICK or DAMAGE, or a node of
+/// a HOLD or SLIDE other than a control point, at its tick with a lane in common.
+fn brush_blocking(chart: &Chart, stamp: &brush::Stamp) -> BrushBlocking {
+    let meets = |note: &Note| note.tick.0 == stamp.tick && note.x < stamp.x + stamp.width && stamp.x < note.x + note.width;
+    let mut short = Vec::new();
+    for (index, root) in chart.notes.iter().enumerate() {
+        if matches!(root.kind, NoteKind::Tap | NoteKind::ExTap | NoteKind::Flick | NoteKind::Damage) {
+            if meets(root) {
+                short.push(index);
+            }
+            continue;
+        }
+        if !matches!(root.kind, NoteKind::Hold | NoteKind::Slide) {
+            continue;
+        }
+        let node = |note: &&Note| !matches!(note.long_attr, LongAttr::Control | LongAttr::CurveControl) && meets(note);
+        if iter::once(root).chain(&root.children).any(|note| node(&note)) {
+            return BrushBlocking::Long;
+        }
+    }
+    if short.is_empty() { BrushBlocking::Free } else { BrushBlocking::Short(short) }
 }
 
 /// Computes the snapped translucent preview note for `GhostNote` (`settings.ghost_note`).
