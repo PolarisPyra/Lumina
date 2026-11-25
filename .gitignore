@@ -11,6 +11,9 @@
 # Sample charts and extensions
 /samples/
 
+# Design notes
+/docs/
+
 # Editor and OS clutter
 .idea/
 .vscode/
