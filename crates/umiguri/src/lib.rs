@@ -22,7 +22,7 @@ pub use engine::{
     GameEngine, Judgment, LaneGlow, LaneGlowKind, PopupEvent, Rank, ScoreSummary, SoundEvent, TimingDetail,
 };
 pub use input::{AIR_SENSOR_COUNT, GROUND_SENSOR_COUNT, InputState, TOTAL_SENSORS};
-pub use raster::RendererCache;
+pub use raster::{GpuTexture, RendererCache};
 pub use render::{ChartMeta, paint_game_view};
 pub use settings::{
     DEFAULT_KEYMAP, FieldBgTheme, FieldInfo, FieldLineColor, FieldLines, JudgeDetail, JudgePos, JudgeSeCond,

@@ -38,7 +38,7 @@ const HEIGHT_BASE: i32 = 36;
 /// ```
 #[must_use]
 pub fn write(chart: &Chart, pretty: bool) -> String {
-    let mut w = Writer { chart, pretty, out: String::new(), timeline: 0 };
+    let mut w = Writer { chart, pretty, out: String::with_capacity(2048 + chart.notes.len() * 24), timeline: 0 };
     w.line(BANNER);
     w.header();
     if pretty {
@@ -69,52 +69,51 @@ impl Writer<'_> {
     fn header(&mut self) {
         let meta = &self.chart.meta;
         let flag = |b: bool| if b { "TRUE" } else { "FALSE" };
-        let mut h = String::new();
         if self.pretty {
-            h.push_str("\n\n' Header Section\n");
+            self.out.push_str("\n\n' Header Section\n");
         }
         // `fmt::Write` for `String` never fails, so the `writeln!` results here are ignored.
-        let _ = writeln!(h, "@VER\t{VERSION}");
-        let _ = writeln!(h, "@EXVER\t{}", meta.ex_version);
-        let _ = writeln!(h, "@TITLE\t{}", meta.title);
-        let _ = writeln!(h, "@SORT\t{}", meta.sort_key);
-        let _ = writeln!(h, "@ARTIST\t{}", meta.artist);
+        let _ = writeln!(self.out, "@VER\t{VERSION}");
+        let _ = writeln!(self.out, "@EXVER\t{}", meta.ex_version);
+        let _ = writeln!(self.out, "@TITLE\t{}", meta.title);
+        let _ = writeln!(self.out, "@SORT\t{}", meta.sort_key);
+        let _ = writeln!(self.out, "@ARTIST\t{}", meta.artist);
         if !meta.genre.is_empty() {
-            let _ = writeln!(h, "@GENRE\t{}", meta.genre);
+            let _ = writeln!(self.out, "@GENRE\t{}", meta.genre);
         }
-        let _ = writeln!(h, "@DESIGN\t{}", meta.designer);
-        let _ = writeln!(h, "@DIFF\t{}", meta.difficulty.to_raw());
-        let _ = writeln!(h, "@LEVEL\t{}", meta.play_level);
+        let _ = writeln!(self.out, "@DESIGN\t{}", meta.designer);
+        let _ = writeln!(self.out, "@DIFF\t{}", meta.difficulty.to_raw());
+        let _ = writeln!(self.out, "@LEVEL\t{}", meta.play_level);
         if meta.difficulty.to_raw() == WORLDS_END {
-            let _ = writeln!(h, "@WEATTR\t{}", meta.we_attribute);
+            let _ = writeln!(self.out, "@WEATTR\t{}", meta.we_attribute);
         }
-        let _ = writeln!(h, "@CONST\t{:.5}", meta.chart_constant);
-        let _ = writeln!(h, "@SONGID\t{}", meta.song_id);
+        let _ = writeln!(self.out, "@CONST\t{:.5}", meta.chart_constant);
+        let _ = writeln!(self.out, "@SONGID\t{}", meta.song_id);
         if self.pretty {
-            h.push('\n');
+            self.out.push('\n');
         }
-        let _ = writeln!(h, "@BGM\t{}", meta.bgm_file);
-        let _ = writeln!(h, "@BGMOFS\t{:.5}", meta.bgm_offset);
-        let _ = writeln!(h, "@BGMPRV\t{:.5}\t{:.5}", meta.bgm_preview_start, meta.bgm_preview_end);
+        let _ = writeln!(self.out, "@BGM\t{}", meta.bgm_file);
+        let _ = writeln!(self.out, "@BGMOFS\t{:.5}", meta.bgm_offset);
+        let _ = writeln!(self.out, "@BGMPRV\t{:.5}\t{:.5}", meta.bgm_preview_start, meta.bgm_preview_end);
         if self.pretty {
-            h.push('\n');
+            self.out.push('\n');
         }
-        let _ = writeln!(h, "@JACKET\t{}", meta.jacket);
+        let _ = writeln!(self.out, "@JACKET\t{}", meta.jacket);
         if meta.background_scene.is_empty() {
-            let _ = writeln!(h, "@BGIMG\t{}", meta.background);
+            let _ = writeln!(self.out, "@BGIMG\t{}", meta.background);
         } else {
-            let _ = writeln!(h, "@BGSCENE\t{}", meta.background_scene);
+            let _ = writeln!(self.out, "@BGSCENE\t{}", meta.background_scene);
         }
         // PASSIVE is TRUE when the background is not synchronised with playback.
-        let _ = writeln!(h, "@BGMODE\tPASSIVE\t{}", flag(!meta.background_sync));
-        let _ = writeln!(h, "@FLDCOL\t{}", meta.field_color_index);
+        let _ = writeln!(self.out, "@BGMODE\tPASSIVE\t{}", flag(!meta.background_sync));
+        let _ = writeln!(self.out, "@FLDCOL\t{}", meta.field_color_index);
         if meta.field_scene.is_empty() {
-            let _ = writeln!(h, "@FLDIMG\t{}", meta.field_background);
+            let _ = writeln!(self.out, "@FLDIMG\t{}", meta.field_background);
         } else {
-            let _ = writeln!(h, "@FLDSCENE\t{}", meta.field_scene);
+            let _ = writeln!(self.out, "@FLDSCENE\t{}", meta.field_scene);
         }
         if self.pretty {
-            h.push('\n');
+            self.out.push('\n');
         }
         for (name, value) in [
             ("DIFFTTL", meta.tutorial),
@@ -125,21 +124,20 @@ impl Writer<'_> {
             ("HIPRECISION", true),
             ("EXFIELD", meta.extended_field),
         ] {
-            let _ = writeln!(h, "@FLAG\t{name}\t{}", flag(value));
+            let _ = writeln!(self.out, "@FLAG\t{name}\t{}", flag(value));
         }
         if self.pretty {
-            h.push('\n');
+            self.out.push('\n');
         }
-        let _ = writeln!(h, "@ATINFO\tAUTHORS\t{}", meta.author_list);
-        let _ = writeln!(h, "@ATINFO\tSITES\t{}", meta.author_sites);
-        let _ = writeln!(h, "@DLURL\t{}", meta.download_url);
-        let _ = writeln!(h, "@COPYRIGHT\t{}", meta.copyright);
-        let _ = writeln!(h, "@LICENSE\t{}\t{}", meta.license, meta.license_url);
+        let _ = writeln!(self.out, "@ATINFO\tAUTHORS\t{}", meta.author_list);
+        let _ = writeln!(self.out, "@ATINFO\tSITES\t{}", meta.author_sites);
+        let _ = writeln!(self.out, "@DLURL\t{}", meta.download_url);
+        let _ = writeln!(self.out, "@COPYRIGHT\t{}", meta.copyright);
+        let _ = writeln!(self.out, "@LICENSE\t{}\t{}", meta.license, meta.license_url);
         for line in meta.comment.split_terminator('\n') {
-            let _ = writeln!(h, "@CMT\t{}", trim_line_end(line));
+            let _ = writeln!(self.out, "@CMT\t{}", trim_line_end(line));
         }
-        let _ = writeln!(h, "@TICKS\t{TICKS_PER_BEAT}");
-        self.out.push_str(&h);
+        let _ = writeln!(self.out, "@TICKS\t{TICKS_PER_BEAT}");
         self.header_events();
     }
 
@@ -147,37 +145,38 @@ impl Writer<'_> {
     fn header_events(&mut self) {
         let meta = &self.chart.meta;
         let events = &self.chart.events;
-        let mut h = String::new();
         if self.pretty {
-            h.push('\n');
+            self.out.push('\n');
         }
         for ts in events.time_signatures.iter().filter(|ts| ts.bar >= 0) {
-            let _ = writeln!(h, "@BEAT\t{}\t{}\t{}", ts.bar, ts.numerator, ts.denominator);
+            let _ = writeln!(self.out, "@BEAT\t{}\t{}\t{}", ts.bar, ts.numerator, ts.denominator);
         }
         if self.pretty {
-            h.push('\n');
+            self.out.push('\n');
         }
         for bpm in &events.bpm_changes {
-            let _ = writeln!(h, "@BPM\t{}\t{:.5}", self.bar_tick(bpm.tick.0), bpm.bpm);
+            let at = bar_tick(&events.time_signatures, bpm.tick.0);
+            let _ = writeln!(self.out, "@BPM\t{at}\t{:.5}", bpm.bpm);
         }
         if self.pretty {
-            h.push('\n');
+            self.out.push('\n');
         }
         for til in &events.scroll_speeds {
-            let _ = writeln!(h, "@TIL\t{}\t{}\t{:.5}", til.timeline, self.bar_tick(til.tick.0), til.speed);
+            let at = bar_tick(&events.time_signatures, til.tick.0);
+            let _ = writeln!(self.out, "@TIL\t{}\t{at}\t{:.5}", til.timeline, til.speed);
         }
         if self.pretty {
-            h.push('\n');
+            self.out.push('\n');
         }
         for spd in &events.note_speeds {
-            let _ = writeln!(h, "@SPDMOD\t{}\t{:.5}", self.bar_tick(spd.tick.0), spd.speed);
+            let at = bar_tick(&events.time_signatures, spd.tick.0);
+            let _ = writeln!(self.out, "@SPDMOD\t{at}\t{:.5}", spd.speed);
         }
-        let _ = writeln!(h, "@MAINTIL\t{}", meta.main_timeline);
+        let _ = writeln!(self.out, "@MAINTIL\t{}", meta.main_timeline);
         if meta.main_bpm > 0.0 {
-            let _ = writeln!(h, "@MAINBPM\t{:.5}", meta.main_bpm);
+            let _ = writeln!(self.out, "@MAINBPM\t{:.5}", meta.main_bpm);
         }
-        h.push_str("@ENDHEAD\n\n");
-        self.out.push_str(&h);
+        self.out.push_str("@ENDHEAD\n\n");
     }
 
     fn use_timeline(&mut self, timeline: i32) {
@@ -205,13 +204,25 @@ impl Writer<'_> {
     fn note(&mut self, note: &Note, at: BarTick, parent: Option<&Note>) {
         let (x, w) = (lane(note.x), base36(note.width as u32));
         match note.kind {
-            NoteKind::Tap => self.line(&format!("#{at}:t{x}{w}")),
-            NoteKind::Damage => self.line(&format!("#{at}:d{x}{w}")),
-            NoteKind::ExTap => self.line(&format!("#{at}:x{x}{w}{}", ex_tap_direction(note.direction))),
-            NoteKind::Flick => self.line(&format!("#{at}:f{x}{w}{}", flick_direction(note.direction))),
+            NoteKind::Tap => {
+                let _ = writeln!(self.out, "#{at}:t{x}{w}");
+            }
+            NoteKind::Damage => {
+                let _ = writeln!(self.out, "#{at}:d{x}{w}");
+            }
+            NoteKind::ExTap => {
+                let _ = writeln!(self.out, "#{at}:x{x}{w}{}", ex_tap_direction(note.direction));
+            }
+            NoteKind::Flick => {
+                let _ = writeln!(self.out, "#{at}:f{x}{w}{}", flick_direction(note.direction));
+            }
             NoteKind::Hold => match (note.long_attr, parent) {
-                (LongAttr::Begin, _) => self.line(&format!("#{at}:h{x}{w}")),
-                (LongAttr::End, Some(p)) => self.line(&format!("#{}>s", note.tick - p.tick)),
+                (LongAttr::Begin, _) => {
+                    let _ = writeln!(self.out, "#{at}:h{x}{w}");
+                }
+                (LongAttr::End, Some(p)) => {
+                    let _ = writeln!(self.out, "#{}>s", note.tick - p.tick);
+                }
                 _ => {}
             },
             NoteKind::Slide if note.long_attr == LongAttr::Begin => self.slide(note, at),
@@ -222,18 +233,26 @@ impl Writer<'_> {
                     .any(|c| matches!(c.kind, NoteKind::AirHold | NoteKind::AirSlide) && c.long_attr == LongAttr::Begin);
                 if !heads_air_long {
                     let invert = invert_flag(note.ex_attr);
-                    self.line(&format!("#{at}:a{x}{w}{}{invert}", air_direction(note.direction)));
+                    let _ = writeln!(self.out, "#{at}:a{x}{w}{}{invert}", air_direction(note.direction));
                 }
             }
             NoteKind::AirHold => match (note.long_attr, parent) {
-                (LongAttr::Begin, Some(p)) => self.line(&format!("#{at}:H{x}{w}{}", invert_flag(p.ex_attr))),
-                (LongAttr::Step | LongAttr::End, Some(p)) => self.line(&format!("#{}>s", note.tick - p.tick)),
-                (LongAttr::EndNoAction, Some(p)) => self.line(&format!("#{}>c", note.tick - p.tick)),
+                (LongAttr::Begin, Some(p)) => {
+                    let _ = writeln!(self.out, "#{at}:H{x}{w}{}", invert_flag(p.ex_attr));
+                }
+                (LongAttr::Step | LongAttr::End, Some(p)) => {
+                    let _ = writeln!(self.out, "#{}>s", note.tick - p.tick);
+                }
+                (LongAttr::EndNoAction, Some(p)) => {
+                    let _ = writeln!(self.out, "#{}>c", note.tick - p.tick);
+                }
                 _ => {}
             },
             NoteKind::AirSlide if note.long_attr == LongAttr::Begin && parent.is_some() => self.air_slide(note, at),
             NoteKind::AirCrush if note.long_attr == LongAttr::Begin => self.air_crush(note, at),
-            NoteKind::Click => self.line(&format!("#{at}:c")),
+            NoteKind::Click => {
+                let _ = writeln!(self.out, "#{at}:c");
+            }
             NoteKind::Slide | NoteKind::AirSlide | NoteKind::AirCrush | NoteKind::Reserved12 | NoteKind::Reserved13 => {}
         }
     }
@@ -244,10 +263,10 @@ impl Writer<'_> {
             self.use_timeline(p.timeline);
             if i == 0 {
                 let color = base36(color_code(head.variation));
-                self.line(&format!("#{at}:s{}{}{color}", lane(head.x), base36(head.width as u32)));
+                let _ = writeln!(self.out, "#{at}:s{}{}{color}", lane(head.x), base36(head.width as u32));
             } else {
                 let kind = if p.step { 's' } else { 'c' };
-                self.line(&format!("#{}>{kind}{}", p.tick - head.tick, edges(p)));
+                let _ = writeln!(self.out, "#{}>{kind}{}", p.tick - head.tick, edges(p));
             }
         }
     }
@@ -260,11 +279,11 @@ impl Writer<'_> {
             let h = height(p);
             if i == 0 {
                 let invert = invert_flag(head.ex_attr);
-                self.line(&format!("#{at}:S{}{}{h}{invert}", lane(head.x), base36(head.width as u32)));
+                let _ = writeln!(self.out, "#{at}:S{}{}{h}{invert}", lane(head.x), base36(head.width as u32));
             } else {
                 let last = i + 1 == path.len();
                 let kind = if !p.step || (last && ends_without_action) { 'c' } else { 's' };
-                self.line(&format!("#{}>{kind}{}{h}", p.tick - head.tick, edges(p)));
+                let _ = writeln!(self.out, "#{}>{kind}{}{h}", p.tick - head.tick, edges(p));
             }
         }
     }
@@ -275,26 +294,32 @@ impl Writer<'_> {
             ExAttr::AxisZ => 'Z',
             _ => 'N',
         };
-        let interval = if head.crush_interval == CRUSH_HEAD_ONLY { "$".to_owned() } else { head.crush_interval.to_string() };
-        self.line(&format!(
-            "#{at}:C{}{}{}{}{axis},{interval}",
+        let _ = write!(
+            self.out,
+            "#{at}:C{}{}{}{}{axis},",
             lane(head.x),
             base36(head.width as u32),
             note_height(head.height),
             base36(color_code(head.variation)),
-        ));
+        );
+        if head.crush_interval == CRUSH_HEAD_ONLY {
+            self.out.push_str("$\n");
+        } else {
+            let _ = writeln!(self.out, "{}", head.crush_interval);
+        }
         for child in &head.children {
             // Points only switch timelines when the crush judges along its whole length.
             if head.crush_interval == 0 {
                 self.use_timeline(child.timeline);
             }
-            self.line(&format!(
+            let _ = writeln!(
+                self.out,
                 "#{}>c{}{}{}",
                 child.tick - head.tick,
                 lane(child.x),
                 base36(child.width as u32),
-                note_height(child.height)
-            ));
+                note_height(child.height),
+            );
         }
     }
 }
@@ -366,20 +391,31 @@ fn base36(v: u32) -> char {
     }
 }
 
+/// Two ASCII characters formatted without allocating a `String`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TwoChars(char, char);
+
+impl std::fmt::Display for TwoChars {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_char(self.0)?;
+        f.write_char(self.1)
+    }
+}
+
 /// An AIR height as two base-36 digits.
-fn note_height(h: i32) -> String {
-    [base36((h / HEIGHT_BASE) as u32), base36((h % HEIGHT_BASE) as u32)].into_iter().collect()
+fn note_height(h: i32) -> TwoChars {
+    TwoChars(base36((h / HEIGHT_BASE) as u32), base36((h % HEIGHT_BASE) as u32))
 }
 
 /// The height of a cached point (truncated) as two base-36 digits.
-fn height(p: &PathPoint) -> String {
+fn height(p: &PathPoint) -> TwoChars {
     note_height((p.height * 16.0) as i32)
 }
 
 /// The lane and width of a cached point, from its rounded edges.
-fn edges(p: &PathPoint) -> String {
+fn edges(p: &PathPoint) -> TwoChars {
     let (left, right) = (p.left_lane(), p.right_lane());
-    [lane(left), base36(right.wrapping_sub(left) as u32)].into_iter().collect()
+    TwoChars(lane(left), base36(right.wrapping_sub(left) as u32))
 }
 
 /// `.ugc` colour code of an AIR-CRUSH or SLIDE `variation` (`FUN_14004b000`).
@@ -470,7 +506,7 @@ mod tests {
     fn characters_cover_their_ranges() {
         assert_eq!([lane(-16), lane(-7), lane(-6), lane(19), lane(20), lane(45), lane(46)], ['0', '9', 'A', 'Z', 'a', 'z', 'z']);
         assert_eq!([base36(0), base36(35), base36(36), base36(u32::MAX)], ['0', 'Z', 'Z', 'Z']);
-        assert_eq!(note_height(80), "28");
+        assert_eq!(note_height(80).to_string(), "28");
     }
 
     #[test]

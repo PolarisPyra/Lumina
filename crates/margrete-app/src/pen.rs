@@ -176,6 +176,12 @@ fn hit_note(hit: &Hit) -> Option<&NotePath> {
         Hit::Frame
         | Hit::FrameTop
         | Hit::FrameBottom
+        | Hit::FrameLeft
+        | Hit::FrameRight
+        | Hit::FrameTopLeft
+        | Hit::FrameTopRight
+        | Hit::FrameBottomLeft
+        | Hit::FrameBottomRight
         | Hit::Event(_)
         | Hit::ImageEdge(..)
         | Hit::ImageBody(_)

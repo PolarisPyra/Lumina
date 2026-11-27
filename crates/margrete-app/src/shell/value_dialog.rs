@@ -23,7 +23,7 @@
 
 
 use gpui::{
-    App, Bounds, FocusHandle, Focusable, KeyDownEvent, MouseButton, Pixels, PromptLevel, Size, WeakEntity, Window,
+    App, Bounds, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, Pixels, PromptLevel, Size, WeakEntity, Window,
     WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowOptions, div, point, prelude::*, px, rgb,
     size,
 };
@@ -31,9 +31,12 @@ use margrete_edit::{events, transform};
 use margrete_model::Tick;
 
 use super::Shell;
-use super::menubar::{BAR, MENU_BORDER, TEXT, runs};
+use super::menubar::{
+    ACCENT_BORDER, CHROME_BG, CHROME_BORDER, DIVIDER, HOVER_BG, INK_MUTED, INK_PRIMARY, PILL_BG, PRESSED_BG, SURFACE,
+    SURFACE_BORDER, TRAY_BG, runs,
+};
 use super::snap_dialog::{
-    BUTTON_SIZE, CAPTION, Edit, FIELD, FOCUS, LINE_SPACING, THICK, dlu_x, dlu_y, edit_line, render_caption,
+    BUTTON_SIZE, CAPTION, DIALOG_RADIUS, Edit, LINE_SPACING, dlu_x, dlu_y, dialog_frame, edit_line, render_caption,
 };
 use crate::i18n;
 
@@ -72,8 +75,8 @@ pub(super) const DOWN_ARROW: [(u8, u8, u8); 3] = [(6, 14, 5), (7, 15, 3), (8, 16
 /// Space left of the edit field's text, and the top and height of its selection.
 pub(super) const EDIT_TEXT: f32 = 6.0;
 pub(super) const EDIT_LINE: (f32, f32) = (3.0, 14.0);
-/// Outer frame of the edit field with the focus and without it; the inner frame is `BAR`.
-pub(super) const EDIT_FRAME: (u32, u32) = (0x70_7070, MENU_BORDER);
+/// Border of the edit field with the focus and without it.
+pub(super) const EDIT_FRAME: (u32, u32) = (ACCENT_BORDER, SURFACE_BORDER);
 
 /// The event a dialog sets: the cursor's for the Insert commands, the double-clicked one's
 /// for NoteDblClk (`FUN_1400ac1f0`).
@@ -260,7 +263,7 @@ impl ValueDialog {
             kind: WindowKind::Floating,
             is_resizable: false,
             is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Opaque,
+            window_background: WindowBackgroundAppearance::Transparent,
             window_decorations: Some(WindowDecorations::Client),
             app_id: Some("margrete".into()),
             ..Default::default()
@@ -340,7 +343,7 @@ impl ValueDialog {
         cx.notify();
     }
 
-    /// The edit field with its two-pixel frame, its outer line lighter while it has the focus.
+    /// The edit field with a modern recessed dark well and subtle border lift on focus.
     fn render_edit(&self, width: f32, height: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focused == Field::Edit;
         let outer = if focused { EDIT_FRAME.0 } else { EDIT_FRAME.1 };
@@ -351,8 +354,11 @@ impl ValueDialog {
             .top(px(dlu_y(EDIT_AT.1)))
             .w(px(width))
             .h(px(height))
-            .bg(rgb(outer))
-            .child(div().absolute().inset(px(1.0)).bg(rgb(BAR)).child(div().absolute().inset(px(1.0)).bg(rgb(FIELD))))
+            .rounded_l(px(5.0))
+            .bg(rgb(TRAY_BG))
+            .border_1()
+            .border_color(rgb(outer))
+            .cursor_text()
             .child(div().absolute().left(px(EDIT_TEXT)).top(px(EDIT_LINE.0)).child(edit_line(&self.edit, focused, EDIT_LINE.1)))
             .on_mouse_down(
                 MouseButton::Left,
@@ -366,7 +372,7 @@ impl ValueDialog {
             )
     }
 
-    /// The up-down control at the right end of the edit field.
+    /// The up-down stepper control at the right end of the edit field.
     fn render_updown(left: f32, height: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let top = dlu_y(EDIT_AT.1);
         let half = |top: f32, bottom: f32| div().absolute().left(px(1.0)).right(px(1.0)).top(px(top)).bottom(px(bottom));
@@ -377,12 +383,15 @@ impl ValueDialog {
             .top(px(top))
             .w(px(UPDOWN_WIDTH))
             .h(px(height))
-            .bg(rgb(MENU_BORDER))
-            .child(half(1.0, height - UPDOWN_LINE.0).bg(rgb(FIELD)))
-            .child(half(UPDOWN_LINE.0, height - UPDOWN_LINE.0 - UPDOWN_LINE.1).bg(rgb(BAR)))
-            .child(half(UPDOWN_LINE.0 + UPDOWN_LINE.1, 1.0).bg(rgb(FIELD)))
-            .children(runs(&UP_ARROW, rgb(TEXT.0)))
-            .children(runs(&DOWN_ARROW, rgb(TEXT.0)))
+            .rounded_r(px(5.0))
+            .overflow_hidden()
+            .bg(rgb(SURFACE_BORDER))
+            .cursor_pointer()
+            .child(half(1.0, height - UPDOWN_LINE.0).bg(rgb(PILL_BG)).hover(|h| h.bg(rgb(HOVER_BG))))
+            .child(half(UPDOWN_LINE.0, height - UPDOWN_LINE.0 - UPDOWN_LINE.1).bg(rgb(DIVIDER)))
+            .child(half(UPDOWN_LINE.0 + UPDOWN_LINE.1, 1.0).bg(rgb(PILL_BG)).hover(|h| h.bg(rgb(HOVER_BG))))
+            .children(runs(&UP_ARROW, rgb(INK_MUTED)))
+            .children(runs(&DOWN_ARROW, rgb(INK_MUTED)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
@@ -395,14 +404,12 @@ impl ValueDialog {
             )
     }
 
-    /// A push button, framed while it is the default button and filled lighter under the pointer.
+    /// A push button with the unified modern dialog style.
     fn render_button(&self, field: Field, cx: &mut Context<Self>) -> impl IntoElement {
         let ((left, top), label) = match field {
             Field::Confirm => (CONFIRM_AT, i18n::dialog(self.kind.template(), "Confirm")),
             _ => (CANCEL_AT, i18n::dialog(self.kind.template(), "Cancel")),
         };
-        // The focused button is the default one; while the edit field has the focus, Confirm is.
-        let default = self.focused == field || (field == Field::Confirm && self.focused == Field::Edit);
         div()
             .id(("value-button", field as usize))
             .absolute()
@@ -410,12 +417,18 @@ impl ValueDialog {
             .top(px(dlu_y(top)))
             .w(px(dlu_x(BUTTON_SIZE.0)))
             .h(px(dlu_y(BUTTON_SIZE.1)))
+            .rounded(px(6.0))
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgb(FIELD))
-            .hover(|button| button.bg(rgb(FOCUS.1)))
-            .when(default, |button| button.border(px(THICK)).border_color(rgb(FOCUS.0)))
+            .cursor_pointer()
+            .border_1()
+            .bg(rgb(PILL_BG))
+            .border_color(rgb(SURFACE_BORDER))
+            .text_color(rgb(INK_PRIMARY))
+            .font_weight(FontWeight::MEDIUM)
+            .hover(|button| button.bg(rgb(HOVER_BG)).border_color(rgb(ACCENT_BORDER)))
+            .active(|button| button.bg(rgb(PRESSED_BG)))
             .child(label)
             .on_mouse_down(
                 MouseButton::Left,
@@ -445,6 +458,7 @@ impl Render for ValueDialog {
             .w(px(dlu_x(width)))
             .h(px(dlu_y(height)))
             .line_height(px(LINE_SPACING))
+            .text_color(rgb(INK_MUTED))
             .child(text);
         let edit_width = dlu_x(EDIT_AT.2) - UPDOWN_WIDTH;
         let edit_height = dlu_y(EDIT_AT.3);
@@ -452,29 +466,44 @@ impl Render for ValueDialog {
         let updown = Self::render_updown(dlu_x(EDIT_AT.0) + edit_width - UPDOWN_OVERLAP, edit_height, cx).into_any_element();
         // Whichever has the focus paints last over the columns they share.
         let (under, over) = if self.focused == Field::Edit { (edit, updown) } else { (updown, edit) };
+        let footer = div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(px(dlu_y(CONFIRM_AT.1) - 10.0))
+            .bottom_0()
+            .rounded_b(px(DIALOG_RADIUS))
+            .bg(rgb(CHROME_BG))
+            .border_t_1()
+            .border_color(rgb(CHROME_BORDER));
         let client = div()
             .relative()
             .w(client_size().width)
             .h(client_size().height)
-            .bg(rgb(BAR))
+            .rounded_b(px(DIALOG_RADIUS))
+            .bg(rgb(SURFACE))
             .child(prompt)
             .child(under)
             .child(over)
+            .child(footer)
             .child(self.render_button(Field::Confirm, cx))
             .child(self.render_button(Field::Cancel, cx));
         div()
             .id("value-dialog")
             .relative()
             .size_full()
+            .rounded(px(DIALOG_RADIUS))
             .flex()
             .flex_col()
-            .text_color(rgb(TEXT.0))
+            .bg(rgb(SURFACE))
+            .text_color(rgb(INK_PRIMARY))
             .text_size(px(12.0))
             .font_family(crate::fonts::UI_FONT)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
             .child(render_caption(self.kind.title(), |this: &mut Self, window, cx| this.finish(false, window, cx), cx))
             .child(client)
+            .child(dialog_frame())
     }
 }
 

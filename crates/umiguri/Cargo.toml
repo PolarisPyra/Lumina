@@ -6,9 +6,6 @@ license.workspace = true
 
 [dependencies]
 gpui.workspace = true
-image = "0.25"
-# Already in the dependency graph (via image); one persistent pool replaces per-flush thread spawning.
-rayon = "1.12"
 margrete-edit.workspace = true
 margrete-model.workspace = true
 

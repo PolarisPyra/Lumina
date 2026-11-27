@@ -4,6 +4,8 @@
 
 // Rust guideline compliant 2026-10-09
 
+use std::collections::BTreeMap;
+
 use margrete_model::{CRUSH_HEAD_ONLY, Chart, LongAttr, Note, NoteKind, Tick};
 
 use crate::clipboard;
@@ -32,11 +34,35 @@ use crate::transform::mirror;
 /// assert_eq!(chart.notes[0].children[0].long_attr, LongAttr::End);
 /// ```
 pub fn delete(chart: &mut Chart, selection: &Selection) {
-    let mut notes: Vec<&NotePath> = selection.notes().collect();
+    let mut root_remove: Vec<bool> = Vec::new();
+    let mut child_notes: Vec<&NotePath> = Vec::new();
+    for path in selection.notes() {
+        if path.is_root() {
+            let idx = path.0[0];
+            if idx < chart.notes.len() {
+                if root_remove.is_empty() {
+                    root_remove.resize(chart.notes.len(), false);
+                }
+                root_remove[idx] = true;
+            }
+        } else {
+            child_notes.push(path);
+        }
+    }
     // Later paths first, so removing one never shifts another that is still to come.
-    notes.sort_unstable_by(|a, b| b.cmp(a));
-    for path in notes {
-        delete_note(&mut chart.notes, path);
+    child_notes.sort_unstable_by(|a, b| b.cmp(a));
+    for path in child_notes {
+        if !root_remove.get(path.0[0]).copied().unwrap_or(false) {
+            delete_note(&mut chart.notes, path);
+        }
+    }
+    if !root_remove.is_empty() {
+        let mut idx = 0usize;
+        chart.notes.retain(|_| {
+            let keep = !root_remove[idx];
+            idx += 1;
+            keep
+        });
     }
     let mut events: Vec<&Object> = selection.iter().filter(|o| !matches!(o, Object::Note(_))).collect();
     events.sort_unstable_by(|a, b| b.cmp(a));
@@ -229,9 +255,8 @@ impl Node {
         note
     }
 
-    fn get_mut<'a>(nodes: &'a mut [Self], path: &NotePath) -> Option<&'a mut Self> {
-        let (first, rest) = path.0.split_first()?;
-        rest.iter().try_fold(nodes.get_mut(*first)?, |node, i| node.children.get_mut(*i))
+    fn get_descendant_mut<'a>(&'a mut self, rest: &[usize]) -> Option<&'a mut Self> {
+        rest.iter().try_fold(self, |node, i| node.children.get_mut(*i))
     }
 
     /// Marks the notes that share the lane of a moved HOLD or AIR-HOLD (`FUN_1400a8e00`).
@@ -344,6 +369,9 @@ fn shift_events<T>(
     ticks: i32,
     tick: impl Fn(&mut T) -> &mut Tick,
 ) -> Vec<(usize, usize)> {
+    if picked.is_empty() {
+        return Vec::new();
+    }
     for &(_, index) in picked {
         if let Some(event) = list.get_mut(index) {
             tick(event).0 += ticks;
@@ -392,12 +420,19 @@ fn shift_events<T>(
 /// ```
 pub fn move_selection(chart: &mut Chart, selection: &Selection, lanes: i32, ticks: i32) -> Option<Selection> {
     let mut moved: Vec<Option<Object>> = selection.iter().map(|_| None).collect();
-    let mut nodes: Vec<Node> = chart.notes.iter().cloned().map(Node::wrap).collect();
+    // Only wrap, settle, and validate root subtrees actually touched by `selection`. Untouched
+    // roots have no MOVED/CHECK flags, so `settle` and `Check::visit` are no-ops on them.
+    let mut touched: BTreeMap<usize, Node> = BTreeMap::new();
     let (mut bpm, mut scroll, mut speed) = (Vec::new(), Vec::new(), Vec::new());
     for (slot, object) in selection.iter().enumerate() {
         match object {
             Object::Note(path) => {
-                if let Some(node) = Node::get_mut(&mut nodes, path) {
+                let Some((&root_idx, rest)) = path.0.split_first() else { continue };
+                if root_idx >= chart.notes.len() {
+                    continue;
+                }
+                let root = touched.entry(root_idx).or_insert_with(|| Node::wrap(chart.notes[root_idx].clone()));
+                if let Some(node) = root.get_descendant_mut(rest) {
                     node.note.x += lanes;
                     node.note.tick.0 += ticks;
                     node.flags |= MOVED | CHECK;
@@ -411,17 +446,19 @@ pub fn move_selection(chart: &mut Chart, selection: &Selection, lanes: i32, tick
         }
     }
     let mut state = Check::default();
-    for node in &mut nodes {
+    for node in touched.values_mut() {
         node.settle(None);
     }
-    for node in &mut nodes {
+    for node in touched.values_mut() {
         state.visit(node, None);
         node.check_children(&mut state);
     }
     if state.failed {
         return None;
     }
-    chart.notes = nodes.into_iter().enumerate().map(|(i, node)| node.unwrap(&NotePath::root(i), &mut moved)).collect();
+    for (root_idx, node) in touched {
+        chart.notes[root_idx] = node.unwrap(&NotePath::root(root_idx), &mut moved);
+    }
     let events = &mut chart.events;
     for (slot, index) in shift_events(&mut events.bpm_changes, &bpm, ticks, |e| &mut e.tick) {
         moved[slot] = Some(Object::Bpm(index));
@@ -521,6 +558,130 @@ pub fn scale_selection(chart: &mut Chart, selection: &Selection, anchor: i32, sc
         }
     }
     kept.into_iter().flatten().collect()
+}
+
+/// Horizontal and vertical scaling parameters for [`scale_selection_2d`].
+#[derive(Debug, Clone, Copy)]
+pub struct Scale2D {
+    /// Lane anchor held fixed during horizontal scaling.
+    pub anchor_lane: f64,
+    /// Horizontal scale factor (`1.0` leaves lanes unchanged).
+    pub scale_x: f64,
+    /// Tick anchor held fixed during vertical scaling.
+    pub anchor_tick: i32,
+    /// Vertical scale factor (`1.0` leaves ticks unchanged).
+    pub scale_y: f32,
+    /// Playfield lane bounds `(min_lane, max_lane)` (e.g. `(0, 16)` or `(-16, 32)`).
+    pub field_lanes: (i32, i32),
+}
+
+/// Scales the selected objects in lanes (`scale_x` about `anchor_lane`) and/or time (`scale_y`
+/// about `anchor_tick`).
+///
+/// Thin `AIR-CRUSH` traces (chains where every node has `width <= 2`, such as imported artwork
+/// and drawn shapes) preserve their exact half-lane centerline precision (`width = 1` for
+/// half-integer centers, `width = 2` for integer centers) when scaled horizontally instead of
+/// bloating into wider bars. All other notes scale their `[x, x + width]` edges within
+/// `field_lanes` (skipping full-field `CLICK` notes). Scaled ticks are clamped to `>= 0`.
+pub fn scale_selection_2d(chart: &mut Chart, selection: &Selection, params: Scale2D) -> Selection {
+    let do_x = (params.scale_x - 1.0).abs() > 1e-6;
+    let do_y = (params.scale_y - 1.0).abs() > 1e-6;
+    if !do_x && !do_y {
+        return selection.clone();
+    }
+    // Precompute which root AIR-CRUSH chains are thin centerline traces (`width <= 2` throughout).
+    let mut thin_crush = vec![false; chart.notes.len()];
+    if do_x {
+        for (idx, root) in chart.notes.iter().enumerate() {
+            if root.kind == NoteKind::AirCrush && is_thin_crush(root) {
+                thin_crush[idx] = true;
+            }
+        }
+    }
+    let map_tick = |tick: &mut Tick| tick.0 = scale_tick(tick.0, params.anchor_tick, params.scale_y).max(0);
+    let (min_lane, max_lane) = params.field_lanes;
+    let mut kept: Vec<Option<Object>> = selection.iter().map(|object| Some(object.clone())).collect();
+    let (mut bpm, mut scroll, mut speed) = (Vec::new(), Vec::new(), Vec::new());
+    let mut roots = Vec::new();
+    for (slot, object) in selection.iter().enumerate() {
+        match object {
+            Object::Note(path) => {
+                let root_idx = path.0.first().copied();
+                let is_thin = root_idx.is_some_and(|i| thin_crush.get(i).copied().unwrap_or(false));
+                if let Some(note) = path.get_mut(&mut chart.notes) {
+                    if do_y {
+                        map_tick(&mut note.tick);
+                        roots.extend(root_idx);
+                    }
+                    if do_x && note.kind != NoteKind::Click {
+                        if is_thin {
+                            let center = f64::from(note.x) + f64::from(note.width) * 0.5;
+                            let next = params.anchor_lane + (center - params.anchor_lane) * params.scale_x;
+                            let twice = ((next * 2.0).round() as i32).clamp(2 * min_lane + 1, 2 * max_lane - 1);
+                            if twice.rem_euclid(2) == 0 {
+                                note.x = twice.div_euclid(2) - 1;
+                                note.width = 2;
+                            } else {
+                                note.x = twice.div_euclid(2);
+                                note.width = 1;
+                            }
+                        } else {
+                            let l = (params.anchor_lane + (f64::from(note.x) - params.anchor_lane) * params.scale_x).round()
+                                as i32;
+                            let r = (params.anchor_lane
+                                + (f64::from(note.x + note.width) - params.anchor_lane) * params.scale_x)
+                                .round() as i32;
+                            let left = l.clamp(min_lane, max_lane - 1);
+                            let right = r.max(left + 1).min(max_lane);
+                            note.x = left;
+                            note.width = right - left;
+                        }
+                    }
+                }
+            }
+            Object::Bpm(index) if do_y => bpm.push((slot, *index)),
+            Object::ScrollSpeed(index) if do_y => scroll.push((slot, *index)),
+            Object::NoteSpeed(index) if do_y => speed.push((slot, *index)),
+            Object::Bpm(_) | Object::ScrollSpeed(_) | Object::NoteSpeed(_) | Object::TimeSignature(_) => {}
+        }
+    }
+    if do_y {
+        roots.sort_unstable();
+        roots.dedup();
+        for index in roots {
+            let Some(root) = chart.notes.get_mut(index) else { continue };
+            let tick = root.tick;
+            for child in &mut root.children {
+                keep_after(child, tick);
+            }
+        }
+        let events = &mut chart.events;
+        let placed = [
+            (
+                scale_events(&mut events.bpm_changes, &bpm, map_tick, |e| &mut e.tick, |_, _| true),
+                Object::Bpm as fn(usize) -> Object,
+            ),
+            (
+                scale_events(&mut events.scroll_speeds, &scroll, map_tick, |e| &mut e.tick, |a, b| a.timeline == b.timeline),
+                Object::ScrollSpeed,
+            ),
+            (
+                scale_events(&mut events.note_speeds, &speed, map_tick, |e| &mut e.tick, |_, _| true),
+                Object::NoteSpeed,
+            ),
+        ];
+        for (events, object) in placed {
+            for (slot, index) in events {
+                kept[slot] = index.map(object);
+            }
+        }
+    }
+    kept.into_iter().flatten().collect()
+}
+
+/// Whether `note` and all its descendants are thin centerline nodes (`width <= 2`).
+fn is_thin_crush(note: &Note) -> bool {
+    note.width <= 2 && note.children.iter().all(is_thin_crush)
 }
 
 /// Moves `note` and everything below it to no earlier than the root at `root` (`FUN_1400ad510`).
@@ -1174,5 +1335,56 @@ mod measure_tests {
         assert_eq!(chart.notes[0].timeline, 2);
         assert_eq!(chart.events.scroll_speeds[0].timeline, 2);
         assert_eq!(chart.events.scroll_speeds[0].tick, Tick(960));
+    }
+
+    #[test]
+    fn scale_selection_2d_preserves_thin_air_crush_half_lanes_and_scales_ticks() {
+        // Thin AIR-CRUSH chain from center 2.0 (x=1, w=2) at tick 100 to center 10.0 (x=9, w=2) at tick 300.
+        let mut root = Note::new(NoteKind::AirCrush, LongAttr::Begin, Tick(100), 1, 2);
+        root.children.push(Note::new(NoteKind::AirCrush, LongAttr::Control, Tick(200), 5, 1)); // center 5.5
+        root.children.push(Note::new(NoteKind::AirCrush, LongAttr::End, Tick(300), 9, 2)); // center 10.0
+        let mut chart = Chart { notes: vec![root], ..Chart::default() };
+        let sel: Selection = [
+            Object::Note(NotePath::root(0)),
+            Object::Note(NotePath::root(0).child(0)),
+            Object::Note(NotePath::root(0).child(1)),
+        ]
+        .into_iter()
+        .collect();
+
+        // Scale 0.5x horizontally around anchor_lane=1.0 and 2.0x vertically around anchor_tick=100.
+        scale_selection_2d(
+            &mut chart,
+            &sel,
+            Scale2D { anchor_lane: 1.0, scale_x: 0.5, anchor_tick: 100, scale_y: 2.0, field_lanes: (0, 16) },
+        );
+
+        let r = &chart.notes[0];
+        // Every node stays a thin centerline (width <= 2) with exact half-lane centers:
+        // 2.0 -> 1.5 (x=1, w=1), 5.5 -> 3.25 -> 3.5 (x=3, w=1) or 3.0 (x=2, w=2), 10.0 -> 5.5 (x=5, w=1).
+        assert_eq!((r.tick, r.x, r.width), (Tick(100), 1, 1));
+        assert_eq!(r.children[0].tick, Tick(300));
+        assert!(r.children[0].width <= 2);
+        assert_eq!((r.children[1].tick, r.children[1].x, r.children[1].width), (Tick(500), 5, 1));
+    }
+
+    #[test]
+    fn scale_selection_2d_scales_regular_notes_horizontally_and_clamps_to_field() {
+        let mut chart = Chart {
+            notes: vec![
+                Note::new(NoteKind::Tap, LongAttr::None, Tick(480), 2, 4),
+                Note::new(NoteKind::Tap, LongAttr::None, Tick(960), 6, 4),
+            ],
+            ..Chart::default()
+        };
+        let sel: Selection = [Object::Note(NotePath::root(0)), Object::Note(NotePath::root(1))].into_iter().collect();
+        scale_selection_2d(
+            &mut chart,
+            &sel,
+            Scale2D { anchor_lane: 2.0, scale_x: 1.5, anchor_tick: 480, scale_y: 0.5, field_lanes: (0, 16) },
+        );
+        // [2, 6] -> [2, 8] (w=6); [6, 10] -> [8, 14] (w=6); ticks 480 -> 480, 960 -> 720.
+        assert_eq!((chart.notes[0].x, chart.notes[0].width, chart.notes[0].tick), (2, 6, Tick(480)));
+        assert_eq!((chart.notes[1].x, chart.notes[1].width, chart.notes[1].tick), (8, 6, Tick(720)));
     }
 }

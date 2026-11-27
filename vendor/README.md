@@ -39,12 +39,31 @@ multiples of the scale, which a Wayland buffer scale requires.
 - `src/platform/mac/platform.rs`: an image shows the arrow. Windows already falls back to the
   arrow for styles it does not know.
 
+`gpui-taffy-f32.patch` adds explicit `f32` suffixes (`0.0_f32`, `1.0_f32`) in `src/taffy.rs` to
+resolve the `float_literal_f32_fallback` future-incompatibility warnings.
+
+`gpui-mesh.patch` adds retained triangle meshes, which the UMIGURI viewer draws its 3D scene
+with instead of rasterizing it on the CPU. `Window::paint_mesh(bounds, Arc<MeshData>)` paints
+clip-space vertices into `bounds`; each `MeshDraw` picks a shade (solid, textured nearest or
+bilinear, and the viewer's anti-aliased field lines and horizontal lines), alpha or additive
+blending, wrap modes and a mip cap. A `MeshTexture` holds a loader closure instead of pixels: the
+renderer runs it on first use, uploads the levels and drops the decoded copy, and frees the GPU
+texture after 5 s without a draw.
+
+- `src/mesh.rs`: `MeshVertex`, `MeshDraw`, `MeshData`, `MeshTexture`, `MeshMip` and the enums.
+- `src/gpui.rs`: the module and its exports.
+- `src/scene.rs`, `src/window.rs`: the `Mesh` primitive and `paint_mesh`.
+- `src/platform/blade/mesh.wgsl`, `src/platform/blade/blade_renderer.rs`: alpha and additive mesh
+  pipelines, the texture cache and the draw loop.
+- `src/platform/mac/metal_renderer.rs`, `src/platform/windows/directx_renderer.rs`: meshes are
+  skipped there.
+
 To regenerate, copy the published crate and apply the patches:
 
 ```sh
 rm -rf vendor/gpui-0.2.2
 cp -r ~/.cargo/registry/src/index.crates.io-*/gpui-0.2.2 vendor/
-(cd vendor/gpui-0.2.2 && patch -p1 < ../gpui-invert.patch && patch -p1 < ../gpui-cursor-image.patch)
+(cd vendor/gpui-0.2.2 && patch -p1 < ../gpui-invert.patch && patch -p1 < ../gpui-cursor-image.patch && patch -p1 < ../gpui-taffy-f32.patch && patch -p1 < ../gpui-mesh.patch)
 ```
 
 (`cargo fetch` with the patch line commented out puts the crate in the registry first.)

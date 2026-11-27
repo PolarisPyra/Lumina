@@ -116,8 +116,6 @@ pub const SCROLL_TRACK: u32 = 0x2e_2e2e;
 /// Scroll bar thumb, resting arrows and the arrow button under the pointer (brushes `+0x298`,
 /// `+0x2a0`, `+0x2b8`).
 pub const SCROLL_THUMB: u32 = 0x99_9999;
-/// Arrow of the arrow button under the pointer (brush `+0x2a8`).
-pub const SCROLL_ARROW_LIT: u32 = 0x1f_1f1f;
 /// AIR-CRUSH colors 1 to 15 (`DAT_140348d20`, brushes `+0x1f8` to `+0x268`).
 pub const AIR_CRUSH_COLORS: [u32; 15] = [
     0x00_00e3, 0x00_b6e3, 0x00_fff6, 0x04_e300, 0xe3_db00, 0xe0_2f3b, 0xe3_007d, 0xc4_00d9, 0x00_0000, 0xff_ffff, 0x4d_4846,

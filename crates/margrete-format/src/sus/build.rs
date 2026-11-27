@@ -132,19 +132,31 @@ fn group(arena: &mut [RawNote], flat: &[usize]) {
 /// `FUN_14006da70`: puts each AIR on the ground note it sits on and each AIR-HOLD under its
 /// AIR. Unlike `.ugc`, the AIR does not have to follow its ground note in the file.
 fn attach(arena: &mut [RawNote], flat: &[usize]) {
-    let same_place = |arena: &[RawNote], a: usize, b: usize| {
-        arena[a].tick == arena[b].tick && arena[a].x == arena[b].x && arena[a].width == arena[b].width
-    };
+    let mut ground_by_place: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::new();
+    let mut air_up_by_place: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::new();
+
+    for &i in flat {
+        let n = &arena[i];
+        let place = (n.tick, n.x, n.width);
+        let is_ground = matches!(n.kind, NoteKind::Tap | NoteKind::ExTap | NoteKind::Flick | NoteKind::Damage)
+            || matches!(n.kind, NoteKind::Hold | NoteKind::Slide) && matches!(n.attr, LongAttr::End | LongAttr::EndNoAction);
+        if is_ground {
+            ground_by_place.entry(place).or_default().push(i);
+        } else if n.kind == NoteKind::Air && n.direction == Direction::Up {
+            air_up_by_place.entry(place).or_default().push(i);
+        }
+    }
 
     for &a in flat {
         if arena[a].kind != NoteKind::Air {
             continue;
         }
-        let target = flat.iter().copied().find(|&b| {
-            let n = &arena[b];
-            let ground = matches!(n.kind, NoteKind::Tap | NoteKind::ExTap | NoteKind::Flick | NoteKind::Damage)
-                || matches!(n.kind, NoteKind::Hold | NoteKind::Slide) && matches!(n.attr, LongAttr::End | LongAttr::EndNoAction);
-            same_place(arena, a, b) && ground && !n.children.iter().any(|&c| arena[c].kind == NoteKind::Air)
+        let place = (arena[a].tick, arena[a].x, arena[a].width);
+        let target = ground_by_place.get(&place).and_then(|bucket| {
+            bucket
+                .iter()
+                .copied()
+                .find(|&b| !arena[b].children.iter().any(|&c| arena[c].kind == NoteKind::Air))
         });
         if let Some(b) = target {
             arena[b].children.push(a);
@@ -155,12 +167,12 @@ fn attach(arena: &mut [RawNote], flat: &[usize]) {
         if arena[a].kind != NoteKind::AirHold || arena[a].attr != LongAttr::Begin {
             continue;
         }
-        let target = flat.iter().copied().find(|&b| {
-            let n = &arena[b];
-            same_place(arena, a, b)
-                && n.kind == NoteKind::Air
-                && n.direction == Direction::Up
-                && !n.children.iter().any(|&c| arena[c].kind == NoteKind::AirHold && arena[c].attr == LongAttr::Begin)
+        let place = (arena[a].tick, arena[a].x, arena[a].width);
+        let target = air_up_by_place.get(&place).and_then(|bucket| {
+            bucket
+                .iter()
+                .copied()
+                .find(|&b| !arena[b].children.iter().any(|&c| arena[c].kind == NoteKind::AirHold && arena[c].attr == LongAttr::Begin))
         });
         if let Some(b) = target {
             arena[b].children.push(a);

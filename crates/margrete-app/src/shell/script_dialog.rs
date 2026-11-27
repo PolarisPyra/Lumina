@@ -12,9 +12,10 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Bounds, ContentMask, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    Pixels, PromptLevel, Rgba, ScrollDelta, ScrollWheelEvent, Size, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowKind, WindowOptions, canvas, div, fill, point, prelude::*, px, quad, rgb, rgba, size,
+    AnyElement, App, Bounds, ContentMask, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Pixels, PromptLevel, Rgba, ScrollDelta, ScrollWheelEvent, Size, WeakEntity, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowOptions, canvas, div, fill, point, prelude::*,
+    px, quad, rgb, rgba, size,
 };
 use margrete_edit::insert::{SlidePoint, insert_slide_points};
 use margrete_edit::{NotePath, Object};
@@ -23,9 +24,12 @@ use margrete_script::{BEAT_DIVISIONS, Beat, Element, Script, ScriptRunner, Track
 
 use super::Shell;
 use super::bookmark_dialog::mnemonic;
-use super::menubar::{BAR, MENU_BORDER, TEXT, frame, runs};
+use super::menubar::{
+    ACCENT_BG, ACCENT_BORDER, ACCENT_INK, CHROME_BG, CHROME_BORDER, HOVER_BG, INK_MUTED, INK_PRIMARY, PILL_BG, PRESSED_BG,
+    SUBBAR_BG, SURFACE, SURFACE_BORDER, TRAY_BG, TRAY_BORDER, popup_shadow, runs,
+};
 use super::snap_dialog::{
-    ARROW, CAPTION, COMBO_HEIGHT, EDIT_LINE, Edit, FIELD, FOCUS, LIST_COLORS, LIST_ENTRY, LIST_HOT, THICK, dlu_x, dlu_y,
+    ARROW, CAPTION, COMBO_HEIGHT, DIALOG_RADIUS, EDIT_LINE, Edit, LIST_COLORS, LIST_ENTRY, LIST_HOT, dialog_frame, dlu_x, dlu_y,
     edit_line, render_caption,
 };
 use crate::i18n;
@@ -68,8 +72,6 @@ const CONTROL_LEFT: f32 = 155.0;
 
 /// Width of a trackbar; it fills its row.
 const TRACKBAR_WIDTH: f32 = 229.0;
-/// Background of a trackbar.
-const TRACKBAR_FILL: u32 = 0x00_0000;
 /// Left, top, width and height of the channel within the trackbar.
 const CHANNEL: (f32, f32, f32, f32) = (8.0, 9.0, 213.0, 4.0);
 /// Pixels the thumb and the ticks travel from the lowest to the highest position.
@@ -78,17 +80,13 @@ const TRACK_SPAN: i64 = 203;
 const TICKS: (f32, f32, f32) = (13.0, 23.0, 3.0);
 /// Left at the lowest position, top, width and height of the thumb, within the trackbar.
 const THUMB: (f32, f32, f32, f32) = (8.0, 2.0, 9.0, 21.0);
-/// Border and fill of the channel, the ticks, and the border and fill of the thumb.
-const CHANNEL_COLORS: (u32, u32) = (0x42_4242, 0x38_3838);
-const TICK: u32 = 0x70_7070;
-const THUMB_COLORS: (u32, u32) = (0x70_7070, 0x4d_4d4d);
+/// Color of the trackbar tick marks.
+const TICK: u32 = SURFACE_BORDER;
 /// Left from the panel's edge, top, width and height of the static that shows a track's value.
 const VALUE_AT: (f32, f32, f32, f32) = (384.0, 8.0, 30.0, 18.0);
 
-/// Top and height of the measures and numerator fields, the colors of their two-pixel border
-/// (outside first) and the space left of their text.
+/// Top and height of the measures and numerator fields, and the space left of their text.
 const SPIN_AT: (f32, f32) = (5.0, 24.0);
-const SPIN_BORDER: (u32, u32) = (0x42_4242, 0x1f_1f1f);
 const SPIN_TEXT: f32 = 6.0;
 /// Left from the panel's edge and width of the measures field, the colon after it, the
 /// numerator field, the slash and the division combo box.
@@ -100,46 +98,33 @@ const DIVISION_AT: (f32, f32) = (335.0, 60.0);
 /// Width of an up-down control at the right end of a field, and where its halves meet.
 const UPDOWN_WIDTH: f32 = 16.0;
 const UPDOWN_SPLIT: f32 = 12.0;
-/// Rows of the up-down control: the up half, the line between the halves and the down half, as
-/// top and height within the field.
-const UPDOWN_UP: (f32, f32) = (1.0, 10.0);
-const UPDOWN_LINE: (f32, f32) = (11.0, 2.0);
-const UPDOWN_DOWN: (f32, f32) = (13.0, 10.0);
+/// Top of the divider line between the up and down halves of the stepper.
+const UPDOWN_LINE_TOP: f32 = 11.0;
 /// Runs of the arrows of an up-down control, within it.
 const UP_ARROW: [(u8, u8, u8); 3] = [(8, 5, 1), (7, 6, 3), (6, 7, 5)];
 const DOWN_ARROW: [(u8, u8, u8); 3] = [(6, 17, 5), (7, 18, 3), (8, 19, 1)];
 /// Top of the division combo box within its row.
 const DIVISION_TOP: f32 = 5.0;
 /// Space left of a combo box's text, and where its arrow is from its right edge and its top.
-const COMBO_TEXT: f32 = 3.0;
+const COMBO_TEXT: f32 = 6.0;
 const COMBO_ARROW: (f32, f32) = (13.0, 10.0);
-
-/// Left, top and height of the selected entry's highlight in a combo box, and its space from
-/// the box's right edge.
-const COMBO_SELECTION: (f32, f32, f32) = (3.0, 3.0, 16.0);
-const COMBO_SELECTION_RIGHT: f32 = 20.0;
-/// The color the dotted focus rectangle turns the highlight into: `DrawFocusRect` inverts it.
-const FOCUS_DOTS: u32 = 0xcf_6905;
 
 /// Left and top of a check box within its row, its size, and the left of its label.
 const CHECK_AT: (f32, f32) = (2.0, 10.0);
 const CHECK_SIZE: f32 = 13.0;
 const CHECK_LABEL: f32 = 21.0;
-/// Border and fill of a check box.
-const CHECK_COLORS: (u32, u32) = (0x70_7070, 0x1f_1f1f);
 /// Runs of the check mark of a checked box. Not measured: no capture shows a checked box.
 const CHECK_MARK: [(u8, u8, u8); 8] = [(9, 3, 1), (8, 4, 2), (2, 5, 1), (7, 5, 2), (2, 6, 2), (6, 6, 2), (3, 7, 4), (4, 8, 2)];
 
 /// Pixels a scroll bar arrow moves the panel (`FUN_140094d60`).
 const SCROLL_LINE: i32 = 20;
-/// Width of the panel's scroll bar and the height of its arrow buttons (Wine's light theme).
+/// Width of the panel's scroll bar and the height of its arrow buttons.
 pub(super) const SCROLL_BAR: f32 = 17.0;
-/// Border, fill and smoothed corners of the scroll bar's buttons and thumb, its track, and its
-/// arrows.
-pub(super) const SCROLL_BORDER: u32 = 0xae_aeae;
-pub(super) const SCROLL_FILL: u32 = 0xfe_fefe;
-pub(super) const SCROLL_TRACK: u32 = 0xf5_f5f5;
-pub(super) const SCROLL_ARROW: u32 = 0x44_4444;
+/// Dark zinc palette for dialog scroll bars, shared with the image preview dialog.
+pub(super) const SCROLL_BORDER: u32 = SURFACE_BORDER;
+pub(super) const SCROLL_FILL: u32 = ACCENT_BG;
+pub(super) const SCROLL_TRACK: u32 = TRAY_BG;
+pub(super) const SCROLL_ARROW: u32 = INK_MUTED;
 /// Runs of the scroll bar's up and down arrows, within their buttons.
 pub(super) const SCROLL_UP: [(u8, u8, u8); 6] = [(8, 6, 1), (7, 7, 3), (6, 8, 1), (10, 8, 1), (5, 9, 1), (11, 9, 1)];
 pub(super) const SCROLL_DOWN: [(u8, u8, u8); 6] = [(5, 6, 1), (11, 6, 1), (6, 7, 1), (10, 7, 1), (7, 8, 3), (8, 9, 1)];
@@ -830,44 +815,13 @@ fn window_size(list_bottom: Option<f32>) -> Size<Pixels> {
     size(px(CLIENT.0), px(CAPTION.0 + height))
 }
 
-/// A field with a two-pixel border, as the measures and numerator fields are drawn.
-fn sunken(width: f32, height: f32) -> gpui::Div {
-    div()
-        .absolute()
-        .inset_0()
-        .w(px(width))
-        .h(px(height))
-        .bg(rgb(SPIN_BORDER.0))
-        .child(div().absolute().inset(px(1.0)).bg(rgb(SPIN_BORDER.1)).child(div().absolute().inset(px(1.0)).bg(rgb(FIELD))))
-}
-
-/// A box with a one-pixel border.
-fn framed(border: u32, fill: u32) -> gpui::Div {
-    div().absolute().inset_0().bg(rgb(border)).child(div().absolute().inset(px(1.0)).bg(rgb(fill)))
-}
-
 impl ScriptDialog {
-    /// A combo box with a drop-down list, framed thicker while it has the focus.
+    /// A combo box with a drop-down list, highlighted while focused.
     fn render_combo(&self, owner: Focus, left: f32, top: f32, text: String, cx: &mut Context<Self>) -> AnyElement {
         let width = Self::combo_width(owner);
-        let outline = if self.focused == owner {
-            div().absolute().inset_0().border(px(THICK)).border_color(rgb(FOCUS.0)).bg(rgb(FOCUS.1))
-        } else {
-            div().absolute().inset_0().child(frame(MENU_BORDER, FIELD, true))
-        };
-        let arrow = div().absolute().left(px(width - COMBO_ARROW.0)).top(px(COMBO_ARROW.1)).children(runs(&ARROW, rgb(TEXT.0)));
-        let selected = (self.focused == owner && self.highlight == Some(owner)).then(|| {
-            let (left, top, height) = COMBO_SELECTION;
-            let size = size(px(width - left - COMBO_SELECTION_RIGHT), px(height));
-            div()
-                .absolute()
-                .left(px(left))
-                .top(px(top))
-                .w(size.width)
-                .h(size.height)
-                .bg(rgb(LIST_HOT.0))
-                .child(canvas(|_, _, _| {}, move |bounds, (), window, _| paint_focus_rect(bounds, window)).size_full())
-        });
+        let focused = self.focused == owner;
+        let highlighted = focused && self.highlight == Some(owner);
+        let arrow = div().absolute().left(px(width - COMBO_ARROW.0)).top(px(COMBO_ARROW.1)).children(runs(&ARROW, rgb(INK_MUTED)));
         let id = match owner {
             Focus::Script => usize::MAX,
             _ => row_of(owner),
@@ -879,12 +833,22 @@ impl ScriptDialog {
             .top(px(top))
             .w(px(width))
             .h(px(COMBO_HEIGHT))
-            .child(outline)
-            .children(selected)
+            .rounded(px(5.0))
+            .border_1()
+            .border_color(rgb(if focused { ACCENT_BORDER } else { SURFACE_BORDER }))
+            .bg(rgb(if highlighted {
+                ACCENT_BG
+            } else if focused {
+                HOVER_BG
+            } else {
+                TRAY_BG
+            }))
+            .hover(|d| d.bg(rgb(HOVER_BG)))
+            .cursor_pointer()
             .child(
                 div()
                     .absolute()
-                    .when(self.focused == owner && self.highlight == Some(owner), |text| text.text_color(rgb(LIST_HOT.1)))
+                    .when(highlighted, |el| el.text_color(rgb(ACCENT_INK)))
                     .left(px(COMBO_TEXT))
                     .right(px(COMBO_ARROW.0))
                     .top_0()
@@ -911,21 +875,20 @@ impl ScriptDialog {
     /// A numeric field with its up-down control at its right end.
     fn render_spin(&self, focus: Focus, spin: &Spin, (left, width): (f32, f32), cx: &mut Context<Self>) -> AnyElement {
         let focused = self.focused == focus;
-        let part = |(top, height): (f32, f32), color: u32| {
-            div().absolute().left(px(1.0)).right(px(1.0)).top(px(top)).h(px(height)).bg(rgb(color))
-        };
         let updown = div()
             .absolute()
-            .left(px(width - UPDOWN_WIDTH))
+            .left(px(width - UPDOWN_WIDTH - 1.0))
             .top_0()
             .w(px(UPDOWN_WIDTH))
-            .h(px(SPIN_AT.1))
-            .bg(rgb(SPIN_BORDER.0))
-            .child(part(UPDOWN_UP, FIELD))
-            .child(part(UPDOWN_LINE, SPIN_BORDER.1))
-            .child(part(UPDOWN_DOWN, FIELD))
-            .children(runs(&UP_ARROW, rgb(TEXT.0)))
-            .children(runs(&DOWN_ARROW, rgb(TEXT.0)))
+            .h_full()
+            .bg(rgb(PILL_BG))
+            .border_l_1()
+            .border_color(rgb(SURFACE_BORDER))
+            .hover(|d| d.bg(rgb(HOVER_BG)))
+            .cursor_pointer()
+            .child(div().absolute().left_0().right_0().top(px(UPDOWN_LINE_TOP)).h(px(1.0)).bg(rgb(TRAY_BORDER)))
+            .children(runs(&UP_ARROW, rgb(INK_MUTED)))
+            .children(runs(&DOWN_ARROW, rgb(INK_MUTED)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -947,7 +910,12 @@ impl ScriptDialog {
             .top(px(SPIN_AT.0))
             .w(px(width))
             .h(px(SPIN_AT.1))
-            .child(sunken(width, SPIN_AT.1))
+            .rounded(px(5.0))
+            .overflow_hidden()
+            .border_1()
+            .border_color(rgb(if focused { ACCENT_BORDER } else { SURFACE_BORDER }))
+            .bg(rgb(TRAY_BG))
+            .cursor_text()
             .child(div().absolute().left(px(SPIN_TEXT)).top_0().bottom_0().flex().items_center().child(edit_line(
                 &spin.edit,
                 focused,
@@ -984,14 +952,20 @@ impl ScriptDialog {
             .top(px(CHANNEL.1))
             .w(px(CHANNEL.2))
             .h(px(CHANNEL.3))
-            .child(framed(CHANNEL_COLORS.0, CHANNEL_COLORS.1));
+            .rounded_full()
+            .bg(rgb(TRAY_BG))
+            .border_1()
+            .border_color(rgb(TRAY_BORDER));
         let thumb = div()
             .absolute()
             .left(px(thumb_left))
             .top(px(THUMB.1))
             .w(px(THUMB.2))
             .h(px(THUMB.3))
-            .child(framed(THUMB_COLORS.0, THUMB_COLORS.1));
+            .rounded(px(3.0))
+            .bg(rgb(ACCENT_BG))
+            .border_1()
+            .border_color(rgb(ACCENT_BORDER));
         let track = *track;
         let trackbar = div()
             .id(("script-track", row))
@@ -1000,7 +974,9 @@ impl ScriptDialog {
             .top_0()
             .w(px(TRACKBAR_WIDTH))
             .h(px(TRACK_ROW as f32))
-            .bg(rgb(TRACKBAR_FILL))
+            .rounded(px(5.0))
+            .bg(rgb(SUBBAR_BG))
+            .cursor_pointer()
             .child(channel)
             .children(ticks)
             .child(thumb)
@@ -1030,17 +1006,16 @@ impl ScriptDialog {
             .top(px(VALUE_AT.1))
             .w(px(VALUE_AT.2))
             .h(px(VALUE_AT.3))
-            .child(framed(MENU_BORDER, BAR))
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .whitespace_nowrap()
-                    .child(track.value(position).to_string()),
-            );
+            .rounded(px(5.0))
+            .bg(rgb(TRAY_BG))
+            .border_1()
+            .border_color(rgb(TRAY_BORDER))
+            .text_color(rgb(INK_PRIMARY))
+            .flex()
+            .items_center()
+            .justify_center()
+            .whitespace_nowrap()
+            .child(track.value(position).to_string());
         [trackbar.into_any_element(), value.into_any_element()]
     }
 
@@ -1049,15 +1024,23 @@ impl ScriptDialog {
         let control = &self.controls[row];
         let height = control.height() as f32;
         let label = &self.scripts[self.current].header.variables[row].label;
+        let row_label = || {
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .text_color(rgb(INK_MUTED))
+                .whitespace_nowrap()
+                .child(label.clone())
+        };
         let mut line =
             div().absolute().left_0().top(px((self.row_top(row) - self.scroll) as f32)).w(px(dlu_x(PANEL_AT.2))).h(px(height));
         match control {
             Control::Track { track, position } => {
-                line = line
-                    .child(
-                        div().absolute().left_0().top_0().h_full().flex().items_center().whitespace_nowrap().child(label.clone()),
-                    )
-                    .children(Self::render_track(row, track, *position, cx));
+                line = line.child(row_label()).children(Self::render_track(row, track, *position, cx));
             }
             Control::Check { checked } => {
                 let checked = *checked;
@@ -1066,8 +1049,14 @@ impl ScriptDialog {
                     .left(px(CHECK_AT.0))
                     .top(px(CHECK_AT.1))
                     .size(px(CHECK_SIZE))
-                    .child(framed(CHECK_COLORS.0, CHECK_COLORS.1))
-                    .when(checked, |check| check.children(runs(&CHECK_MARK, rgb(TEXT.0))));
+                    .rounded(px(4.0))
+                    .border_1()
+                    .when(checked, |c| {
+                        c.bg(rgb(ACCENT_BG))
+                            .border_color(rgb(ACCENT_BORDER))
+                            .children(runs(&CHECK_MARK, rgb(ACCENT_INK)))
+                    })
+                    .when(!checked, |c| c.bg(rgb(TRAY_BG)).border_color(rgb(SURFACE_BORDER)));
                 let text = div()
                     .absolute()
                     .left(px(CHECK_LABEL))
@@ -1075,6 +1064,7 @@ impl ScriptDialog {
                     .h_full()
                     .flex()
                     .items_center()
+                    .text_color(rgb(INK_PRIMARY))
                     .whitespace_nowrap()
                     .child(label.clone());
                 line = line.child(
@@ -1082,6 +1072,7 @@ impl ScriptDialog {
                         .id(("script-check", row))
                         .absolute()
                         .inset_0()
+                        .cursor_pointer()
                         .child(check)
                         .child(text)
                         .on_mouse_down(
@@ -1104,6 +1095,7 @@ impl ScriptDialog {
                         .w(px(width))
                         .top_0()
                         .h_full()
+                        .text_color(rgb(INK_MUTED))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1111,9 +1103,7 @@ impl ScriptDialog {
                 };
                 let text = division.map_or(String::new(), |index| BEAT_DIVISIONS[index].to_owned());
                 line = line
-                    .child(
-                        div().absolute().left_0().top_0().h_full().flex().items_center().whitespace_nowrap().child(label.clone()),
-                    )
+                    .child(row_label())
                     .child(self.render_spin(Focus::Measures(row), measures, MEASURES_AT, cx))
                     .child(centered(COLON_AT, ":"))
                     .child(self.render_spin(Focus::Numerator(row), numerator, NUMERATOR_AT, cx))
@@ -1124,17 +1114,17 @@ impl ScriptDialog {
         line.into_any_element()
     }
 
-    /// The panel's vertical scroll bar, drawn as Wine's light theme draws it.
+    /// The panel's dark zinc vertical scroll bar.
     fn render_scroll_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let (top, length) = scroll_thumb(self.total_height(), self.scroll);
         let raised = |top: f32, height: f32| {
             div()
                 .absolute()
-                .left_0()
+                .left(px(1.0))
                 .top(px(top))
-                .w(px(SCROLL_BAR))
+                .w(px(SCROLL_BAR - 2.0))
                 .h(px(height))
-                .rounded(px(2.0))
+                .rounded(px(4.0))
                 .border_1()
                 .border_color(rgb(SCROLL_BORDER))
                 .bg(rgb(SCROLL_FILL))
@@ -1147,7 +1137,11 @@ impl ScriptDialog {
             .top_0()
             .w(px(SCROLL_BAR))
             .h(px(height))
+            .rounded(px(5.0))
             .bg(rgb(SCROLL_TRACK))
+            .border_1()
+            .border_color(rgb(TRAY_BORDER))
+            .cursor_pointer()
             .child(raised(0.0, SCROLL_BAR).children(runs(&SCROLL_UP, rgb(SCROLL_ARROW))))
             .child(raised(top as f32, length as f32))
             .child(raised(height - SCROLL_BAR, SCROLL_BAR).children(runs(&SCROLL_DOWN, rgb(SCROLL_ARROW))))
@@ -1178,15 +1172,13 @@ impl ScriptDialog {
             .into_any_element()
     }
 
-    /// A push button, framed while it is the default button and filled lighter under the pointer.
-    fn render_button(&self, insert: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// A push button with the unified modern dialog style.
+    fn render_button(insert: bool, cx: &mut Context<Self>) -> AnyElement {
         let ((left, top), label, focus) = if insert {
             (INSERT_AT, i18n::dialog(514, "Insert"), Focus::Insert)
         } else {
             (CLOSE_AT, i18n::dialog(514, "Close"), Focus::Close)
         };
-        // Insert is the default button unless Close has the focus.
-        let default = if insert { self.focused != Focus::Close } else { self.focused == Focus::Close };
         div()
             .id(("script-button", usize::from(insert)))
             .absolute()
@@ -1194,12 +1186,18 @@ impl ScriptDialog {
             .top(px(dlu_y(top)))
             .w(px(dlu_x(BUTTON_SIZE.0)))
             .h(px(dlu_y(BUTTON_SIZE.1)))
+            .rounded(px(6.0))
+            .border_1()
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgb(FIELD))
-            .hover(|button| button.bg(rgb(FOCUS.1)))
-            .when(default, |button| button.border(px(THICK)).border_color(rgb(FOCUS.0)))
+            .cursor_pointer()
+            .bg(rgb(PILL_BG))
+            .border_color(rgb(SURFACE_BORDER))
+            .text_color(rgb(INK_PRIMARY))
+            .font_weight(FontWeight::MEDIUM)
+            .hover(|b| b.bg(rgb(HOVER_BG)).border_color(rgb(ACCENT_BORDER)))
+            .active(|button| button.bg(rgb(PRESSED_BG)))
             .child(label)
             .on_mouse_down(
                 MouseButton::Left,
@@ -1227,6 +1225,7 @@ impl ScriptDialog {
                 .items_center()
                 .whitespace_nowrap()
                 .overflow_hidden()
+                .cursor_pointer()
                 .when(index == list.hot, |entry| entry.bg(rgb(LIST_HOT.0)).text_color(rgb(LIST_HOT.1)))
                 .child(entry)
                 .on_hover(cx.listener(move |this, &entered, _, cx| {
@@ -1241,12 +1240,15 @@ impl ScriptDialog {
             .id("script-list")
             .absolute()
             .left(px(left))
-            .top(px(top + CAPTION.0 + COMBO_HEIGHT))
+            .top(px(top + CAPTION.0 + COMBO_HEIGHT + 2.0))
             .w(px(Self::combo_width(list.owner)))
+            .rounded(px(6.0))
+            .overflow_hidden()
             .border_1()
             .border_color(rgb(border))
             .bg(rgb(fill))
             .text_color(rgb(text))
+            .shadow(popup_shadow())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .children(entries)
             .into_any_element()
@@ -1306,17 +1308,6 @@ fn paint_preview(bounds: Bounds<Pixels>, elements: &[Element], window: &mut Wind
     });
 }
 
-/// Paints `DrawFocusRect`'s dotted frame along the edges of `bounds`: every pixel whose column
-/// and row add up to an odd number.
-fn paint_focus_rect(bounds: Bounds<Pixels>, window: &mut Window) {
-    let (width, height) = (f32::from(bounds.size.width) as i32, f32::from(bounds.size.height) as i32);
-    let edge = (0..width).flat_map(|x| [(x, 0), (x, height - 1)]).chain((1..height - 1).flat_map(|y| [(0, y), (width - 1, y)]));
-    for (x, y) in edge.filter(|(x, y)| (x + y) % 2 == 1) {
-        let origin = bounds.origin + point(px(x as f32), px(y as f32));
-        window.paint_quad(fill(Bounds { origin, size: size(px(1.0), px(1.0)) }, rgb(FOCUS_DOTS)));
-    }
-}
-
 /// The columns of the row through `y` that `polygon` covers, as pairs of the first column and
 /// the column past the last. GDI+'s alternate fill mode covers a pixel when its sample point
 /// ([`PIXEL_CENTER`]) lies inside an odd number of edges.
@@ -1345,8 +1336,16 @@ impl Focusable for ScriptDialog {
 
 impl Render for ScriptDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let label =
-            |(left, top): (f32, f32)| div().absolute().left(px(left)).top(px(top)).h(px(LABEL_HEIGHT)).flex().items_center();
+        let label = |(left, top): (f32, f32)| {
+            div()
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .h(px(LABEL_HEIGHT))
+                .text_color(rgb(INK_MUTED))
+                .flex()
+                .items_center()
+        };
         let script_label = label((dlu_x(SCRIPT_LABEL_AT.0), dlu_y(SCRIPT_LABEL_AT.1)))
             .w(px(dlu_x(SCRIPT_LABEL_AT.2)))
             .child(mnemonic(i18n::dialog(514, "&Script:")));
@@ -1361,26 +1360,52 @@ impl Render for ScriptDialog {
             .top(px(dlu_y(PREVIEW_AT.1)))
             .w(px(dlu_x(PREVIEW_AT.2)))
             .h(px(dlu_y(PREVIEW_AT.3)))
+            .rounded(px(6.0))
+            .overflow_hidden()
+            .border_1()
+            .border_color(rgb(TRAY_BORDER))
             .child(canvas(|_, _, _| {}, move |bounds, (), window, _| paint_preview(bounds, &elements, window)).size_full());
+        let footer = div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(px(dlu_y(INSERT_AT.1) - 10.0))
+            .bottom_0()
+            .rounded_b(px(DIALOG_RADIUS))
+            .bg(rgb(CHROME_BG))
+            .border_t_1()
+            .border_color(rgb(CHROME_BORDER));
         let client = div()
             .relative()
             .w(px(CLIENT.0))
             .h(px(CLIENT.1))
-            .bg(rgb(BAR))
+            .rounded_b(px(DIALOG_RADIUS))
+            .bg(rgb(SURFACE))
             .child(script_label)
             .child(combo)
             .child(self.render_panel(cx))
             .child(preview_label)
             .child(preview)
-            .child(self.render_button(true, cx))
-            .child(self.render_button(false, cx));
+            .child(footer)
+            .child(Self::render_button(true, cx))
+            .child(Self::render_button(false, cx));
+        let shell = div()
+            .relative()
+            .w(px(CLIENT.0))
+            .rounded(px(DIALOG_RADIUS))
+            .bg(rgb(SURFACE))
+            .flex()
+            .flex_col()
+            .child(render_caption(caption(), |this: &mut Self, window, cx| this.finish(false, window, cx), cx))
+            .child(client)
+            .child(dialog_frame());
         div()
             .id("script-dialog")
             .relative()
             .size_full()
             .flex()
             .flex_col()
-            .text_color(rgb(TEXT.0))
+            .text_color(rgb(INK_PRIMARY))
             .text_size(px(12.0))
             .font_family(crate::fonts::UI_FONT)
             .track_focus(&self.focus)
@@ -1395,8 +1420,7 @@ impl Render for ScriptDialog {
                     cx.notify();
                 }),
             )
-            .child(render_caption(caption(), |this: &mut Self, window, cx| this.finish(false, window, cx), cx))
-            .child(client)
+            .child(shell)
             .children(self.list.map(|list| self.render_list(list, cx)))
     }
 }

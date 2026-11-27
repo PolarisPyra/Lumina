@@ -32,6 +32,37 @@ use margrete_model::{Chart, ChartMeta, Events, Note};
 /// `0x1400d383c`). Recording one more drops the oldest.
 pub const MAX_STEPS: usize = 2047;
 
+/// Soft RAM cap on retained undo steps (always keeping at least the most recent step).
+const MAX_HISTORY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Approximate heap footprint of a note subtree in bytes.
+fn note_bytes(note: &Note) -> usize {
+    let mut bytes = mem::size_of::<Note>() + note.children.capacity() * mem::size_of::<Note>();
+    for child in &note.children {
+        bytes += note_bytes(child);
+    }
+    bytes
+}
+
+/// Approximate heap footprint of a recorded [`Step`] in bytes.
+fn step_bytes(step: &Step) -> usize {
+    let mut bytes = mem::size_of::<Step>() + step.notes.capacity() * mem::size_of::<Note>();
+    for note in &step.notes {
+        bytes += note_bytes(note);
+    }
+    if let Some(ev) = &step.events {
+        bytes += ev.breaking_markers.capacity() * mem::size_of::<i32>()
+            + ev.time_signatures.capacity() * mem::size_of::<margrete_model::TimeSignature>()
+            + ev.bpm_changes.capacity() * mem::size_of::<margrete_model::BpmChange>()
+            + ev.scroll_speeds.capacity() * mem::size_of::<margrete_model::ScrollSpeedChange>()
+            + ev.note_speeds.capacity() * mem::size_of::<margrete_model::NoteSpeedChange>();
+    }
+    if step.meta.is_some() {
+        bytes += mem::size_of::<ChartMeta>() + 256;
+    }
+    bytes
+}
+
 /// One recorded change, stored as what to put back to reverse it.
 #[derive(Debug, Clone)]
 struct Step {
@@ -106,10 +137,12 @@ impl Step {
 /// assert_eq!(chart.meta.title, "Untitled");
 /// assert!(!history.is_modified());
 /// ```
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct History {
     undo: VecDeque<Step>,
     redo: Vec<Step>,
+    /// Approximate retained heap bytes across `undo`.
+    undo_bytes: usize,
     /// Steps committed so far, which is also the number of the last one.
     committed: u32,
     /// Number of the step the chart was at when it was saved.
@@ -118,6 +151,24 @@ pub struct History {
     forced: bool,
     /// Monotonic counter bumped on every committed edit, undo, redo, or reset.
     generation: u64,
+    /// Reusable pre-edit snapshot buffer for [`History::record`] to avoid reallocating the
+    /// entire note forest on every edit.
+    scratch: Option<Chart>,
+}
+
+impl Clone for History {
+    fn clone(&self) -> Self {
+        Self {
+            undo: self.undo.clone(),
+            redo: self.redo.clone(),
+            undo_bytes: self.undo_bytes,
+            committed: self.committed,
+            saved: self.saved,
+            forced: self.forced,
+            generation: self.generation,
+            scratch: None,
+        }
+    }
 }
 
 impl History {
@@ -126,9 +177,12 @@ impl History {
     /// Returns whether it changed. An edit that changes nothing records no step and keeps the
     /// redo stack, like Margrete's empty transactions.
     pub fn record(&mut self, chart: &mut Chart, edit: impl FnOnce(&mut Chart)) -> bool {
-        let before = chart.clone();
+        let mut before = self.scratch.take().unwrap_or_default();
+        before.clone_from(chart);
         edit(chart);
-        self.commit(&before, chart)
+        let changed = self.commit(&before, chart);
+        self.scratch = Some(before);
+        changed
     }
 
     /// Records the change from `before` to `chart` as one undo step, if there is any.
@@ -139,9 +193,12 @@ impl History {
     pub fn commit(&mut self, before: &Chart, chart: &Chart) -> bool {
         let Some(step) = Step::between(self.committed.wrapping_add(1), before, chart) else { return false };
         self.committed = step.id;
+        self.undo_bytes += step_bytes(&step);
         self.undo.push_back(step);
-        if self.undo.len() > MAX_STEPS {
-            self.undo.pop_front();
+        while self.undo.len() > MAX_STEPS || (self.undo.len() > 1 && self.undo_bytes > MAX_HISTORY_BYTES) {
+            if let Some(evicted) = self.undo.pop_front() {
+                self.undo_bytes = self.undo_bytes.saturating_sub(step_bytes(&evicted));
+            }
         }
         self.redo.clear();
         self.generation = self.generation.wrapping_add(1);
@@ -151,6 +208,7 @@ impl History {
     /// Reverts the last step; returns `false` when there is none.
     pub fn undo(&mut self, chart: &mut Chart) -> bool {
         let Some(step) = self.undo.pop_back() else { return false };
+        self.undo_bytes = self.undo_bytes.saturating_sub(step_bytes(&step));
         self.redo.push(step.apply(chart));
         self.generation = self.generation.wrapping_add(1);
         true
@@ -159,7 +217,9 @@ impl History {
     /// Reapplies the last undone step; returns `false` when there is none.
     pub fn redo(&mut self, chart: &mut Chart) -> bool {
         let Some(step) = self.redo.pop() else { return false };
-        self.undo.push_back(step.apply(chart));
+        let reversed = step.apply(chart);
+        self.undo_bytes += step_bytes(&reversed);
+        self.undo.push_back(reversed);
         self.generation = self.generation.wrapping_add(1);
         true
     }

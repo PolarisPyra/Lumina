@@ -3194,6 +3194,19 @@ impl Window {
         });
     }
 
+    /// Paints a retained [`crate::MeshData`] stretched over `bounds` (clip space maps onto the bounds),
+    /// clipped to the current content mask. Renderers without mesh support skip it.
+    pub fn paint_mesh(&mut self, bounds: Bounds<Pixels>, data: Arc<crate::MeshData>) {
+        use crate::PaintMesh;
+
+        self.invalidator.debug_assert_paint();
+
+        let scale_factor = self.scale_factor();
+        let bounds = bounds.scale(scale_factor);
+        let content_mask = self.content_mask().scale(scale_factor);
+        self.next_frame.scene.insert_primitive(PaintMesh { order: 0, bounds, content_mask, data });
+    }
+
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
         for frame_index in 0..data.frame_count() {

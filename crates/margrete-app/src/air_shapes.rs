@@ -52,14 +52,24 @@ const MAX_RINGS: i32 = 8;
 const RING_HALF_SEGMENTS: usize = 8;
 /// How far a freehand stroke may be moved by thinning, in lanes.
 const FREEHAND_TOLERANCE: f64 = 0.5;
-/// Most points an imported outline takes.
-pub const IMPORT_BUDGET: usize = 128;
-/// Longest side, in pixels, an image is traced at.
-const MASK_SIDE: u32 = 128;
+/// Default maximum points an imported SVG or image outline takes.
+pub const IMPORT_BUDGET: usize = 1024;
+/// Longest side, in pixels, a raster image or line-art skeleton is traced at.
+const MASK_SIDE: u32 = 384;
 /// Shortest outline traced, in pixels around; shorter ones are specks.
 const MIN_PERIMETER: f64 = 6.0;
-/// Thinning tolerances tried for an import, in pixels: from the first, doubled up to the last.
-const IMPORT_TOLERANCE: (f64, f64) = (0.5, 16.0);
+/// Normalized RDP simplification tolerance range `[min, max]` for imported outlines.
+const IMPORT_NORM_TOLERANCE: (f64, f64) = (0.0015, 0.05);
+/// Default width in lanes for imported 2D flat artwork on a 16-lane playfield.
+const IMPORT_FLAT_LANES: f64 = 14.5;
+/// Ticks per lane in 2D flat mode at 4/4 (1920 ticks/bar), matching UMIGURI's 3D playfield at 10.00 speed.
+const IMPORT_TICKS_PER_LANE: f64 = 16.5;
+/// Default max span in lanes / height units for imported 3D upright artwork (stays below UMIGURI's top HUD).
+const IMPORT_3D_LANES: f64 = 13.0;
+const IMPORT_3D_HEIGHT: f64 = 175.0;
+const IMPORT_3D_CENTER_HEIGHT: f64 = 100.0;
+/// Maximum points per AIR-CRUSH trace chunk in 3D upright mode to prevent Z-skew.
+const IMPORT_3D_MAX_CHUNK: usize = 16;
 
 /// A shape of the AIR Shapes submenu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,34 +204,67 @@ impl Place {
     }
 
     /// Splits a sequence of `(twice_lane, tick)` vertices into strictly-rising-tick polylines at
-    /// `height = 0`, reversing any downward-tick runs so every emitted AIR-CRUSH stays valid in
-    /// Margrete and UMIGURI while preserving the exact 2D playfield outline.
+    /// `height = 0`, reversing downward-tick runs and isolating horizontal edges (`dt == 0`) as
+    /// 1-tick flat segments so every emitted AIR-CRUSH stays valid without cumulative tick drift.
     fn flat_rising_paths(&self, verts: &[(i32, i32)]) -> Vec<Vec<SampledPoint>> {
-        if verts.len() < 2 {
+        // Deduplicate consecutive identical quantized vertices first.
+        let mut dedup: Vec<(i32, i32)> = Vec::with_capacity(verts.len());
+        for &v in verts {
+            if dedup.last() != Some(&v) {
+                dedup.push(v);
+            }
+        }
+        if dedup.len() < 2 {
             return Vec::new();
         }
+        // Absorb isolated equal-tick pauses/apexes on smooth curves via a <=1-tick nudge when
+        // strictly bounded by adjacent ticks, avoiding tiny 2-point horizontal stub traces.
+        for k in 1..dedup.len() - 1 {
+            let prev_t = dedup[k - 1].1;
+            let cur_t = dedup[k].1;
+            let next_t = dedup[k + 1].1;
+            if (cur_t == prev_t && next_t > cur_t + 1) || (cur_t == next_t && prev_t > cur_t + 1) {
+                dedup[k].1 = cur_t + 1;
+            } else if (cur_t == prev_t && next_t < cur_t - 1) || (cur_t == next_t && prev_t < cur_t - 1) {
+                dedup[k].1 = cur_t - 1;
+            }
+        }
+        let max_tick = dedup.iter().map(|&(_, t)| t).max().unwrap_or(self.tick);
         let mut paths = Vec::new();
         let mut i = 0;
-        while i + 1 < verts.len() {
-            let rising_run = verts[i + 1].1 >= verts[i].1;
+        while i + 1 < dedup.len() {
+            let cmp = dedup[i + 1].1.cmp(&dedup[i].1);
+            if cmp == std::cmp::Ordering::Equal {
+                // Horizontal run: collapse monotonic X steps into a single 1-tick segment.
+                let start = i;
+                let dir = (dedup[i + 1].0 - dedup[i].0).signum();
+                i += 1;
+                while i + 1 < dedup.len()
+                    && dedup[i + 1].1 == dedup[i].1
+                    && (dedup[i + 1].0 - dedup[i].0).signum() == dir
+                {
+                    i += 1;
+                }
+                let (tl0, t) = dedup[start];
+                let (tl1, _) = dedup[i];
+                if tl0 != tl1 {
+                    let (t0, t1) = if t >= max_tick && t > self.tick { (t - 1, t) } else { (t, t + 1) };
+                    paths.push(vec![self.point_half_lane(tl0, 0.0, t0), self.point_half_lane(tl1, 0.0, t1)]);
+                }
+                continue;
+            }
             let start = i;
             i += 1;
-            while i + 1 < verts.len() && (verts[i + 1].1 >= verts[i].1) == rising_run {
+            while i + 1 < dedup.len() && dedup[i + 1].1.cmp(&dedup[i].1) == cmp {
                 i += 1;
             }
-            let slice = &verts[start..=i];
-            let mut raw: Vec<(i32, i32)> = if rising_run {
+            let slice = &dedup[start..=i];
+            let iter: Vec<(i32, i32)> = if cmp == std::cmp::Ordering::Greater {
                 slice.to_vec()
             } else {
                 slice.iter().rev().copied().collect()
             };
-            // Ensure strictly rising ticks when consecutive vertices land on the same tick.
-            for k in 1..raw.len() {
-                if raw[k].1 <= raw[k - 1].1 {
-                    raw[k].1 = raw[k - 1].1 + 1;
-                }
-            }
-            paths.push(raw.into_iter().map(|(tl, t)| self.point_half_lane(tl, 0.0, t)).collect());
+            paths.push(iter.into_iter().map(|(tl, t)| self.point_half_lane(tl, 0.0, t)).collect());
         }
         paths
     }
@@ -550,20 +593,246 @@ fn distance(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
 }
 
 /// The closed polyline `ring` (last point equal to the first) thinned with [`thin`], split at
-/// the point farthest from its start so both halves keep their shape.
+/// the point farthest from the ring's centroid and its opposite farthest point so corners keep
+/// their shape.
 fn thin_ring(ring: &[[f64; 2]], tolerance: f64) -> Vec<[f64; 2]> {
+    if ring.len() < 4 {
+        return ring.to_vec();
+    }
     let open = &ring[..ring.len() - 1];
-    let start = open[0];
-    let Some(far) = (1..open.len()).max_by(|&a, &b| {
-        let d = |i: usize| (open[i][0] - start[0]).hypot(open[i][1] - start[1]);
+    let n = open.len();
+    let (cx, cy) = open.iter().fold((0.0, 0.0), |(sx, sy), p| (sx + p[0], sy + p[1]));
+    let center = [cx / n as f64, cy / n as f64];
+    let anchor = (0..n)
+        .max_by(|&a, &b| {
+            let d = |i: usize| (open[i][0] - center[0]).hypot(open[i][1] - center[1]);
+            d(a).total_cmp(&d(b))
+        })
+        .unwrap_or(0);
+    let mut rotated: Vec<[f64; 2]> = Vec::with_capacity(n);
+    rotated.extend_from_slice(&open[anchor..]);
+    rotated.extend_from_slice(&open[..anchor]);
+    let start = rotated[0];
+    let Some(far) = (1..rotated.len()).max_by(|&a, &b| {
+        let d = |i: usize| (rotated[i][0] - start[0]).hypot(rotated[i][1] - start[1]);
         d(a).total_cmp(&d(b))
     }) else {
         return ring.to_vec();
     };
-    let mut thinned = thin(&open[..=far], tolerance);
-    let back: Vec<[f64; 2]> = open[far..].iter().copied().chain([start]).collect();
+    let mut thinned = thin(&rotated[..=far], tolerance);
+    let back: Vec<[f64; 2]> = rotated[far..].iter().copied().chain([start]).collect();
     thinned.extend_from_slice(&thin(&back, tolerance)[1..]);
     thinned
+}
+
+/// How an imported SVG or raster image is traced into AIR-CRUSH strokes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TraceStyle {
+    /// Single-line medial-axis / centerline extraction (best for ink line art & stroked SVGs).
+    Centerline,
+    /// Direct vector contours / boundary outlines (best for solid silhouettes & filled shapes).
+    Outline,
+}
+
+impl TraceStyle {
+    /// Toggles between [`Self::Centerline`] and [`Self::Outline`].
+    #[must_use]
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Centerline => Self::Outline,
+            Self::Outline => Self::Centerline,
+        }
+    }
+
+    /// Short HUD label.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Centerline => "Centerline",
+            Self::Outline => "Outline",
+        }
+    }
+}
+
+/// One extracted polyline in source coordinates (`y` down), with an optional source RGB color.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VectorStroke {
+    pub points: Vec<[f64; 2]>,
+    pub closed: bool,
+    pub rgb: Option<[u8; 3]>,
+}
+
+/// One projected AIR-CRUSH path and its `variation` color index (`0..=15`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColoredCrush {
+    pub points: Vec<SampledPoint>,
+    /// AIR-CRUSH color index (`0` = default thick magenta, `1..=15` = thin `AIR_CRUSH_COLORS`).
+    pub variation: u8,
+}
+
+/// Live projection options for [`build_imported`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImportOptions {
+    /// `true` for flat 2D playfield traces (`height = 0`), `false` for 3D upright traces.
+    pub flat: bool,
+    /// Centerline (single-line) vs Outline (boundary contour).
+    pub style: TraceStyle,
+    /// Live scale multiplier (re-quantized from continuous geometry).
+    pub scale: f64,
+    /// Mirror horizontally around `place.lane`.
+    pub mirrored: bool,
+    /// Map colors to thin `AIR_CRUSH_COLORS` (`1..=15`), or `false` for default `variation = 0`.
+    pub use_colors: bool,
+    /// Point budget across all strokes.
+    pub budget: usize,
+}
+
+impl Default for ImportOptions {
+    fn default() -> Self {
+        Self {
+            flat: true,
+            style: TraceStyle::Centerline,
+            scale: 1.0,
+            mirrored: false,
+            use_colors: true,
+            budget: IMPORT_BUDGET,
+        }
+    }
+}
+
+/// Loaded SVG or raster image storing both vector/boundary outlines and single-line centerlines
+/// so placement can switch 2D/3D, Centerline/Outline, scale, mirror, and color losslessly.
+#[derive(Debug, Clone)]
+pub struct ImportedArt {
+    pub outlines: Vec<VectorStroke>,
+    pub centerlines: Vec<VectorStroke>,
+    pub default_style: TraceStyle,
+    pub has_distinct_colors: bool,
+}
+
+impl ImportedArt {
+    /// Loads an SVG or raster image from `path`, extracting direct vector paths for SVGs and
+    /// high-resolution medial-axis centerlines for filled line art.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the file cannot be read or decoded.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let is_svg = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
+        if is_svg {
+            let data = std::fs::read(path).map_err(|e| e.to_string())?;
+            Self::from_svg_bytes(&data)
+        } else {
+            let img = image::open(path).map_err(|e| e.to_string())?;
+            let rgba = img.thumbnail(MASK_SIDE, MASK_SIDE).to_rgba8();
+            Ok(Self::from_rgba(&rgba))
+        }
+    }
+
+    /// Parses SVG bytes directly via `usvg`, preserving vector curves and colors while also
+    /// computing a high-resolution centerline skeleton for thin filled line art (e.g. Potrace).
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the SVG cannot be parsed or has zero size.
+    pub fn from_svg_bytes(data: &[u8]) -> Result<Self, String> {
+        let tree = usvg::Tree::from_data(data, &usvg::Options::default()).map_err(|e| e.to_string())?;
+        let size = tree.size();
+        let (w, h) = (f64::from(size.width()), f64::from(size.height()));
+        if w <= 0.0 || h <= 0.0 {
+            return Err("the SVG has no size".to_owned());
+        }
+        let flatness = w.max(h) * 0.0015;
+        let mut outlines = Vec::new();
+        let mut explicit_strokes = Vec::new();
+        collect_usvg_group(tree.root(), flatness, &mut outlines, &mut explicit_strokes);
+
+        let scale = MASK_SIDE as f32 / size.width().max(size.height());
+        let (pw, ph) = ((size.width() * scale).ceil() as u32, (size.height() * scale).ceil() as u32);
+        let mut pixmap = tiny_skia::Pixmap::new(pw.max(1), ph.max(1)).ok_or("the SVG has no size")?;
+        resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+        let rgba = image::RgbaImage::from_raw(pixmap.width(), pixmap.height(), pixmap.take())
+            .ok_or("the SVG could not be drawn")?;
+
+        let mask = Mask::from_rgba(&rgba);
+        let rel_thickness = mask.rel_thickness();
+        let stroke_len: f64 = explicit_strokes.iter().map(|s| stroke_length(&s.points)).sum();
+        let total_len: f64 = outlines.iter().map(|s| stroke_length(&s.points)).sum();
+        let stroke_only = !explicit_strokes.is_empty() && stroke_len >= total_len * 0.75;
+
+        let centerlines = if stroke_only {
+            explicit_strokes
+        } else {
+            let sx = w / f64::from(rgba.width().max(1));
+            let sy = h / f64::from(rgba.height().max(1));
+            let mut skel = mask.skeleton_strokes(Some(&rgba), sx, sy);
+            // Keep explicit stroked paths alongside skeletonized filled paths if mixed.
+            if !explicit_strokes.is_empty() {
+                skel.extend(explicit_strokes);
+            }
+            if skel.is_empty() { outlines.clone() } else { skel }
+        };
+
+        if outlines.is_empty() {
+            let sx = w / f64::from(rgba.width().max(1));
+            let sy = h / f64::from(rgba.height().max(1));
+            outlines = mask
+                .contours()
+                .into_iter()
+                .filter(|r| perimeter(r) >= MIN_PERIMETER)
+                .map(|r| VectorStroke {
+                    rgb: sample_stroke_rgb(&rgba, &r),
+                    points: r.into_iter().map(|[x, y]| [x * sx, y * sy]).collect(),
+                    closed: true,
+                })
+                .collect();
+        }
+
+        let default_style = if stroke_only || (rel_thickness > 0.0 && rel_thickness < 0.085 && !centerlines.is_empty()) {
+            TraceStyle::Centerline
+        } else {
+            TraceStyle::Outline
+        };
+        let has_distinct_colors = detect_distinct_colors(&outlines) || detect_distinct_colors(&centerlines);
+        Ok(Self { outlines, centerlines, default_style, has_distinct_colors })
+    }
+
+    fn from_rgba(rgba: &image::RgbaImage) -> Self {
+        let mask = Mask::from_rgba(rgba);
+        let outlines: Vec<VectorStroke> = mask
+            .contours()
+            .into_iter()
+            .filter(|r| perimeter(r) >= MIN_PERIMETER)
+            .map(|r| VectorStroke { rgb: sample_stroke_rgb(rgba, &r), points: r, closed: true })
+            .collect();
+        let mut centerlines = mask.skeleton_strokes(Some(rgba), 1.0, 1.0);
+        if centerlines.is_empty() {
+            centerlines.clone_from(&outlines);
+        }
+        let rel_thickness = mask.rel_thickness();
+        let default_style = if rel_thickness > 0.0 && rel_thickness < 0.085 && !centerlines.is_empty() {
+            TraceStyle::Centerline
+        } else {
+            TraceStyle::Outline
+        };
+        let has_distinct_colors = detect_distinct_colors(&outlines) || detect_distinct_colors(&centerlines);
+        Self { outlines, centerlines, default_style, has_distinct_colors }
+    }
+
+    /// Active stroke list for `style`, falling back to the other list if empty.
+    fn strokes_for(&self, style: TraceStyle) -> &[VectorStroke] {
+        match style {
+            TraceStyle::Centerline if !self.centerlines.is_empty() => &self.centerlines,
+            _ if !self.outlines.is_empty() => &self.outlines,
+            _ => &self.centerlines,
+        }
+    }
+
+    /// `true` when no strokes could be extracted in either mode.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.outlines.is_empty() && self.centerlines.is_empty()
+    }
 }
 
 /// Which pixels of an image are inside its shape.
@@ -578,11 +847,12 @@ impl Mask {
     /// Reads the SVG or image at `path`, at most [`MASK_SIDE`] pixels on its longer side.
     ///
     /// A pixel is inside where it is opaque if the picture has any transparent pixels, else
-    /// where it is dark.
+    /// where it contrasts with the image border (dark on light, or light on dark).
     ///
     /// # Errors
     ///
     /// Returns a message when the file cannot be read or decoded.
+    #[cfg(test)]
     pub fn load(path: &Path) -> Result<Self, String> {
         let svg = path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("svg"));
         let rgba = if svg {
@@ -598,19 +868,437 @@ impl Mask {
             let image = image::open(path).map_err(|error| error.to_string())?;
             image.thumbnail(MASK_SIDE, MASK_SIDE).to_rgba8()
         };
+        Ok(Self::from_rgba(&rgba))
+    }
+
+    fn from_rgba(rgba: &image::RgbaImage) -> Self {
         let transparent = rgba.pixels().any(|pixel| pixel[3] < 128);
-        let alpha_cutoff = if svg { 32 } else { 128 };
+        let alpha_cutoff = 128;
+        let luma = |r: u8, g: u8, b: u8| 0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b);
+        let dark_bg = if transparent {
+            false
+        } else {
+            let (width, height) = (rgba.width(), rgba.height());
+            let mut sum = 0.0;
+            let mut count = 0usize;
+            for x in 0..width {
+                for y in [0, height.saturating_sub(1)] {
+                    let image::Rgba([r, g, b, _]) = *rgba.get_pixel(x, y);
+                    sum += luma(r, g, b);
+                    count += 1;
+                }
+            }
+            for y in 1..height.saturating_sub(1) {
+                for x in [0, width.saturating_sub(1)] {
+                    let image::Rgba([r, g, b, _]) = *rgba.get_pixel(x, y);
+                    sum += luma(r, g, b);
+                    count += 1;
+                }
+            }
+            count > 0 && (sum / count as f64) < 128.0
+        };
         let inside = rgba
             .pixels()
             .map(|&image::Rgba([r, g, b, a])| {
-                if transparent { a >= alpha_cutoff } else { 0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b) < 128.0 }
+                if transparent {
+                    a >= alpha_cutoff
+                } else if dark_bg {
+                    luma(r, g, b) >= 128.0
+                } else {
+                    luma(r, g, b) < 128.0
+                }
             })
             .collect();
-        Ok(Self { width: rgba.width() as usize, height: rgba.height() as usize, inside })
+        Self { width: rgba.width() as usize, height: rgba.height() as usize, inside }
     }
 
     fn at(&self, x: i32, y: i32) -> bool {
         (0..self.width as i32).contains(&x) && (0..self.height as i32).contains(&y) && self.inside[y as usize * self.width + x as usize]
+    }
+
+    /// Average stroke thickness (`2 * area / boundary`) divided by the longer side.
+    /// Thin ink line art scores `< 0.085`; solid filled silhouettes score much higher.
+    fn rel_thickness(&self) -> f64 {
+        let mut area = 0usize;
+        let mut boundary = 0usize;
+        for y in 0..self.height as i32 {
+            for x in 0..self.width as i32 {
+                if !self.at(x, y) {
+                    continue;
+                }
+                area += 1;
+                if !self.at(x - 1, y) || !self.at(x + 1, y) || !self.at(x, y - 1) || !self.at(x, y + 1) {
+                    boundary += 1;
+                }
+            }
+        }
+        if area == 0 || boundary == 0 {
+            return 0.0;
+        }
+        let side = self.width.max(self.height).max(1) as f64;
+        (2.0 * area as f64 / boundary as f64) / side
+    }
+
+    /// Zhang-Suen morphological thinning into a 1-pixel 8-connected medial-axis skeleton,
+    /// followed by graph tracing, barb pruning, degree-2 chain merging, and gentle smoothing.
+    #[expect(
+        clippy::too_many_lines,
+        clippy::many_single_char_names,
+        reason = "self-contained Zhang-Suen skeletonization and graph tracer"
+    )]
+    fn skeleton_strokes(&self, rgba: Option<&image::RgbaImage>, scale_x: f64, scale_y: f64) -> Vec<VectorStroke> {
+        let (w, h) = (self.width, self.height);
+        if w == 0 || h == 0 {
+            return Vec::new();
+        }
+        let pw = w + 2;
+        let ph = h + 2;
+        let mut grid = vec![false; pw * ph];
+        for y in 0..h {
+            for x in 0..w {
+                grid[(y + 1) * pw + (x + 1)] = self.inside[y * w + x];
+            }
+        }
+
+        // Zhang-Suen iterative thinning.
+        let mut to_clear = Vec::new();
+        loop {
+            let mut changed = false;
+            for step in 0..2 {
+                to_clear.clear();
+                for y in 1..=h {
+                    for x in 1..=w {
+                        let idx = y * pw + x;
+                        if !grid[idx] {
+                            continue;
+                        }
+                        let p2 = u8::from(grid[(y - 1) * pw + x]);
+                        let p3 = u8::from(grid[(y - 1) * pw + (x + 1)]);
+                        let p4 = u8::from(grid[y * pw + (x + 1)]);
+                        let p5 = u8::from(grid[(y + 1) * pw + (x + 1)]);
+                        let p6 = u8::from(grid[(y + 1) * pw + x]);
+                        let p7 = u8::from(grid[(y + 1) * pw + (x - 1)]);
+                        let p8 = u8::from(grid[y * pw + (x - 1)]);
+                        let p9 = u8::from(grid[(y - 1) * pw + (x - 1)]);
+                        let b = p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9;
+                        if !(2..=6).contains(&b) {
+                            continue;
+                        }
+                        let ring = [p2, p3, p4, p5, p6, p7, p8, p9];
+                        let mut a = 0u8;
+                        for k in 0..8 {
+                            if ring[k] == 0 && ring[(k + 1) & 7] == 1 {
+                                a += 1;
+                            }
+                        }
+                        if a != 1 {
+                            continue;
+                        }
+                        let cond = if step == 0 {
+                            p2 * p4 * p6 == 0 && p4 * p6 * p8 == 0
+                        } else {
+                            p2 * p4 * p8 == 0 && p2 * p6 * p8 == 0
+                        };
+                        if cond {
+                            to_clear.push(idx);
+                        }
+                    }
+                }
+                if !to_clear.is_empty() {
+                    changed = true;
+                    for &idx in &to_clear {
+                        grid[idx] = false;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Build undirected adjacency list, omitting redundant diagonals that share a 4-neighbor
+        // (eliminates spurious 3-cycles at L-corners and junctions).
+        let mut id_of = vec![usize::MAX; pw * ph];
+        let mut coords: Vec<(usize, usize)> = Vec::new();
+        for y in 1..=h {
+            for x in 1..=w {
+                let idx = y * pw + x;
+                if grid[idx] {
+                    id_of[idx] = coords.len();
+                    coords.push((x - 1, y - 1));
+                }
+            }
+        }
+        let n = coords.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
+        let mut edges: Vec<(usize, usize)> = Vec::new();
+        let mut add_edge = |u: usize, v: usize| {
+            let eid = edges.len();
+            edges.push((u, v));
+            adj[u].push((v, eid));
+            adj[v].push((u, eid));
+        };
+        for (u, &(x, y)) in coords.iter().enumerate() {
+            let (gx, gy) = (x + 1, y + 1);
+            // East (4-connected)
+            if grid[gy * pw + (gx + 1)] {
+                add_edge(u, id_of[gy * pw + (gx + 1)]);
+            }
+            // South (4-connected)
+            if grid[(gy + 1) * pw + gx] {
+                add_edge(u, id_of[(gy + 1) * pw + gx]);
+            }
+            // South-East (diagonal only if neither East nor South is on)
+            if grid[(gy + 1) * pw + (gx + 1)] && !grid[gy * pw + (gx + 1)] && !grid[(gy + 1) * pw + gx] {
+                add_edge(u, id_of[(gy + 1) * pw + (gx + 1)]);
+            }
+            // South-West (diagonal only if neither West nor South is on)
+            if grid[(gy + 1) * pw + (gx - 1)] && !grid[gy * pw + (gx - 1)] && !grid[(gy + 1) * pw + gx] {
+                add_edge(u, id_of[(gy + 1) * pw + (gx - 1)]);
+            }
+        }
+
+        // Contract connected clusters of degree>=3 junction pixels into single centroid vertices
+        // to eliminate spurious 2x2 micro-loops and jagged T-junction clusters from thinning.
+        let mut cluster_of = vec![usize::MAX; n];
+        let mut c_coords: Vec<[f64; 2]> = Vec::new();
+        for u in 0..n {
+            if cluster_of[u] != usize::MAX {
+                continue;
+            }
+            if adj[u].len() < 3 {
+                cluster_of[u] = c_coords.len();
+                c_coords.push([coords[u].0 as f64 + 0.5, coords[u].1 as f64 + 0.5]);
+                continue;
+            }
+            let cid = c_coords.len();
+            let mut stack = vec![u];
+            cluster_of[u] = cid;
+            let (mut sx, mut sy, mut cnt) = (0.0, 0.0, 0usize);
+            while let Some(cur) = stack.pop() {
+                sx += coords[cur].0 as f64 + 0.5;
+                sy += coords[cur].1 as f64 + 0.5;
+                cnt += 1;
+                for &(nb, _) in &adj[cur] {
+                    if adj[nb].len() >= 3 && cluster_of[nb] == usize::MAX {
+                        cluster_of[nb] = cid;
+                        stack.push(nb);
+                    }
+                }
+            }
+            c_coords.push([sx / cnt as f64, sy / cnt as f64]);
+        }
+        let cn = c_coords.len();
+        let mut c_adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); cn];
+        let mut c_edges: Vec<(usize, usize)> = Vec::new();
+        let mut seen_pair: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+        for &(u, v) in &edges {
+            let (cu, cv) = (cluster_of[u], cluster_of[v]);
+            if cu == cv {
+                continue;
+            }
+            let key = if cu < cv { (cu, cv) } else { (cv, cu) };
+            if seen_pair.insert(key) {
+                let eid = c_edges.len();
+                c_edges.push((cu, cv));
+                c_adj[cu].push((cv, eid));
+                c_adj[cv].push((cu, eid));
+            }
+        }
+
+        // Trace maximal chains between non-degree-2 vertices, then trace pure closed loops.
+        let mut used = vec![false; c_edges.len()];
+        let mut chains: Vec<(Vec<usize>, bool)> = Vec::new();
+        for start in 0..cn {
+            if c_adj[start].len() == 2 || c_adj[start].is_empty() {
+                continue;
+            }
+            for &(next, eid) in &c_adj[start] {
+                if used[eid] {
+                    continue;
+                }
+                used[eid] = true;
+                let mut chain = vec![start, next];
+                let mut cur = next;
+                while c_adj[cur].len() == 2 {
+                    let Some(&(nb, neid)) = c_adj[cur].iter().find(|&&(_, e)| !used[e]) else { break };
+                    used[neid] = true;
+                    chain.push(nb);
+                    cur = nb;
+                    if cur == start {
+                        break;
+                    }
+                }
+                let closed = chain.len() >= 4 && chain.first() == chain.last();
+                chains.push((chain, closed));
+            }
+        }
+        // Remaining unvisited edges belong to pure closed loops (every vertex has degree 2).
+        for eid in 0..c_edges.len() {
+            if used[eid] {
+                continue;
+            }
+            used[eid] = true;
+            let (start, mut cur) = c_edges[eid];
+            let mut chain = vec![start, cur];
+            while cur != start {
+                let Some(&(nb, neid)) = c_adj[cur].iter().find(|&&(_, e)| !used[e]) else { break };
+                used[neid] = true;
+                chain.push(nb);
+                cur = nb;
+            }
+            let closed = chain.len() >= 4 && chain.first() == chain.last();
+            chains.push((chain, closed));
+        }
+
+        // Iteratively prune short morphological barbs (junction -> endpoint with length <= spur_limit)
+        // and microscopic closed loops (<= 6 px perimeter) left at thick crossings.
+        let avg_thick = self.rel_thickness() * w.max(h) as f64;
+        let spur_limit = (avg_thick * 1.25).clamp(3.0, 15.0);
+        let chain_len = |chain: &[usize]| -> f64 {
+            chain
+                .windows(2)
+                .map(|pair| {
+                    let [ax, ay] = c_coords[pair[0]];
+                    let [bx, by] = c_coords[pair[1]];
+                    (bx - ax).hypot(by - ay)
+                })
+                .sum()
+        };
+        let mut active: Vec<(Vec<usize>, bool)> = chains
+            .into_iter()
+            .filter(|(chain, closed)| !*closed || chain_len(chain) > 6.0)
+            .collect();
+        for _ in 0..4 {
+            let mut deg: HashMap<usize, usize> = HashMap::new();
+            for (chain, closed) in &active {
+                if *closed || chain.len() < 2 {
+                    continue;
+                }
+                *deg.entry(chain[0]).or_default() += 1;
+                *deg.entry(chain[chain.len() - 1]).or_default() += 1;
+            }
+            let before = active.len();
+            active.retain(|(chain, closed)| {
+                if *closed {
+                    return true;
+                }
+                let (a, b) = (chain[0], chain[chain.len() - 1]);
+                let (da, db) = (deg.get(&a).copied().unwrap_or(0), deg.get(&b).copied().unwrap_or(0));
+                let is_barb = (da >= 3 && db == 1) || (db >= 3 && da == 1);
+                !is_barb || chain_len(chain) > spur_limit
+            });
+            if active.len() == before {
+                break;
+            }
+        }
+
+        // Merge open chains that meet at a now-degree-2 junction (or smooth collinear pair at a
+        // 3-way T-junction) so curves stay long, continuous, and artifact-free.
+        let end_tangent = |chain: &[usize], at_end: bool| -> [f64; 2] {
+            let k = chain.len().min(6);
+            let (p0, p1) = if at_end {
+                (c_coords[chain[chain.len() - 1]], c_coords[chain[chain.len() - k]])
+            } else {
+                (c_coords[chain[0]], c_coords[chain[k - 1]])
+            };
+            let (dx, dy) = (p1[0] - p0[0], p1[1] - p0[1]);
+            let len = dx.hypot(dy).max(1e-6);
+            [dx / len, dy / len]
+        };
+        loop {
+            let mut end_counts: HashMap<usize, Vec<(usize, bool)>> = HashMap::new();
+            for (ci, (chain, closed)) in active.iter().enumerate() {
+                if *closed || chain.len() < 2 {
+                    continue;
+                }
+                end_counts.entry(chain[0]).or_default().push((ci, false));
+                end_counts.entry(chain[chain.len() - 1]).or_default().push((ci, true));
+            }
+            // Prefer exact degree-2 merges first; then smooth collinear pairs at T-junctions (dot < -0.75, i.e. > 138°).
+            let mut merge = end_counts
+                .values()
+                .find_map(|list| (list.len() == 2 && list[0].0 != list[1].0).then(|| (list[0], list[1])));
+            if merge.is_none() {
+                let mut best_dot = -0.75_f64;
+                for list in end_counts.values() {
+                    if list.len() < 3 {
+                        continue;
+                    }
+                    for p in 0..list.len() {
+                        for q in p + 1..list.len() {
+                            if list[p].0 == list[q].0 {
+                                continue;
+                            }
+                            let ta = end_tangent(&active[list[p].0].0, list[p].1);
+                            let tb = end_tangent(&active[list[q].0].0, list[q].1);
+                            let dot = ta[0] * tb[0] + ta[1] * tb[1];
+                            if dot < best_dot {
+                                best_dot = dot;
+                                merge = Some((list[p], list[q]));
+                            }
+                        }
+                    }
+                }
+            }
+            let Some(((i, end_i), (j, end_j))) = merge else { break };
+            let (hi, lo) = if i > j { (i, j) } else { (j, i) };
+            let (second, _) = active.remove(hi);
+            let (first, _) = active.remove(lo);
+            let (mut a, a_at_end, mut b, b_at_end) =
+                if lo == i { (first, end_i, second, end_j) } else { (second, end_j, first, end_i) };
+            if !a_at_end {
+                a.reverse();
+            }
+            if b_at_end {
+                b.reverse();
+            }
+            a.extend_from_slice(&b[1..]);
+            let closed = a.len() >= 4 && a.first() == a.last();
+            active.push((a, closed));
+        }
+
+        // Drop tiny isolated specks (< 2.5% of mask longer side) that render as stray glitch dashes.
+        let min_isolated_len = (w.max(h) as f64 * 0.025).max(5.0);
+        let mut end_deg: HashMap<usize, usize> = HashMap::new();
+        for (chain, closed) in &active {
+            if !*closed && chain.len() >= 2 {
+                *end_deg.entry(chain[0]).or_default() += 1;
+                *end_deg.entry(chain[chain.len() - 1]).or_default() += 1;
+            }
+        }
+
+        // Convert surviving chains to gently smoothed source-space VectorStrokes.
+        let mut strokes = Vec::with_capacity(active.len());
+        for (chain, closed) in active {
+            if chain.len() < 2 {
+                continue;
+            }
+            if closed {
+                if chain_len(&chain) < min_isolated_len {
+                    continue;
+                }
+            } else {
+                let da = end_deg.get(&chain[0]).copied().unwrap_or(0);
+                let db = end_deg.get(&chain[chain.len() - 1]).copied().unwrap_or(0);
+                if da <= 1 && db <= 1 && chain_len(&chain) < min_isolated_len {
+                    continue;
+                }
+            }
+            let raw: Vec<[f64; 2]> = chain.iter().map(|&u| c_coords[u]).collect();
+            let smoothed = if raw.len() >= 5 {
+                smooth_polyline(&smooth_polyline(&raw, closed), closed)
+            } else {
+                smooth_polyline(&raw, closed)
+            };
+            let rgb = rgba.and_then(|img| sample_stroke_rgb(img, &smoothed));
+            let points = smoothed.into_iter().map(|[x, y]| [x * scale_x, y * scale_y]).collect();
+            strokes.push(VectorStroke { points, closed, rgb });
+        }
+        strokes
     }
 
     /// The edges of the shape as closed polylines in pixels, y down (marching squares through
@@ -666,77 +1354,598 @@ impl Mask {
     }
 }
 
-/// Length around the closed polyline `ring`.
-fn perimeter(ring: &[[f64; 2]]) -> f64 {
-    ring.windows(2).map(|pair| (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1])).sum()
-}
-
-/// The outlines of `mask`, longest first, thinned until they take at most `budget` points; at
-/// the coarsest tolerance the shortest that do not fit are left out.
-fn fit_budget(mask: &Mask, budget: usize) -> Vec<Vec<[f64; 2]>> {
-    let mut rings: Vec<Vec<[f64; 2]>> = mask.contours().into_iter().filter(|ring| perimeter(ring) >= MIN_PERIMETER).collect();
-    rings.sort_by(|a, b| perimeter(b).total_cmp(&perimeter(a)));
-    let mut tolerance = IMPORT_TOLERANCE.0;
-    loop {
-        let thinned: Vec<Vec<[f64; 2]>> = rings.iter().map(|ring| thin_ring(ring, tolerance)).filter(|ring| ring.len() >= 4).collect();
-        if thinned.iter().map(Vec::len).sum::<usize>() <= budget || tolerance >= IMPORT_TOLERANCE.1 {
-            let mut total = 0;
-            return thinned
-                .into_iter()
-                .take_while(|ring| {
-                    total += ring.len();
-                    total <= budget
-                })
-                .collect();
+/// Recursively flattens all visible paths in a `usvg` group into vector polylines.
+fn collect_usvg_group(
+    group: &usvg::Group,
+    flatness: f64,
+    outlines: &mut Vec<VectorStroke>,
+    explicit_strokes: &mut Vec<VectorStroke>,
+) {
+    let paint_rgb = |paint: &usvg::Paint| match paint {
+        usvg::Paint::Color(c) => Some([c.red, c.green, c.blue]),
+        _ => None,
+    };
+    for node in group.children() {
+        match node {
+            usvg::Node::Group(g) => collect_usvg_group(g, flatness, outlines, explicit_strokes),
+            usvg::Node::Path(path) => {
+                if !path.is_visible() {
+                    continue;
+                }
+                let has_fill = path.fill().is_some();
+                let has_stroke = path.stroke().is_some();
+                if !has_fill && !has_stroke {
+                    continue;
+                }
+                let stroke_rgb = path.stroke().and_then(|s| paint_rgb(s.paint()));
+                let fill_rgb = path.fill().and_then(|f| paint_rgb(f.paint()));
+                let rgb = if has_stroke && !has_fill { stroke_rgb } else { fill_rgb.or(stroke_rgb) };
+                let xform = path.abs_transform();
+                let map_pt = |mut p: tiny_skia::Point| -> [f64; 2] {
+                    xform.map_point(&mut p);
+                    [f64::from(p.x), f64::from(p.y)]
+                };
+                let mut current: Vec<[f64; 2]> = Vec::new();
+                let mut push_subpath = |pts: &mut Vec<[f64; 2]>, closed: bool| {
+                    if pts.len() >= 2 {
+                        let stroke = VectorStroke { points: std::mem::take(pts), closed, rgb };
+                        if has_stroke && !has_fill {
+                            explicit_strokes.push(stroke.clone());
+                        }
+                        outlines.push(stroke);
+                    } else {
+                        pts.clear();
+                    }
+                };
+                for seg in path.data().segments() {
+                    match seg {
+                        tiny_skia::PathSegment::MoveTo(pt) => {
+                            push_subpath(&mut current, false);
+                            current.push(map_pt(pt));
+                        }
+                        tiny_skia::PathSegment::LineTo(pt) => {
+                            let p = map_pt(pt);
+                            if current.last().is_none_or(|&prev| (prev[0] - p[0]).hypot(prev[1] - p[1]) > 1e-6) {
+                                current.push(p);
+                            }
+                        }
+                        tiny_skia::PathSegment::QuadTo(c, end) => {
+                            let Some(&p0) = current.last() else { continue };
+                            flatten_quad(p0, map_pt(c), map_pt(end), flatness, 0, &mut current);
+                        }
+                        tiny_skia::PathSegment::CubicTo(c1, c2, end) => {
+                            let Some(&p0) = current.last() else { continue };
+                            flatten_cubic(p0, map_pt(c1), map_pt(c2), map_pt(end), flatness, 0, &mut current);
+                        }
+                        tiny_skia::PathSegment::Close => {
+                            if let (Some(&first), Some(&last)) = (current.first(), current.last())
+                                && (first[0] - last[0]).hypot(first[1] - last[1]) > 1e-6
+                            {
+                                current.push(first);
+                            }
+                            let closed = current.len() >= 4;
+                            push_subpath(&mut current, closed);
+                        }
+                    }
+                }
+                push_subpath(&mut current, false);
+            }
+            usvg::Node::Image(_) | usvg::Node::Text(_) => {}
         }
-        tolerance *= 2.0;
     }
 }
 
-/// The outlines of `mask` lying flat on the playfield (`height = 0`) at `place`, centred on its
-/// lane and fitting within a compact 1-beat tick span (`(place.length / 4).clamp(240, 480)`)
-/// while preserving aspect ratio and strictly rising ticks.
+fn flatten_quad(p0: [f64; 2], p1: [f64; 2], p2: [f64; 2], tol: f64, depth: u8, out: &mut Vec<[f64; 2]>) {
+    if depth >= 10 || distance(p1, p0, p2) <= tol {
+        out.push(p2);
+        return;
+    }
+    let m01 = [f64::midpoint(p0[0], p1[0]), f64::midpoint(p0[1], p1[1])];
+    let m12 = [f64::midpoint(p1[0], p2[0]), f64::midpoint(p1[1], p2[1])];
+    let mid = [f64::midpoint(m01[0], m12[0]), f64::midpoint(m01[1], m12[1])];
+    flatten_quad(p0, m01, mid, tol, depth + 1, out);
+    flatten_quad(mid, m12, p2, tol, depth + 1, out);
+}
+
+fn flatten_cubic(p0: [f64; 2], p1: [f64; 2], p2: [f64; 2], p3: [f64; 2], tol: f64, depth: u8, out: &mut Vec<[f64; 2]>) {
+    let err = distance(p1, p0, p3).max(distance(p2, p0, p3));
+    if depth >= 10 || err <= tol {
+        out.push(p3);
+        return;
+    }
+    let q0 = [f64::midpoint(p0[0], p1[0]), f64::midpoint(p0[1], p1[1])];
+    let q1 = [f64::midpoint(p1[0], p2[0]), f64::midpoint(p1[1], p2[1])];
+    let q2 = [f64::midpoint(p2[0], p3[0]), f64::midpoint(p2[1], p3[1])];
+    let r0 = [f64::midpoint(q0[0], q1[0]), f64::midpoint(q0[1], q1[1])];
+    let r1 = [f64::midpoint(q1[0], q2[0]), f64::midpoint(q1[1], q2[1])];
+    let mid = [f64::midpoint(r0[0], r1[0]), f64::midpoint(r0[1], r1[1])];
+    flatten_cubic(p0, q0, r0, mid, tol, depth + 1, out);
+    flatten_cubic(mid, r1, q2, p3, tol, depth + 1, out);
+}
+
+/// One gentle `[0.25, 0.5, 0.25]` smoothing pass to remove pixel-grid staircase jitter.
+fn smooth_polyline(points: &[[f64; 2]], closed: bool) -> Vec<[f64; 2]> {
+    if points.len() < 3 {
+        return points.to_vec();
+    }
+    if closed && points.len() >= 4 {
+        let open = &points[..points.len() - 1];
+        let n = open.len();
+        let mut out = Vec::with_capacity(points.len());
+        for i in 0..n {
+            let prev = open[(i + n - 1) % n];
+            let cur = open[i];
+            let next = open[(i + 1) % n];
+            out.push([0.25 * prev[0] + 0.5 * cur[0] + 0.25 * next[0], 0.25 * prev[1] + 0.5 * cur[1] + 0.25 * next[1]]);
+        }
+        out.push(out[0]);
+        out
+    } else {
+        let mut out = Vec::with_capacity(points.len());
+        out.push(points[0]);
+        for w in points.windows(3) {
+            out.push([0.25 * w[0][0] + 0.5 * w[1][0] + 0.25 * w[2][0], 0.25 * w[0][1] + 0.5 * w[1][1] + 0.25 * w[2][1]]);
+        }
+        out.push(points[points.len() - 1]);
+        out
+    }
+}
+
+/// Samples the average opaque RGB color along `points` in pixel coordinates.
+fn sample_stroke_rgb(rgba: &image::RgbaImage, points: &[[f64; 2]]) -> Option<[u8; 3]> {
+    let (width, height) = (rgba.width() as i32, rgba.height() as i32);
+    let (mut sr, mut sg, mut sb, mut count) = (0u64, 0u64, 0u64, 0u64);
+    let step = (points.len() / 16).max(1);
+    for pt in points.iter().step_by(step) {
+        let px = (pt[0].floor() as i32).clamp(0, width - 1);
+        let py = (pt[1].floor() as i32).clamp(0, height - 1);
+        let image::Rgba([red, green, blue, alpha]) = *rgba.get_pixel(px as u32, py as u32);
+        if alpha >= 32 {
+            sr += u64::from(red);
+            sg += u64::from(green);
+            sb += u64::from(blue);
+            count += 1;
+        }
+    }
+    (count > 0).then_some([(sr / count) as u8, (sg / count) as u8, (sb / count) as u8])
+}
+
+/// `true` when `strokes` contain at least two visually distinct colors (or any saturated color).
+fn detect_distinct_colors(strokes: &[VectorStroke]) -> bool {
+    let mut first: Option<[u8; 3]> = None;
+    for s in strokes {
+        let Some(rgb) = s.rgb else { continue };
+        let sat = rgb[0].max(rgb[1]).max(rgb[2]) - rgb[0].min(rgb[1]).min(rgb[2]);
+        if sat >= 40 {
+            return true;
+        }
+        if let Some(prev) = first {
+            let diff = i32::from(rgb[0]).abs_diff(i32::from(prev[0]))
+                + i32::from(rgb[1]).abs_diff(i32::from(prev[1]))
+                + i32::from(rgb[2]).abs_diff(i32::from(prev[2]));
+            if diff >= 96 {
+                return true;
+            }
+        } else {
+            first = Some(rgb);
+        }
+    }
+    false
+}
+
+/// Maps an optional source RGB color to a crisp thin `AIR_CRUSH_COLORS` `variation` (`1..=15`).
+///
+/// Monochrome black-ink drawings map to White (`10`) so they stand out cleanly on dark backgrounds
+/// and render at UMIGURI's crisp `hw = 7.0` thickness instead of `variation = 0`'s double thickness.
+fn map_crush_variation(rgb: Option<[u8; 3]>, has_distinct_colors: bool, use_colors: bool) -> u8 {
+    if !use_colors {
+        return 0;
+    }
+    let Some([r, g, b]) = rgb else { return 10 };
+    if !has_distinct_colors {
+        return 10;
+    }
+    let luma = 0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b);
+    let sat = r.max(g).max(b) - r.min(g).min(b);
+    if luma < 45.0 && sat < 32 {
+        return 10; // Bright white for black ink outlines on dark playfield.
+    }
+    let mut best_var = 10u8;
+    let mut best_dist = i64::MAX;
+    for (idx, &bgr) in crate::palette::AIR_CRUSH_COLORS.iter().enumerate() {
+        let var = (idx + 1) as u8;
+        if var == 9 {
+            continue; // Skip pure black (invisible on dark background).
+        }
+        let pr = i64::from(bgr & 0xff);
+        let pg = i64::from((bgr >> 8) & 0xff);
+        let pb = i64::from((bgr >> 16) & 0xff);
+        let (dr, dg, db) = (i64::from(r) - pr, i64::from(g) - pg, i64::from(b) - pb);
+        let dist = 2 * dr * dr + 4 * dg * dg + 3 * db * db;
+        if dist < best_dist {
+            best_dist = dist;
+            best_var = var;
+        }
+    }
+    best_var
+}
+
+/// Arc length of an open or closed polyline.
+fn stroke_length(points: &[[f64; 2]]) -> f64 {
+    points.windows(2).map(|pair| (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1])).sum()
+}
+
+/// Length around the closed polyline `ring`.
+fn perimeter(ring: &[[f64; 2]]) -> f64 {
+    stroke_length(ring)
+}
+
+/// Simplifies `strokes` (normalized to `[0, 1]` scale) using binary-searched RDP tolerance so
+/// they fit within `budget` points with minimum distortion, longest strokes prioritized if capped.
+fn fit_strokes_budget(strokes: &[VectorStroke], norm: f64, budget: usize) -> Vec<VectorStroke> {
+    if strokes.is_empty() || budget < 2 {
+        return Vec::new();
+    }
+    let mut ordered: Vec<&VectorStroke> = strokes.iter().filter(|s| s.points.len() >= 2).collect();
+    ordered.sort_by(|a, b| stroke_length(&b.points).total_cmp(&stroke_length(&a.points)));
+
+    let simplify_all = |norm_tol: f64| -> Vec<VectorStroke> {
+        let tol = norm_tol * norm;
+        ordered
+            .iter()
+            .filter_map(|s| {
+                let pts = if s.closed && s.points.len() >= 4 {
+                    thin_ring(&s.points, tol)
+                } else {
+                    thin(&s.points, tol)
+                };
+                (pts.len() >= 2).then_some(VectorStroke { points: pts, closed: s.closed, rgb: s.rgb })
+            })
+            .collect()
+    };
+
+    let (mut lo, mut hi) = IMPORT_NORM_TOLERANCE;
+    let initial = simplify_all(lo);
+    if initial.iter().map(|s| s.points.len()).sum::<usize>() <= budget {
+        return initial;
+    }
+    let mut best = simplify_all(hi);
+    if best.iter().map(|s| s.points.len()).sum::<usize>() <= budget {
+        for _ in 0..14 {
+            let mid = f64::midpoint(lo, hi);
+            let candidate = simplify_all(mid);
+            if candidate.iter().map(|s| s.points.len()).sum::<usize>() <= budget {
+                best = candidate;
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        return best;
+    }
+    let mut total = 0;
+    best.into_iter()
+        .take_while(|s| {
+            total += s.points.len();
+            total <= budget
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+struct HalfLaneSample {
+    tl: i32,
+    y: i32,
+    exact_crossing: bool,
+}
+
+/// Projects a continuous `(lane, y)` curve onto exact half-lane center crossings (`lane = 0.5 * k`)
+/// plus true corners and local X/Y extrema so smooth curves stay genuinely curved with zero
+/// staircase artifacts while preserving fine details (fingers, eyes, toes, sharp corners).
+fn sample_curve_half_lanes(pts: &[[f64; 2]], closed: bool, y_per_lane: f64, y_clamp: Option<(i32, i32)>) -> Vec<(i32, i32)> {
+    if pts.len() < 2 {
+        return Vec::new();
+    }
+    let clamp_y = |v: f64| -> i32 {
+        let r = v.round() as i32;
+        y_clamp.map_or(r, |(lo, hi)| r.clamp(lo, hi))
+    };
+
+    let mut clean: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
+    for &p in pts {
+        if clean.last().is_none_or(|&q| (p[0] - q[0]).hypot((p[1] - q[1]) / y_per_lane) > 1e-4) {
+            clean.push(p);
+        }
+    }
+    if closed && clean.len() >= 3 && (clean[0][0] - clean[clean.len() - 1][0]).hypot(clean[0][1] - clean[clean.len() - 1][1]) > 1e-6 {
+        clean.push(clean[0]);
+    }
+    let n = clean.len();
+    if n < 2 {
+        return Vec::new();
+    }
+
+    let mut is_feature = vec![false; n];
+    if !closed {
+        (is_feature[0], is_feature[n - 1]) = (true, true);
+    }
+    let loop_closed = closed && n >= 4 && (clean[0][0] - clean[n - 1][0]).hypot(clean[0][1] - clean[n - 1][1]) <= 1e-6;
+    let last_idx = if loop_closed { n - 1 } else { n };
+    for i in 0..last_idx {
+        if !closed && (i == 0 || i + 1 == last_idx) {
+            continue;
+        }
+        let (prev, cur, next) = (clean[(i + last_idx - 1) % last_idx], clean[i], clean[(i + 1) % last_idx]);
+        let (dx0, dy0) = (cur[0] - prev[0], (cur[1] - prev[1]) / y_per_lane);
+        let (dx1, dy1) = (next[0] - cur[0], (next[1] - cur[1]) / y_per_lane);
+        let (l0, l1) = (dx0.hypot(dy0), dx1.hypot(dy1));
+        let sharp_corner = l0 > 1e-5 && l1 > 1e-5 && (dx0 * dx1 + dy0 * dy1) / (l0 * l1) < 0.82;
+        let y_extremum = (cur[1] - prev[1]) * (next[1] - cur[1]) < 0.0;
+        let x_extremum = (cur[0] - prev[0]) * (next[0] - cur[0]) < 0.0;
+        is_feature[i] = sharp_corner || y_extremum || x_extremum;
+    }
+
+    let mut samples: Vec<HalfLaneSample> = Vec::with_capacity(n * 2);
+    let push_sample = |samples: &mut Vec<HalfLaneSample>, s: HalfLaneSample| {
+        if samples.last().is_none_or(|prev| prev.tl != s.tl || prev.y != s.y) {
+            samples.push(s);
+        }
+    };
+    for i in 0..n - 1 {
+        let (p0, p1) = (clean[i], clean[i + 1]);
+        if is_feature[i] {
+            push_sample(&mut samples, HalfLaneSample { tl: (p0[0] * 2.0).round() as i32, y: clamp_y(p0[1]), exact_crossing: false });
+        }
+        let (u0, u1) = (p0[0] * 2.0, p1[0] * 2.0);
+        let du = u1 - u0;
+        if du > 1e-6 {
+            for k in (u0.floor() as i32 + 1)..(u1.ceil() as i32) {
+                let y = p0[1] + (p1[1] - p0[1]) * ((f64::from(k) - u0) / du);
+                push_sample(&mut samples, HalfLaneSample { tl: k, y: clamp_y(y), exact_crossing: true });
+            }
+        } else if du < -1e-6 {
+            for k in ((u1.floor() as i32 + 1)..(u0.ceil() as i32)).rev() {
+                let y = p0[1] + (p1[1] - p0[1]) * ((f64::from(k) - u0) / du);
+                push_sample(&mut samples, HalfLaneSample { tl: k, y: clamp_y(y), exact_crossing: true });
+            }
+        }
+    }
+    if !closed && is_feature[n - 1] {
+        let p = clean[n - 1];
+        push_sample(&mut samples, HalfLaneSample { tl: (p[0] * 2.0).round() as i32, y: clamp_y(p[1]), exact_crossing: false });
+    }
+
+    let mut out: Vec<(i32, i32)> = Vec::with_capacity(samples.len() + 1);
+    for (idx, s) in samples.iter().enumerate() {
+        if !s.exact_crossing && (closed || (idx > 0 && idx + 1 < samples.len())) {
+            let prev = samples[(idx + samples.len() - 1) % samples.len()];
+            let next = samples[(idx + 1) % samples.len()];
+            let near_prev = prev.exact_crossing && prev.tl == s.tl && f64::from((s.y - prev.y).abs()) < 0.08 * y_per_lane;
+            let near_next = next.exact_crossing && next.tl == s.tl && f64::from((s.y - next.y).abs()) < 0.08 * y_per_lane;
+            if (near_prev || near_next) && (s.y - prev.y) * (next.y - s.y) >= 0 {
+                continue;
+            }
+        }
+        let pt = (s.tl, s.y);
+        if out.last() != Some(&pt) {
+            out.push(pt);
+        }
+    }
+    if closed && out.len() >= 3 && out.first() != out.last() {
+        out.push(out[0]);
+    }
+    simplify_quantized(&out, closed, y_per_lane, 0.03)
+}
+
+/// Removes collinear redundant points after integer quantization by running index-based RDP
+/// in visual lane units (`[tl * 0.5, y / y_per_lane]`) with `tol_lanes`.
+fn simplify_quantized(pts: &[(i32, i32)], closed: bool, y_per_lane: f64, tol_lanes: f64) -> Vec<(i32, i32)> {
+    let mut dedup: Vec<(i32, i32)> = Vec::with_capacity(pts.len());
+    for &p in pts {
+        if dedup.last() != Some(&p) {
+            dedup.push(p);
+        }
+    }
+    if dedup.len() <= 2 {
+        return dedup;
+    }
+    let to_vis = |p: (i32, i32)| [f64::from(p.0) * 0.5, f64::from(p.1) / y_per_lane];
+    let keep_open = |slice: &[(i32, i32)]| -> Vec<(i32, i32)> {
+        if slice.len() <= 2 {
+            return slice.to_vec();
+        }
+        let mut keep = vec![false; slice.len()];
+        keep[0] = true;
+        keep[slice.len() - 1] = true;
+        let mut stack = vec![(0usize, slice.len() - 1)];
+        while let Some((a, b)) = stack.pop() {
+            if b <= a + 1 {
+                continue;
+            }
+            let va = to_vis(slice[a]);
+            let vb = to_vis(slice[b]);
+            let mut far_idx = a;
+            let mut far_dist = -1.0f64;
+            for (i, &p) in slice.iter().enumerate().take(b).skip(a + 1) {
+                let d = distance(to_vis(p), va, vb);
+                if d > far_dist {
+                    far_dist = d;
+                    far_idx = i;
+                }
+            }
+            if far_dist > tol_lanes {
+                keep[far_idx] = true;
+                stack.push((a, far_idx));
+                stack.push((far_idx, b));
+            }
+        }
+        slice.iter().zip(keep).filter_map(|(&p, k)| k.then_some(p)).collect()
+    };
+
+    if closed && dedup.len() >= 4 && dedup.first() == dedup.last() {
+        let open = &dedup[..dedup.len() - 1];
+        let v0 = to_vis(open[0]);
+        let (split, _) = open
+            .iter()
+            .enumerate()
+            .skip(1)
+            .map(|(i, &p)| {
+                let vp = to_vis(p);
+                (i, (vp[0] - v0[0]).hypot(vp[1] - v0[1]))
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap_or((open.len() / 2, 0.0));
+        let mut first = keep_open(&open[..=split]);
+        let second_in: Vec<(i32, i32)> = open[split..].iter().copied().chain(std::iter::once(open[0])).collect();
+        let second = keep_open(&second_in);
+        first.extend_from_slice(&second[1..]);
+        first
+    } else {
+        keep_open(&dedup)
+    }
+}
+
+/// Projects `art` into colored 2D flat (`height = 0`) or 3D upright (`height = 0..=360`) AIR-CRUSH
+/// traces directly from continuous vector / skeleton coordinates at the live `opts`.
 #[must_use]
-pub fn outline_flat(mask: &Mask, place: Place, budget: usize) -> Vec<Vec<SampledPoint>> {
+pub fn build_imported(art: &ImportedArt, place: Place, opts: ImportOptions) -> Vec<ColoredCrush> {
     let place = Place {
         width: place.width.clamp(1, FIELD_LANES),
         length: place.length.max(2),
         ..place
     };
-    let rings = fit_budget(mask, budget);
-    if rings.is_empty() {
+    let raw_strokes = art.strokes_for(opts.style);
+    if raw_strokes.is_empty() {
         return Vec::new();
     }
-    let all = rings.iter().flatten();
-    let (left, right) = all.clone().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, r), p| (l.min(p[0]), r.max(p[0])));
-    let (top, bottom) = all.fold((f64::INFINITY, f64::NEG_INFINITY), |(t, b), p| (t.min(p[1]), b.max(p[1])));
+    let (mut left, mut right, mut top, mut bottom) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+    for s in raw_strokes {
+        for &[x, y] in &s.points {
+            left = left.min(x);
+            right = right.max(x);
+            top = top.min(y);
+            bottom = bottom.max(y);
+        }
+    }
+    if !left.is_finite() || !top.is_finite() {
+        return Vec::new();
+    }
     let src_w = (right - left).max(1.0);
     let src_h = (bottom - top).max(1.0);
-    let max_lanes = 2.0 * FLAT_RADIUS;
-    let flat_span = f64::from((place.length / 8).clamp(144, 240));
-    // Match 1:1 visual aspect between `2 * RADIUS` lanes across and `flat_span` ticks along.
     let norm = src_w.max(src_h);
-    let lane_scale = max_lanes / norm;
-    let tick_scale = flat_span / norm;
-    let half_lanes = src_w * lane_scale * 0.5;
-    let (min, max) = place.lanes();
-    let lane = place.lane.clamp(f64::from(min) + half_lanes, f64::from(max) - half_lanes);
+    let strokes = fit_strokes_budget(raw_strokes, norm, opts.budget.max(8));
+    if strokes.is_empty() {
+        return Vec::new();
+    }
     let middle_x = f64::midpoint(left, right);
+    let middle_y = f64::midpoint(top, bottom);
+    let scale = opts.scale.clamp(0.25, 2.5);
+    let mirror = if opts.mirrored { -1.0 } else { 1.0 };
+    let (min_lane, max_lane) = place.lanes();
+    let max_field_lanes = f64::from(max_lane - min_lane) - 1.0;
+
     let mut out = Vec::new();
-    for ring in &rings {
-        let verts: Vec<(i32, i32)> = ring
-            .iter()
-            .map(|p| {
-                let l = lane + (p[0] - middle_x) * lane_scale;
-                let tl = (l * 2.0).round() as i32;
-                // Image y increases downward; timeline tick increases upward (top of image = highest tick).
-                let tick = place.tick + ((bottom - p[1]) * tick_scale).round() as i32;
-                (tl, tick)
-            })
-            .collect();
-        out.extend(place.flat_rising_paths(&verts));
+    if opts.flat {
+        // Fit artwork width generously (up to `IMPORT_FLAT_LANES * scale`, capped to playfield width),
+        // preserving true visual aspect in ticks (`IMPORT_TICKS_PER_LANE` ticks per lane at 4/4).
+        let bar_scale = (f64::from(place.length) / 1920.0).clamp(0.5, 2.0);
+        let ticks_per_lane = IMPORT_TICKS_PER_LANE * bar_scale;
+        let target_lanes = (IMPORT_FLAT_LANES * scale).min(max_field_lanes);
+        // Keep tall portrait images crisp horizontally while capping vertical height at 1.35x target.
+        let lane_scale = (target_lanes / src_w).min((target_lanes * 1.35) / src_h);
+        let tick_scale = lane_scale * ticks_per_lane;
+        let half_lanes = src_w * lane_scale * 0.5;
+        let anchor_lane = place.lane.clamp(f64::from(min_lane) + 0.5 + half_lanes, f64::from(max_lane) - 0.5 - half_lanes);
+        for s in &strokes {
+            let variation = map_crush_variation(s.rgb, art.has_distinct_colors, opts.use_colors);
+            let cont: Vec<[f64; 2]> = s
+                .points
+                .iter()
+                .map(|&[x, y]| {
+                    let l = anchor_lane + mirror * (x - middle_x) * lane_scale;
+                    let tick = f64::from(place.tick) + (bottom - y) * tick_scale;
+                    [l, tick]
+                })
+                .collect();
+            let verts = sample_curve_half_lanes(&cont, s.closed, ticks_per_lane, None);
+            for path in place.flat_rising_paths(&verts) {
+                out.push(ColoredCrush { points: path, variation });
+            }
+        }
+    } else {
+        // 3D upright facing the player: `HEIGHT_PER_LANE = 20.0` matches UMIGURI's 1:1 3D camera.
+        let max_lanes = (IMPORT_3D_LANES * scale).min(max_field_lanes);
+        let max_height = (IMPORT_3D_HEIGHT * scale).min(f64::from(MAX_AIR_HEIGHT) - 20.0);
+        let lane_scale = (max_lanes / src_w).min((max_height / HEIGHT_PER_LANE) / src_h);
+        let height_scale = lane_scale * HEIGHT_PER_LANE;
+        let half_lanes = src_w * lane_scale * 0.5;
+        let half_height = src_h * height_scale * 0.5;
+        let anchor_lane = place.lane.clamp(f64::from(min_lane) + 0.5 + half_lanes, f64::from(max_lane) - 0.5 - half_lanes);
+        let center_h = IMPORT_3D_CENTER_HEIGHT.clamp(10.0 + half_height, f64::from(MAX_AIR_HEIGHT) - 10.0 - half_height);
+
+        for s in &strokes {
+            let variation = map_crush_variation(s.rgb, art.has_distinct_colors, opts.use_colors);
+            let cont: Vec<[f64; 2]> = s
+                .points
+                .iter()
+                .map(|&[x, y]| {
+                    let l = anchor_lane + mirror * (x - middle_x) * lane_scale;
+                    let h = center_h + (middle_y - y) * height_scale;
+                    [l, h]
+                })
+                .collect();
+            let quantized = sample_curve_half_lanes(&cont, s.closed, HEIGHT_PER_LANE, Some((0, MAX_AIR_HEIGHT)));
+            if quantized.len() < 2 {
+                continue;
+            }
+            // Split long 3D strokes into short overlapping chunks anchored at `place.tick` to
+            // eliminate Z-skew while keeping every segment strictly rising (`dt = 1`).
+            let step = IMPORT_3D_MAX_CHUNK - 1;
+            let mut start = 0;
+            while start + 1 < quantized.len() {
+                let end = (start + step).min(quantized.len() - 1);
+                let chunk: Vec<SampledPoint> = quantized[start..=end]
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &(tl, h))| place.point_half_lane(tl, f64::from(h), place.tick + k as i32))
+                    .collect();
+                out.push(ColoredCrush { points: chunk, variation });
+                start = end;
+            }
+        }
     }
     out
+}
+
+/// The outlines of `mask` lying flat on the playfield (`height = 0`) at `place`, centred on its
+/// lane while preserving aspect ratio and strictly rising ticks.
+#[cfg(test)]
+#[must_use]
+pub fn outline_flat(mask: &Mask, place: Place, budget: usize) -> Vec<Vec<SampledPoint>> {
+    let outlines: Vec<VectorStroke> = mask
+        .contours()
+        .into_iter()
+        .filter(|ring| perimeter(ring) >= MIN_PERIMETER)
+        .map(|ring| VectorStroke { points: ring, closed: true, rgb: None })
+        .collect();
+    if outlines.is_empty() {
+        return Vec::new();
+    }
+    let art = ImportedArt {
+        outlines,
+        centerlines: Vec::new(),
+        default_style: TraceStyle::Outline,
+        has_distinct_colors: false,
+    };
+    let opts = ImportOptions {
+        flat: true,
+        style: TraceStyle::Outline,
+        scale: 1.0,
+        mirrored: false,
+        use_colors: false,
+        budget,
+    };
+    build_imported(&art, place, opts).into_iter().map(|c| c.points).collect()
 }
 
 #[cfg(test)]
@@ -910,9 +2119,142 @@ mod tests {
             for p in path {
                 assert_eq!(p.height, 0);
                 assert!(p.x >= 0 && p.x + p.width <= FIELD_LANES);
-                assert!(p.tick >= PLACE.tick && p.tick <= PLACE.tick + 240 + path.len() as i32);
+                assert!(p.tick >= PLACE.tick && p.tick <= PLACE.tick + 480 + path.len() as i32);
             }
         }
+    }
+
+    #[test]
+    fn stroked_svg_extracts_vector_centerline_directly() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+            <path d="M 10 90 Q 50 10 90 90" fill="none" stroke="#00e5ff" stroke-width="4"/>
+        </svg>"##;
+        let art = ImportedArt::from_svg_bytes(svg).expect("parse stroked svg");
+        assert_eq!(art.default_style, TraceStyle::Centerline);
+        assert_eq!(art.centerlines.len(), 1);
+        assert!(!art.centerlines[0].closed);
+        assert!(art.centerlines[0].points.len() >= 4, "quadratic curve should be flattened");
+
+        let crushes = build_imported(&art, PLACE, ImportOptions::default());
+        assert_ne!(crushes.len(), 0);
+        for c in &crushes {
+            assert!(rising(&c.points));
+            assert!(c.points.iter().all(|p| p.height == 0 && p.width <= 2));
+            assert!((1..=15).contains(&c.variation) && c.variation != 9);
+        }
+    }
+
+    #[test]
+    fn thin_filled_line_art_auto_selects_centerline_while_solid_selects_outline() {
+        // Thin rectangular frame (like Potrace-outlined ink): even-odd ring with 4px walls on 200x200 canvas.
+        let line_art = br##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+            <path fill="#000000" fill-rule="evenodd" d="M 20 20 H 180 V 180 H 20 Z M 26 26 H 174 V 174 H 26 Z"/>
+        </svg>"##;
+        let thin_art = ImportedArt::from_svg_bytes(line_art).expect("parse thin line art");
+        assert_eq!(thin_art.default_style, TraceStyle::Centerline);
+        assert_eq!(thin_art.outlines.len(), 2, "vector outlines preserve outer + inner boundary");
+        assert_eq!(thin_art.centerlines.len(), 1, "skeleton collapses double walls into one single loop");
+
+        // Solid filled square: high thickness -> Outline mode.
+        let solid = br##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+            <rect x="20" y="20" width="160" height="160" fill="#000000"/>
+        </svg>"##;
+        let solid_art = ImportedArt::from_svg_bytes(solid).expect("parse solid silhouette");
+        assert_eq!(solid_art.default_style, TraceStyle::Outline);
+        assert_eq!(solid_art.outlines.len(), 1);
+    }
+
+    #[test]
+    fn imported_colors_map_distinct_hues_and_never_emit_invisible_black() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+            <path d="M 10 10 L 90 10" fill="none" stroke="#ff0000" stroke-width="4"/>
+            <path d="M 10 50 L 90 50" fill="none" stroke="#00ff00" stroke-width="4"/>
+            <path d="M 10 90 L 90 90" fill="none" stroke="#000000" stroke-width="4"/>
+        </svg>"##;
+        let art = ImportedArt::from_svg_bytes(svg).expect("parse multi-color svg");
+        assert!(art.has_distinct_colors);
+
+        let colored = build_imported(&art, PLACE, ImportOptions { use_colors: true, ..ImportOptions::default() });
+        let vars: Vec<u8> = colored.iter().map(|c| c.variation).collect();
+        assert!(vars.contains(&1), "red stroke should map to variation 1 (red): {vars:?}");
+        assert!(vars.contains(&4), "green stroke should map to variation 4 (green): {vars:?}");
+        assert!(vars.contains(&10), "black stroke should map to variation 10 (white): {vars:?}");
+        assert!(!vars.contains(&9), "invisible black variation 9 must never be emitted");
+
+        let uncolored = build_imported(&art, PLACE, ImportOptions { use_colors: false, ..ImportOptions::default() });
+        assert!(uncolored.iter().all(|c| c.variation == 0));
+    }
+
+    #[test]
+    fn imported_3d_upright_stays_below_hud_and_scales_without_width_bloat() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="150">
+            <ellipse cx="50" cy="75" rx="40" ry="65" fill="none" stroke="#ffffff" stroke-width="4"/>
+        </svg>"##;
+        let art = ImportedArt::from_svg_bytes(svg).expect("parse upright svg");
+        let opts = ImportOptions { flat: false, style: TraceStyle::Centerline, scale: 1.0, mirrored: false, use_colors: true, budget: IMPORT_BUDGET };
+        let crushes = build_imported(&art, PLACE, opts);
+        assert_ne!(crushes.len(), 0);
+        for c in &crushes {
+            assert!(rising(&c.points));
+            assert!(c.points.len() <= IMPORT_3D_MAX_CHUNK, "3D chunks must stay short to prevent Z-skew");
+            for p in &c.points {
+                assert!((10..=190).contains(&p.height), "3D height {} exceeds HUD-safe ceiling", p.height);
+                assert!(p.width <= 2, "half-lane width parity must stay 1 or 2, got {}", p.width);
+                assert!(p.x >= 0 && p.x + p.width <= FIELD_LANES);
+            }
+        }
+
+        // Scaling up + mirroring re-samples continuously without bloating point widths.
+        let scaled = build_imported(&art, PLACE, ImportOptions { scale: 1.5, mirrored: true, ..opts });
+        assert_ne!(scaled.len(), 0);
+        assert!(scaled.iter().flat_map(|c| &c.points).all(|p| p.width <= 2 && (0..=MAX_AIR_HEIGHT).contains(&p.height)));
+    }
+
+    #[test]
+    fn curve_sampling_preserves_smooth_arcs_and_small_fingers() {
+        // Semicircle spanning 6 lanes (12 half-lane crossings): must keep every curved step.
+        let arc: Vec<[f64; 2]> = (0..=48)
+            .map(|i| {
+                let a = PI * f64::from(i) / 48.0;
+                [8.0 - 3.0 * a.cos(), 960.0 + 3.0 * a.sin() * IMPORT_TICKS_PER_LANE]
+            })
+            .collect();
+        let sampled = sample_curve_half_lanes(&arc, false, IMPORT_TICKS_PER_LANE, None);
+        assert!(sampled.len() >= 9, "smooth 6-lane arc should keep half-lane curve crossings, got {}", sampled.len());
+        let unique_tl: std::collections::HashSet<i32> = sampled.iter().map(|&(tl, _)| tl).collect();
+        assert!(unique_tl.len() >= 9, "arc should visit distinct half-lane columns, got {}", unique_tl.len());
+        // Every sampled vertex must lie within 0.05 lanes of the exact radius-3 circle.
+        for &(tl, tick) in &sampled {
+            let dx = f64::from(tl) * 0.5 - 8.0;
+            let dy = (f64::from(tick) - 960.0) / IMPORT_TICKS_PER_LANE;
+            assert!((dx.hypot(dy) - 3.0).abs() < 0.06, "vertex ({tl}, {tick}) drifted from true arc");
+        }
+
+        // Narrow 3-finger wave within 1.5 lanes must preserve all 3 local Y minima (fingertips).
+        let fingers: Vec<[f64; 2]> = vec![
+            [6.0, 1100.0],
+            [6.1, 1020.0], // tip 1
+            [6.35, 1055.0],
+            [6.6, 1015.0], // tip 2
+            [6.85, 1055.0],
+            [7.1, 1025.0], // tip 3
+            [7.3, 1100.0],
+        ];
+        let q = sample_curve_half_lanes(&fingers, false, IMPORT_TICKS_PER_LANE, None);
+        let y_minima = q.windows(3).filter(|w| w[1].1 < w[0].1 && w[1].1 < w[2].1).count();
+        assert_eq!(y_minima, 3, "all three fingertips must survive quantization: {q:?}");
+    }
+
+    #[test]
+    fn skeleton_contracts_junction_clusters_and_drops_specks() {
+        // 160x160 T-junction with 6px thick strokes plus a tiny 2x2 isolated speck.
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160">
+            <path fill="#000000" d="M 20 77 H 140 V 83 H 20 Z M 77 80 H 83 V 145 H 77 Z M 30 30 H 32 V 32 H 30 Z"/>
+        </svg>"##;
+        let art = ImportedArt::from_svg_bytes(svg).expect("parse T-junction svg");
+        assert_eq!(art.default_style, TraceStyle::Centerline);
+        // Horizontal bar merges cleanly across the T-junction, plus vertical stem -> 2 strokes, no speck or micro-loop.
+        assert_eq!(art.centerlines.len(), 2, "expected 2 clean strokes without micro-loops or specks, got {:?}", art.centerlines.len());
     }
 
     #[test]

@@ -7,6 +7,7 @@
 
 // Rust guideline compliant 2026-10-09
 
+use std::collections::HashSet;
 use std::fmt;
 
 use margrete_model::{Chart, LongAttr, Note, NoteKind, TICKS_PER_BEAT, Tick};
@@ -83,7 +84,7 @@ pub struct Point {
 /// ```
 #[must_use]
 pub fn combo_points(chart: &Chart, rules: Rules) -> Vec<Point> {
-    let mut points = Vec::new();
+    let mut points = Vec::with_capacity(chart.notes.len());
     Builder { chart, rules, out: &mut points }.list(&chart.notes);
     points.sort_by_key(|point| point.tick);
     points
@@ -194,13 +195,15 @@ impl Builder<'_> {
 
     /// Adds the points of the notes of one sibling list and, depth first, of their children.
     fn list(&mut self, list: &[Note]) {
-        // Holds an ExTAP has merged with, by index into `list`; kept per list like the original.
-        let mut merged_holds = Vec::new();
+        // Unmerged HOLD/SLIDE begin keys in `list`, built lazily on the first mergeable ExTAP.
+        // Removing a key marks every HOLD/SLIDE begin at that `(tick, x, width)` as merged,
+        // matching Margrete's exact semantics in $O(1)$ per ExTAP instead of $O(N^2)$.
+        let mut available_holds: Option<HashSet<(Tick, i32, i32)>> = None;
         for note in list {
             match note.kind {
                 NoteKind::Tap | NoteKind::Flick | NoteKind::Damage | NoteKind::Air => self.note(note),
                 NoteKind::ExTap => {
-                    if !self.merges_ex_tap(note, list, &mut merged_holds) {
+                    if !self.merges_ex_tap(note, list, &mut available_holds) {
                         self.note(note);
                     }
                 }
@@ -215,29 +218,33 @@ impl Builder<'_> {
                 NoteKind::AirCrush if is_begin(note) => self.air_crush(note),
                 _ => {}
             }
-            self.list(&note.children);
+            if !note.children.is_empty() {
+                self.list(&note.children);
+            }
         }
     }
 
     /// Whether an ExTAP joins a HOLD or SLIDE begin at its place, so that it is not a point of
     /// its own. Every such begin not joined yet is marked joined, not just the first.
-    fn merges_ex_tap(&self, note: &Note, list: &[Note], merged_holds: &mut Vec<usize>) -> bool {
+    fn merges_ex_tap(
+        &self,
+        note: &Note,
+        list: &[Note],
+        available_holds: &mut Option<HashSet<(Tick, i32, i32)>>,
+    ) -> bool {
         let meta = &self.chart.meta;
         if !(meta.ex_long || meta.ex_version > 0) || (self.rules == Rules::Current && has_air(note)) {
             return false;
         }
-        let mut merged = false;
-        for (index, hold) in list.iter().enumerate() {
-            if matches!(hold.kind, NoteKind::Hold | NoteKind::Slide)
-                && hold.long_attr == LongAttr::Begin
-                && (hold.tick, hold.x, hold.width) == (note.tick, note.x, note.width)
-                && !merged_holds.contains(&index)
-            {
-                merged_holds.push(index);
-                merged = true;
-            }
-        }
-        merged
+        let holds = available_holds.get_or_insert_with(|| {
+            list.iter()
+                .filter(|hold| {
+                    matches!(hold.kind, NoteKind::Hold | NoteKind::Slide) && hold.long_attr == LongAttr::Begin
+                })
+                .map(|hold| (hold.tick, hold.x, hold.width))
+                .collect()
+        });
+        holds.remove(&(note.tick, note.x, note.width))
     }
 
     /// HOLD or SLIDE under the legacy rules: the tempo is read once per segment.
@@ -372,7 +379,9 @@ impl Builder<'_> {
 
     /// The tempo at `tick`, counting a change at `tick` itself.
     fn bpm_at(&self, tick: i32) -> f64 {
-        self.chart.events.bpm_changes.iter().take_while(|change| change.tick.0 <= tick).last().map_or(120.0, |c| c.bpm)
+        let changes = &self.chart.events.bpm_changes;
+        let idx = changes.partition_point(|change| change.tick.0 <= tick);
+        if idx == 0 { 120.0 } else { changes[idx - 1].bpm }
     }
 
     /// The scroll speed of `timeline` at `tick`, counting a change at `tick` itself.

@@ -157,19 +157,38 @@ impl Overview {
     }
 
     /// Paints the pane in `bounds`.
-    pub fn paint(self, bounds: Bounds<Pixels>, scene: &Scene<'_>, window: &mut Window, cx: &mut App) {
+    pub fn paint(
+        self,
+        bounds: Bounds<Pixels>,
+        scene: &Scene<'_>,
+        note_index: Option<&crate::timeline::NoteIndex>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
         let grid = Grid::new(scene, height, self.first);
         let mut painter = Painter { origin: bounds.origin, width, window, cx };
         painter.window.paint_quad(fill(bounds, colorref(palette::BACKGROUND, 1.0)));
-        let end = last_tick(&scene.chart.notes).max(scene.view.1).max(scene.cursor);
+        let max_note = note_index.map_or_else(|| last_tick(&scene.chart.notes), crate::timeline::NoteIndex::max_tick);
+        let end = max_note.max(scene.view.1).max(scene.cursor);
         let columns = grid.at(scene.chart, end).0 + 1;
         let mut column = self.first;
         while column < columns && grid.left(column) - NUMBERS < width {
             painter.column(&grid, column);
             column += 1;
         }
-        painter.notes(scene.chart, &grid, &scene.chart.notes);
+        let visible_end_col = column;
+        if let Some(index) = note_index {
+            let first_tick = scene.chart.events.bar_tick(self.first * COLUMN_BARS).0;
+            let last_tick = scene.chart.events.bar_tick(visible_end_col * COLUMN_BARS).0;
+            for idx in index.query(first_tick, last_tick) {
+                painter.note_tree(scene.chart, &grid, visible_end_col, &scene.chart.notes[idx]);
+            }
+        } else {
+            for note in &scene.chart.notes {
+                painter.note_tree(scene.chart, &grid, visible_end_col, note);
+            }
+        }
         painter.range(scene, &grid, columns);
         let (column, y) = grid.at(scene.chart, scene.cursor);
         if column >= self.first {
@@ -231,38 +250,41 @@ impl Painter<'_> {
         line.paint(origin, px(NUMBER_HEIGHT), self.window, self.cx).ok();
     }
 
-    /// The notes of `notes` and their children: a mark for each ground note and each head of a
-    /// long note, and a band for each part of a long note's body.
-    fn notes(&mut self, chart: &Chart, grid: &Grid, notes: &[Note]) {
-        for note in notes {
-            let Some(bgr) = kind_color(note.kind) else { continue };
-            let long = matches!(
-                note.kind,
-                NoteKind::Hold | NoteKind::Slide | NoteKind::AirHold | NoteKind::AirSlide | NoteKind::AirCrush
-            );
-            if long && note.long_attr == LongAttr::Begin {
-                let points = std::iter::once(note).chain(note.children.iter().filter(|child| {
-                    child.kind == note.kind && !matches!(child.long_attr, LongAttr::CurveControl | LongAttr::None)
-                }));
-                let points: Vec<&Note> = points.collect();
-                for pair in points.windows(2) {
-                    self.body(chart, grid, (pair[0], pair[1]), colorref(bgr, BODY_OPACITY));
+    /// One note and its children: a mark for each ground note and each head of a long note,
+    /// and a band for each visible part of a long note's body.
+    fn note_tree(&mut self, chart: &Chart, grid: &Grid, visible_end_col: i32, note: &Note) {
+        let Some(bgr) = kind_color(note.kind) else { return };
+        let long = matches!(
+            note.kind,
+            NoteKind::Hold | NoteKind::Slide | NoteKind::AirHold | NoteKind::AirSlide | NoteKind::AirCrush
+        );
+        if long && note.long_attr == LongAttr::Begin {
+            let body_color = colorref(bgr, BODY_OPACITY);
+            let mut prev = note;
+            for child in &note.children {
+                if child.kind == note.kind && !matches!(child.long_attr, LongAttr::CurveControl | LongAttr::None) {
+                    self.body(chart, grid, visible_end_col, (prev, child), body_color);
+                    prev = child;
                 }
             }
-            if !matches!(note.kind, NoteKind::AirSlide | NoteKind::AirCrush | NoteKind::AirHold)
-                && matches!(note.long_attr, LongAttr::None | LongAttr::Begin)
-            {
-                let (column, y) = grid.at(chart, note.tick.0);
+        }
+        if !matches!(note.kind, NoteKind::AirSlide | NoteKind::AirCrush | NoteKind::AirHold)
+            && matches!(note.long_attr, LongAttr::None | LongAttr::Begin)
+        {
+            let (column, y) = grid.at(chart, note.tick.0);
+            if column >= grid.first && column < visible_end_col {
                 let (left, right) = (grid.x(column, note.x as f32), grid.x(column, (note.x + note.width) as f32));
                 self.rect((left, y - MARK, right, y), colorref(bgr, 1.0));
             }
-            self.notes(chart, grid, &note.children);
+        }
+        for child in &note.children {
+            self.note_tree(chart, grid, visible_end_col, child);
         }
     }
 
     /// The band of a long note's body from `from` to `to`, cut at every measure so each piece
     /// lies in one column.
-    fn body(&mut self, chart: &Chart, grid: &Grid, (from, to): (&Note, &Note), color: Hsla) {
+    fn body(&mut self, chart: &Chart, grid: &Grid, visible_end_col: i32, (from, to): (&Note, &Note), color: Hsla) {
         let (start, end) = (from.tick.0, to.tick.0);
         if end <= start {
             return;
@@ -274,22 +296,31 @@ impl Painter<'_> {
             (left, left + width)
         };
         let events = &chart.events;
-        let mut bar = events.bar_at(Tick(start)).max(0);
-        loop {
-            let piece = (start.max(events.bar_tick(bar).0), end.min(events.bar_tick(bar + 1).0));
+        let first_bar = grid.first * COLUMN_BARS;
+        let end_bar = visible_end_col * COLUMN_BARS;
+        let mut bar = events.bar_at(Tick(start)).max(first_bar);
+        while bar < end_bar {
+            let bar_start = events.bar_tick(bar).0;
+            if bar_start >= end {
+                break;
+            }
+            let bar_end = events.bar_tick(bar + 1).0;
+            let piece = (start.max(bar_start), end.min(bar_end));
             if piece.0 < piece.1 {
                 let (column, low) = grid.at(chart, piece.0);
-                let high = low - (piece.1 - piece.0) as f32 / (events.bar_tick(bar + 1).0 - events.bar_tick(bar).0) as f32 * grid.bar_height;
-                let (a, b) = (edges(piece.0), edges(piece.1));
-                let corners = [
-                    (grid.x(column, a.0), low),
-                    (grid.x(column, a.1), low),
-                    (grid.x(column, b.1), high),
-                    (grid.x(column, b.0), high),
-                ];
-                self.polygon(&corners, color);
+                if column >= grid.first && column < visible_end_col {
+                    let high = low - (piece.1 - piece.0) as f32 / (bar_end - bar_start) as f32 * grid.bar_height;
+                    let (a, b) = (edges(piece.0), edges(piece.1));
+                    let corners = [
+                        (grid.x(column, a.0), low),
+                        (grid.x(column, a.1), low),
+                        (grid.x(column, b.1), high),
+                        (grid.x(column, b.0), high),
+                    ];
+                    self.polygon(&corners, color);
+                }
             }
-            if events.bar_tick(bar + 1).0 >= end {
+            if bar_end >= end {
                 break;
             }
             bar += 1;

@@ -1,4 +1,4 @@
-//! Repeatable CPU rendering pipeline benchmark for UMIGURI's 3D playfield.
+//! Repeatable CPU mesh-recording benchmark for UMIGURI's 3D playfield.
 //!
 //! Run with:
 //! `cargo test -p umiguri --release --test bench_pipeline -- --nocapture`
@@ -54,7 +54,7 @@ fn build_chart_with_notes(note_groups: i32, with_bpm_changes: bool) -> Chart {
     chart
 }
 
-fn bench_scenario(label: &str, chart: &Chart, w: u32, h: u32, frames: usize, include_render_image: bool) -> (f64, f64, f64) {
+fn bench_scenario(label: &str, chart: &Chart, w: u32, h: u32, frames: usize, finish_frame: bool) -> (f64, f64, f64) {
     let compiled = CompiledChart::compile(chart, false, true);
     let mut engine = GameEngine::new(&compiled);
     let settings = UmiguriSettings::default();
@@ -75,8 +75,8 @@ fn bench_scenario(label: &str, chart: &Chart, w: u32, h: u32, frames: usize, inc
         let _ = engine.update(&compiled, t, dt, &input, &settings, true);
         let start = Instant::now();
         render_3d_scene(&mut fb, &compiled, &meta, &engine, &input, &settings);
-        if include_render_image {
-            let _img = fb.to_render_image();
+        if finish_frame {
+            let _mesh = fb.finish_frame();
         }
         times_ms.push(start.elapsed().as_secs_f64() * 1000.0);
     }
@@ -182,12 +182,12 @@ fn spdmod_main_timeline_and_field_info_work_accurately() {
     let mut fb = Framebuffer::new(320, 240);
     let mut settings = UmiguriSettings { field_info: FieldInfo::Off, ..UmiguriSettings::default() };
     render_3d_scene(&mut fb, &compiled, &meta, &engine, &input, &settings);
-    let off_frame = fb.bgra.clone();
+    let off_frame = fb.mesh().vertices.clone();
 
     for mode in [FieldInfo::Combo, FieldInfo::ScorePlus, FieldInfo::ScoreMinus, FieldInfo::BorderSSS, FieldInfo::BorderSSSPlus] {
         settings.field_info = mode;
         render_3d_scene(&mut fb, &compiled, &meta, &engine, &input, &settings);
-        assert_ne!(fb.bgra, off_frame, "FieldInfo::{mode:?} should draw visible digits on the field");
+        assert_ne!(fb.mesh().vertices, off_frame, "FieldInfo::{mode:?} should draw visible digits on the field");
     }
 }
 
@@ -236,18 +236,11 @@ fn verify_all_note_types_render() {
     let _ = engine.update(&compiled, 1.0, 0.05, &input, &settings, true);
     render_3d_scene(&mut fb, &compiled, &meta, &engine, &input, &settings);
 
-    // Verify framebuffer is non-trivial and static field cache matches a fresh render.
-    let first_frame = fb.bgra.clone();
-    assert!(first_frame.iter().any(|&b| b != 0));
+    // Verify the mesh is non-trivial and the cached static sky/field pass matches a fresh recording.
+    let first_frame = fb.mesh().vertices.clone();
+    let first_draws = fb.mesh().draws.len();
+    assert!(!first_frame.is_empty() && first_draws > 0);
     render_3d_scene(&mut fb, &compiled, &meta, &engine, &input, &settings);
-    assert_eq!(first_frame, fb.bgra, "cached static sky/field pass must be pixel-identical to cold pass");
-
-    if let Ok(path) = std::env::var("UMIGURI_DUMP_PNG") {
-        let mut rgba = Vec::with_capacity(fb.bgra.len());
-        for px in fb.bgra.as_chunks::<4>().0 {
-            rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-        }
-        let img = image::RgbaImage::from_raw(fb.width, fb.height, rgba).expect("valid RGBA image");
-        img.save(&path).expect("save verification PNG");
-    }
+    assert_eq!(first_frame, fb.mesh().vertices, "cached static sky/field pass must match the cold pass");
+    assert_eq!(first_draws, fb.mesh().draws.len());
 }

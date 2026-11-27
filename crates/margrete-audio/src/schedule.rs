@@ -125,6 +125,9 @@ impl Schedule {
             cues.push(Cue { time, action: Action::Music });
             (start_time - offset).max(0.0)
         });
+        // Keep the full schedule sorted by time so `Session::advance` consumes cues in $O(1)$
+        // amortized time with a monotonic cursor instead of scanning the entire schedule per tick.
+        cues.sort_by(|a, b| a.time.total_cmp(&b.time));
         Self { cues, end, music_position, start_time }
     }
 }

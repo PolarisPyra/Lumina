@@ -3,14 +3,13 @@
 //! Usage:
 //!   cargo run --release -p umiguri --example verify_notes -- [output_dir]
 //!
-//! Renders deterministic 1280x720 PNGs across all note types and lifecycle stages,
+//! Records deterministic 1280x720 meshes (vertex/draw stats per scene) across all note types and lifecycle stages,
 //! then runs a 120-frame dense multi-Air stress benchmark at 1280x720.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use image::RgbaImage;
 use margrete_model::{
     CRUSH_COLOUR_NONE, Chart, Difficulty, Direction, ExAttr, LongAttr, Note, NoteKind, Tick,
 };
@@ -410,17 +409,19 @@ fn build_stress_chart() -> Chart {
     chart
 }
 
+/// Writes the recorded mesh's vertex and draw counts next to `path` (the scene is drawn by the GPU,
+/// so there are no CPU pixels to save).
 fn save_fb_png(fb: &Framebuffer, path: &Path) {
-    let mut rgba = Vec::with_capacity(fb.bgra.len());
-    for px in fb.bgra.as_chunks::<4>().0 {
-        rgba.push(px[2]); // R
-        rgba.push(px[1]); // G
-        rgba.push(px[0]); // B
-        rgba.push(px[3]); // A
-    }
-    let img = RgbaImage::from_raw(fb.width, fb.height, rgba)
-        .expect("framebuffer dimensions should match RGBA buffer length");
-    img.save(path).expect("failed to write PNG screenshot");
+    let mesh = fb.mesh();
+    let textured = mesh.draws.iter().filter(|d| d.texture.is_some()).count();
+    let stats = format!(
+        "{}x{}: {} vertices, {} draws ({textured} textured)\n",
+        fb.width,
+        fb.height,
+        mesh.vertices.len(),
+        mesh.draws.len()
+    );
+    std::fs::write(path.with_extension("txt"), stats).expect("failed to write mesh stats");
 }
 
 fn step_engine_to(

@@ -384,15 +384,79 @@ pub struct GameEngine {
     pub display_score: f64,
     /// Rolling interpolated HUD clear gauge (`0.0..=10.0` blocks).
     pub display_gauge: f64,
+    /// Monotonic lower bound of notes with unfired guide SE or guide ticks.
+    guide_floor: usize,
+    /// Monotonic lower bound of notes not yet permanently judged/completed.
+    judge_floor: usize,
+    /// Reusable scratch buffer for autoplay event collection (zero per-frame allocs).
+    autoplay_events: Vec<(usize, Option<usize>)>,
+    /// Reusable scratch buffer for width-ordered ExTAP evaluation in manual mode.
+    extap_scratch: Vec<(i32, usize)>,
+}
+
+#[inline]
+const fn note_is_long(kind: PlayNoteKind) -> bool {
+    matches!(
+        kind,
+        PlayNoteKind::Hold
+            | PlayNoteKind::Slide
+            | PlayNoteKind::AirHold { .. }
+            | PlayNoteKind::AirSlide { .. }
+            | PlayNoteKind::AirCrush { .. }
+    )
+}
+
+#[inline]
+fn note_is_permanently_done(note: &CompiledNote, st: &NoteState) -> bool {
+    if note_is_long(note.kind) {
+        st.long_state == 5
+    } else {
+        st.judgment.is_some()
+    }
 }
 
 impl GameEngine {
+    #[inline]
+    fn advance_guide_floor(&mut self, chart: &CompiledChart) {
+        let len = chart.notes.len().min(self.states.len());
+        while self.guide_floor < len {
+            let note = &chart.notes[self.guide_floor];
+            let st = &self.states[self.guide_floor];
+            if st.guide_fired && st.next_guide_tick >= note.ticks.len() {
+                self.guide_floor += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    #[inline]
+    fn advance_judge_floor(&mut self, chart: &CompiledChart) {
+        let len = chart.notes.len().min(self.states.len());
+        while self.judge_floor < len {
+            if note_is_permanently_done(&chart.notes[self.judge_floor], &self.states[self.judge_floor]) {
+                self.judge_floor += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Active note slice upper bound for `long_state` queries around `time_secs`.
+    #[inline]
+    fn active_upper(&self, chart: &CompiledChart, time_secs: f64) -> usize {
+        let hi = chart.notes.partition_point(|n| n.time <= time_secs.max(self.current_time) + 1.0);
+        hi.min(self.states.len())
+    }
+
     /// Whether any AIR-HOLD or AIR-SLIDE is currently actively held (for the air judge line glow).
     #[must_use]
     pub fn any_air_hold_active(&self, chart: &CompiledChart) -> bool {
-        chart.notes.iter().enumerate().any(|(idx, note)| {
+        let hi = self.active_upper(chart, self.current_time);
+        let lo = self.judge_floor.min(hi);
+        chart.notes[lo..hi].iter().zip(&self.states[lo..hi]).any(|(note, s)| {
             matches!(note.kind, PlayNoteKind::AirHold { .. } | PlayNoteKind::AirSlide { .. })
-                && self.states.get(idx).is_some_and(|s| s.long_state == 1 || s.long_state == 2)
+                && (s.long_state == 1 || s.long_state == 2)
         })
     }
     /// Creates a new gameplay engine initialized for `chart`.
@@ -414,6 +478,10 @@ impl GameEngine {
             active_ground_long_lanes: 0,
             display_score: 0.0,
             display_gauge: 0.0,
+            guide_floor: 0,
+            judge_floor: 0,
+            autoplay_events: Vec::with_capacity(32),
+            extap_scratch: Vec::with_capacity(16),
         }
     }
 
@@ -441,12 +509,15 @@ impl GameEngine {
     /// Resets all gameplay state and seeks cleanly to `time_secs`, populating prior score/combo/gauge
     /// and immediately evaluating active Air-Hold / ground long-note state for seamless mid-song seeking.
     pub fn seek(&mut self, chart: &CompiledChart, time_secs: f64) {
-        self.states = vec![NoteState::default(); chart.notes.len()];
+        self.states.clear();
+        self.states.resize(chart.notes.len(), NoteState::default());
         self.summary = ScoreSummary { total_notes: chart.total_notes, ..ScoreSummary::default() };
         self.lane_glows = [LaneGlow::default(); 16];
         self.popups.clear();
         self.flashes.clear();
         self.current_time = time_secs;
+        self.guide_floor = 0;
+        self.judge_floor = 0;
 
         // Mark notes strictly before `time_secs` as already judged (JC) so score/combo/gauge and
         // active long-note sustain continuity match playing up to `time_secs`.
@@ -497,10 +568,15 @@ impl GameEngine {
         let (gb, gp) = self.summary.clear_gauge();
         self.display_gauge = (f64::from(gb) + f64::from(gp)).min(10.0);
 
+        self.advance_guide_floor(chart);
+        self.advance_judge_floor(chart);
+        let hi = self.active_upper(chart, time_secs);
+        let lo = self.judge_floor.min(hi);
+
         self.air_hold_active = self.any_air_hold_active(chart);
         let mut sum = 0.0_f64;
         let mut count = 0usize;
-        for (note, st) in chart.notes.iter().zip(self.states.iter()) {
+        for (note, st) in chart.notes[lo..hi].iter().zip(&self.states[lo..hi]) {
             if matches!(note.kind, PlayNoteKind::AirHold { .. } | PlayNoteKind::AirSlide { .. })
                 && st.long_state == 1
                 && let Some((_, _, h)) = CompiledChart::sample_long_at(&note.path, time_secs)
@@ -515,8 +591,10 @@ impl GameEngine {
     }
 
     fn compute_active_ground_long_lanes(&self, chart: &CompiledChart, time_secs: f64) -> u16 {
+        let hi = self.active_upper(chart, time_secs);
+        let lo = self.judge_floor.min(hi);
         let mut mask = 0u16;
-        for (note, st) in chart.notes.iter().zip(self.states.iter()) {
+        for (note, st) in chart.notes[lo..hi].iter().zip(&self.states[lo..hi]) {
             if matches!(note.kind, PlayNoteKind::Hold | PlayNoteKind::Slide)
                 && st.long_state == 1
                 && let Some((cur_l, cur_w, _)) = CompiledChart::sample_long_at(&note.path, time_secs)
@@ -599,10 +677,7 @@ impl GameEngine {
             self.step_manual(chart, judge_time, air_offset, dt, input, &windows, settings, &mut sounds);
         }
 
-        self.air_hold_active = chart.notes.iter().zip(self.states.iter()).any(|(n, s)| {
-            matches!(n.kind, PlayNoteKind::AirHold { .. } | PlayNoteKind::AirSlide { .. })
-                && (s.long_state == 1 || s.long_state == 2)
-        });
+        self.air_hold_active = self.any_air_hold_active(chart);
         self.air_hand_y = self.sample_air_hand_y(chart, time_secs, input, settings);
         let target_alpha = if self.air_hold_active { 1.0_f32 } else { 0.0_f32 };
         let rate = if self.air_hold_active { 10.0_f32 } else { 7.0_f32 };
@@ -639,9 +714,11 @@ impl GameEngine {
         input: &InputState,
         settings: &UmiguriSettings,
     ) -> Option<f64> {
+        let hi = self.active_upper(chart, time_secs);
+        let lo = self.judge_floor.min(hi);
         let mut sum = 0.0_f64;
         let mut count = 0usize;
-        for (note, st) in chart.notes.iter().zip(self.states.iter()) {
+        for (note, st) in chart.notes[lo..hi].iter().zip(&self.states[lo..hi]) {
             if matches!(note.kind, PlayNoteKind::AirHold { .. } | PlayNoteKind::AirSlide { .. })
                 && st.long_state == 1
                 && let Some((_, _, h)) = CompiledChart::sample_long_at(&note.path, time_secs)
@@ -660,8 +737,10 @@ impl GameEngine {
     }
 
     fn emit_guide_sounds(&mut self, chart: &CompiledChart, time_secs: f64, sounds: &mut Vec<SoundEvent>) {
+        let hi = chart.notes.partition_point(|n| n.time <= time_secs).min(self.states.len());
+        let lo = self.guide_floor.min(hi);
         let mut fired_any = false;
-        for (note, st) in chart.notes.iter().zip(self.states.iter_mut()) {
+        for (note, st) in chart.notes[lo..hi].iter().zip(&mut self.states[lo..hi]) {
             if !st.guide_fired && note.time <= time_secs {
                 st.guide_fired = true;
                 if !matches!(
@@ -682,6 +761,7 @@ impl GameEngine {
                 }
             }
         }
+        self.advance_guide_floor(chart);
         if fired_any {
             sounds.push(SoundEvent::Guide);
         }
@@ -696,8 +776,14 @@ impl GameEngine {
         settings: &UmiguriSettings,
         sounds: &mut Vec<SoundEvent>,
     ) {
-        let mut events: Vec<(usize, Option<usize>)> = Vec::new();
-        for (idx, note) in chart.notes.iter().enumerate() {
+        let max_t = judge_time.max(judge_time - air_offset) + 1e-6;
+        let hi = chart.notes.partition_point(|n| n.time <= max_t).min(self.states.len());
+        let lo = self.judge_floor.min(hi);
+
+        let mut events = std::mem::take(&mut self.autoplay_events);
+        events.clear();
+        for idx in lo..hi {
+            let note = &chart.notes[idx];
             let st = &self.states[idx];
             let is_air = matches!(
                 note.kind,
@@ -717,7 +803,7 @@ impl GameEngine {
             }
         }
 
-        for (idx, tick_idx) in events {
+        for &(idx, tick_idx) in &events {
             let note = &chart.notes[idx];
             match tick_idx {
                 None => {
@@ -874,13 +960,15 @@ impl GameEngine {
                 }
             }
         }
+        self.autoplay_events = events;
 
         // Complete finished long notes at `end_time` (handles `EndNoAction` & 0-tick longs).
         // Ground touch/judge lane glows are suppressed during active HOLD / SLIDE sustain.
-        for (idx, note) in chart.notes.iter().enumerate() {
+        for idx in lo..hi {
             if self.states[idx].long_state != 1 {
                 continue;
             }
+            let note = &chart.notes[idx];
             let is_air = matches!(
                 note.kind,
                 PlayNoteKind::AirHold { .. } | PlayNoteKind::AirSlide { .. } | PlayNoteKind::AirCrush { .. }
@@ -890,6 +978,7 @@ impl GameEngine {
                 self.states[idx].long_state = 5;
             }
         }
+        self.advance_judge_floor(chart);
     }
 
     #[expect(clippy::too_many_arguments, reason = "manual gameplay tick requires chart, clocks, input, windows, settings")]
@@ -914,8 +1003,23 @@ impl GameEngine {
         let air_edge = input.air_edge();
         let air_held = input.air_held();
 
+        let max_fast = windows
+            .air_up
+            .fast_atk
+            .max(windows.air_down.fast_atk)
+            .max(windows.air_up_flick.fast_atk)
+            .max(windows.air_down_flick.fast_atk)
+            .max(windows.tap.fast_atk)
+            .max(windows.flick.tap_fast)
+            .max(windows.air_crush.fast_atk)
+            .max(windows.damage.bad)
+            + 0.05;
+        let max_t = judge_time.max(judge_time - air_offset) + max_fast;
+        let hi = chart.notes.partition_point(|n| n.time <= max_t).min(self.states.len());
+        let lo = self.judge_floor.min(hi);
+
         // Pass 1: AIR, AIR-CRUSH, AIR-HOLD, AIR-SLIDE (lines 8701–8787).
-        for idx in 0..chart.notes.len() {
+        for idx in lo..hi {
             let note = &chart.notes[idx];
             match note.kind {
                 PlayNoteKind::Air { down, on_flick, .. } => {
@@ -1156,7 +1260,7 @@ impl GameEngine {
         }
 
         // Pass 2: HOLD & SLIDE heads & sustains (processed before ExTAP/TAP/FLICK; head does not consume `rising`).
-        for idx in 0..chart.notes.len() {
+        for idx in lo..hi {
             let note = &chart.notes[idx];
             if !matches!(note.kind, PlayNoteKind::Hold | PlayNoteKind::Slide) {
                 continue;
@@ -1264,52 +1368,54 @@ impl GameEngine {
         }
 
         // Pass 3: ExTAPs processed narrower-first (`width = 1..=16`, line 8853).
-        for target_w in 1..=16 {
-            for idx in 0..chart.notes.len() {
-                let note = &chart.notes[idx];
-                let PlayNoteKind::ExTap(dir) = note.kind else {
-                    continue;
-                };
-                if note.width != target_w {
-                    continue;
-                }
-                if self.states[idx].judgment.is_some() {
-                    continue;
-                }
-                let delta = note.time - judge_time;
-                if delta < windows.tap.late_atk {
-                    self.states[idx].judgment = Some(Judgment::Miss);
-                    self.record_judge(
-                        note,
-                        Judgment::Miss,
-                        TimingDetail::Late,
-                        false,
-                        HitEffectKind::ExTap(dir),
-                        settings,
-                        sounds,
-                    );
-                    sounds.push(SoundEvent::Miss);
-                } else if delta <= windows.tap.fast_atk && any_rising_in_span(&rising, note.lane, note.width) {
-                    consume_rising_in_span(&mut rising, note.lane, note.width);
-                    self.states[idx].judgment = Some(Judgment::JusticeCritical);
-                    self.record_judge(
-                        note,
-                        Judgment::JusticeCritical,
-                        TimingDetail::Exact,
-                        false,
-                        HitEffectKind::ExTap(dir),
-                        settings,
-                        sounds,
-                    );
-                    sounds.push(SoundEvent::Tap);
-                    sounds.push(SoundEvent::ExTap);
-                    self.set_lane_glow(note.lane, note.width, LaneGlowKind::JusticeCritical);
-                }
+        let mut extaps = std::mem::take(&mut self.extap_scratch);
+        extaps.clear();
+        for idx in lo..hi {
+            let note = &chart.notes[idx];
+            if matches!(note.kind, PlayNoteKind::ExTap(_)) && self.states[idx].judgment.is_none() {
+                extaps.push((note.width, idx));
             }
         }
+        extaps.sort_unstable();
+        for &(_, idx) in &extaps {
+            let note = &chart.notes[idx];
+            let PlayNoteKind::ExTap(dir) = note.kind else {
+                continue;
+            };
+            let delta = note.time - judge_time;
+            if delta < windows.tap.late_atk {
+                self.states[idx].judgment = Some(Judgment::Miss);
+                self.record_judge(
+                    note,
+                    Judgment::Miss,
+                    TimingDetail::Late,
+                    false,
+                    HitEffectKind::ExTap(dir),
+                    settings,
+                    sounds,
+                );
+                sounds.push(SoundEvent::Miss);
+            } else if delta <= windows.tap.fast_atk && any_rising_in_span(&rising, note.lane, note.width) {
+                consume_rising_in_span(&mut rising, note.lane, note.width);
+                self.states[idx].judgment = Some(Judgment::JusticeCritical);
+                self.record_judge(
+                    note,
+                    Judgment::JusticeCritical,
+                    TimingDetail::Exact,
+                    false,
+                    HitEffectKind::ExTap(dir),
+                    settings,
+                    sounds,
+                );
+                sounds.push(SoundEvent::Tap);
+                sounds.push(SoundEvent::ExTap);
+                self.set_lane_glow(note.lane, note.width, LaneGlowKind::JusticeCritical);
+            }
+        }
+        self.extap_scratch = extaps;
 
         // Pass 4: TAP, FLICK, DAMAGE (lines 8865–8913).
-        for idx in 0..chart.notes.len() {
+        for idx in lo..hi {
             let note = &chart.notes[idx];
             if self.states[idx].judgment.is_some() {
                 continue;
@@ -1455,6 +1561,7 @@ impl GameEngine {
                 _ => {}
             }
         }
+        self.advance_judge_floor(chart);
     }
 
     fn emit_ground_hit_se(&self, j: Judgment, is_ex: bool, sounds: &mut Vec<SoundEvent>) {

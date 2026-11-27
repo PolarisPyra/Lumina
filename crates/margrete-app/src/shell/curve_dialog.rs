@@ -13,18 +13,21 @@
 // Rust guideline compliant 2026-10-09
 
 use gpui::{
-    App, Bounds, ContentMask, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder,
-    Pixels, Point, Size, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind,
-    WindowOptions, canvas, div, fill, point, prelude::*, px, quad, rgb, rgba, size,
+    App, Bounds, ContentMask, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    PathBuilder, Pixels, Point, Size, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
+    WindowKind, WindowOptions, canvas, div, fill, point, prelude::*, px, quad, rgb, rgba, size,
 };
 use margrete_edit::curve::{CurvePoint, DIVISION_RANGE, SpeedCurve, TEMPLATES};
 
 use super::Shell;
 use super::bookmark_dialog::mnemonic;
-use super::menubar::{BAR, MENU_BORDER, TEXT, frame, runs};
+use super::menubar::{
+    ACCENT_BORDER, HOVER_BG, INK_MUTED, INK_PRIMARY, PILL_BG, PRESSED_BG, SURFACE, SURFACE_BORDER, TRAY_BG, TRAY_BORDER,
+    popup_shadow, runs,
+};
 use super::snap_dialog::{
-    ARROW, BUTTON_SIZE, CAPTION, COMBO_ARROW, COMBO_HEIGHT, COMBO_TEXT, COMBO_WIDTH, Edit, FIELD, FOCUS, LINE_SPACING,
-    LIST_COLORS, LIST_ENTRY, LIST_HOT, THICK, dlu_x, dlu_y, edit_line, render_caption, wtoi,
+    ARROW, BUTTON_SIZE, CAPTION, COMBO_ARROW, COMBO_HEIGHT, COMBO_TEXT, COMBO_WIDTH, DIALOG_RADIUS, Edit, LINE_SPACING,
+    LIST_COLORS, LIST_ENTRY, LIST_HOT, dialog_frame, dlu_x, dlu_y, edit_line, render_caption, wtoi,
 };
 use super::value_dialog::{
     DOWN_ARROW, EDIT_FRAME, EDIT_LINE, EDIT_TEXT, UP_ARROW, UPDOWN_LINE, UPDOWN_OVERLAP, UPDOWN_WIDTH, updown_value,
@@ -71,8 +74,8 @@ const MARGIN: f32 = 30.0;
 /// Half the side of a control point's square and of the press area around it
 /// (`DAT_140398758`).
 const HANDLE: f32 = 5.0;
-/// Fill of the canvas (`GdipGraphicsClear`).
-const CANVAS_FILL: u32 = 0x1f_1f1f;
+/// Fill of the recessed curve preview canvas.
+const CANVAS_FILL: u32 = TRAY_BG;
 /// The square's edges, the lines to the control points, the curve, the control points' fill
 /// and outline, as RGBA (GDI+ ARGB `0x20ffffff`, `0x3fffffff`, `0xffffffff`, `0xa0ffffff`).
 const GRID: u32 = 0xffff_ff20;
@@ -328,7 +331,7 @@ impl CurveDialog {
             kind: WindowKind::Floating,
             is_resizable: false,
             is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Opaque,
+            window_background: WindowBackgroundAppearance::Transparent,
             window_decorations: Some(WindowDecorations::Client),
             app_id: Some("margrete".into()),
             ..Default::default()
@@ -539,13 +542,13 @@ impl CurveDialog {
         }
     }
 
-    /// An edit field with its two-pixel frame, its outer line lighter while it has the focus;
-    /// Division's is narrowed by its up-down control.
+    /// A recessed rounded edit field, highlighted when focused; Division's joins its up-down stepper.
     fn render_edit(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let (field, (left, top)) = Field::EDITS[index];
         let focused = self.focused == field;
-        let outer = if focused { EDIT_FRAME.0 } else { EDIT_FRAME.1 };
-        let width = dlu_x(EDIT_SIZE.0) - if field == Field::Division { UPDOWN_WIDTH } else { 0.0 };
+        let border = if focused { EDIT_FRAME.0 } else { EDIT_FRAME.1 };
+        let division = field == Field::Division;
+        let width = dlu_x(EDIT_SIZE.0) - if division { UPDOWN_WIDTH } else { 0.0 };
         div()
             .id(("curve-edit", index))
             .absolute()
@@ -553,9 +556,13 @@ impl CurveDialog {
             .top(px(dlu_y(top)))
             .w(px(width))
             .h(px(dlu_y(EDIT_SIZE.1)))
-            .bg(rgb(outer))
+            .when(division, |el| el.rounded_l(px(5.0)))
+            .when(!division, |el| el.rounded(px(5.0)))
+            .border_1()
+            .border_color(rgb(border))
+            .bg(rgb(TRAY_BG))
+            .cursor_text()
             .overflow_hidden()
-            .child(div().absolute().inset(px(1.0)).bg(rgb(BAR)).child(div().absolute().inset(px(1.0)).bg(rgb(FIELD))))
             .child(div().absolute().left(px(EDIT_TEXT)).top(px(EDIT_LINE.0)).child(edit_line(
                 &self.edits[index],
                 focused,
@@ -580,7 +587,6 @@ impl CurveDialog {
         let (_, (left, top)) = Field::EDITS[6];
         let (left, top, height) =
             (dlu_x(left) + dlu_x(EDIT_SIZE.0) - UPDOWN_WIDTH - UPDOWN_OVERLAP, dlu_y(top), dlu_y(EDIT_SIZE.1));
-        let half = |top: f32, bottom: f32| div().absolute().left(px(1.0)).right(px(1.0)).top(px(top)).bottom(px(bottom));
         div()
             .id("curve-updown")
             .absolute()
@@ -588,12 +594,16 @@ impl CurveDialog {
             .top(px(top))
             .w(px(UPDOWN_WIDTH))
             .h(px(height))
-            .bg(rgb(MENU_BORDER))
-            .child(half(1.0, height - UPDOWN_LINE.0).bg(rgb(FIELD)))
-            .child(half(UPDOWN_LINE.0, height - UPDOWN_LINE.0 - UPDOWN_LINE.1).bg(rgb(BAR)))
-            .child(half(UPDOWN_LINE.0 + UPDOWN_LINE.1, 1.0).bg(rgb(FIELD)))
-            .children(runs(&UP_ARROW, rgb(TEXT.0)))
-            .children(runs(&DOWN_ARROW, rgb(TEXT.0)))
+            .rounded_r(px(5.0))
+            .overflow_hidden()
+            .border_1()
+            .border_color(rgb(SURFACE_BORDER))
+            .bg(rgb(PILL_BG))
+            .hover(|d| d.bg(rgb(HOVER_BG)))
+            .cursor_pointer()
+            .child(div().absolute().left_0().right_0().top(px(UPDOWN_LINE.0)).h(px(1.0)).bg(rgb(TRAY_BORDER)))
+            .children(runs(&UP_ARROW, rgb(INK_MUTED)))
+            .children(runs(&DOWN_ARROW, rgb(INK_MUTED)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -607,14 +617,10 @@ impl CurveDialog {
             )
     }
 
-    /// The Template combo box, a drop-down list framed thicker while it has the focus.
+    /// The Template combo box, styled as a dark recessed control with accent border while focused.
     fn render_combo(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (left, top, width) = (dlu_x(COMBO_AT.0), dlu_y(COMBO_AT.1), dlu_x(COMBO_AT.2));
-        let outline = if self.focused == Field::Template {
-            div().absolute().inset_0().border(px(THICK)).border_color(rgb(FOCUS.0)).bg(rgb(FOCUS.1))
-        } else {
-            div().absolute().inset_0().child(frame(MENU_BORDER, FIELD, true))
-        };
+        let focused = self.focused == Field::Template;
         let name = self.template.checked_sub(1).map_or("", |index| TEMPLATES[index].name);
         // The arrow keeps its distance from the right end that the snap dialog's combo boxes
         // were measured with.
@@ -626,9 +632,14 @@ impl CurveDialog {
             .top(px(top))
             .w(px(width))
             .h(px(COMBO_HEIGHT))
-            .child(outline)
+            .rounded(px(5.0))
+            .border_1()
+            .border_color(rgb(if focused { ACCENT_BORDER } else { SURFACE_BORDER }))
+            .bg(rgb(if focused { HOVER_BG } else { TRAY_BG }))
+            .hover(|d| d.bg(rgb(HOVER_BG)))
+            .cursor_pointer()
             .child(div().absolute().left(px(COMBO_TEXT.1)).top_0().bottom_0().flex().items_center().child(name))
-            .child(div().absolute().left(px(arrow_left)).top(px(COMBO_ARROW.1)).children(runs(&ARROW, rgb(TEXT.0))))
+            .child(div().absolute().left(px(arrow_left)).top(px(COMBO_ARROW.1)).children(runs(&ARROW, rgb(INK_MUTED))))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -653,6 +664,7 @@ impl CurveDialog {
                 .flex()
                 .items_center()
                 .whitespace_nowrap()
+                .cursor_pointer()
                 .when(index == hot, |entry| entry.bg(rgb(LIST_HOT.0)).text_color(rgb(LIST_HOT.1)))
                 .child(name)
                 .on_hover(cx.listener(move |this, &entered, _, cx| {
@@ -674,25 +686,26 @@ impl CurveDialog {
             .id("curve-list")
             .absolute()
             .left(px(dlu_x(COMBO_AT.0)))
-            .top(px(CAPTION.0 + dlu_y(COMBO_AT.1) + COMBO_HEIGHT))
+            .top(px(CAPTION.0 + dlu_y(COMBO_AT.1) + COMBO_HEIGHT + 2.0))
             .w(px(dlu_x(COMBO_AT.2)))
+            .rounded(px(6.0))
+            .overflow_hidden()
             .border_1()
             .border_color(rgb(border))
             .bg(rgb(fill))
             .text_color(rgb(text))
+            .shadow(popup_shadow())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .children(entries)
     }
 
-    /// A push button, framed while it is the default button and filled lighter under the pointer.
-    fn render_button(&self, field: Field, cx: &mut Context<Self>) -> impl IntoElement {
+    /// A push button with the unified modern dialog style.
+    fn render_button(field: Field, cx: &mut Context<Self>) -> impl IntoElement {
         let ((left, top), label) = if field == Field::Insert {
             (INSERT_AT, i18n::dialog(585, "Insert"))
         } else {
             (CANCEL_AT, i18n::dialog(585, "Cancel"))
         };
-        // The focused button is the default one; while another control has the focus, Insert is.
-        let default = self.focused == field || (field == Field::Insert && !matches!(self.focused, Field::Cancel | Field::Canvas));
         div()
             .id(("curve-button", field as usize))
             .absolute()
@@ -700,12 +713,18 @@ impl CurveDialog {
             .top(px(dlu_y(top)))
             .w(px(dlu_x(BUTTON_SIZE.0)))
             .h(px(dlu_y(BUTTON_SIZE.1)))
+            .rounded(px(6.0))
+            .border_1()
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgb(FIELD))
-            .hover(|button| button.bg(rgb(FOCUS.1)))
-            .when(default, |button| button.border(px(THICK)).border_color(rgb(FOCUS.0)))
+            .cursor_pointer()
+            .bg(rgb(PILL_BG))
+            .border_color(rgb(SURFACE_BORDER))
+            .text_color(rgb(INK_PRIMARY))
+            .font_weight(FontWeight::MEDIUM)
+            .hover(|b| b.bg(rgb(HOVER_BG)).border_color(rgb(ACCENT_BORDER)))
+            .active(|button| button.bg(rgb(PRESSED_BG)))
             .child(label)
             .on_mouse_down(
                 MouseButton::Left,
@@ -737,7 +756,13 @@ impl Focusable for CurveDialog {
 impl Render for CurveDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let labels = LABELS.iter().map(|&(text, top)| {
-            div().absolute().left(px(dlu_x(LABEL_LEFT))).top(px(dlu_y(top))).line_height(px(LINE_SPACING)).child(mnemonic(text()))
+            div()
+                .absolute()
+                .left(px(dlu_x(LABEL_LEFT)))
+                .top(px(dlu_y(top)))
+                .line_height(px(LINE_SPACING))
+                .text_color(rgb(INK_MUTED))
+                .child(mnemonic(text()))
         });
         let (left, top, width, height) = dlu_rect(CANVAS_AT);
         let curve = self.curve;
@@ -748,8 +773,10 @@ impl Render for CurveDialog {
             .top(px(top))
             .w(px(width))
             .h(px(height))
+            .rounded(px(6.0))
+            .overflow_hidden()
             .border_1()
-            .border_color(rgb(MENU_BORDER))
+            .border_color(rgb(TRAY_BORDER))
             .bg(rgb(CANVAS_FILL))
             .child(
                 canvas(|_, _, _| {}, move |bounds, (), window, _| paint_canvas(bounds, &curve, window))
@@ -764,6 +791,7 @@ impl Render for CurveDialog {
             .top(px(dlu_y(TIME_AT.1)))
             .w(px(dlu_x(TIME_AT.2)))
             .line_height(px(LINE_SPACING))
+            .text_color(rgb(INK_MUTED))
             .flex()
             .justify_center()
             .child(i18n::dialog(585, "> TIME >"));
@@ -771,23 +799,25 @@ impl Render for CurveDialog {
             .relative()
             .w(client_size().width)
             .h(client_size().height)
-            .bg(rgb(BAR))
+            .rounded_b(px(DIALOG_RADIUS))
+            .bg(rgb(SURFACE))
             .child(canvas_box)
             .child(time)
             .children(labels)
             .child(self.render_combo(cx))
             .children((0..Field::EDITS.len()).map(|index| self.render_edit(index, cx).into_any_element()))
             .child(Self::render_updown(cx))
-            .child(self.render_button(Field::Insert, cx))
-            .child(self.render_button(Field::Cancel, cx));
+            .child(Self::render_button(Field::Insert, cx))
+            .child(Self::render_button(Field::Cancel, cx));
         div()
             .id("curve-dialog")
             .relative()
             .size_full()
+            .rounded(px(DIALOG_RADIUS))
             .flex()
             .flex_col()
-            .bg(rgb(BAR))
-            .text_color(rgb(TEXT.0))
+            .bg(rgb(SURFACE))
+            .text_color(rgb(INK_PRIMARY))
             .text_size(px(12.0))
             .font_family(crate::fonts::UI_FONT)
             .track_focus(&self.focus)
@@ -804,6 +834,7 @@ impl Render for CurveDialog {
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.release(cx)))
             .child(render_caption(title(), |this: &mut Self, window, cx| this.finish(false, window, cx), cx))
             .child(client)
+            .child(dialog_frame())
             .children(self.list.map(|hot| Self::render_list(hot, cx)))
     }
 }

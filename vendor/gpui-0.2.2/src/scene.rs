@@ -32,6 +32,7 @@ pub(crate) struct Scene {
     pub(crate) monochrome_sprites: Vec<MonochromeSprite>,
     pub(crate) polychrome_sprites: Vec<PolychromeSprite>,
     pub(crate) surfaces: Vec<PaintSurface>,
+    pub(crate) meshes: Vec<PaintMesh>,
 }
 
 impl Scene {
@@ -46,6 +47,7 @@ impl Scene {
         self.monochrome_sprites.clear();
         self.polychrome_sprites.clear();
         self.surfaces.clear();
+        self.meshes.clear();
     }
 
     pub fn len(&self) -> usize {
@@ -109,6 +111,10 @@ impl Scene {
                 surface.order = order;
                 self.surfaces.push(surface.clone());
             }
+            Primitive::Mesh(mesh) => {
+                mesh.order = order;
+                self.meshes.push(mesh.clone());
+            }
         }
         self.paint_operations
             .push(PaintOperation::Primitive(primitive));
@@ -134,6 +140,7 @@ impl Scene {
         self.polychrome_sprites
             .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
         self.surfaces.sort_by_key(|surface| surface.order);
+        self.meshes.sort_by_key(|mesh| mesh.order);
     }
 
     #[cfg_attr(
@@ -166,6 +173,9 @@ impl Scene {
             surfaces: &self.surfaces,
             surfaces_start: 0,
             surfaces_iter: self.surfaces.iter().peekable(),
+            meshes: &self.meshes,
+            meshes_start: 0,
+            meshes_iter: self.meshes.iter().peekable(),
         }
     }
 }
@@ -187,6 +197,7 @@ pub(crate) enum PrimitiveKind {
     MonochromeSprite,
     PolychromeSprite,
     Surface,
+    Mesh,
 }
 
 pub(crate) enum PaintOperation {
@@ -204,6 +215,7 @@ pub(crate) enum Primitive {
     MonochromeSprite(MonochromeSprite),
     PolychromeSprite(PolychromeSprite),
     Surface(PaintSurface),
+    Mesh(PaintMesh),
 }
 
 impl Primitive {
@@ -216,6 +228,7 @@ impl Primitive {
             Primitive::MonochromeSprite(sprite) => &sprite.bounds,
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
             Primitive::Surface(surface) => &surface.bounds,
+            Primitive::Mesh(mesh) => &mesh.bounds,
         }
     }
 
@@ -228,6 +241,7 @@ impl Primitive {
             Primitive::MonochromeSprite(sprite) => &sprite.content_mask,
             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
             Primitive::Surface(surface) => &surface.content_mask,
+            Primitive::Mesh(mesh) => &mesh.content_mask,
         }
     }
 }
@@ -261,6 +275,9 @@ struct BatchIterator<'a> {
     surfaces: &'a [PaintSurface],
     surfaces_start: usize,
     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
+    meshes: &'a [PaintMesh],
+    meshes_start: usize,
+    meshes_iter: Peekable<slice::Iter<'a, PaintMesh>>,
 }
 
 impl<'a> Iterator for BatchIterator<'a> {
@@ -290,6 +307,7 @@ impl<'a> Iterator for BatchIterator<'a> {
                 self.surfaces_iter.peek().map(|s| s.order),
                 PrimitiveKind::Surface,
             ),
+            (self.meshes_iter.peek().map(|m| m.order), PrimitiveKind::Mesh),
         ];
         orders_and_kinds.sort_by_key(|(order, kind)| (order.unwrap_or(u32::MAX), *kind));
 
@@ -420,6 +438,20 @@ impl<'a> Iterator for BatchIterator<'a> {
                     &self.surfaces[surfaces_start..surfaces_end],
                 ))
             }
+            PrimitiveKind::Mesh => {
+                let meshes_start = self.meshes_start;
+                let mut meshes_end = meshes_start + 1;
+                self.meshes_iter.next();
+                while self
+                    .meshes_iter
+                    .next_if(|mesh| (mesh.order, batch_kind) < max_order_and_kind)
+                    .is_some()
+                {
+                    meshes_end += 1;
+                }
+                self.meshes_start = meshes_end;
+                Some(PrimitiveBatch::Meshes(&self.meshes[meshes_start..meshes_end]))
+            }
         }
     }
 }
@@ -446,6 +478,7 @@ pub(crate) enum PrimitiveBatch<'a> {
         sprites: &'a [PolychromeSprite],
     },
     Surfaces(&'a [PaintSurface]),
+    Meshes(&'a [PaintMesh]),
 }
 
 #[derive(Default, Debug, Clone)]
@@ -665,6 +698,21 @@ pub(crate) struct PaintSurface {
 impl From<PaintSurface> for Primitive {
     fn from(surface: PaintSurface) -> Self {
         Primitive::Surface(surface)
+    }
+}
+
+/// A [`crate::MeshData`] drawn into `bounds` (device pixels), clipped to `content_mask`.
+#[derive(Clone, Debug)]
+pub(crate) struct PaintMesh {
+    pub order: DrawOrder,
+    pub bounds: Bounds<ScaledPixels>,
+    pub content_mask: ContentMask<ScaledPixels>,
+    pub data: std::sync::Arc<crate::MeshData>,
+}
+
+impl From<PaintMesh> for Primitive {
+    fn from(mesh: PaintMesh) -> Self {
+        Primitive::Mesh(mesh)
     }
 }
 

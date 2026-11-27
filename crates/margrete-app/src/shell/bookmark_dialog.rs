@@ -17,7 +17,7 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Bounds, Div, FocusHandle, Focusable, KeyDownEvent, MouseButton, Pixels, Size, Window,
+    AnyElement, App, Bounds, Div, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, Pixels, Size, Window,
     WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowHandle, WindowKind, WindowOptions, div, point, prelude::*,
     px, rgb, size,
 };
@@ -25,9 +25,12 @@ use margrete_edit::events;
 use margrete_model::{Bookmark, Tick};
 
 use super::Shell;
-use super::menubar::{BAR, HOT, MENU_BORDER, SEPARATOR_LINE, TEXT, runs};
+use super::menubar::{
+    ACCENT_BG, ACCENT_BORDER, CHROME_BG, CHROME_BORDER, DIVIDER, HOVER_BG, INK_MUTED, INK_PRIMARY, PILL_BG, PRESSED_BG,
+    SUBBAR_BG, SURFACE, SURFACE_BORDER, TRAY_BG, popup_shadow, runs,
+};
 use super::snap_dialog::{
-    BUTTON_SIZE, CAPTION, Edit, FIELD, FOCUS, LINE_SPACING, THICK, dlu_x, dlu_y, edit_line, render_caption,
+    BUTTON_SIZE, CAPTION, DIALOG_RADIUS, Edit, LINE_SPACING, dlu_x, dlu_y, dialog_frame, edit_line, render_caption,
 };
 use crate::i18n;
 
@@ -89,9 +92,9 @@ const BAR_SWATCH_BORDER: u32 = 0xa6_a6a6;
 const CHOSEN_BOX: (f32, f32, f32, f32) = (-2.0, -2.0, 17.0, 16.0);
 /// The line above "Other colors": left, top and width.
 const BAR_SEPARATOR: (f32, f32, f32) = (23.0, 57.0, 52.0);
-/// Left and top of the "Other colors" line, which Margrete draws in black on the dark bar.
+/// Left and top of the "Other colors" line.
 const OTHER_AT: (f32, f32) = (9.0, 65.0);
-const OTHER_TEXT: u32 = 0x00_0000;
+const OTHER_TEXT: u32 = INK_MUTED;
 
 /// Pixels of a rectangle in dialog units.
 fn dlu_rect((left, top, width, height): (i32, i32, i32, i32)) -> (f32, f32, f32, f32) {
@@ -197,7 +200,7 @@ impl BookmarkDialog {
             kind: WindowKind::Floating,
             is_resizable: false,
             is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Opaque,
+            window_background: WindowBackgroundAppearance::Transparent,
             window_decorations: Some(WindowDecorations::Client),
             app_id: Some("margrete".into()),
             ..Default::default()
@@ -331,17 +334,18 @@ impl BookmarkDialog {
         *edit = Edit::selected(&edit.text);
     }
 
-    /// An edit field: the read-only Position field with a one-pixel frame on the dialog's color,
-    /// or the Name field with a two-pixel frame, its outer line lighter while it has the focus.
+    /// An edit field: the read-only Position field or the editable Name field.
     fn render_edit(&self, field: Field, cx: &mut Context<Self>) -> impl IntoElement {
         let (left, top, width) = if field == Field::Position { POSITION_AT } else { NAME_AT };
         let focused = self.focused == field;
-        let (edit, frame) = if field == Field::Position {
-            (&self.position, div().absolute().inset(px(1.0)).bg(rgb(BAR)))
+        let readonly = field == Field::Position;
+        let edit = if readonly { &self.position } else { &self.name };
+        let (fill, border) = if readonly {
+            (SUBBAR_BG, CHROME_BORDER)
+        } else if focused {
+            (TRAY_BG, ACCENT_BORDER)
         } else {
-            let outer = if focused { FOCUS.0 } else { MENU_BORDER };
-            let inner = div().absolute().inset(px(1.0)).bg(rgb(BAR)).child(div().absolute().inset(px(1.0)).bg(rgb(FIELD)));
-            (&self.name, div().absolute().inset_0().bg(rgb(outer)).child(inner))
+            (TRAY_BG, SURFACE_BORDER)
         };
         div()
             .id(("bookmark-edit", field as usize))
@@ -350,8 +354,12 @@ impl BookmarkDialog {
             .top(px(dlu_y(top)))
             .w(px(dlu_x(width)))
             .h(px(dlu_y(EDIT_HEIGHT)))
-            .bg(rgb(MENU_BORDER))
-            .child(frame)
+            .rounded(px(5.0))
+            .bg(rgb(fill))
+            .border_1()
+            .border_color(rgb(border))
+            .when(readonly, |d| d.text_color(rgb(INK_MUTED)))
+            .when(!readonly, gpui::Styled::cursor_text)
             .child(div().absolute().left(px(EDIT_TEXT)).top(px(EDIT_LINE.0)).child(edit_line(edit, focused, EDIT_LINE.1)))
             .on_mouse_down(
                 MouseButton::Left,
@@ -370,17 +378,17 @@ impl BookmarkDialog {
     /// The color button: a swatch of the color and a drop-down arrow, which opens the color bar.
     fn render_color_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (left, top, width, height) = dlu_rect(COLOR_AT);
-        // How Margrete marks the focused color button was not measured; the port lightens its
-        // frame as it does the Name field's.
-        let border = if self.focused == Field::Color { FOCUS.0 } else { MENU_BORDER };
+        let border = if self.focused == Field::Color { ACCENT_BORDER } else { SURFACE_BORDER };
         let swatch = div()
             .absolute()
-            .left(px(SWATCH_AT.0))
-            .top(px(SWATCH_AT.1))
-            .w(px(SWATCH_SIZE.0))
-            .h(px(SWATCH_SIZE.1))
+            .left(px(SWATCH_AT.0 + 1.0))
+            .top(px(SWATCH_AT.1 + 1.0))
+            .w(px(SWATCH_SIZE.0 - 2.0))
+            .h(px(SWATCH_SIZE.1 - 2.0))
+            .rounded(px(3.0))
             .bg(rgb(self.color))
-            .child(div().absolute().inset(px(1.0)).border_1().border_color(rgb(SWATCH_FRAME)));
+            .border_1()
+            .border_color(rgb(SWATCH_FRAME));
         div()
             .id("bookmark-color")
             .absolute()
@@ -388,10 +396,14 @@ impl BookmarkDialog {
             .top(px(top))
             .w(px(width))
             .h(px(height))
-            .bg(rgb(border))
-            .child(div().absolute().inset(px(1.0)).bg(rgb(BAR)))
+            .rounded(px(5.0))
+            .bg(rgb(TRAY_BG))
+            .border_1()
+            .border_color(rgb(border))
+            .cursor_pointer()
+            .hover(|d| d.border_color(rgb(ACCENT_BORDER)))
             .child(swatch)
-            .children(runs(&COLOR_ARROW, rgb(TEXT.0)))
+            .children(runs(&COLOR_ARROW, rgb(INK_MUTED)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -406,8 +418,8 @@ impl BookmarkDialog {
             )
     }
 
-    /// The open color bar: twelve swatches with a box around the chosen one, which follows the
-    /// pointer, and "Other colors".
+    /// The open color bar: twelve swatches with a highlight around the chosen one, which follows
+    /// the pointer, and "Other colors".
     fn render_bar(chosen: Option<usize>, cx: &mut Context<Self>) -> impl IntoElement {
         let swatches = PALETTE.iter().enumerate().map(|(index, &color)| {
             let left = BAR_COLUMNS[index % PALETTE_COLUMNS];
@@ -419,6 +431,7 @@ impl BookmarkDialog {
                 .top(px(-dy))
                 .w(px(BAR_SWATCH.0))
                 .h(px(BAR_SWATCH.1))
+                .rounded(px(2.5))
                 .border_1()
                 .border_color(rgb(BAR_SWATCH_BORDER))
                 .bg(rgb(color));
@@ -429,7 +442,9 @@ impl BookmarkDialog {
                 .top(px(top + dy))
                 .w(px(box_width))
                 .h(px(box_height))
-                .when(chosen == Some(index), |cell| cell.border_1().border_color(rgb(HOT.1)).bg(rgb(HOT.0)))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .when(chosen == Some(index), |cell| cell.border_1().border_color(rgb(ACCENT_BORDER)).bg(rgb(ACCENT_BG)))
                 .child(frame)
                 .on_hover(cx.listener(move |this, &entered, _, cx| {
                     if let Some(OpenBar { chosen }) = this.bar.as_mut().filter(|_| entered) {
@@ -454,14 +469,16 @@ impl BookmarkDialog {
             .top(px(CAPTION.0 + color_bar_top()))
             .w(px(BAR_SIZE.0))
             .h(px(BAR_SIZE.1))
+            .rounded(px(6.0))
             .border_1()
-            .border_color(rgb(MENU_BORDER))
-            .bg(rgb(BAR))
+            .border_color(rgb(SURFACE_BORDER))
+            .bg(rgb(SURFACE))
+            .shadow(popup_shadow())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .children(swatches)
-            .child(div().absolute().left(px(line_left)).top(px(line_top)).w(px(line_width)).h(px(1.0)).bg(rgb(SEPARATOR_LINE)))
+            .child(div().absolute().left(px(line_left)).top(px(line_top)).w(px(line_width)).h(px(1.0)).bg(rgb(DIVIDER)))
             // "Other colors" opens the system color dialog in Margrete (`CMFCColorDialog`), which
-            // the port does not have; it is shown but does nothing.
+            // the port does not have; it is shown as muted text.
             .child(
                 div()
                     .absolute()
@@ -473,7 +490,7 @@ impl BookmarkDialog {
             )
     }
 
-    /// A push button, framed while it is the default button and filled lighter under the pointer.
+    /// A push button with the unified modern dialog style.
     fn render_button(&self, field: Field, cx: &mut Context<Self>) -> impl IntoElement {
         let confirm = match self.mode {
             Mode::Insert => i18n::dialog(536, "Insert"),
@@ -481,8 +498,6 @@ impl BookmarkDialog {
         };
         let ((left, top), label) =
             if field == Field::Confirm { (CONFIRM_AT, confirm) } else { (CANCEL_AT, i18n::dialog(536, "Cancel")) };
-        // The focused button is the default one; while no button has the focus, Confirm is.
-        let default = self.focused == field || (field == Field::Confirm && self.focused != Field::Cancel);
         div()
             .id(("bookmark-button", field as usize))
             .absolute()
@@ -490,12 +505,18 @@ impl BookmarkDialog {
             .top(px(dlu_y(top)))
             .w(px(dlu_x(BUTTON_SIZE.0)))
             .h(px(dlu_y(BUTTON_SIZE.1)))
+            .rounded(px(6.0))
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgb(FIELD))
-            .hover(|button| button.bg(rgb(FOCUS.1)))
-            .when(default, |button| button.border(px(THICK)).border_color(rgb(FOCUS.0)))
+            .cursor_pointer()
+            .border_1()
+            .bg(rgb(PILL_BG))
+            .border_color(rgb(SURFACE_BORDER))
+            .text_color(rgb(INK_PRIMARY))
+            .font_weight(FontWeight::MEDIUM)
+            .hover(|button| button.bg(rgb(HOVER_BG)).border_color(rgb(ACCENT_BORDER)))
+            .active(|button| button.bg(rgb(PRESSED_BG)))
             .child(label)
             .on_mouse_down(
                 MouseButton::Left,
@@ -519,28 +540,54 @@ impl Focusable for BookmarkDialog {
 impl Render for BookmarkDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let labels = LABELS.iter().map(|&(text, (left, top))| {
-            div().absolute().left(px(dlu_x(left))).top(px(dlu_y(top))).line_height(px(LINE_SPACING)).child(mnemonic(text()))
+            div()
+                .absolute()
+                .left(px(dlu_x(left)))
+                .top(px(dlu_y(top)))
+                .line_height(px(LINE_SPACING))
+                .text_color(rgb(INK_MUTED))
+                .child(mnemonic(text()))
         });
+        let footer = div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(px(dlu_y(CONFIRM_AT.1) - 11.0))
+            .bottom_0()
+            .rounded_b(px(DIALOG_RADIUS))
+            .bg(rgb(CHROME_BG))
+            .border_t_1()
+            .border_color(rgb(CHROME_BORDER));
         let client = div()
             .relative()
             .w(client_size().width)
             .h(client_size().height)
-            .bg(rgb(BAR))
+            .rounded_b(px(DIALOG_RADIUS))
+            .bg(rgb(SURFACE))
             .children(labels)
             .child(self.render_edit(Field::Position, cx))
             .child(self.render_edit(Field::Name, cx))
             .child(self.render_color_button(cx))
+            .child(footer)
             .child(self.render_button(Field::Confirm, cx))
             .child(self.render_button(Field::Cancel, cx));
         let bar: Option<AnyElement> = self.bar.map(|open| Self::render_bar(open.chosen, cx).into_any_element());
+        let frame_box = div()
+            .relative()
+            .rounded(px(DIALOG_RADIUS))
+            .bg(rgb(SURFACE))
+            .flex()
+            .flex_col()
+            .child(render_caption(Self::title(self.mode), |this: &mut Self, window, cx| this.finish(false, window, cx), cx))
+            .child(client)
+            .child(dialog_frame());
         div()
             .id("bookmark-dialog")
             .relative()
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(BAR))
-            .text_color(rgb(TEXT.0))
+            .text_color(rgb(INK_PRIMARY))
             .text_size(px(12.0))
             .font_family(crate::fonts::UI_FONT)
             .track_focus(&self.focus)
@@ -552,8 +599,7 @@ impl Render for BookmarkDialog {
                     cx.notify();
                 }),
             )
-            .child(render_caption(Self::title(self.mode), |this: &mut Self, window, cx| this.finish(false, window, cx), cx))
-            .child(client)
+            .child(frame_box)
             .children(bar)
     }
 }
@@ -626,8 +672,8 @@ mod tests {
         // The color button at (126, 84), 105 by 21; the bar opens at 106.
         assert_eq!(dlu_rect(COLOR_AT), (126.0, 84.0, 105.0, 21.0));
         assert_eq!(color_bar_top(), 106.0);
-        assert_eq!(window_size(true).height, px(22.0 + 106.0 + BAR_SIZE.1));
-        assert_eq!(window_size(false).height, px(22.0 + 165.0));
+        assert_eq!(window_size(true).height, px(super::CAPTION.0 + 106.0 + BAR_SIZE.1));
+        assert_eq!(window_size(false).height, px(super::CAPTION.0 + 165.0));
     }
 
     #[test]

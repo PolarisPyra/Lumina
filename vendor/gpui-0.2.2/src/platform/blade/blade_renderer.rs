@@ -3,17 +3,22 @@
 
 use super::{BladeAtlas, BladeContext};
 use crate::{
-    Background, BackgroundTag, Bounds, DevicePixels, GpuSpecs, MonochromeSprite, Path, Point, PolychromeSprite,
-    PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, Size, Underline,
+    Background, BackgroundTag, Bounds, DevicePixels, GpuSpecs, MeshBlend, MeshShade, MeshTexture, MeshVertex, MeshWrap,
+    MonochromeSprite, PaintMesh, Path, Point, PolychromeSprite, PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, Size,
+    Underline,
 };
 use blade_graphics as gpu;
 use blade_util::{BufferBelt, BufferBeltDescriptor};
 use bytemuck::{Pod, Zeroable};
 #[cfg(target_os = "macos")]
 use media::core_video::CVMetalTextureCache;
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const MAX_FRAME_TIME_MS: u32 = 10000;
+/// Mesh textures not drawn for this long are freed (margrete mesh patch).
+const MESH_TEXTURE_IDLE: Duration = Duration::from_secs(5);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -107,6 +112,167 @@ struct ShaderSurfacesData {
     s_surface: gpu::Sampler,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MeshParams {
+    bounds: [f32; 4],
+    viewport: [f32; 4],
+    tex: [f32; 4],
+    mode: [u32; 4],
+}
+
+#[derive(blade_macros::ShaderData)]
+struct ShaderMeshData {
+    params: MeshParams,
+    b_mesh_vertices: gpu::BufferPiece,
+    t_mesh: gpu::TextureView,
+    s_mesh: gpu::Sampler,
+}
+
+/// A mesh texture resident on the GPU.
+struct MeshTextureEntry {
+    texture: gpu::Texture,
+    view: gpu::TextureView,
+    width: u32,
+    height: u32,
+    levels: u32,
+    last_used: Instant,
+}
+
+/// GPU state for [`PrimitiveBatch::Meshes`]: uploaded textures, samplers, and staging buffers.
+#[derive(Default)]
+struct MeshResources {
+    textures: HashMap<u64, MeshTextureEntry>,
+    /// 1x1 white texture bound by untextured draws.
+    white: Option<MeshTextureEntry>,
+    samplers: HashMap<(bool, MeshWrap, MeshWrap), gpu::Sampler>,
+    /// Staging buffers written this frame, released once the frame's sync point passes.
+    pending_staging: Vec<gpu::Buffer>,
+    staging: Vec<(gpu::Buffer, gpu::SyncPoint)>,
+}
+
+impl MeshResources {
+    fn sampler(&mut self, gpu: &gpu::Context, linear: bool, wrap: [MeshWrap; 2]) -> gpu::Sampler {
+        *self.samplers.entry((linear, wrap[0], wrap[1])).or_insert_with(|| {
+            let mode = |w: MeshWrap| match w {
+                MeshWrap::Clamp => gpu::AddressMode::ClampToEdge,
+                MeshWrap::Repeat => gpu::AddressMode::Repeat,
+                MeshWrap::Mirror => gpu::AddressMode::MirrorRepeat,
+            };
+            let filter = if linear { gpu::FilterMode::Linear } else { gpu::FilterMode::Nearest };
+            gpu.create_sampler(gpu::SamplerDesc {
+                name: "mesh",
+                address_modes: [mode(wrap[0]), mode(wrap[1]), gpu::AddressMode::ClampToEdge],
+                mag_filter: filter,
+                min_filter: filter,
+                mipmap_filter: gpu::FilterMode::Nearest,
+                ..Default::default()
+            })
+        })
+    }
+
+    fn destroy_entry(gpu: &gpu::Context, entry: &MeshTextureEntry) {
+        gpu.destroy_texture_view(entry.view);
+        gpu.destroy_texture(entry.texture);
+    }
+
+    fn destroy(&mut self, gpu: &gpu::Context) {
+        for entry in self.textures.values().chain(self.white.as_ref()) {
+            Self::destroy_entry(gpu, entry);
+        }
+        self.textures.clear();
+        self.white = None;
+        for sampler in self.samplers.drain().map(|(_, s)| s) {
+            gpu.destroy_sampler(sampler);
+        }
+        for buffer in self.pending_staging.drain(..).chain(self.staging.drain(..).map(|(b, _)| b)) {
+            gpu.destroy_buffer(buffer);
+        }
+    }
+}
+
+/// Creates a texture from `levels` (level 0 first), stages its pixels, and records the copies.
+/// Levels whose size or byte length does not match the halving chain are dropped.
+fn create_mesh_texture(
+    gpu: &gpu::Context,
+    encoder: &mut gpu::CommandEncoder,
+    levels: &[crate::MeshMip],
+    staging: &mut Vec<gpu::Buffer>,
+) -> Option<MeshTextureEntry> {
+    let base = levels.first()?;
+    if base.width == 0 || base.height == 0 {
+        return None;
+    }
+    let mut count = 0;
+    let (mut w, mut h) = (base.width, base.height);
+    for level in levels {
+        if level.width != w || level.height != h || level.rgba.len() != (w * h * 4) as usize {
+            break;
+        }
+        count += 1;
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
+    if count == 0 {
+        return None;
+    }
+    let levels = &levels[..count];
+    let align = |n: u64| (n + 255) & !255;
+    let total: u64 = levels.iter().map(|l| align(l.rgba.len() as u64)).sum();
+    let buffer = gpu.create_buffer(gpu::BufferDesc { name: "mesh staging", size: total, memory: gpu::Memory::Upload });
+    let mut offsets = Vec::with_capacity(count);
+    let mut offset = 0u64;
+    for level in levels {
+        // SAFETY: `buffer` is host-mapped and `total` bytes long; each level fits at its aligned offset.
+        unsafe {
+            std::ptr::copy_nonoverlapping(level.rgba.as_ptr(), buffer.data().add(offset as usize), level.rgba.len());
+        }
+        offsets.push(offset);
+        offset += align(level.rgba.len() as u64);
+    }
+    let texture = gpu.create_texture(gpu::TextureDesc {
+        name: "mesh texture",
+        format: gpu::TextureFormat::Rgba8Unorm,
+        size: gpu::Extent { width: base.width, height: base.height, depth: 1 },
+        array_layer_count: 1,
+        mip_level_count: count as u32,
+        sample_count: 1,
+        dimension: gpu::TextureDimension::D2,
+        usage: gpu::TextureUsage::COPY | gpu::TextureUsage::RESOURCE,
+        external: None,
+    });
+    let view = gpu.create_texture_view(
+        texture,
+        gpu::TextureViewDesc {
+            name: "mesh texture view",
+            format: gpu::TextureFormat::Rgba8Unorm,
+            dimension: gpu::ViewDimension::D2,
+            subresources: &Default::default(),
+        },
+    );
+    encoder.init_texture(texture);
+    {
+        let mut transfer = encoder.transfer("mesh texture upload");
+        for (mip, (level, offset)) in levels.iter().zip(offsets).enumerate() {
+            transfer.copy_buffer_to_texture(
+                buffer.at(offset),
+                level.width * 4,
+                gpu::TexturePiece { texture, mip_level: mip as u32, array_layer: 0, origin: [0, 0, 0] },
+                gpu::Extent { width: level.width, height: level.height, depth: 1 },
+            );
+        }
+    }
+    staging.push(buffer);
+    Some(MeshTextureEntry {
+        texture,
+        view,
+        width: base.width,
+        height: base.height,
+        levels: count as u32,
+        last_used: Instant::now(),
+    })
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[repr(C)]
 struct PathSprite {
@@ -133,6 +299,10 @@ struct BladePipelines {
     mono_sprites: gpu::RenderPipeline,
     poly_sprites: gpu::RenderPipeline,
     surfaces: gpu::RenderPipeline,
+    /// Retained meshes with `MeshBlend::Alpha` (also used for cover draws).
+    mesh_alpha: gpu::RenderPipeline,
+    /// Retained meshes with `MeshBlend::Additive`.
+    mesh_additive: gpu::RenderPipeline,
 }
 
 impl BladePipelines {
@@ -155,6 +325,40 @@ impl BladePipelines {
         shader.check_struct_size::<Underline>();
         shader.check_struct_size::<MonochromeSprite>();
         shader.check_struct_size::<PolychromeSprite>();
+        let mesh_shader = gpu.create_shader(gpu::ShaderDesc { source: include_str!("mesh.wgsl") });
+        mesh_shader.check_struct_size::<MeshParams>();
+        mesh_shader.check_struct_size::<MeshVertex>();
+        // Both mesh pipelines blend color on the stored surface values and keep destination alpha.
+        let mesh_pipeline = |name: &str, dst_factor: gpu::BlendFactor| {
+            gpu.create_render_pipeline(gpu::RenderPipelineDesc {
+                name,
+                data_layouts: &[&ShaderMeshData::layout()],
+                vertex: mesh_shader.at("vs_mesh"),
+                vertex_fetches: &[],
+                primitive: gpu::PrimitiveState { topology: gpu::PrimitiveTopology::TriangleList, ..Default::default() },
+                depth_stencil: None,
+                fragment: Some(mesh_shader.at("fs_mesh")),
+                color_targets: &[gpu::ColorTargetState {
+                    format: surface_info.format,
+                    blend: Some(gpu::BlendState {
+                        color: gpu::BlendComponent {
+                            src_factor: gpu::BlendFactor::SrcAlpha,
+                            dst_factor,
+                            operation: gpu::BlendOperation::Add,
+                        },
+                        alpha: gpu::BlendComponent {
+                            src_factor: gpu::BlendFactor::Zero,
+                            dst_factor: gpu::BlendFactor::One,
+                            operation: gpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: gpu::ColorWrites::default(),
+                }],
+                multisample_state: gpu::MultisampleState::default(),
+            })
+        };
+        let mesh_alpha = mesh_pipeline("mesh-alpha", gpu::BlendFactor::OneMinusSrcAlpha);
+        let mesh_additive = mesh_pipeline("mesh-additive", gpu::BlendFactor::One);
 
         // See https://apoorvaj.io/alpha-compositing-opengl-blending-and-premultiplied-alpha/
         let blend_mode = match surface_info.alpha {
@@ -333,6 +537,8 @@ impl BladePipelines {
                 color_targets,
                 multisample_state: gpu::MultisampleState::default(),
             }),
+            mesh_alpha,
+            mesh_additive,
         }
     }
 
@@ -346,6 +552,8 @@ impl BladePipelines {
         gpu.destroy_render_pipeline(&mut self.mono_sprites);
         gpu.destroy_render_pipeline(&mut self.poly_sprites);
         gpu.destroy_render_pipeline(&mut self.surfaces);
+        gpu.destroy_render_pipeline(&mut self.mesh_alpha);
+        gpu.destroy_render_pipeline(&mut self.mesh_additive);
     }
 }
 
@@ -375,6 +583,7 @@ pub struct BladeRenderer {
     path_intermediate_msaa_texture: Option<gpu::Texture>,
     path_intermediate_msaa_texture_view: Option<gpu::TextureView>,
     rendering_parameters: RenderingParameters,
+    meshes: MeshResources,
 }
 
 impl BladeRenderer {
@@ -461,6 +670,7 @@ impl BladeRenderer {
             path_intermediate_msaa_texture,
             path_intermediate_msaa_texture_view,
             rendering_parameters,
+            meshes: MeshResources::default(),
         })
     }
 
@@ -655,11 +865,133 @@ impl BladeRenderer {
         }
     }
 
+    /// Frees idle mesh textures and finished staging buffers, then uploads textures the scene's
+    /// meshes reference for the first time.
+    fn prepare_meshes(&mut self, scene: &Scene) {
+        let gpu = &*self.gpu;
+        let res = &mut self.meshes;
+        res.staging.retain(|(buffer, sync_point)| {
+            let done = gpu.wait_for(sync_point, 0);
+            if done {
+                gpu.destroy_buffer(*buffer);
+            }
+            !done
+        });
+        let now = Instant::now();
+        let mut missing: Vec<&Arc<MeshTexture>> = Vec::new();
+        for mesh in &scene.meshes {
+            for texture in mesh.data.draws.iter().filter_map(|d| d.texture.as_ref()) {
+                if let Some(entry) = res.textures.get_mut(&texture.id()) {
+                    entry.last_used = now;
+                } else if !missing.iter().any(|m| m.id() == texture.id()) {
+                    missing.push(texture);
+                }
+            }
+        }
+        res.textures.retain(|_, entry| {
+            let keep = now.duration_since(entry.last_used) < MESH_TEXTURE_IDLE;
+            if !keep {
+                MeshResources::destroy_entry(gpu, entry);
+            }
+            keep
+        });
+        if scene.meshes.is_empty() {
+            return;
+        }
+        if res.white.is_none() {
+            let white = [crate::MeshMip { width: 1, height: 1, rgba: vec![255; 4] }];
+            res.white = create_mesh_texture(gpu, &mut self.command_encoder, &white, &mut res.pending_staging);
+        }
+        for texture in missing {
+            let levels = texture.load();
+            if let Some(entry) = create_mesh_texture(gpu, &mut self.command_encoder, &levels, &mut res.pending_staging) {
+                res.textures.insert(texture.id(), entry);
+            } else {
+                log::warn!("mesh texture {} has no valid levels", texture.id());
+            }
+        }
+    }
+
+    /// Records one retained mesh: vertices into the instance belt, then one draw per [`crate::MeshDraw`].
+    fn draw_mesh(
+        gpu: &gpu::Context,
+        belt: &mut BufferBelt,
+        res: &mut MeshResources,
+        pipelines: &BladePipelines,
+        pass: &mut gpu::RenderCommandEncoder,
+        mesh: &PaintMesh,
+        viewport: [f32; 2],
+    ) {
+        let data = &mesh.data;
+        if data.vertices.is_empty() || data.draws.is_empty() {
+            return;
+        }
+        let clip = mesh.bounds.intersect(&mesh.content_mask.bounds);
+        let x0 = clip.origin.x.0.floor().max(0.0);
+        let y0 = clip.origin.y.0.floor().max(0.0);
+        let x1 = (clip.origin.x.0 + clip.size.width.0).ceil().min(viewport[0]);
+        let y1 = (clip.origin.y.0 + clip.size.height.0).ceil().min(viewport[1]);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let scissor = gpu::ScissorRect { x: x0 as i32, y: y0 as i32, w: (x1 - x0) as u32, h: (y1 - y0) as u32 };
+        let Some(white) = res.white.as_ref().map(|w| w.view) else { return };
+        // SAFETY: the belt piece stays alive until the frame's sync point.
+        let vertices = unsafe { belt.alloc_typed(&data.vertices, gpu) };
+        let bounds = [mesh.bounds.origin.x.0, mesh.bounds.origin.y.0, mesh.bounds.size.width.0, mesh.bounds.size.height.0];
+        let vertex_count = data.vertices.len() as u32;
+        for draw in &data.draws {
+            if draw.count == 0 || draw.first.saturating_add(draw.count) > vertex_count {
+                continue;
+            }
+            let (view, tex) = match draw.texture.as_ref().and_then(|t| res.textures.get(&t.id())) {
+                Some(entry) => {
+                    let max_lod = draw.max_lod.min(entry.levels - 1);
+                    (entry.view, [entry.width as f32, entry.height as f32, max_lod as f32, 0.0])
+                }
+                None if draw.texture.is_some() => continue,
+                None => (white, [1.0, 1.0, 0.0, 0.0]),
+            };
+            let linear = matches!(draw.shade, MeshShade::TexturedLinear | MeshShade::FieldLine);
+            let sampler = res.sampler(gpu, linear, draw.wrap);
+            let shade = match draw.shade {
+                MeshShade::Solid => 0,
+                MeshShade::Textured => 1,
+                MeshShade::TexturedLinear => 2,
+                MeshShade::FieldLine => 3,
+                MeshShade::HLine => 4,
+            };
+            let pipeline = if draw.blend == MeshBlend::Additive && !draw.cover {
+                &pipelines.mesh_additive
+            } else {
+                &pipelines.mesh_alpha
+            };
+            let mut encoder = pass.with(pipeline);
+            encoder.set_scissor_rect(&scissor);
+            encoder.bind(
+                0,
+                &ShaderMeshData {
+                    params: MeshParams {
+                        bounds,
+                        viewport: [viewport[0], viewport[1], 0.0, 0.0],
+                        tex,
+                        mode: [shade, u32::from(draw.cover), 0, 0],
+                    },
+                    b_mesh_vertices: vertices,
+                    t_mesh: view,
+                    s_mesh: sampler,
+                },
+            );
+            encoder.draw(draw.first, draw.count, 0, 1);
+        }
+    }
+
     pub fn destroy(&mut self) {
         self.wait_for_gpu();
         self.atlas.destroy();
         self.gpu.destroy_sampler(self.atlas_sampler);
         self.instance_belt.destroy(&self.gpu);
+        self.meshes.destroy(&self.gpu);
         self.gpu.destroy_command_encoder(&mut self.command_encoder);
         self.pipelines.destroy(&self.gpu);
         self.gpu.destroy_surface(&mut self.surface);
@@ -683,6 +1015,7 @@ impl BladeRenderer {
             self.surface.acquire_frame()
         };
         self.command_encoder.init_texture(frame.texture());
+        self.prepare_meshes(scene);
 
         let globals = GlobalParams {
             viewport_size: [
@@ -857,6 +1190,26 @@ impl BladeRenderer {
                     );
                     encoder.draw(0, 4, 0, sprites.len() as u32);
                 }
+                PrimitiveBatch::Meshes(meshes) => {
+                    for mesh in meshes {
+                        Self::draw_mesh(
+                            &self.gpu,
+                            &mut self.instance_belt,
+                            &mut self.meshes,
+                            &self.pipelines,
+                            &mut pass,
+                            mesh,
+                            globals.viewport_size,
+                        );
+                    }
+                    let mut encoder = pass.with(&self.pipelines.mesh_alpha);
+                    encoder.set_scissor_rect(&gpu::ScissorRect {
+                        x: 0,
+                        y: 0,
+                        w: self.surface_config.size.width,
+                        h: self.surface_config.size.height,
+                    });
+                }
                 PrimitiveBatch::Surfaces(surfaces) => {
                     let mut _encoder = pass.with(&self.pipelines.surfaces);
 
@@ -956,6 +1309,19 @@ impl BladeRenderer {
         profiling::scope!("finish");
         self.instance_belt.flush(&sync_point);
         self.atlas.after_frame(&sync_point);
+        // Mesh texture uploads only happen on a texture's first use, so wait for this frame and
+        // free the staging copies now: an idle view may not draw again for a long time.
+        if !self.meshes.pending_staging.is_empty() {
+            if self.gpu.wait_for(&sync_point, MAX_FRAME_TIME_MS) {
+                for buffer in self.meshes.pending_staging.drain(..) {
+                    self.gpu.destroy_buffer(buffer);
+                }
+            } else {
+                for buffer in self.meshes.pending_staging.drain(..) {
+                    self.meshes.staging.push((buffer, sync_point.clone()));
+                }
+            }
+        }
 
         self.wait_for_gpu();
         self.last_sync_point = Some(sync_point);

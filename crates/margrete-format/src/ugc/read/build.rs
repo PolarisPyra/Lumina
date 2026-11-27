@@ -205,8 +205,9 @@ fn close(arena: &mut [RawNote], head: usize, version: u32) {
         NoteKind::Hold | NoteKind::Slide => arena[last].attr = LongAttr::End,
         NoteKind::AirHold => {
             arena[last].attr = end_or_no_action(arena[last].attr);
-            let children = arena[head].children.clone();
-            for &c in &children[..children.len() - 1] {
+            let count = arena[head].children.len().saturating_sub(1);
+            for idx in 0..count {
+                let c = arena[head].children[idx];
                 arena[c].attr = LongAttr::Step;
             }
         }
@@ -224,29 +225,35 @@ fn close(arena: &mut [RawNote], head: usize, version: u32) {
 /// `FUN_14008c7b0`: puts each AIR under the ground note it sits on and each AIR-HOLD or
 /// AIR-SLIDE under its AIR.
 fn attach(arena: &mut [RawNote], flat: &[Entry]) {
-    let notes: Vec<usize> = flat
-        .iter()
-        .filter_map(|e| match *e {
-            Entry::Note(i) => Some(i),
-            Entry::End { .. } => None,
-        })
-        .collect();
-    let same_place = |arena: &[RawNote], a: usize, b: usize| {
-        arena[a].tick == arena[b].tick && arena[a].x == arena[b].x && arena[a].width == arena[b].width
-    };
+    let mut ground_by_place: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::new();
+    let mut air_up_by_place: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::new();
+    let mut notes = Vec::with_capacity(flat.len());
+
+    for entry in flat {
+        let Entry::Note(i) = *entry else { continue };
+        notes.push(i);
+        let n = &arena[i];
+        let place = (n.tick, n.x, n.width);
+        let is_ground = matches!(n.kind, NoteKind::Tap | NoteKind::ExTap | NoteKind::Flick | NoteKind::Damage)
+            || matches!(n.kind, NoteKind::Hold | NoteKind::Slide) && matches!(n.attr, LongAttr::End | LongAttr::EndNoAction);
+        if is_ground {
+            ground_by_place.entry(place).or_default().push(i);
+        } else if n.kind == NoteKind::Air && n.direction == Direction::Up {
+            air_up_by_place.entry(place).or_default().push(i);
+        }
+    }
 
     for &a in &notes {
         if arena[a].kind != NoteKind::Air {
             continue;
         }
-        let target = notes.iter().copied().find(|&b| {
-            let n = &arena[b];
-            let ground = matches!(n.kind, NoteKind::Tap | NoteKind::ExTap | NoteKind::Flick | NoteKind::Damage)
-                || matches!(n.kind, NoteKind::Hold | NoteKind::Slide) && matches!(n.attr, LongAttr::End | LongAttr::EndNoAction);
-            same_place(arena, a, b)
-                && arena[a].prev_kind == Some(n.kind)
-                && ground
-                && !n.children.iter().any(|&c| arena[c].kind == NoteKind::Air)
+        let place = (arena[a].tick, arena[a].x, arena[a].width);
+        let prev_kind = arena[a].prev_kind;
+        let target = ground_by_place.get(&place).and_then(|bucket| {
+            bucket.iter().copied().find(|&b| {
+                let n = &arena[b];
+                prev_kind == Some(n.kind) && !n.children.iter().any(|&c| arena[c].kind == NoteKind::Air)
+            })
         });
         if let Some(b) = target {
             arena[b].children.push(a);
@@ -258,14 +265,13 @@ fn attach(arena: &mut [RawNote], flat: &[Entry]) {
             if arena[a].kind != kind || arena[a].attr != LongAttr::Begin {
                 continue;
             }
-            let target = notes.iter().copied().find(|&b| {
-                let n = &arena[b];
-                same_place(arena, a, b)
-                    && n.kind == NoteKind::Air
-                    && n.direction == Direction::Up
-                    && !n.children.iter().any(|&c| {
+            let place = (arena[a].tick, arena[a].x, arena[a].width);
+            let target = air_up_by_place.get(&place).and_then(|bucket| {
+                bucket.iter().copied().find(|&b| {
+                    !arena[b].children.iter().any(|&c| {
                         matches!(arena[c].kind, NoteKind::AirHold | NoteKind::AirSlide) && arena[c].attr == LongAttr::Begin
                     })
+                })
             });
             if let Some(b) = target {
                 arena[b].children.push(a);

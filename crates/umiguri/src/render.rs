@@ -10,9 +10,10 @@
 #![expect(clippy::too_many_arguments, reason = "3D pass helpers take framebuffer, assets, chart, timing, and state")]
 
 use std::f32::consts::PI;
+use std::sync::OnceLock;
 
 use gpui::{
-    App, Bounds, ContentMask, Corners, Font, FontWeight, Hsla, Pixels, Point, SharedString, TextRun, Window, fill,
+    App, Bounds, ContentMask, Font, FontWeight, Hsla, Pixels, Point, SharedString, TextRun, Window, fill,
     font, point, px, rgba, size,
 };
 use margrete_model::{CRUSH_COLOUR_NONE, Difficulty, Direction};
@@ -23,14 +24,14 @@ use crate::camera::{
     FIELD_Z_SPAN, air_height_to_y, lane_center_x, lane_left_x, slant_j,
 };
 use crate::chart::{CompiledChart, CompiledNote, PathNode, PlayNoteKind};
-use crate::dds::{Texture, WrapMode};
+use crate::dds::WrapMode;
 use crate::engine::{
     GameEngine, HitEffectKind, HitFlash, Judgment, LaneGlowKind, NoteState, PopupEvent,
     TimingDetail,
 };
 use crate::input::InputState;
-use crate::raster::{BlendMode, Framebuffer, RendererCache, Vertex};
-use crate::settings::{FieldBgTheme, FieldInfo, FieldLineColor, UmiguriSettings};
+use crate::raster::{BlendMode, Framebuffer, GpuTexture, HudTextCache, RendererCache, TraceSeg, Vertex};
+use crate::settings::{FieldInfo, UmiguriSettings};
 
 /// Visible scroll progress range (`Pg ∈ [-0.0625, 0.84]`, `game_pretty.js` line 178806).
 const PG_MIN: f64 = -0.0625;
@@ -98,7 +99,7 @@ pub fn render_3d_scene(
     settings: &UmiguriSettings,
 ) {
     let assets = UmiguriAssets::get();
-    assets.prewarm(chart);
+    fb.begin_frame();
     let hi_div = settings.hi_speed_divisor();
     let visual_time = engine.current_time + settings.visual_offset_secs();
     let wall_pg = settings.field_wall_progress();
@@ -110,10 +111,10 @@ pub fn render_3d_scene(
         fb.capture_static_sky();
 
         fb.clear_transparent();
-        paint_field_static(fb, assets, settings, meta.difficulty);
-        paint_field_lines(fb, assets, settings, meta.difficulty, wall_pg);
+        paint_field_static(fb, settings, meta.difficulty);
+        paint_field_lines(fb, settings, meta.difficulty, wall_pg);
         if settings.field_wall > 0 {
-            paint_field_wall(fb, assets, wall_pg);
+            paint_field_wall(fb, wall_pg);
         }
         fb.capture_static_field(base_key);
     }
@@ -122,12 +123,10 @@ pub fn render_3d_scene(
 
     // Behind-field pass (rendered BEFORE `blit_static_field()` so the playfield occludes it, matching
     // UMIGURI's stencil `NOTEQUAL 1` for the 24x24 3D background tile grid + `k.gc` ExTAP/Damage VFX).
-    fb.begin_batch();
     fb.set_bg_camera(true);
     paint_background_tile_grid(fb, meta.difficulty, engine.anim_time as f32);
     fb.set_bg_camera(false);
     paint_behind_field_fx(fb, assets, engine);
-    fb.flush_batch();
 
     fb.blit_static_field();
 
@@ -135,28 +134,51 @@ pub fn render_3d_scene(
     // divider lines (in `static_field`) -> measure lines (`k.Dl`) -> judgment line (`k.Ul`) -> lane glows (`k.zl`) -> combo (`k.Ol`).
     paint_bar_lines(fb, chart, visual_time, hi_div, wall_pg);
 
-    // Queue all dynamic 3D geometry and rasterize in parallel across horizontal bands.
-    fb.begin_batch();
     paint_judgment_line(fb, assets);
     paint_lane_glows(fb, engine, input);
 
     // 5. On-field combo & `fieldInfo` (`txComboFont.dds`, flat on Y=0).
     paint_field_combo(fb, assets, engine, settings);
 
-    // Single-pass chronological visibility culling into reusable `visible_scratch` (O(visible) on
-    // standard charts; full scan fallback when `TIL`/`SPDMOD` scroll mods are present).
+    // Visibility culling into reusable `visible_scratch`:
+    // - Standard charts: O(log N + visible) via `active_note_range` (uses `prefix_max_end_time`).
+    // - `TIL`/`SPDMOD` charts: exact per-note progress-span check (also keeps active held long notes).
     let mut visible = std::mem::take(&mut fb.visible_scratch);
     visible.clear();
     if chart.has_scroll_mods {
-        visible.extend(0..chart.notes.len());
+        let clip_lo = PG_AIR_MIN - 0.05;
+        let clip_hi = wall_pg.min(PG_MAX) + 0.05;
+        for (idx, note) in chart.notes.iter().enumerate() {
+            if engine.states[idx].long_state == 1 {
+                visible.push(idx);
+                continue;
+            }
+            let head_pg = chart.note_progress(note.timeline, note.note_speed, visual_time, note.time, hi_div);
+            let mut min_pg = head_pg;
+            let mut max_pg = head_pg;
+            if note.path.is_empty() {
+                if note.end_time > note.time {
+                    let end_pg = chart.note_progress(note.timeline, note.note_speed, visual_time, note.end_time, hi_div);
+                    min_pg = min_pg.min(end_pg);
+                    max_pg = max_pg.max(end_pg);
+                }
+            } else {
+                for p in &note.path {
+                    let pg = chart.note_progress(p.timeline, p.note_speed, visual_time, p.time, hi_div);
+                    min_pg = min_pg.min(pg);
+                    max_pg = max_pg.max(pg);
+                }
+            }
+            if max_pg >= clip_lo && min_pg <= clip_hi {
+                visible.push(idx);
+            }
+        }
     } else {
         let min_vis_time = visual_time + PG_AIR_MIN * hi_div - 0.1;
         let max_vis_time = visual_time + wall_pg.min(PG_MAX) * hi_div + 0.1;
-        for (idx, note) in chart.notes.iter().enumerate() {
-            if note.time > max_vis_time {
-                break;
-            }
-            if note.end_time >= min_vis_time {
+        let range = chart.active_note_range(min_vis_time, max_vis_time);
+        for idx in range {
+            if chart.notes[idx].end_time >= min_vis_time {
                 visible.push(idx);
             }
         }
@@ -290,15 +312,9 @@ pub fn render_3d_scene(
     // 13b. Air Position Line & 5-plane Air Grid (`txAirHoldPositionLine`, `txAirHoldGrid`, `k.Wl`).
     paint_air_position_and_grid(fb, assets, engine);
 
-    // Flush all queued 3D triangles in parallel across horizontal bands before compositing 2D HUD.
-    fb.flush_batch();
-
     // 14. Cached authentic UMIGURI play-mode top header HUD sprites (`txPlayerHeader.dds`, `frame0000.dds`).
     paint_hud_sprites(fb, assets, meta, engine, settings);
 }
-
-/// Step of the framebuffer widths [`paint_game_view`] renders at.
-const FB_STEP: f32 = 64.0;
 
 fn frame_cache_key(
     fb_w: u32,
@@ -396,12 +412,11 @@ pub fn paint_game_view(
 ) {
     let outer = bounds;
     let bounds = fit_16_9(outer);
-    let bw = f32::from(bounds.size.width).max(1.0);
-    // The framebuffer comes in widths of 64 pixels, so a pane being resized re-rasterizes only
-    // when it crosses a step; in between the last frame is scaled.
-    let fb_w = ((bw / FB_STEP).ceil() * FB_STEP).clamp(192.0, 960.0) as u32;
-    let fb_h = fb_w * 9 / 16;
-    let (fb_w, fb_h) = if cache.freeze_size && cache.last_image.is_some() { cache.last_fb() } else { (fb_w, fb_h) };
+    // Record in device pixels so the GPU draws the scene at native resolution.
+    let scale = window.scale_factor();
+    let fb_w = (f32::from(bounds.size.width) * scale).round().clamp(16.0, 7680.0) as u32;
+    let fb_h = (fb_w * 9 / 16).max(9);
+    let (fb_w, fb_h) = if cache.freeze_size && cache.last_mesh.is_some() { cache.last_fb() } else { (fb_w, fb_h) };
 
     let key = frame_cache_key(
         fb_w,
@@ -414,8 +429,8 @@ pub fn paint_game_view(
         cache.jacket_key,
         cache.track_number,
     );
-    let img = if cache.last_frame_key == key
-        && let Some(existing) = cache.last_image.as_ref()
+    let mesh = if cache.last_frame_key == key
+        && let Some(existing) = cache.last_mesh.as_ref()
     {
         std::sync::Arc::clone(existing)
     } else {
@@ -425,21 +440,17 @@ pub fn paint_game_view(
         fb.set_track_number(cache.track_number);
 
         render_3d_scene(fb, chart, meta, engine, input, settings);
-
-        // Composite the textured 3D framebuffer into GPUI and drop the previous frame's atlas slot.
-        let next_img = fb.to_render_image();
-        if let Some(prev) = cache.last_image.replace(std::sync::Arc::clone(&next_img)) {
-            let _ = window.drop_image(prev);
-        }
+        let next = fb.finish_frame();
+        cache.last_mesh = Some(std::sync::Arc::clone(&next));
         cache.last_frame_key = key;
         cache.set_last_fb((fb_w, fb_h));
-        next_img
+        next
     };
 
     window.paint_quad(fill(outer, gpui::black()));
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
-        let _ = window.paint_image(bounds, Corners::default(), img, 0, false);
-        paint_play_header_hud(bounds, meta, chart.end_time, engine, settings, focused, window, cx);
+        window.paint_mesh(bounds, mesh);
+        paint_play_header_hud(bounds, meta, chart.end_time, engine, settings, focused, &mut cache.hud_text_cache, window, cx);
     });
 }
 
@@ -490,36 +501,70 @@ fn hash01(mut x: u32) -> f32 {
     (x & 0x00ff_ffff) as f32 / 16_777_216.0
 }
 
+#[derive(Clone, Copy)]
+struct BgTile {
+    x_center: f32,
+    h0: f32,
+    off_t: f32,
+    bob_freq: f32,
+    off_y: f32,
+    normal_alpha: f32,
+}
+
+fn bg_tile_table() -> &'static [BgTile; 576] {
+    static TABLE: OnceLock<[BgTile; 576]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let idx = i as u32;
+            let col = idx % 24;
+            let h0 = hash01(idx.wrapping_mul(0x9e37_79b9) ^ 0x1234_5678);
+            let off_t = hash01(idx ^ 0x517c_c1b7) * 4.0;
+            let spd = 0.8 + hash01(idx ^ 0x243f_6a88) * 1.4;
+            let off_y = (hash01(idx ^ 0x85a3_08d3) - 0.5) * 12.0;
+            let edge_fade = (1.0 - ((col as f32 / 12.0) - 1.0).abs()).clamp(0.0, 1.0);
+            BgTile {
+                x_center: (col as f32 - 11.5) * 60.0,
+                h0,
+                off_t,
+                bob_freq: (PI * 0.5) / spd,
+                off_y,
+                normal_alpha: 0.125 * edge_fade,
+            }
+        })
+    })
+}
+
 fn paint_background_tile_grid(fb: &mut Framebuffer, difficulty: Difficulty, anim_time: f32) {
     // Exact `b.Ec` / `b.le` 24x24 scrolling & bobbing 3D tile grid (`fov=75°`, `eye=(0,200,700)`, `target=(0,0,470)`).
     const AREA: f32 = 1440.0;
     const HALF_TILE: f32 = 27.5;
+    let tiles = bg_tile_table();
     let is_we = difficulty == Difficulty::WorldsEnd;
-    let t_ms = anim_time * 1000.0;
-    let base_z_shift = t_ms / 40.0;
+    let glitch_t = (anim_time * 12.0) as u32;
+    let base_z_shift = anim_time * 25.0;
 
     for row in 0..24_u32 {
         let z_center = (base_z_shift + row as f32 * 60.0).rem_euclid(AREA) - 600.0;
         if z_center > 650.0 {
             continue;
         }
-        for col in 0..24_u32 {
-            let idx = row * 24 + col;
-            let h0 = hash01(idx.wrapping_mul(0x9e37_79b9) ^ 0x1234_5678);
-            if is_we && h0 > 0.75 {
+        let row_base = (row * 24) as usize;
+        for col in 0..24_usize {
+            let idx = (row_base + col) as u32;
+            let tile = tiles[row_base + col];
+            if is_we {
+                if tile.h0 > 0.75 {
+                    continue;
+                }
+            } else if tile.normal_alpha <= 0.004 {
                 continue;
             }
-            let x_center = (col as f32 - 11.5) * 60.0;
-            let bob = if h0 < 0.75 {
-                let off_t = hash01(idx ^ 0x517c_c1b7) * 4.0;
-                let spd = 0.8 + hash01(idx ^ 0x243f_6a88) * 1.4;
-                let off_y = (hash01(idx ^ 0x85a3_08d3) - 0.5) * 12.0;
-                4.0 * (((anim_time + off_t) / spd) * PI * 0.5).sin() + off_y
+            let bob = if tile.h0 < 0.75 {
+                4.0 * ((anim_time + tile.off_t) * tile.bob_freq).sin() + tile.off_y
             } else {
                 0.0
             };
             let color = if is_we {
-                let glitch_t = (anim_time * 12.0) as u32;
                 let gh = hash01(idx ^ glitch_t.wrapping_mul(0x27d4_eb2d));
                 let a = (0.18 + 0.32 * gh).clamp(0.0, 0.5);
                 if gh < 0.25 {
@@ -532,18 +577,13 @@ fn paint_background_tile_grid(fb: &mut Framebuffer, difficulty: Difficulty, anim
                     [0.35, 0.28, 0.45, a * 0.5]
                 }
             } else {
-                let edge_fade = (1.0 - ((col as f32 / 12.0) - 1.0).abs()).clamp(0.0, 1.0);
-                let a = 0.125 * edge_fade;
-                if a <= 0.004 {
-                    continue;
-                }
-                [111.0 / 255.0, 38.0 / 255.0, 158.0 / 255.0, a]
+                [111.0 / 255.0, 38.0 / 255.0, 158.0 / 255.0, tile.normal_alpha]
             };
             let quad = [
-                Vertex::with_color([x_center - HALF_TILE, bob, z_center - HALF_TILE], [0.0, 0.0], color),
-                Vertex::with_color([x_center + HALF_TILE, bob, z_center - HALF_TILE], [1.0, 0.0], color),
-                Vertex::with_color([x_center + HALF_TILE, bob, z_center + HALF_TILE], [1.0, 1.0], color),
-                Vertex::with_color([x_center - HALF_TILE, bob, z_center + HALF_TILE], [0.0, 1.0], color),
+                Vertex::with_color([tile.x_center - HALF_TILE, bob, z_center - HALF_TILE], [0.0, 0.0], color),
+                Vertex::with_color([tile.x_center + HALF_TILE, bob, z_center - HALF_TILE], [1.0, 0.0], color),
+                Vertex::with_color([tile.x_center + HALF_TILE, bob, z_center + HALF_TILE], [1.0, 1.0], color),
+                Vertex::with_color([tile.x_center - HALF_TILE, bob, z_center + HALF_TILE], [0.0, 1.0], color),
             ];
             fb.draw_quad_solid(quad, BlendMode::Alpha);
         }
@@ -552,22 +592,10 @@ fn paint_background_tile_grid(fb: &mut Framebuffer, difficulty: Difficulty, anim
 
 fn paint_field_static(
     fb: &mut Framebuffer,
-    assets: &'static UmiguriAssets,
     settings: &UmiguriSettings,
     difficulty: Difficulty,
 ) {
-    let bg_tex = match settings.field_bg_theme {
-        FieldBgTheme::Auto => {
-            if difficulty == Difficulty::WorldsEnd {
-                &assets.field_bg_dark
-            } else {
-                &assets.field_bg_next
-            }
-        }
-        FieldBgTheme::Next => &assets.field_bg_next,
-        FieldBgTheme::Blue => &assets.field_bg_blue,
-        FieldBgTheme::Dark => &assets.field_bg_dark,
-    };
+    let bg_tex = UmiguriAssets::decode_field_bg(settings.field_bg_theme, difficulty);
     let z_near = FIELD_Z_NEAR as f32;
     let z_far = FIELD_Z_FAR as f32;
     let half = FIELD_HALF_WIDTH as f32;
@@ -657,7 +685,6 @@ fn paint_lane_glows(fb: &mut Framebuffer, engine: &GameEngine, input: &InputStat
 
 fn paint_field_lines(
     fb: &mut Framebuffer,
-    assets: &'static UmiguriAssets,
     settings: &UmiguriSettings,
     difficulty: Difficulty,
     wall_pg: f64,
@@ -666,24 +693,7 @@ fn paint_field_lines(
     if divs <= 1 {
         return;
     }
-    let tex = match settings.field_line_color {
-        FieldLineColor::Auto => {
-            if difficulty == Difficulty::WorldsEnd {
-                &assets.field_line_blue
-            } else {
-                &assets.field_line_purple
-            }
-        }
-        FieldLineColor::Purple => &assets.field_line_purple,
-        FieldLineColor::Blue => &assets.field_line_blue,
-        FieldLineColor::White => &assets.field_line_white,
-        FieldLineColor::Green => &assets.field_line_green,
-        FieldLineColor::Lime => &assets.field_line_lime,
-        FieldLineColor::Orange => &assets.field_line_orange,
-        FieldLineColor::Red => &assets.field_line_red,
-        FieldLineColor::Skyblue => &assets.field_line_skyblue,
-        FieldLineColor::Yellow => &assets.field_line_yellow,
-    };
+    let tex = UmiguriAssets::decode_field_line(settings.field_line_color, difficulty);
     let hw = settings.field_lines.half_width() as f32;
     let step = 16.0 / divs as f64;
     // Clip far extent to `field_wall` when lane cover is active (`k.Hl` depth-occludes `k.Pl`).
@@ -845,12 +855,11 @@ fn paint_field_combo(fb: &mut Framebuffer, assets: &'static UmiguriAssets, engin
     let z_base = -600.0 - 18.0 * pop;
     let clamp = (WrapMode::Clamp, WrapMode::Clamp);
     // Use `txComboChainFont.dds` when showing an All-Justice combo chain (>= 50) if its atlas matches `txComboFont`.
-    let combo_tex = if show_combo_label
+    let combo_tex: &'static GpuTexture = if show_combo_label
         && engine.summary.miss == 0
         && engine.summary.attack == 0
         && engine.summary.combo >= 50
-        && assets.combo_chain_font.width == assets.combo_font.width
-        && assets.combo_chain_font.height == assets.combo_font.height
+        && assets.combo_chain_font.dimensions() == assets.combo_font.dimensions()
     {
         &assets.combo_chain_font
     } else {
@@ -1122,7 +1131,7 @@ fn tap_atlas_uv(sprite: TapSprite, lane_width: i32) -> [f32; 4] {
     [px / 2048.0, (py + 1.0) / 1024.0, (px + pw) / 2048.0, (py + 64.0) / 1024.0]
 }
 
-fn draw_tap_cap(fb: &mut Framebuffer, tex: &'static Texture, lane: f64, width: f64, pg: f64, sprite: TapSprite) {
+fn draw_tap_cap(fb: &mut Framebuffer, tex: &'static GpuTexture, lane: f64, width: f64, pg: f64, sprite: TapSprite) {
     let x0 = lane_left_x(lane) as f32;
     let x1 = lane_left_x(lane + width) as f32;
     let z = (-pg * FIELD_Z_SPAN) as f32;
@@ -1898,15 +1907,6 @@ fn paint_air_position_and_grid(fb: &mut Framebuffer, assets: &'static UmiguriAss
 // 6. AIR-CRUSH (`txAirTrace`, `txAirCrushBox`, `txAirCrushTop0/1`, `txAirCrushEffect`)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
-struct TraceSeg {
-    p0: [f32; 3],
-    p1: [f32; 3],
-    perp: [f32; 3],
-    off0: [f32; 3],
-    off1: [f32; 3],
-}
-
 #[inline]
 fn dist_sq3(a: [f32; 3], b: [f32; 3]) -> f32 {
     let dx = a[0] - b[0];
@@ -1965,12 +1965,16 @@ fn air_trace_miter_offset(perp_a: [f32; 3], perp_b: [f32; 3], hw: f32) -> Option
 }
 
 /// Applies seamless mitered joints across consecutive connected segments (and closing seam if looped),
-/// returning any bevel-fill triangles needed for extreme hairpin corners (`dot < -0.2`).
-fn apply_trace_miters(segs: &mut [TraceSeg], hw: f32) -> Vec<([f32; 3], [f32; 3], [f32; 3])> {
-    let mut bevels = Vec::new();
+/// populating `bevels` with any bevel-fill triangles needed for extreme hairpin corners (`dot < -0.2`).
+fn apply_trace_miters(
+    segs: &mut [TraceSeg],
+    hw: f32,
+    bevels: &mut Vec<([f32; 3], [f32; 3], [f32; 3])>,
+) {
+    bevels.clear();
     let n = segs.len();
     if n < 2 {
-        return bevels;
+        return;
     }
     let mut join = |a: &mut TraceSeg, b: &mut TraceSeg| {
         if dist_sq3(a.p1, b.p0) >= 1e-2 {
@@ -2001,7 +2005,6 @@ fn apply_trace_miters(segs: &mut [TraceSeg], hw: f32) -> Vec<([f32; 3], [f32; 3]
         let (first_slice, rest) = segs.split_at_mut(1);
         join(&mut rest[rest.len() - 1], &mut first_slice[0]);
     }
-    bevels
 }
 
 fn paint_air_crush_trace(
@@ -2026,7 +2029,8 @@ fn paint_air_crush_trace(
     let hw = if color_idx == 0 { 14.0_f32 } else { 7.0_f32 };
     let clip_hi = wall_pg.min(PG_MAX);
 
-    let mut segs = Vec::with_capacity(note.path.len().saturating_sub(1));
+    let mut segs = std::mem::take(&mut fb.trace_segs_scratch);
+    segs.clear();
     // Collect visible segments clipped to `[PG_AIR_MIN, clip_hi]` (allowing `dt == 0` flat strokes).
     for seg in note.path.windows(2) {
         let a = seg[0];
@@ -2078,11 +2082,13 @@ fn paint_air_crush_trace(
         segs.push(TraceSeg { p0, p1, perp, off0: off, off1: off });
     }
     if segs.is_empty() {
+        fb.trace_segs_scratch = segs;
         return;
     }
 
-    let bevels = apply_trace_miters(&mut segs, hw);
-    for (a, b, c) in bevels {
+    let mut bevels = std::mem::take(&mut fb.trace_bevels_scratch);
+    apply_trace_miters(&mut segs, hw, &mut bevels);
+    for &(a, b, c) in &bevels {
         let tri = [
             Vertex::new(a, [0.5, v_row]),
             Vertex::new(b, [0.5, v_row]),
@@ -2101,6 +2107,8 @@ fn paint_air_crush_trace(
         ];
         fb.draw_quad_textured(quad, &assets.air_trace, clamp, BlendMode::Alpha, [1.0; 4]);
     }
+    fb.trace_bevels_scratch = bevels;
+    fb.trace_segs_scratch = segs;
 }
 
 fn paint_air_crush_boxes(
@@ -2407,7 +2415,8 @@ fn paint_air_arrow(
 // 8. Field Wall Shutter (`txFieldWall.dds`, `J.Hs`)
 // ---------------------------------------------------------------------------
 
-fn paint_field_wall(fb: &mut Framebuffer, assets: &'static UmiguriAssets, wall_pg: f64) {
+fn paint_field_wall(fb: &mut Framebuffer, wall_pg: f64) {
+    let field_wall = UmiguriAssets::decode_field_wall();
     let rail = FIELD_RAIL_HALF_WIDTH as f32;
     let z_wall = (-wall_pg * FIELD_Z_SPAN) as f32;
     let y_top = 1158.0_f32;
@@ -2418,7 +2427,7 @@ fn paint_field_wall(fb: &mut Framebuffer, assets: &'static UmiguriAssets, wall_p
         Vertex::new([rail, 0.0, z_wall], [5.333_33, 5.333_33]),
         Vertex::new([-rail, 0.0, z_wall], [0.0, 5.333_33]),
     ];
-    fb.draw_quad_textured_bilinear(quad, &assets.field_wall, (WrapMode::Repeat, WrapMode::Repeat), BlendMode::Alpha, [1.0; 4]);
+    fb.draw_quad_textured_bilinear(quad, field_wall, (WrapMode::Repeat, WrapMode::Repeat), BlendMode::Alpha, [1.0; 4]);
 }
 
 // ---------------------------------------------------------------------------
@@ -3000,7 +3009,7 @@ fn slant_o(y: f32) -> f32 {
 }
 
 /// Draws a UMIGURI-ordered quad (`v0` TL, `v1` TR, `v2` BL, `v3` BR; triangles `0,1,2` / `2,1,3`).
-fn draw_js_quad(fb: &mut Framebuffer, tex: &'static Texture, q: [Vertex; 4], tint: [f32; 4]) {
+fn draw_js_quad(fb: &mut Framebuffer, tex: &'static GpuTexture, q: [Vertex; 4], tint: [f32; 4]) {
     fb.draw_quad_textured(
         [q[0], q[1], q[3], q[2]],
         tex,
@@ -3011,6 +3020,7 @@ fn draw_js_quad(fb: &mut Framebuffer, tex: &'static Texture, q: [Vertex; 4], tin
 }
 
 /// One `fxStar` particle of UMIGURI's flick burst.
+#[derive(Clone, Copy)]
 struct FlickStar {
     begin: f32,
     x: f32,
@@ -3045,7 +3055,8 @@ fn paint_flick_hit_fx(fb: &mut Framebuffer, assets: &'static UmiguriAssets, f: &
         seed = seed.wrapping_add(0x6d2b_79f5);
         hash01(seed)
     };
-    let mut stars: Vec<FlickStar> = Vec::with_capacity(60);
+    let mut stars = [FlickStar { begin: 0.0, x: 0.0, y: 0.0, speed: 0.0 }; 60];
+    let mut si = 0usize;
     for i in 0..4 {
         let n = (2 * (3 * (3 - i) + 9)) as f32;
         for _ in 0..12 {
@@ -3053,7 +3064,8 @@ fn paint_flick_hit_fx(fb: &mut Framebuffer, assets: &'static UmiguriAssets, f: &
             let x = u[i as usize] + rnd() * 80.0 - 40.0;
             let y = 12.0 * rnd();
             let speed = 0.5 * rnd() + 0.5;
-            stars.push(FlickStar { begin, x, y, speed });
+            stars[si] = FlickStar { begin, x, y, speed };
+            si += 1;
         }
     }
     for _ in 0..12 {
@@ -3061,7 +3073,8 @@ fn paint_flick_hit_fx(fb: &mut Framebuffer, assets: &'static UmiguriAssets, f: &
         let x = u[0] + rnd() * 40.0 - 20.0;
         let y = 12.0 * rnd();
         let speed = 0.5 * rnd() + 1.0;
-        stars.push(FlickStar { begin, x, y, speed });
+        stars[si] = FlickStar { begin, x, y, speed };
+        si += 1;
     }
 
     // Batch 1: `fxFlick` pillars (`v_js 0..0.2421875`), front sweep and horizontal streaks.
@@ -3260,7 +3273,7 @@ fn paint_air_arrow_hit_fx(fb: &mut Framebuffer, assets: &'static UmiguriAssets, 
 
     // 1. Tiled `fxAirAurora.dds` modulated with `fxAirAuroraColor.dds` horizontal gradient (`(Repeat, Clamp)`).
     let sample_aurora_grad = |u: f32| -> [f32; 3] {
-        let px = assets.fx_air_aurora_color.sample(u, 0.5, WrapMode::Clamp, WrapMode::Clamp);
+        let px = assets.fx_air_aurora_color.cpu().sample(u, 0.5, WrapMode::Clamp, WrapMode::Clamp);
         [
             cr * (0.45 + 0.55 * f32::from(px[0]) / 255.0),
             cg * (0.45 + 0.55 * f32::from(px[1]) / 255.0),
@@ -3849,16 +3862,11 @@ impl HudLayout {
     }
 }
 
-/// Exact `txPlayerHeader.dds` sprite rectangles extracted from `playerHeader.rsb`.
+/// Exact `txPlayerHeader.dds` sprite rectangles extracted from `playerHeader.rsb` (static bake layer).
 const SPR_FRAME_SHADOW: (f32, f32, f32, f32) = (1886.0, 106.0, 72.0, 100.0);
 const SPR_STATUS_BAR: (f32, f32, f32, f32) = (580.0, 1390.0, 1274.0, 36.0);
-const SPR_GAUGE_BAR_CLEAR: (f32, f32, f32, f32) = (1168.0, 290.0, 544.0, 40.0);
-const SPR_GAUGE_BAR_FAILED: (f32, f32, f32, f32) = (1168.0, 338.0, 544.0, 40.0);
-const SPR_GAUGE_BAR_GRID: (f32, f32, f32, f32) = (1168.0, 238.0, 546.0, 44.0);
 const SPR_GAUGE_BLOCK_FAILED: (f32, f32, f32, f32) = (1966.0, 106.0, 70.0, 48.0);
-const SPR_GAUGE_BLOCK_FAILED_FG: (f32, f32, f32, f32) = (1964.0, 218.0, 70.0, 48.0);
 const SPR_GAUGE_BLOCK_CLEAR: (f32, f32, f32, f32) = (1886.0, 214.0, 70.0, 48.0);
-const SPR_GAUGE_BLOCK_CLEAR_FG: (f32, f32, f32, f32) = (1966.0, 162.0, 70.0, 48.0);
 const SPR_GAUGE_BLOCK_EMPTY: (f32, f32, f32, f32) = (1886.0, 270.0, 70.0, 48.0);
 const SPR_GAUGE_BLOCK_CLEAR_POS: (f32, f32, f32, f32) = (4.0, 1496.0, 57.0, 19.0);
 const SPR_JUDGE_OFF: (f32, f32, f32, f32) = (69.0, 1496.0, 52.0, 16.0);
@@ -3868,20 +3876,6 @@ const SPR_JUDGE_SONIC: (f32, f32, f32, f32) = (129.0, 1496.0, 52.0, 16.0);
 const SPR_LV_PLUS: (f32, f32, f32, f32) = (2021.0, 653.0, 19.0, 19.0);
 const SPR_WE_STAR: (f32, f32, f32, f32) = (2024.0, 368.0, 15.0, 14.0);
 const SPR_TRACK_1: (f32, f32, f32, f32) = (1862.0, 814.0, 13.0, 22.0);
-const SPR_FRAME_COMMA: (f32, f32, f32, f32) = (2021.0, 615.0, 12.0, 30.0);
-
-const SPR_NUM_FRAME: [(f32, f32, f32, f32); 10] = [
-    (317.0, 1496.0, 24.0, 30.0),
-    (349.0, 1496.0, 24.0, 30.0),
-    (381.0, 1496.0, 24.0, 30.0),
-    (413.0, 1496.0, 24.0, 30.0),
-    (445.0, 1496.0, 24.0, 30.0),
-    (477.0, 1496.0, 24.0, 30.0),
-    (285.0, 1496.0, 24.0, 30.0),
-    (253.0, 1496.0, 24.0, 30.0),
-    (221.0, 1496.0, 24.0, 30.0),
-    (189.0, 1496.0, 24.0, 30.0),
-];
 
 const SPR_NUM_JUDGE: [(f32, f32, f32, f32); 10] = [
     (1904.0, 869.0, 10.0, 16.0),
@@ -3936,7 +3930,9 @@ const fn header_base_y(diff: Difficulty) -> f32 {
 /// Blits a right-aligned string of `numJudge` sprites (`0-9` and `.`).
 fn blit_judge_number(
     fb: &mut Framebuffer,
-    tex: &Texture,
+    tex: &GpuTexture,
+    digits: &[(f32, f32, f32, f32); 10],
+    dot: (f32, f32, f32, f32),
     layout: HudLayout,
     right_vx: f32,
     vy: f32,
@@ -3945,8 +3941,8 @@ fn blit_judge_number(
     let mut cursor = right_vx;
     for ch in text.chars().rev() {
         let spr = match ch {
-            '0'..='9' => SPR_NUM_JUDGE[(ch as u8 - b'0') as usize],
-            '.' => SPR_JUDGE_DOT,
+            '0'..='9' => digits[(ch as u8 - b'0') as usize],
+            '.' => dot,
             _ => continue,
         };
         cursor -= spr.2;
@@ -3957,7 +3953,9 @@ fn blit_judge_number(
 /// Blits a right-aligned string of `numFrame` sprites (`0-9` and `,`).
 fn blit_frame_number(
     fb: &mut Framebuffer,
-    tex: &Texture,
+    tex: &GpuTexture,
+    digits: &[(f32, f32, f32, f32); 10],
+    comma: (f32, f32, f32, f32),
     layout: HudLayout,
     right_vx: f32,
     vy: f32,
@@ -3966,8 +3964,8 @@ fn blit_frame_number(
     let mut cursor = right_vx;
     for ch in text.chars().rev() {
         let (spr, adv) = match ch {
-            '0'..='9' => (SPR_NUM_FRAME[(ch as u8 - b'0') as usize], 21.0),
-            ',' => (SPR_FRAME_COMMA, 11.0),
+            '0'..='9' => (digits[(ch as u8 - b'0') as usize], 21.0),
+            ',' => (comma, 11.0),
             _ => continue,
         };
         cursor -= adv;
@@ -4025,7 +4023,6 @@ fn paint_hud_sprites(
     let static_key = hud_static_key(fb, meta, settings);
     let full_key = hud_full_key(static_key, engine);
     let layout = HudLayout::for_size(fb.width as f32, fb.height as f32);
-    let hdr = &assets.player_header;
     let base_y = header_base_y(meta.difficulty);
     let white = [1.0, 1.0, 1.0, 1.0];
     let custom_jacket = fb.custom_jacket.clone();
@@ -4035,6 +4032,9 @@ fn paint_hud_sprites(
         static_key,
         full_key,
         |fb| {
+            let hdr = UmiguriAssets::decode_player_header();
+            let hud_frame = UmiguriAssets::decode_hud_frame();
+
             // 1. Left & right difficulty-colored header bases (`base_<DIFF>` split at x = 578).
             fb.blit_2d_sprite(hdr, (4.0, base_y, 578.0, 190.0), layout.rect(0.0, 0.0, 578.0, 190.0), white, BlendMode::Alpha);
             fb.blit_2d_sprite(hdr, (582.0, base_y, 578.0, 190.0), layout.rect(1342.0, 0.0, 578.0, 190.0), white, BlendMode::Alpha);
@@ -4042,8 +4042,8 @@ fn paint_hud_sprites(
             // 2. Center panel drop shadow (`frameShadow`) & pink-to-violet gradient frame (`frame0000.dds`).
             fb.blit_2d_sprite(hdr, SPR_FRAME_SHADOW, layout.rect(555.0, 0.0, 810.0, 198.0), white, BlendMode::Alpha);
             fb.blit_2d_sprite(
-                &assets.hud_frame,
-                (0.0, 0.0, assets.hud_frame.width as f32, assets.hud_frame.height as f32),
+                hud_frame,
+                (0.0, 0.0, hud_frame.width as f32, hud_frame.height as f32),
                 layout.rect(578.0, 35.0, 764.0, 140.0),
                 white,
                 BlendMode::Alpha,
@@ -4057,7 +4057,7 @@ fn paint_hud_sprites(
             if spd.eq_ignore_ascii_case("SONIC") {
                 fb.blit_2d_sprite(hdr, SPR_JUDGE_SONIC, layout.rect(1524.0, 11.0, 52.0, 16.0), white, BlendMode::Alpha);
             } else {
-                blit_judge_number(fb, hdr, layout, 1580.0, 12.0, &spd);
+                blit_judge_number(fb, hdr, &SPR_NUM_JUDGE, SPR_JUDGE_DOT, layout, 1580.0, 12.0, &spd);
             }
             let mirror_spr = if settings.mirror { SPR_JUDGE_ON } else { SPR_JUDGE_OFF };
             fb.blit_2d_sprite(hdr, mirror_spr, layout.rect(1758.0, 11.0, 52.0, 16.0), white, BlendMode::Alpha);
@@ -4078,7 +4078,7 @@ fn paint_hud_sprites(
             fb.blit_2d_sprite(hdr, SPR_GAUGE_BLOCK_CLEAR_POS, layout.rect(730.0 + 118.0, 133.0 - 10.0, 57.0, 19.0), white, BlendMode::Alpha);
 
             // 8. Right-side Music Info Card: Custom or Dummy Jacket + dynamic Track number + Level digits & `+` (or WE stars).
-            let jacket_tex = custom_jacket.as_deref().unwrap_or(&assets.dummy_jacket);
+            let jacket_tex = custom_jacket.as_ref().unwrap_or_else(|| UmiguriAssets::decode_dummy_jacket());
             fb.blit_2d_sprite(
                 jacket_tex,
                 (0.0, 0.0, jacket_tex.width as f32, jacket_tex.height as f32),
@@ -4149,18 +4149,21 @@ fn paint_hud_sprites(
             }
         },
         |fb| {
+            let dyn_hud = assets.hud_dynamic();
+            let dtex = &dyn_hud.tex;
+
             // 4. Dynamic judgment counts in `statusBar` (`maskJ/A/M` cover unused zero fields).
             let mut buf = [0u8; 10];
             let jc_bytes = fmt_u32_stack(engine.summary.justice_critical.min(99_999) as u32, &mut buf);
             if let Ok(s) = std::str::from_utf8(jc_bytes) {
-                blit_judge_number(fb, hdr, layout, 812.0, 12.0, s);
+                blit_judge_number(fb, dtex, &dyn_hud.num_judge, dyn_hud.judge_dot, layout, 812.0, 12.0, s);
             }
             let mask_if_zero = |fb: &mut Framebuffer, count: usize, right_x: f32, mask_rect: (f32, f32, f32, f32)| {
                 if count > 0 {
                     let mut b = [0u8; 10];
                     let bytes = fmt_u32_stack(count.min(99_999) as u32, &mut b);
                     if let Ok(s) = std::str::from_utf8(bytes) {
-                        blit_judge_number(fb, hdr, layout, right_x, 12.0, s);
+                        blit_judge_number(fb, dtex, &dyn_hud.num_judge, dyn_hud.judge_dot, layout, right_x, 12.0, s);
                     }
                 } else {
                     let (mx, my, mw, mh) = layout.rect(mask_rect.0, mask_rect.1, mask_rect.2, mask_rect.3);
@@ -4174,34 +4177,35 @@ fn paint_hud_sprites(
             // 5. MAX COMBO & Rolling SCORE in `frame0000` (`numFrame0..9` + `numFrameC`).
             let combo_bytes = fmt_u32_stack(engine.summary.max_combo.min(99_999) as u32, &mut buf);
             if let Ok(s) = std::str::from_utf8(combo_bytes) {
-                blit_frame_number(fb, hdr, layout, 956.0, 42.0, s);
+                blit_frame_number(fb, dtex, &dyn_hud.num_frame, dyn_hud.frame_comma, layout, 956.0, 42.0, s);
             }
-            let score_str = format_score_compact(engine.display_score_u32());
-            blit_frame_number(fb, hdr, layout, 1228.0, 42.0, &score_str);
+            let mut sbuf = [0u8; 14];
+            let score_str = fmt_score_stack(engine.display_score_u32(), &mut sbuf);
+            blit_frame_number(fb, dtex, &dyn_hud.num_frame, dyn_hud.frame_comma, layout, 1228.0, 42.0, score_str);
 
             // 6. Rolling Clear/Life Gauge Bar (`gaugeBarFailed` cyan when < 4 blocks, `gaugeBarClear` gold when >= 4) + Grid.
             let (blocks, partial) = engine.display_gauge_parts();
             let cleared = blocks >= 4;
             let fill_frac = if blocks >= 10 { 1.0 } else { partial.clamp(0.0, 1.0) };
             if fill_frac > 0.002 {
-                let bar_spr = if cleared { SPR_GAUGE_BAR_CLEAR } else { SPR_GAUGE_BAR_FAILED };
+                let bar_spr = if cleared { dyn_hud.gauge_bar_clear } else { dyn_hud.gauge_bar_failed };
                 let src_w = bar_spr.2 * fill_frac;
                 fb.blit_2d_sprite(
-                    hdr,
+                    dtex,
                     (bar_spr.0, bar_spr.1, src_w, bar_spr.3),
                     layout.rect(688.0, 79.0, 544.0 * fill_frac, 40.0),
                     white,
                     BlendMode::Alpha,
                 );
             }
-            fb.blit_2d_sprite(hdr, SPR_GAUGE_BAR_GRID, layout.rect(687.0, 78.0, 546.0, 44.0), white, BlendMode::Alpha);
+            fb.blit_2d_sprite(dtex, dyn_hud.gauge_bar_grid, layout.rect(687.0, 78.0, 546.0, 44.0), white, BlendMode::Alpha);
 
             // 7. Filled Clear Blocks + block number.
             for i in 0..blocks.min(10) {
                 let bx = 730.0 - 8.0 + f32::from(i) * 38.0;
                 let by = 133.0 - 6.0;
-                let fg_spr = if i < 3 { SPR_GAUGE_BLOCK_FAILED_FG } else { SPR_GAUGE_BLOCK_CLEAR_FG };
-                fb.blit_2d_sprite(hdr, fg_spr, layout.rect(bx, by, 70.0, 48.0), white, BlendMode::Alpha);
+                let fg_spr = if i < 3 { dyn_hud.gauge_block_failed_fg } else { dyn_hud.gauge_block_clear_fg };
+                fb.blit_2d_sprite(dtex, fg_spr, layout.rect(bx, by, 70.0, 48.0), white, BlendMode::Alpha);
             }
             if blocks > 0 {
                 let b_num = blocks.min(10);
@@ -4212,9 +4216,9 @@ fn paint_hud_sprites(
                 let mut cursor = num_x + 20.0;
                 for &b in num_bytes.iter().rev() {
                     let d = (b - b'0') as usize;
-                    let spr = SPR_NUM_BLOCK[d];
+                    let spr = dyn_hud.num_block[d];
                     cursor -= 17.0;
-                    fb.blit_2d_sprite(hdr, spr, layout.rect(cursor, num_y, spr.2, spr.3), tint, BlendMode::Alpha);
+                    fb.blit_2d_sprite(dtex, spr, layout.rect(cursor, num_y, spr.2, spr.3), tint, BlendMode::Alpha);
                 }
             }
         },
@@ -4231,6 +4235,7 @@ fn paint_play_header_hud(
     engine: &GameEngine,
     settings: &UmiguriSettings,
     focused: bool,
+    text_cache: &mut HudTextCache,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -4250,6 +4255,7 @@ fn paint_play_header_hud(
     window.with_content_mask(Some(ContentMask { bounds: info_clip }), |window| {
         let title = if meta.title.is_empty() { "Untitled" } else { meta.title.as_str() };
         paint_marquee_text(
+            text_cache,
             window,
             cx,
             point(px(ox + layout.x(1506.0)), px(oy + layout.y(121.0))),
@@ -4263,6 +4269,7 @@ fn paint_play_header_hud(
         );
         if !meta.artist.is_empty() {
             paint_marquee_text(
+                text_cache,
                 window,
                 cx,
                 point(px(ox + layout.x(1506.0)), px(oy + layout.y(151.0))),
@@ -4312,6 +4319,7 @@ fn paint_play_header_hud(
         rgb_a(0x22_4c86, 0.96),
     ));
     paint_centered_text(
+        text_cache,
         window,
         cx,
         point(px(port_x + port_w * 0.5), px(port_y + port_h * 0.40)),
@@ -4321,6 +4329,7 @@ fn paint_play_header_hud(
         FontWeight::EXTRA_BOLD,
     );
     paint_centered_text(
+        text_cache,
         window,
         cx,
         point(px(port_x + port_w * 0.5), px(port_y + port_h * 0.76)),
@@ -4356,6 +4365,7 @@ fn paint_play_header_hud(
         rgb_a(badge_bg, 0.96),
     ));
     paint_left_text(
+        text_cache,
         window,
         cx,
         point(px(col_x + layout.s(10.0)), px(rib_y + layout.s(7.0))),
@@ -4365,6 +4375,7 @@ fn paint_play_header_hud(
         FontWeight::BOLD,
     );
     paint_centered_text(
+        text_cache,
         window,
         cx,
         point(px(col_x + col_w - badge_w * 0.5), px(rib_y + rib_h * 0.5)),
@@ -4376,6 +4387,7 @@ fn paint_play_header_hud(
 
     // Player nameplate vertically balanced in the remaining space below the ribbon.
     paint_left_text(
+        text_cache,
         window,
         cx,
         point(px(col_x + layout.s(8.0)), px(card_y + layout.s(80.0))),
@@ -4386,8 +4398,29 @@ fn paint_play_header_hud(
     );
 }
 
+#[inline]
+fn hud_text_key(text: &str, font_size: f32, color: Hsla, weight: FontWeight) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    mix(u64::from((font_size * 4.0).round().to_bits()));
+    mix(u64::from(color.h.to_bits()));
+    mix(u64::from(color.s.to_bits()));
+    mix(u64::from(color.l.to_bits()));
+    mix(u64::from(color.a.to_bits()));
+    mix(u64::from(weight.0.to_bits()));
+    mix(text.len() as u64);
+    for &b in text.as_bytes() {
+        mix(u64::from(b));
+    }
+    h
+}
+
 /// Paints left-aligned text, smoothly scrolling horizontally in a seamless marquee loop when wider than `max_w`.
 fn paint_marquee_text(
+    text_cache: &mut HudTextCache,
     window: &mut Window,
     cx: &mut App,
     pos: Point<Pixels>,
@@ -4399,8 +4432,11 @@ fn paint_marquee_text(
     color: Hsla,
     weight: FontWeight,
 ) {
-    let run = TextRun { len: text.len(), font: ui_font(weight), color, background_color: None, underline: None, strikethrough: None };
-    let shaped = window.text_system().shape_line(SharedString::from(text.to_owned()), px(font_size), &[run], None);
+    let key = hud_text_key(text, font_size, color, weight);
+    let shaped = text_cache.get_or_shape(key, || {
+        let run = TextRun { len: text.len(), font: ui_font(weight), color, background_color: None, underline: None, strikethrough: None };
+        window.text_system().shape_line(SharedString::from(text.to_owned()), px(font_size), &[run], None)
+    });
     let text_w = f32::from(shaped.width);
     if text_w <= max_w || speed_px_per_sec <= 0.1 {
         let _ = shaped.paint(pos, px(font_size * 1.2), window, cx);
@@ -4416,17 +4452,25 @@ fn paint_marquee_text(
     let _ = shaped.paint(point(pos.x - px(offset - cycle_dist), pos.y), px(font_size * 1.2), window, cx);
 }
 
-/// Formats a score with comma separators and no leading zeros (`976,480` or `0`), matching UMIGURI.
-fn format_score_compact(score: u32) -> String {
-    let raw = score.to_string();
-    let mut out = String::with_capacity(raw.len() + 2);
-    for (idx, ch) in raw.chars().rev().enumerate() {
-        if idx > 0 && idx % 3 == 0 {
-            out.push(',');
-        }
-        out.push(ch);
+/// Formats a score with comma separators and no leading zeros (`976,480` or `0`) into a stack buffer.
+fn fmt_score_stack(mut score: u32, buf: &mut [u8; 14]) -> &str {
+    if score == 0 {
+        buf[13] = b'0';
+        return std::str::from_utf8(&buf[13..]).expect("ascii");
     }
-    out.chars().rev().collect()
+    let mut pos = buf.len();
+    let mut digits = 0u32;
+    while score > 0 {
+        if digits > 0 && digits.is_multiple_of(3) {
+            pos -= 1;
+            buf[pos] = b',';
+        }
+        pos -= 1;
+        buf[pos] = b'0' + (score % 10) as u8;
+        score /= 10;
+        digits += 1;
+    }
+    std::str::from_utf8(&buf[pos..]).expect("ascii")
 }
 
 #[inline]
@@ -4439,15 +4483,39 @@ fn ui_font(weight: FontWeight) -> Font {
     Font { weight, ..font(".SystemUIFont") }
 }
 
-fn paint_left_text(window: &mut Window, cx: &mut App, pos: Point<Pixels>, text: &str, font_size: f32, color: Hsla, weight: FontWeight) {
-    let run = TextRun { len: text.len(), font: ui_font(weight), color, background_color: None, underline: None, strikethrough: None };
-    let shaped = window.text_system().shape_line(SharedString::from(text.to_owned()), px(font_size), &[run], None);
+fn paint_left_text(
+    text_cache: &mut HudTextCache,
+    window: &mut Window,
+    cx: &mut App,
+    pos: Point<Pixels>,
+    text: &str,
+    font_size: f32,
+    color: Hsla,
+    weight: FontWeight,
+) {
+    let key = hud_text_key(text, font_size, color, weight);
+    let shaped = text_cache.get_or_shape(key, || {
+        let run = TextRun { len: text.len(), font: ui_font(weight), color, background_color: None, underline: None, strikethrough: None };
+        window.text_system().shape_line(SharedString::from(text.to_owned()), px(font_size), &[run], None)
+    });
     let _ = shaped.paint(pos, px(font_size * 1.2), window, cx);
 }
 
-fn paint_centered_text(window: &mut Window, cx: &mut App, center: Point<Pixels>, text: &str, font_size: f32, color: Hsla, weight: FontWeight) {
-    let run = TextRun { len: text.len(), font: ui_font(weight), color, background_color: None, underline: None, strikethrough: None };
-    let shaped = window.text_system().shape_line(SharedString::from(text.to_owned()), px(font_size), &[run], None);
+fn paint_centered_text(
+    text_cache: &mut HudTextCache,
+    window: &mut Window,
+    cx: &mut App,
+    center: Point<Pixels>,
+    text: &str,
+    font_size: f32,
+    color: Hsla,
+    weight: FontWeight,
+) {
+    let key = hud_text_key(text, font_size, color, weight);
+    let shaped = text_cache.get_or_shape(key, || {
+        let run = TextRun { len: text.len(), font: ui_font(weight), color, background_color: None, underline: None, strikethrough: None };
+        window.text_system().shape_line(SharedString::from(text.to_owned()), px(font_size), &[run], None)
+    });
     let origin = point(center.x - shaped.width * 0.5, center.y - px(font_size * 0.5));
     let _ = shaped.paint(origin, px(font_size * 1.2), window, cx);
 }
@@ -4499,7 +4567,7 @@ mod tests {
         for (w, h) in [(960, 540), (720, 720), (460, 720)] {
             let mut fb = Framebuffer::new(w, h);
             render_3d_scene(&mut fb, &compiled, &meta, &engine, &input, &settings);
-            assert!(fb.bgra.iter().any(|&b| b != 0), "framebuffer {w}x{h} should have rendered pixels");
+            assert!(!fb.mesh().vertices.is_empty(), "framebuffer {w}x{h} should have recorded a mesh");
         }
     }
 
@@ -4529,7 +4597,8 @@ mod tests {
             TraceSeg { p0: a0, p1: corner, perp: pa, off0: [pa[0] * hw, pa[1] * hw, pa[2] * hw], off1: [pa[0] * hw, pa[1] * hw, pa[2] * hw] },
             TraceSeg { p0: corner, p1: b1, perp: pb, off0: [pb[0] * hw, pb[1] * hw, pb[2] * hw], off1: [pb[0] * hw, pb[1] * hw, pb[2] * hw] },
         ];
-        let bevels = apply_trace_miters(&mut segs, hw);
+        let mut bevels = Vec::new();
+        apply_trace_miters(&mut segs, hw, &mut bevels);
         assert!(bevels.is_empty(), "90-degree corner should miter cleanly without bevels");
         assert_eq!(segs[0].off1, segs[1].off0, "shared corner vertices must match identically");
         let miter_len = dot3(segs[0].off1, segs[0].off1).sqrt();

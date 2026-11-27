@@ -56,6 +56,9 @@ pub(super) struct Playback {
     session: Session,
     started: Instant,
     last_step: Instant,
+    /// Most recent vsync-driven `advance_playback_frame` call, so the 120 Hz timer avoids
+    /// redundant off-vsync repaints and double `step_umiguri` updates while the window presents.
+    last_vsync: Option<Instant>,
     /// Playback start time in seconds (for sub-millisecond 120 FPS visual interpolation).
     start_secs: f64,
     /// Playback speed multiplier (`1.0` for normal speed).
@@ -226,8 +229,17 @@ impl Shell {
         let timer = Self::every(TIMER_INTERVAL, cx, Self::advance_playback);
         let now = Instant::now();
         let start_secs = self.chart.events.seconds_at(Tick(start.max(0)));
-        self.playback =
-            Some(Playback { session, started: now, last_step: now, start_secs, rate, time: start_secs, tick: start, _timer: timer });
+        self.playback = Some(Playback {
+            session,
+            started: now,
+            last_step: now,
+            last_vsync: None,
+            start_secs,
+            rate,
+            time: start_secs,
+            tick: start,
+            _timer: timer,
+        });
         self.sync_umiguri_seek(start_secs);
     }
 
@@ -244,7 +256,14 @@ impl Shell {
 
     /// A tick of the timer (`FUN_14000b470`).
     fn advance_playback(&mut self, cx: &mut Context<Self>) {
-        if self.step_playback() {
+        let vsync_driving = self.panes.is_shown(PaneKind::Umiguri)
+            && self
+                .playback
+                .as_ref()
+                .and_then(|p| p.last_vsync)
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(25));
+        let repaint = self.step_playback(!vsync_driving);
+        if repaint && (!vsync_driving || self.playback.is_none()) {
             cx.notify();
         }
     }
@@ -256,7 +275,10 @@ impl Shell {
     /// animates every frame; without it the timer's repaints suffice and cost far less CPU.
     pub(super) fn advance_playback_frame(&mut self, window: &mut Window) {
         if self.playback.is_some() && self.panes.is_shown(PaneKind::Umiguri) {
-            self.step_playback();
+            if let Some(playback) = &mut self.playback {
+                playback.last_vsync = Some(Instant::now());
+            }
+            self.step_playback(true);
             if self.playback.is_some() {
                 window.request_animation_frame();
             }
@@ -264,14 +286,19 @@ impl Shell {
     }
 
     /// Steps audio cues, the 3D view and the play line to now; returns whether to repaint.
-    fn step_playback(&mut self) -> bool {
+    fn step_playback(&mut self, update_umiguri: bool) -> bool {
         let (metronome, high_performance) = (self.metronome, self.settings.play_high_performance);
         let umiguri_open = self.panes.is_shown(PaneKind::Umiguri);
         let (step, dt, visual_time) = {
             let Some(playback) = &mut self.playback else { return false };
             let now = Instant::now();
-            let dt = now.duration_since(playback.last_step).as_secs_f64();
-            playback.last_step = now;
+            let dt = if update_umiguri {
+                let d = now.duration_since(playback.last_step).as_secs_f64();
+                playback.last_step = now;
+                d
+            } else {
+                0.0
+            };
             let elapsed_dur = playback.started.elapsed();
             let elapsed = i64::try_from(elapsed_dur.as_millis()).unwrap_or(i64::MAX);
             let step = playback.session.advance(elapsed, metronome, high_performance);
@@ -291,7 +318,7 @@ impl Shell {
                 engine.play_music();
             }
         }
-        if umiguri_open {
+        if umiguri_open && update_umiguri {
             let _ = self.step_umiguri(visual_time, dt);
         }
         if step.refresh {
@@ -327,12 +354,6 @@ impl Shell {
         if let Some(scroll) = scroll_keeping(tick, (layout.bottom_tick, layout.top_tick()), bottom_margin(self.zoom)) {
             self.scroll_to(scroll);
         }
-    }
-
-    /// The play speed control was moved to `position` (`FUN_1400ea200`), which becomes
-    /// `PlaybackRate`.
-    pub(super) fn set_speed(&mut self, position: i32) {
-        self.settings.playback_rate = position.clamp(SPEED_RANGE.0, SPEED_RANGE.1);
     }
 
     /// Updates `PlayVolumeBGM` (`0..=10`) and pushes the new volumes to the audio engine live.

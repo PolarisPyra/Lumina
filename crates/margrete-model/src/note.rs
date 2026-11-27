@@ -158,7 +158,7 @@ pub const CRUSH_COLOUR_NONE: u8 = 35;
 /// This mirrors how Margrete rebuilds the tree from the flat `dat2` list.
 ///
 /// Two notes are equal when their fields and children are, whatever their ids.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Note {
     /// Which note this is; see [`ObjectId`].
     pub id: ObjectId,
@@ -186,6 +186,42 @@ pub struct Note {
     pub crush_interval: i32,
     /// Attached notes in file order.
     pub children: Vec<Note>,
+}
+
+impl Clone for Note {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            kind: self.kind,
+            long_attr: self.long_attr,
+            direction: self.direction,
+            ex_attr: self.ex_attr,
+            variation: self.variation,
+            x: self.x,
+            width: self.width,
+            height: self.height,
+            tick: self.tick,
+            timeline: self.timeline,
+            crush_interval: self.crush_interval,
+            children: self.children.clone(),
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.id = source.id;
+        self.kind = source.kind;
+        self.long_attr = source.long_attr;
+        self.direction = source.direction;
+        self.ex_attr = source.ex_attr;
+        self.variation = source.variation;
+        self.x = source.x;
+        self.width = source.width;
+        self.height = source.height;
+        self.tick = source.tick;
+        self.timeline = source.timeline;
+        self.crush_interval = source.crush_interval;
+        self.children.clone_from(&source.children);
+    }
 }
 
 impl PartialEq for Note {

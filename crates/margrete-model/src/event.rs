@@ -108,7 +108,7 @@ pub struct ReferenceImage {
 }
 
 /// All events of a chart, grouped by kind in `.mgxc` write order.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Events {
     /// Bars that carry a breaking marker (`mbkm`), as 0-based bar indices like
     /// [`TimeSignature::bar`]; Insert > Breaking Marker toggles the cursor's bar
@@ -126,6 +126,30 @@ pub struct Events {
     pub scroll_speeds: Vec<ScrollSpeedChange>,
     /// Note-speed changes (`smod`).
     pub note_speeds: Vec<NoteSpeedChange>,
+}
+
+impl Clone for Events {
+    fn clone(&self) -> Self {
+        Self {
+            breaking_markers: self.breaking_markers.clone(),
+            bookmarks: self.bookmarks.clone(),
+            reference_images: self.reference_images.clone(),
+            time_signatures: self.time_signatures.clone(),
+            bpm_changes: self.bpm_changes.clone(),
+            scroll_speeds: self.scroll_speeds.clone(),
+            note_speeds: self.note_speeds.clone(),
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.breaking_markers.clone_from(&source.breaking_markers);
+        self.bookmarks.clone_from(&source.bookmarks);
+        self.reference_images.clone_from(&source.reference_images);
+        self.time_signatures.clone_from(&source.time_signatures);
+        self.bpm_changes.clone_from(&source.bpm_changes);
+        self.scroll_speeds.clone_from(&source.scroll_speeds);
+        self.note_speeds.clone_from(&source.note_speeds);
+    }
 }
 
 impl Events {

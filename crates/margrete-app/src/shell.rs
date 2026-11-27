@@ -43,7 +43,7 @@ use crate::scrollbar::{self, Part, ScrollBar};
 use crate::settings::{self, Settings};
 use crate::single_instance;
 use crate::split;
-use crate::timeline::{self, Drag};
+use crate::timeline::{self, Drag, FrameHandle};
 use crate::view_cursor::{CursorFade, ViewCursor};
 
 use playback::PlayFrom;
@@ -177,22 +177,12 @@ impl Marquee {
             ticks: (Tick(self.start.1.min(self.end.1)), Tick(self.start.1.max(self.end.1))),
         })
     }
-
-    /// The dragged-out pixel rectangle `(left, top, right, bottom)` for event-label containment
-    /// (`FUN_14000e680`).
-    fn pixel_rect(&self, layout: &Layout) -> (i32, i32, i32, i32) {
-        let left = layout.x(f64::from(self.start.0.min(self.end.0)) / 16.0) as i32;
-        let right = layout.x(f64::from(self.start.0.max(self.end.0)) / 16.0) as i32;
-        let top = layout.y(self.start.1.max(self.end.1));
-        let bottom = layout.y(self.start.1.min(self.end.1));
-        (left, top, right, bottom)
-    }
 }
 
 /// A drag of the selection by its frame (`CMouseActionMoveSelection2`).
 #[derive(Debug, Clone, Copy)]
 struct Carry {
-    /// Lane and snapped tick where the drag began.
+    /// Lane and unsnapped tick where the drag began.
     start: (f32, i32),
     /// Lanes the selection may move by, to the left and to the right, before it leaves the field.
     lanes: (f32, f32),
@@ -203,51 +193,155 @@ struct Carry {
 }
 
 impl Carry {
-    /// The drag with the pointer at lane and snapped tick `at` (`FUN_1400a7f50`).
-    fn to(self, at: (f32, i32)) -> Self {
+    /// The drag with the pointer at lane and unsnapped tick `at` (`FUN_1400a7f50`).
+    ///
+    /// Margrete snaps the pointer and moves by the difference, which keeps a selection that
+    /// starts off the grid (traced AIR art) off it. The port snaps where the selection's first
+    /// tick lands instead, with `snap`, so it settles on the measures and their subdivisions; a
+    /// selection already on the grid moves just as in Margrete. It stays put until the snapped
+    /// pointer leaves its starting cell, so a click does not pull art onto the grid.
+    fn to(self, at: (f32, i32), snap: impl Fn(i32) -> i32) -> Self {
         // Not `clamp`: Margrete applies the left limit first, and the limits can cross when the
         // selection is wider than the field.
         let lanes = (at.0 - self.start.0).max(self.lanes.0).min(self.lanes.1);
-        Self { by: (lanes as i32, (at.1 - self.start.1).max(-self.first)), ..self }
+        let ticks = if snap(at.1) == snap(self.start.1) {
+            0
+        } else {
+            snap((self.first + at.1 - self.start.1).max(0)).max(0) - self.first
+        };
+        Self { by: (lanes as i32, ticks), ..self }
     }
 }
 
-/// A drag of a handle of the selection frame, which scales the selection in time
-/// (`MargreteViewMouseActionResizeSelection2`, `FUN_1400a9250`).
-#[derive(Debug, Clone, Copy)]
+/// Cursor for one of the eight selection-frame resize grabbers.
+const fn frame_handle_cursor(handle: FrameHandle) -> ViewCursor {
+    match handle {
+        FrameHandle::Top | FrameHandle::Bottom => ViewCursor::SizeNs,
+        FrameHandle::Left | FrameHandle::Right => ViewCursor::SizeWe,
+        FrameHandle::TopLeft | FrameHandle::BottomRight => ViewCursor::SizeNwse,
+        FrameHandle::TopRight | FrameHandle::BottomLeft => ViewCursor::SizeNesw,
+    }
+}
+
+/// A drag of one of the eight resize grabbers on the selection frame, scaling the selection live
+/// in lanes and/or time from a clean pre-drag snapshot.
+#[derive(Debug, Clone)]
 struct Stretch {
-    /// First and last tick of the selection (`FUN_140010320`).
-    span: (i32, i32),
-    /// Whether the bottom handle is held; it holds the last tick in place, the top one the first.
-    bottom: bool,
-    /// Scale so far.
-    scale: f32,
+    /// Clean chart snapshot taken when the handle was pressed (prevents cumulative drift).
+    base_chart: Rc<Chart>,
+    /// Selection snapshot taken when the handle was pressed.
+    base_selection: Selection,
+    /// First and last tick of the original selection (`FUN_140010320`).
+    tick_span: (i32, i32),
+    /// Leftmost and rightmost lane edges of the original selection.
+    lane_span: Option<(i32, i32)>,
+    /// Inclusive field lane bounds `(min_lane, max_lane)` for horizontal clamping.
+    field_lanes: (i32, i32),
+    /// Which grabber of the selection frame is held.
+    handle: FrameHandle,
+    /// Horizontal lane scale factor so far.
+    scale_x: f64,
+    /// Vertical tick scale factor so far.
+    scale_y: f32,
 }
 
 impl Stretch {
-    /// The tick the scale holds in place (view `+0x10c`).
-    fn anchor(self) -> i32 {
-        if self.bottom { self.span.1 } else { self.span.0 }
+    /// Tick held fixed during vertical scaling (view `+0x10c`).
+    const fn anchor_tick(&self) -> i32 {
+        if self.handle.bottom() { self.tick_span.1 } else { self.tick_span.0 }
     }
 
-    /// The drag with the pointer at snapped tick `tick` (`FUN_1400a9340`).
+    /// Lane edge held fixed during horizontal scaling.
+    fn anchor_lane(&self) -> f64 {
+        let Some((left, right)) = self.lane_span else { return 0.0 };
+        if self.handle.left() { f64::from(right) } else { f64::from(left) }
+    }
+
+    /// Scaling parameters for [`ops::scale_selection_2d`].
+    fn params(&self) -> ops::Scale2D {
+        ops::Scale2D {
+            anchor_lane: self.anchor_lane(),
+            scale_x: self.scale_x,
+            anchor_tick: self.anchor_tick(),
+            scale_y: self.scale_y,
+            field_lanes: self.field_lanes,
+        }
+    }
+
+    /// Updates `(scale_x, scale_y)` for pointer `(raw_lane, raw_tick, snapped_tick)`, returning
+    /// `true` if either scale changed.
     ///
-    /// The scale is kept while the handle would reach or pass the other end of the selection.
-    fn to(self, tick: i32) -> Self {
-        let (first, last) = self.span;
-        let scale = if self.bottom {
-            let by = tick - last;
-            (by < 0).then(|| by as f32 / (first - last) as f32)
-        } else {
-            let by = tick - first;
-            (by >= 1).then(|| by as f32 / (last - first) as f32)
-        };
-        Self { scale: scale.unwrap_or(self.scale), ..self }
-    }
+    /// - Edge handles scale only their axis; corner handles scale both (hold `Shift` to lock
+    ///   aspect ratio).
+    /// - The dragged edge snaps to the grid (hold `Alt` for smooth), falling back to raw ticks
+    ///   whenever the snapped tick would collapse onto or past the anchor.
+    fn update(&mut self, raw_lane: f32, raw_tick: i32, snapped_tick: i32, shift: bool, alt: bool) -> bool {
+        let mut sx = self.scale_x;
+        let mut sy = self.scale_y;
 
-    /// How the selection's highlights are drawn meanwhile.
-    fn drag(self) -> Drag {
-        Drag { anchor: self.anchor(), scale: self.scale, ..Drag::default() }
+        if self.handle.has_y() {
+            let (first, last) = self.tick_span;
+            if last > first {
+                let scale_for = |tick: i32| -> Option<f32> {
+                    if self.handle.bottom() {
+                        let by = tick.max(0) - last;
+                        (by < 0).then(|| by as f32 / (first - last) as f32)
+                    } else {
+                        let by = tick - first;
+                        (by >= 1).then(|| by as f32 / (last - first) as f32)
+                    }
+                };
+                let next_y = if alt { scale_for(raw_tick) } else { scale_for(snapped_tick).or_else(|| scale_for(raw_tick)) };
+                if let Some(y) = next_y {
+                    sy = y;
+                }
+            }
+        }
+
+        if self.handle.has_x()
+            && let Some((left, right)) = self.lane_span
+            && right > left
+        {
+            let (min_l, max_l) = (f64::from(self.field_lanes.0), f64::from(self.field_lanes.1));
+            let clamped = f64::from(raw_lane).clamp(min_l, max_l);
+            let span = f64::from(right - left);
+            let (by, max_span) = if self.handle.left() {
+                (f64::from(right) - clamped, f64::from(right) - min_l)
+            } else {
+                (clamped - f64::from(left), max_l - f64::from(left))
+            };
+            if by >= 0.5 {
+                sx = (by / span).clamp(1.0 / span, (max_span / span).max(1.0 / span));
+            }
+        }
+
+        if shift
+            && self.handle.has_x()
+            && self.handle.has_y()
+            && let Some((left, right)) = self.lane_span
+            && right > left
+            && self.tick_span.1 > self.tick_span.0
+        {
+            let span_x = f64::from(right - left);
+            let span_y = f64::from(self.tick_span.1 - self.tick_span.0);
+            let (min_l, max_l) = (f64::from(self.field_lanes.0), f64::from(self.field_lanes.1));
+            let max_horiz =
+                if self.handle.left() { (f64::from(right) - min_l) / span_x } else { (max_l - f64::from(left)) / span_x };
+            let max_vert = if self.handle.bottom() { f64::from(self.tick_span.1) / span_y } else { f64::INFINITY };
+            let min_s = (1.0 / span_x).max(1.0 / span_y);
+            let max_s = max_horiz.min(max_vert).max(min_s);
+            let dominant = if (sx - 1.0).abs() >= (f64::from(sy) - 1.0).abs() { sx } else { f64::from(sy) };
+            let locked = dominant.clamp(min_s, max_s);
+            sx = locked;
+            sy = locked as f32;
+        }
+
+        let changed = (sx - self.scale_x).abs() > 1e-4 || (sy - self.scale_y).abs() > 1e-4;
+        if changed {
+            self.scale_x = sx;
+            self.scale_y = sy;
+        }
+        changed
     }
 }
 
@@ -298,10 +392,8 @@ enum Command {
     ChartProperty,
     /// Tools > Preference (32904): opens the General / Play preferences dialog.
     Preferences,
-    /// UMIGURI > Start sync (33033): toggles the native embedded UMIGURI Play pane.
+    /// `F3` (33033): toggles the native embedded UMIGURI Play pane.
     ToggleUmiguriPlay,
-    /// UMIGURI > Settings / Chose game directory location... (33036): opens UMIGURI settings.
-    UmiguriSettings,
     /// File > Export (`F5`, 32783) or Export As... (32901): writes the chart as `.ugc`.
     Export {
         save_as: bool,
@@ -451,6 +543,9 @@ enum Command {
     ToggleMetronome,
     /// Play > Fix Cursor to Bottom: whether the view keeps the play line near its bottom.
     ToggleFixCursor,
+    /// Tools > Snap AIR-CRUSH Art to Divisions: whether moving and resizing a selection of only
+    /// AIR-CRUSHes snaps its ticks to the measures and their subdivisions.
+    ToggleDivisionSnap,
     /// View > Split View: shows a second chart view beside the first, or closes it.
     ToggleSplit,
     /// F6 and Shift+F6 (`ID_NEXT_PANE`, `ID_PREV_PANE`): activates the other chart view.
@@ -514,7 +609,6 @@ impl Command {
             32955 => Some(Self::ConvertToImage),
             32904 => Some(Self::Preferences),
             33033 => Some(Self::ToggleUmiguriPlay),
-            33036 => Some(Self::UmiguriSettings),
             33024 => Some(Self::NewWindow),
             32852 => Some(Self::InsertValue(value_dialog::Kind::Bpm)),
             32856 => Some(Self::InsertValue(value_dialog::Kind::ScrollSpeed)),
@@ -593,6 +687,8 @@ pub struct Shell {
     ghost_note: Option<timeline::GhostNote>,
     /// Active click-to-place preset state (Slide Presets & AIR Shapes).
     preset_placer: Option<PresetPlacer>,
+    /// Cached live preset preview geometry so hover/playback repaints do not rebuild imported traces.
+    preset_preview_cache: RefCell<Option<(PresetPreviewKey, Rc<timeline::PresetPreview>)>>,
     /// Bumped on direct in-progress chart mutations outside [`History`] (drags, file loads).
     chart_mut_gen: u64,
     /// Cached spatial note index keyed by [`Self::chart_version`].
@@ -610,6 +706,8 @@ pub struct Shell {
     /// Timeline being edited, which the Pen puts notes on and whose scroll speeds are shown
     /// (`DAT_1404066d4`).
     timeline: i32,
+    /// Frame-driven UI micro-animation state (toolbar gliding indicators and popup entrance).
+    ui_motion: toolbar::UiMotion,
     /// The open drop-down list of a combo box of the Edit toolbar.
     combo: Option<ComboList>,
     /// The open dialog, Snap grid interval or the compatibility question, which the window
@@ -648,6 +746,9 @@ pub struct Shell {
     /// The chart before the left button was pressed in the view, while the edits of the press
     /// and its drag wait to become one undo step on release (Margrete's open transaction).
     pressed: Option<Rc<Chart>>,
+    /// [`History::generation`] when `pressed` was taken. A step recorded since (an AIR trace
+    /// placed, say) makes the snapshot stale: restoring it would drop that step's notes.
+    pressed_generation: u64,
     /// The left button went down in the view with the Pen or the Select tool and is still down
     /// (view state `+0x138`); the edit commands are greyed meanwhile.
     pen_or_select_held: bool,
@@ -707,15 +808,16 @@ pub struct Shell {
     metronome: bool,
     /// Play > Fix Cursor to Bottom; off at start and not saved.
     fix_cursor: bool,
+    /// Tools > Snap AIR-CRUSH Art to Divisions: moving and resizing a selection of only
+    /// AIR-CRUSHes snaps to the grid. Other selections always snap.
+    division_snap: bool,
     /// The play command to run once the window is drawn, after the notice that an unsaved
     /// chart plays without music.
     notice: Option<PlayFrom>,
-    /// The play speed control's thumb being dragged: where it was pressed and its position then.
-    speed_drag: Option<(f32, i32)>,
-    /// Left edge of the play speed slider track in window coordinates, for track clicks.
-    speed_track_x: Rc<Cell<f32>>,
     /// The playback volume control's thumb being dragged: where it was pressed and its level then.
     volume_drag: Option<(f32, i32)>,
+    /// Left edge of the playback volume slider track in window coordinates, for track clicks.
+    volume_track_x: Rc<Cell<f32>>,
     /// The docking panes.
     panes: panes::Panes,
     /// View > Visible Notes: which note kinds the chart view lets the user reach; not saved.
@@ -814,6 +916,7 @@ impl Shell {
             slide_judging_area: false,
             ghost_note: None,
             preset_placer: None,
+            preset_preview_cache: RefCell::new(None),
             chart_mut_gen: 1,
             note_index_cache: RefCell::new((u64::MAX, Rc::new(timeline::NoteIndex::default()))),
             unlink_begins: false,
@@ -824,6 +927,7 @@ impl Shell {
             cursor: 0,
             snap: if settings.snap_tick > 0 { settings.snap_tick } else { DEFAULT_SNAP },
             timeline: 0,
+            ui_motion: toolbar::UiMotion::new(NoteType::Tap, Tool::Pen),
             combo: None,
             dialog: None,
             bpm_dialog: None,
@@ -853,6 +957,7 @@ impl Shell {
             stretch: None,
             stroke: None,
             pressed: None,
+            pressed_generation: 0,
             pen_or_select_held: false,
             selection_by_toggle: false,
             view_bounds: Rc::default(),
@@ -872,10 +977,10 @@ impl Shell {
             playback: None,
             metronome: false,
             fix_cursor: false,
+            division_snap: true,
             notice: None,
-            speed_drag: None,
-            speed_track_x: Rc::default(),
             volume_drag: None,
+            volume_track_x: Rc::default(),
             panes: panes::Panes::default(),
             note_filter: NoteFilter::default(),
             languages,
@@ -1334,7 +1439,6 @@ impl Shell {
                     self.sync_umiguri_seek(secs);
                 }
             }
-            Command::UmiguriSettings => self.open_umiguri_preferences(window, cx),
             Command::Export { save_as } => {
                 cx.spawn_in(window, async move |this, cx| Self::file_export(this, cx, save_as).await).detach();
             }
@@ -1441,6 +1545,7 @@ impl Shell {
             Command::Play(from) => self.play(from, cx),
             Command::ToggleMetronome => self.metronome = !self.metronome,
             Command::ToggleFixCursor => self.fix_cursor = !self.fix_cursor,
+            Command::ToggleDivisionSnap => self.division_snap = !self.division_snap,
             Command::TogglePane(pane) => self.panes.toggle(pane),
             Command::ToggleSplit => self.toggle_split(window),
             // `CView::OnNextPaneCmd` (`0x14016f1a0`) has the splitter activate its next or previous
@@ -1751,8 +1856,26 @@ impl Shell {
                 return true;
             }
             "d" => {
-                if let PendingPreset::Air { shape, flat } = placer.preset {
-                    placer.preset = PendingPreset::Air { shape, flat: !flat };
+                match &mut placer.preset {
+                    PendingPreset::Air { flat, .. } | PendingPreset::Imported { flat, .. } => {
+                        *flat = !*flat;
+                        self.preset_placer = Some(placer);
+                        return true;
+                    }
+                    PendingPreset::Slide(_) => return false,
+                }
+            }
+            "t" => {
+                if let PendingPreset::Imported { style, .. } = &mut placer.preset {
+                    *style = style.toggled();
+                    self.preset_placer = Some(placer);
+                    return true;
+                }
+                return false;
+            }
+            "k" => {
+                if let PendingPreset::Imported { use_colors, .. } = &mut placer.preset {
+                    *use_colors = !*use_colors;
                     self.preset_placer = Some(placer);
                     return true;
                 }
@@ -1907,11 +2030,15 @@ impl Shell {
         self.curved_drag = None;
         self.curved_group = None;
         self.panes.finish();
-        if let Some(before) = self.pressed.take() {
+        if let Some(before) = self.take_pressed() {
             self.chart = before;
+            self.bump_chart();
         }
         self.carry = None;
-        self.stretch = None;
+        if let Some(stretch) = self.stretch.take() {
+            self.selection = stretch.base_selection;
+            self.message = i18n::string(READY).into();
+        }
         self.marquee = None;
         self.preset_placer = None;
         self.brushing = None;
@@ -1929,6 +2056,7 @@ impl Shell {
             Command::ToggleBeginLinking => self.unlink_begins,
             Command::ToggleMetronome => self.metronome,
             Command::ToggleFixCursor => self.fix_cursor,
+            Command::ToggleDivisionSnap => self.division_snap,
             Command::TogglePane(pane) => self.panes.is_shown(pane),
             // `0x1400eabe0`: checked while the splitter has two columns.
             Command::ToggleSplit => self.split.is_some(),
@@ -2032,9 +2160,9 @@ impl Shell {
             let at = self.pointer(self.pointer_at);
             self.marquee = self.marquee.map(|marquee| Marquee { end: at, ..marquee });
         } else if let Some(carry) = self.carry {
-            self.carry = Some(carry.to(self.pointer(self.pointer_at)));
-        } else if let Some(stretch) = self.stretch {
-            self.stretch = Some(stretch.to(self.pointer(self.pointer_at).1));
+            self.carry = Some(self.carry_to(carry, self.pointer_at));
+        } else if self.stretch.is_some() {
+            self.drag_stretch(self.pointer_at, false, false);
         } else if self.stroke.is_some() {
             self.drag_note(self.pointer_at);
         }
@@ -2077,6 +2205,34 @@ impl Shell {
         (layout.raw_lane_at(x), self.chart.events.snap_tick(Tick(layout.tick_at(y)), self.snap).0)
     }
 
+    /// Like [`Self::pointer`], with the tick left unsnapped.
+    fn raw_pointer(&self, position: Point<Pixels>) -> (f32, i32) {
+        let layout = self.layout();
+        let (x, y) = self.view_pixel(position);
+        (layout.raw_lane_at(x), layout.tick_at(y))
+    }
+
+    /// Whether moving and resizing the selection snaps to the grid: always, unless it is only
+    /// AIR-CRUSH art and Snap AIR-CRUSH Art to Divisions is off.
+    fn selection_snaps(&self) -> bool {
+        self.division_snap
+            || !self.selection.iter().all(|object| {
+                matches!(object, Object::Note(path)
+                    if path.get(&self.chart.notes).is_some_and(|note| note.kind == NoteKind::AirCrush))
+            })
+    }
+
+    /// Moves `carry` to the pointer at `position`, its first tick snapped to the grid when
+    /// [`Self::selection_snaps`].
+    fn carry_to(&self, carry: Carry, position: Point<Pixels>) -> Carry {
+        let at = self.raw_pointer(position);
+        if self.selection_snaps() {
+            carry.to(at, |tick| self.chart.events.snap_tick(Tick(tick), self.snap).0)
+        } else {
+            carry.to(at, |tick| tick)
+        }
+    }
+
     /// Left button pressed in the chart view (`FUN_1400e5f60`).
     ///
     /// The mouse actions are asked in Margrete's order and the first that applies takes the click.
@@ -2107,18 +2263,18 @@ impl Shell {
             return;
         }
         self.edge_scroll = Some(Self::every(EDGE_INTERVAL, cx, Self::scroll_at_edge));
-        self.pressed = Some(Rc::clone(&self.chart));
+        self.press_from(Rc::clone(&self.chart));
         let control = event.modifiers.control;
         let attribute = self.tool == Tool::Attribute;
         let layout = self.layout();
         // Attribute Editing Mode asks for notes alone, as a Ctrl+click does (`FUN_1400e2a10`).
         let found = self.hit_at(event.position, control || attribute);
-        let on_frame = matches!(found, Some(Hit::Frame | Hit::FrameTop | Hit::FrameBottom));
+        let on_frame = matches!(found, Some(Hit::Frame)) || found.as_ref().and_then(Hit::frame_handle).is_some();
         if let Some(object) = found.as_ref().and_then(Hit::object).filter(|_| control && !attribute) {
             ops::toggle(&self.chart, &mut self.selection, &object);
             self.selection_by_toggle = true;
         } else if matches!(found, Some(Hit::Frame)) {
-            self.carry = Some(self.begin_carry(self.pointer(event.position)));
+            self.carry = Some(self.begin_carry(self.raw_pointer(event.position)));
         } else if self.click_curved_slide(found.as_ref(), &layout, y, event) {
             self.pressed = None;
         } else if let Some(stroke) =
@@ -2204,12 +2360,8 @@ impl Shell {
             if !control {
                 self.selection.clear();
             }
-        } else if let Some(bottom) = found.as_ref().and_then(|hit| match hit {
-            Hit::FrameTop => Some(false),
-            Hit::FrameBottom => Some(true),
-            _ => None,
-        }) {
-            self.stretch = self.begin_stretch(bottom);
+        } else if let Some(handle) = found.as_ref().and_then(Hit::frame_handle) {
+            self.stretch = self.begin_stretch(handle);
         } else if !attribute {
             // `FUN_1400e5f60`: clicking where no action applies clears selection unless in Attribute mode.
             self.selection.clear();
@@ -2425,14 +2577,42 @@ impl Shell {
     /// Adds `crushes`, each as its points, as AIR-CRUSHes on the current timeline in one undo
     /// step, and says `what` was added.
     fn place_crushes(&mut self, crushes: &[Vec<SampledPoint>], what: &str) {
+        let colored: Vec<air_shapes::ColoredCrush> = crushes
+            .iter()
+            .map(|points| air_shapes::ColoredCrush { points: points.clone(), variation: 0 })
+            .collect();
+        self.place_colored_crushes(&colored, what, margrete_model::ExAttr::None);
+    }
+
+    /// Adds `crushes` with their per-path AIR-CRUSH color `variation` and `ex_attr` in one undo step,
+    /// returning the range of newly appended root note indices.
+    fn place_colored_crushes(
+        &mut self,
+        crushes: &[air_shapes::ColoredCrush],
+        what: &str,
+        ex_attr: margrete_model::ExAttr,
+    ) -> std::ops::Range<usize> {
         let timeline = self.timeline;
+        let start = self.chart.notes.len();
         record(&mut self.history, &mut self.chart, &mut self.links, |chart| {
-            for points in crushes {
-                Self::place_slide(chart, None, points, (NoteKind::AirCrush, LongAttr::End), timeline, margrete_model::ExAttr::None);
+            for crush in crushes {
+                if let Some(mut note) = Self::build_slide_note(
+                    &crush.points,
+                    NoteKind::AirCrush,
+                    LongAttr::End,
+                    timeline,
+                    ex_attr,
+                    Vec::new(),
+                ) {
+                    note.variation = crush.variation;
+                    chart.notes.push(note);
+                }
             }
         });
-        let points: usize = crushes.iter().map(Vec::len).sum();
+        let end = self.chart.notes.len();
+        let points: usize = crushes.iter().map(|c| c.points.len()).sum();
         self.message = format!("{what}: {} AIR-CRUSH, {points} points", crushes.len()).into();
+        start..end
     }
 
     /// Slide Presets, AIR Shapes and Import Outline of the chart context menu.
@@ -2444,7 +2624,7 @@ impl Shell {
             Command::SlidePreset(preset) => self.begin_preset_placement(PendingPreset::Slide(preset)),
             Command::AirShape(shape) => self.begin_preset_placement(PendingPreset::Air { shape, flat: false }),
             Command::FlatOutline(shape) => self.begin_preset_placement(PendingPreset::Air { shape, flat: true }),
-            Command::ImportOutline => self.choose_outline(window, cx),
+            Command::ImportOutline => Self::choose_outline(window, cx),
             _ => {}
         }
     }
@@ -2464,13 +2644,13 @@ impl Shell {
         .into();
     }
 
-    /// Computes `(is_air, paths)` for `placer`, applying its live `scale` and `mirrored` settings.
-    fn build_preset_paths(&self, placer: &PresetPlacer) -> (bool, Vec<Vec<SampledPoint>>) {
+    /// Computes `(is_air, crushes)` for `placer`, applying its live `scale` and `mirrored` settings.
+    fn build_preset_paths(&self, placer: &PresetPlacer) -> (bool, Vec<air_shapes::ColoredCrush>) {
         let tick = placer.tick.max(0);
         let events = &self.chart.events;
         let bar = events.bar_at(Tick(tick));
         let length = events.bar_tick(bar + 1).0 - events.bar_tick(bar).0;
-        let (is_air, raw_paths) = match &placer.preset {
+        match &placer.preset {
             PendingPreset::Slide(preset) => {
                 let place = slide_presets::Place {
                     lane: placer.lane,
@@ -2479,7 +2659,15 @@ impl Shell {
                     snap: self.snap.max(1),
                     width: self.note_width,
                 };
-                (false, slide_presets::build(*preset, place))
+                let paths = transform_preset_paths(
+                    slide_presets::build(*preset, place),
+                    placer.lane,
+                    tick,
+                    placer.scale,
+                    placer.mirrored,
+                    self.chart.meta.extended_field,
+                );
+                (false, paths.into_iter().map(|points| air_shapes::ColoredCrush { points, variation: 0 }).collect())
             }
             PendingPreset::Air { shape, flat } => {
                 let place = air_shapes::Place {
@@ -2490,9 +2678,17 @@ impl Shell {
                     width: self.note_width,
                     extended: self.chart.meta.extended_field,
                 };
-                (true, air_shapes::build_with_mode(*shape, place, *flat))
+                let paths = transform_preset_paths(
+                    air_shapes::build_with_mode(*shape, place, *flat),
+                    placer.lane,
+                    tick,
+                    placer.scale,
+                    placer.mirrored,
+                    self.chart.meta.extended_field,
+                );
+                (true, paths.into_iter().map(|points| air_shapes::ColoredCrush { points, variation: 0 }).collect())
             }
-            PendingPreset::Imported { mask, .. } => {
+            PendingPreset::Imported { art, flat, style, use_colors, .. } => {
                 let place = air_shapes::Place {
                     lane: f64::from(placer.lane),
                     tick,
@@ -2501,50 +2697,65 @@ impl Shell {
                     width: self.note_width,
                     extended: self.chart.meta.extended_field,
                 };
-                (true, air_shapes::outline_flat(mask, place, air_shapes::IMPORT_BUDGET))
+                let opts = air_shapes::ImportOptions {
+                    flat: *flat,
+                    style: *style,
+                    scale: f64::from(placer.scale),
+                    mirrored: placer.mirrored,
+                    use_colors: *use_colors,
+                    budget: air_shapes::IMPORT_BUDGET,
+                };
+                (true, air_shapes::build_imported(art, place, opts))
             }
-        };
-        let paths = transform_preset_paths(
-            raw_paths,
-            placer.lane,
-            tick,
-            placer.scale,
-            placer.mirrored,
-            self.chart.meta.extended_field,
-        );
-        (is_air, paths)
+        }
     }
 
     /// Commits `placer` at its exact snapped `(lane, tick)` with its live scale and mirror in one undo step.
     fn commit_preset(&mut self, placer: &PresetPlacer) {
         self.menu_point = (placer.lane, placer.tick);
-        let (is_air, paths) = self.build_preset_paths(placer);
+        let (is_air, crushes) = self.build_preset_paths(placer);
         let label = placer.preset.label();
         if is_air {
-            self.place_crushes(&paths, &label);
+            let ex_attr = if matches!(placer.preset, PendingPreset::Imported { flat: true, .. }) {
+                margrete_model::ExAttr::AxisY
+            } else {
+                margrete_model::ExAttr::None
+            };
+            let added = self.place_colored_crushes(&crushes, &label, ex_attr);
+            if matches!(placer.preset, PendingPreset::Imported { .. }) && !added.is_empty() {
+                self.select_note_range(added);
+            }
         } else {
             let timeline = self.timeline;
             record(&mut self.history, &mut self.chart, &mut self.links, |chart| {
-                for points in &paths {
+                for crush in &crushes {
                     Self::place_slide(
                         chart,
                         None,
-                        points,
+                        &crush.points,
                         (NoteKind::Slide, LongAttr::End),
                         timeline,
                         margrete_model::ExAttr::None,
                     );
                 }
             });
-            self.message = format!("{label}: {} SLIDE", paths.len()).into();
+            self.message = format!("{label}: {} SLIDE", crushes.len()).into();
         }
     }
 
-    /// Builds the live preview geometry for `placer`.
-    fn build_preset_preview(&self, placer: &PresetPlacer) -> timeline::PresetPreview {
+    /// Builds (or reuses the cached) live preview geometry for `placer`.
+    fn build_preset_preview(&self, placer: &PresetPlacer) -> Rc<timeline::PresetPreview> {
+        let key = PresetPreviewKey::new(self.chart_version(), self.snap, self.note_width, placer);
+        if let Some((cached_key, cached)) = self.preset_preview_cache.borrow().as_ref()
+            && *cached_key == key
+        {
+            return Rc::clone(cached);
+        }
         let tick = placer.tick.max(0);
         let (is_air, paths) = self.build_preset_paths(placer);
-        timeline::PresetPreview { anchor_lane: placer.lane, anchor_tick: tick, is_air, paths }
+        let preview = Rc::new(timeline::PresetPreview { anchor_lane: placer.lane, anchor_tick: tick, is_air, paths });
+        *self.preset_preview_cache.borrow_mut() = Some((key, Rc::clone(&preview)));
+        preview
     }
 
     /// A freehand stroke `(lane, height)` drawn in the Front View, added at the cursor.
@@ -2555,19 +2766,18 @@ impl Shell {
     }
 
     /// Traces (2D) Presets > Import SVG / Image Outline...: asks for an SVG or image and routes
-    /// its flat 2D AIR-CRUSH outline through [`PresetPlacer`] for live preview, alignment,
-    /// scaling, and mirroring before committing.
-    fn choose_outline(&self, window: &Window, cx: &Context<Self>) {
-        let place = self.air_place(None, None);
+    /// its vector / centerline AIR-CRUSH traces through [`PresetPlacer`] for live preview, 2D/3D
+    /// switching, Centerline/Outline switching, color mapping, alignment, scaling, and mirroring.
+    fn choose_outline(window: &Window, cx: &Context<Self>) {
         let options = PathPromptOptions { files: true, directories: false, multiple: false, prompt: None };
         let chosen = cx.prompt_for_paths(options);
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = chosen.await else { return };
             let Some(path) = paths.into_iter().next() else { return };
             this.update(cx, |this, cx| {
-                match air_shapes::Mask::load(&path) {
-                    Ok(mask) => {
-                        if air_shapes::outline_flat(&mask, place, air_shapes::IMPORT_BUDGET).is_empty() {
+                match air_shapes::ImportedArt::load(&path) {
+                    Ok(art) => {
+                        if art.is_empty() {
                             this.message = format!("No outline found in {}", path.display()).into();
                         } else {
                             let name = path
@@ -2575,9 +2785,13 @@ impl Shell {
                                 .and_then(|n| n.to_str())
                                 .unwrap_or("SVG / Image Outline")
                                 .to_owned();
+                            let style = art.default_style;
                             this.begin_preset_placement(PendingPreset::Imported {
-                                name: format!("{name} (2D)").into(),
-                                mask: Rc::new(mask),
+                                name: name.into(),
+                                art: Rc::new(art),
+                                flat: true,
+                                style,
+                                use_colors: true,
                             });
                         }
                     }
@@ -3087,13 +3301,20 @@ impl Shell {
     #[expect(clippy::cast_precision_loss, reason = "lanes, ticks and pixels fit in f32")]
     fn anchor_snap(&self, index: usize, layout: &Layout, p: &Pointer) -> Option<(f32, i32)> {
         let hidden = self.curved_slides.hidden();
+        let lane_px = (layout.lanes.1 - layout.lanes.0) as f32 / FIELD_LANES as f32;
+        let tick_px = layout.height as f32 / layout.span as f32;
+        #[expect(clippy::cast_possible_truncation, reason = "snap pixel margin converted to tick window")]
+        let tick_pad = if tick_px > 0.0 { (SNAP_PIXELS / tick_px).ceil() as i32 + 1 } else { layout.span };
+        #[expect(clippy::cast_possible_truncation, reason = "pointer tick fits in i32")]
+        let center_tick = p.raw_tick.round() as i32;
+        let nearby = self.note_index().query(center_tick.saturating_sub(tick_pad), center_tick.saturating_add(tick_pad));
         let mut ends = Vec::new();
-        slide_ends(&self.chart.notes, &hidden, &mut ends);
+        for idx in nearby {
+            slide_ends(std::slice::from_ref(&self.chart.notes[idx]), &hidden, &mut ends);
+        }
         for (_, slide) in self.curved_slides.slides().iter().enumerate().filter(|&(i, _)| i != index) {
             ends.extend([slide.anchors[0].x, slide.anchors[slide.anchors.len() - 1].x].into_iter().zip([slide.begin_tick(), slide.end_tick()]));
         }
-        let lane_px = (layout.lanes.1 - layout.lanes.0) as f32 / FIELD_LANES as f32;
-        let tick_px = layout.height as f32 / layout.span as f32;
         ends.into_iter()
             .map(|(x, tick)| ((p.raw_lane - x as f32).abs() * lane_px, (p.raw_tick - tick as f32).abs() * tick_px, x, tick))
             .filter(|&(dx, dy, ..)| dx <= SNAP_PIXELS && dy <= SNAP_PIXELS)
@@ -3196,6 +3417,21 @@ impl Shell {
     /// Monotonic version counter of `self.chart`, bumped on every mutation, undo/redo, or load.
     pub(super) fn chart_version(&self) -> u64 {
         self.history.generation().wrapping_add(self.chart_mut_gen)
+    }
+
+    /// Opens the transaction of a press from `before`, the chart as the press found it.
+    pub(super) fn press_from(&mut self, before: Rc<Chart>) {
+        self.pressed = Some(before);
+        self.pressed_generation = self.history.generation();
+    }
+
+    /// Takes the chart from before the press, or `None` when the history has moved on since.
+    /// A release the window never sees (GPUI drops it over an occluding element) leaves the
+    /// snapshot behind; restoring or committing it then would undo a later step, such as traced
+    /// AIR art placed before Play cancels the drag.
+    fn take_pressed(&mut self) -> Option<Rc<Chart>> {
+        let before = self.pressed.take()?;
+        (self.history.generation() == self.pressed_generation).then_some(before)
     }
 
     /// Marks `self.chart` as directly mutated outside [`History`] (e.g. during live drags).
@@ -3313,7 +3549,7 @@ impl Shell {
         true
     }
 
-    /// Starts dragging the selection from lane and snapped tick `start` (`FUN_1400a7e90`).
+    /// Starts dragging the selection from lane and unsnapped tick `start` (`FUN_1400a7e90`).
     ///
     /// The limits come from the lanes the selected notes cover, each on its own
     /// (`FUN_140010320`); events cover none.
@@ -3333,23 +3569,101 @@ impl Shell {
         }
     }
 
-    /// Starts scaling the selection with the frame's bottom or top handle (`FUN_1400a9250`), or
-    /// `None` when the selection covers a single tick.
-    fn begin_stretch(&self, bottom: bool) -> Option<Stretch> {
-        let span = (self.selection.min_tick(&self.chart)?, self.selection.max_tick(&self.chart)?);
-        (span.0 != span.1).then_some(Stretch { span, bottom, scale: 1.0 })
+    /// Selects every note (root and descendants) in `range` so its resize grabbers appear at once.
+    fn select_note_range(&mut self, range: std::ops::Range<usize>) {
+        fn add_tree(note: &Note, path: &NotePath, selection: &mut Selection) {
+            selection.insert(Object::Note(path.clone()));
+            for (i, child) in note.children.iter().enumerate() {
+                add_tree(child, &path.child(i), selection);
+            }
+        }
+        self.selection.clear();
+        for idx in range {
+            if let Some(note) = self.chart.notes.get(idx) {
+                add_tree(note, &NotePath::root(idx), &mut self.selection);
+            }
+        }
+    }
+
+    /// Starts scaling the selection with one of the frame's eight grabbers, or `None` when the
+    /// dragged axis has zero span.
+    fn begin_stretch(&self, handle: FrameHandle) -> Option<Stretch> {
+        let tick_span = (self.selection.min_tick(&self.chart)?, self.selection.max_tick(&self.chart)?);
+        let lane_span = self
+            .selection
+            .notes()
+            .filter_map(|path| path.get(&self.chart.notes))
+            .filter(|note| note.kind != NoteKind::Click)
+            .fold(None, |acc: Option<(i32, i32)>, note| {
+                let (l, r) = (note.x, note.x + note.width);
+                Some(match acc {
+                    Some((al, ar)) => (al.min(l), ar.max(r)),
+                    None => (l, r),
+                })
+            });
+        let can_y = handle.has_y() && tick_span.1 > tick_span.0;
+        let can_x = handle.has_x() && lane_span.is_some_and(|(l, r)| r > l);
+        if !can_x && !can_y {
+            return None;
+        }
+        let field_lanes = if self.chart.meta.extended_field { (-FIELD_LANES, 2 * FIELD_LANES) } else { (0, FIELD_LANES) };
+        Some(Stretch {
+            base_chart: Rc::clone(&self.chart),
+            base_selection: self.selection.clone(),
+            tick_span,
+            lane_span,
+            field_lanes,
+            handle,
+            scale_x: 1.0,
+            scale_y: 1.0,
+        })
+    }
+
+    /// Updates a live selection-frame resize drag to `position`, updating the chart and 3D preview.
+    fn drag_stretch(&mut self, position: Point<Pixels>, shift: bool, alt: bool) -> bool {
+        let layout = self.layout();
+        let (x, y) = self.view_pixel(position);
+        let raw_lane = layout.raw_lane_at(x);
+        let raw_tick = layout.tick_at(y);
+        let snapped_tick =
+            if self.selection_snaps() { self.chart.events.snap_tick(Tick(raw_tick), self.snap).0 } else { raw_tick };
+        let changed = self
+            .stretch
+            .as_mut()
+            .is_some_and(|stretch| stretch.update(raw_lane, raw_tick, snapped_tick, shift, alt));
+        if !changed {
+            return false;
+        }
+        if let Some(stretch) = self.stretch.as_ref() {
+            let mut chart = (*stretch.base_chart).clone();
+            let kept = ops::scale_selection_2d(&mut chart, &stretch.base_selection, stretch.params());
+            let aspect_hint = if stretch.handle.has_x() && stretch.handle.has_y() { "Shift: aspect, " } else { "" };
+            let message = format!(
+                "Scale: {}% × {}% ({aspect_hint}Alt: smooth)",
+                (stretch.scale_x * 100.0).round() as i32,
+                (stretch.scale_y * 100.0).round() as i32,
+            );
+            self.chart = Rc::new(chart);
+            self.selection = kept;
+            self.message = message.into();
+            self.bump_chart();
+        }
+        true
     }
 
     /// Left button released: ends the drag in progress.
     fn on_up(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         // `FUN_1400b0b20`.
         self.pen_or_select_held = false;
-        self.speed_drag = None;
         self.volume_drag = None;
         if let Some(stroke) = self.panes.stroke.take() {
             self.place_freehand(&stroke);
         }
+        let was_dragging_layout = self.panes.dragging_layout();
         self.panes.finish();
+        if was_dragging_layout {
+            cx.notify();
+        }
         self.repeat = None;
         self.edge_scroll = None;
         if self.thumb.take().is_some() {
@@ -3371,8 +3685,10 @@ impl Shell {
         {
             self.chart = chart;
         }
-        self.panes.finish();
-        if let Some(before) = self.pressed.take() {
+        if self.stretch.take().is_some() {
+            self.message = i18n::string(READY).into();
+        }
+        if let Some(before) = self.take_pressed() {
             if !self.links.is_empty() {
                 repeat::sync(&mut self.links, Rc::make_mut(&mut self.chart));
             }
@@ -3380,7 +3696,6 @@ impl Shell {
             cx.notify();
         }
         self.finish_carry(cx);
-        self.finish_stretch(cx);
         self.finish_marquee(position, cx);
         self.erase_event(position, cx);
         self.erase_image(position, cx);
@@ -3422,20 +3737,6 @@ impl Shell {
         });
         if let Some(moved) = moved {
             self.selection = moved;
-        }
-        cx.notify();
-    }
-
-    /// Scales the selection as its frame was dragged (`FUN_1400a9470`).
-    fn finish_stretch(&mut self, cx: &mut Context<Self>) {
-        let Some(stretch) = self.stretch.take() else { return };
-        let selection = self.selection.clone();
-        let mut kept = None;
-        record(&mut self.history, &mut self.chart, &mut self.links, |chart| {
-            kept = Some(ops::scale_selection(chart, &selection, stretch.anchor(), stretch.scale));
-        });
-        if let Some(kept) = kept {
-            self.selection = kept;
         }
         cx.notify();
     }
@@ -3487,7 +3788,10 @@ impl Shell {
         if self.carry.is_some() {
             return ViewCursor::SizeAll;
         }
-        if self.stretch.is_some() || self.event_drag.is_some() {
+        if let Some(stretch) = &self.stretch {
+            return frame_handle_cursor(stretch.handle);
+        }
+        if self.event_drag.is_some() {
             return ViewCursor::SizeNs;
         }
         if let Some(drag) = self.image_drag {
@@ -3534,8 +3838,10 @@ impl Shell {
         if self.tool == Tool::Select && matches!(found, Some(Hit::Event(_))) {
             return ViewCursor::SizeNs;
         }
-        if matches!(found, Some(Hit::FrameTop | Hit::FrameBottom)) && matches!(self.tool, Tool::Pen | Tool::Select) {
-            return ViewCursor::SizeNs;
+        if let Some(handle) = found.as_ref().and_then(Hit::frame_handle)
+            && matches!(self.tool, Tool::Pen | Tool::Select)
+        {
+            return frame_handle_cursor(handle);
         }
         match self.tool {
             Tool::Pen => ViewCursor::Arrow,
@@ -3548,7 +3854,6 @@ impl Shell {
     /// Whether any mouse drag is currently active.
     fn any_drag_active(&self) -> bool {
         self.pen_or_select_held
-            || self.speed_drag.is_some()
             || self.volume_drag.is_some()
             || self.thumb.is_some()
             || self.carry.is_some()
@@ -3596,9 +3901,6 @@ impl Shell {
             || self.drag_brush(event.position)
         {
             cx.notify();
-        } else if let Some(press) = self.speed_drag {
-            self.drag_speed(press, event.position);
-            cx.notify();
         } else if let Some(press) = self.volume_drag {
             self.drag_volume(press, event.position);
             cx.notify();
@@ -3609,15 +3911,13 @@ impl Shell {
                 cx.notify();
             }
         } else if let Some(carry) = self.carry {
-            let next = carry.to(self.pointer(event.position));
+            let next = self.carry_to(carry, event.position);
             if next.by != carry.by {
                 self.carry = Some(next);
                 cx.notify();
             }
-        } else if let Some(stretch) = self.stretch {
-            let next = stretch.to(self.pointer(event.position).1);
-            if (next.scale - stretch.scale).abs() > f32::EPSILON {
-                self.stretch = Some(next);
+        } else if self.stretch.is_some() {
+            if self.drag_stretch(event.position, event.modifiers.shift, event.modifiers.alt) {
                 cx.notify();
             }
         } else if self.stroke.is_some() {
@@ -3745,14 +4045,8 @@ impl Shell {
         let Some(marquee) = self.marquee.take() else { return };
         self.selection_by_toggle = false;
         if let Some(region) = marquee.region() {
-            let filter = self.note_filter;
-            let inside = ops::select_region(&self.chart, |kind| filter.shows(kind), region, marquee.each);
+            let inside = select_marquee_notes(&self.chart, self.note_filter, region, marquee.each);
             self.selection.extend(inside.iter().cloned());
-            if filter.events() {
-                let layout = self.layout();
-                let rect = marquee.pixel_rect(&layout);
-                self.selection.extend(hit::events_in_rect(&self.chart, &layout, self.timeline, rect));
-            }
         }
         if marquee.erase {
             if !self.selection.is_empty() {
@@ -3918,11 +4212,9 @@ impl Shell {
         };
         let selection = selection.clone();
         let marquee = self.marquee.filter(|m| active && m.region().is_some()).map(|m| [m.start, m.end]);
-        let drag = match (self.carry, self.stretch) {
-            _ if !active => Drag::default(),
-            (Some(carry), _) => Drag { lanes: carry.by.0, ticks: carry.by.1, ..Drag::default() },
-            (None, Some(stretch)) => stretch.drag(),
-            (None, None) => Drag::default(),
+        let drag = match self.carry {
+            Some(carry) if active => Drag { lanes: carry.by.0, ticks: carry.by.1, ..Drag::default() },
+            _ => Drag::default(),
         };
         let layout = self.layout_in(view_bounds.get(), zoom, scroll);
         let options = timeline::Options {
@@ -3975,7 +4267,7 @@ impl Shell {
                     &images,
                     &curved_slides,
                     &hidden,
-                    preset_preview.as_ref(),
+                    preset_preview.as_deref(),
                     &ghosts,
                     &selection,
                     &layout,
@@ -4007,8 +4299,11 @@ impl Shell {
         let hud = active.then(|| self.render_preset_placer_hud(cx).or_else(|| self.render_curved_slide_hud(cx))).flatten();
         let view_div = div()
             .min_h_0()
-            .border_2()
-            .border_color(rgb(menubar::MENU_BORDER))
+            .rounded(px(10.0))
+            .bg(rgb(0x00_0000))
+            .border_1()
+            .border_color(rgb(menubar::CHROME_BORDER))
+            .p(px(3.0))
             .cursor(style)
             .child(div().relative().size_full().overflow_hidden().child(view.size_full()).children(icons).children(hud));
         if active {
@@ -4050,20 +4345,21 @@ impl Shell {
             .collect()
     }
 
-    /// Renders one clickable pill button inside the Curved SLIDE HUD bar.
+    /// Renders one clickable pill button inside the Curved SLIDE / Preset HUD bar.
     fn hud_pill(label: String, active: bool, cx: &mut Context<Self>, on_click: impl Fn(&mut Self) + 'static) -> Div {
-        let bg = if active { rgb(0x002d_5f8a) } else { rgb(0x0033_3333) };
-        let border = if active { rgb(0x0040_b8ff) } else { rgb(0x0052_5252) };
+        let bg = if active { rgb(menubar::ACCENT_BG) } else { rgb(menubar::PILL_BG) };
+        let border = if active { rgb(menubar::ACCENT_BORDER) } else { rgb(menubar::SURFACE_BORDER) };
         div()
-            .px_2()
+            .px(px(8.0))
             .py(px(3.0))
             .bg(bg)
             .border_1()
             .border_color(border)
-            .rounded(px(2.0))
-            .text_color(rgb(0x00f0_f0f0))
+            .rounded(px(6.0))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(rgb(if active { menubar::ACCENT_INK } else { menubar::INK_PRIMARY }))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(0x0042_4242)))
+            .hover(|s| s.bg(rgb(menubar::HOVER_BG)).border_color(rgb(menubar::ACCENT_BORDER)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -4078,6 +4374,7 @@ impl Shell {
     /// Floating HUD toolbar shown at the top of the active chart view while placing a Slide Preset
     /// or AIR Shape, letting the user snap to Auto 0.5-lane, 4-lane Cell Center, Sub-Cell Center,
     /// Field Center, or place at the red cursor line.
+    #[expect(clippy::too_many_lines, reason = "builds the preset placer floating HUD pills and hints")]
     fn render_preset_placer_hud(&self, cx: &mut Context<Self>) -> Option<Div> {
         let placer = self.preset_placer.as_ref()?;
         let scale_pct = (placer.scale * 100.0).round() as i32;
@@ -4101,36 +4398,68 @@ impl Shell {
             })
         };
         let mode_pill = match &placer.preset {
-            PendingPreset::Air { flat, .. } => Some(Self::hud_pill(
+            PendingPreset::Air { flat, .. } | PendingPreset::Imported { flat, .. } => Some(Self::hud_pill(
                 if *flat { "2D (D)" } else { "3D (D)" }.to_owned(),
                 *flat,
                 cx,
                 |this| {
-                    if let Some(p) = this.preset_placer.as_mut()
-                        && let PendingPreset::Air { shape, flat } = p.preset
-                    {
-                        p.preset = PendingPreset::Air { shape, flat: !flat };
+                    if let Some(p) = this.preset_placer.as_mut() {
+                        match &mut p.preset {
+                            PendingPreset::Air { flat, .. } | PendingPreset::Imported { flat, .. } => *flat = !*flat,
+                            PendingPreset::Slide(_) => {}
+                        }
                     }
                 },
             )),
-            PendingPreset::Slide(_) | PendingPreset::Imported { .. } => None,
+            PendingPreset::Slide(_) => None,
+        };
+        let import_pills: Vec<Div> = match &placer.preset {
+            PendingPreset::Imported { style, use_colors, .. } => vec![
+                Self::hud_pill(
+                    format!("{} (T)", style.label()),
+                    *style == air_shapes::TraceStyle::Centerline,
+                    cx,
+                    |this| {
+                        if let Some(p) = this.preset_placer.as_mut()
+                            && let PendingPreset::Imported { style, .. } = &mut p.preset
+                        {
+                            *style = style.toggled();
+                        }
+                    },
+                ),
+                Self::hud_pill(
+                    if *use_colors { "Thin Color (K)" } else { "Default (K)" }.to_owned(),
+                    *use_colors,
+                    cx,
+                    |this| {
+                        if let Some(p) = this.preset_placer.as_mut()
+                            && let PendingPreset::Imported { use_colors, .. } = &mut p.preset
+                        {
+                            *use_colors = !*use_colors;
+                        }
+                    },
+                ),
+            ],
+            _ => Vec::new(),
         };
         let bar = div()
-            .px_2()
-            .py_1()
-            .bg(rgb(0x001e_1e1e))
+            .px(px(10.0))
+            .py(px(6.0))
+            .bg(rgb(menubar::SURFACE))
             .border_1()
-            .border_color(rgb(0x004a_4a4a))
-            .rounded(px(4.0))
+            .border_color(rgb(menubar::SURFACE_BORDER))
+            .rounded(px(9.0))
+            .shadow(menubar::popup_shadow())
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(5.0))
             .text_size(px(11.0))
-            .text_color(rgb(0x00e0_e0e0))
+            .text_color(rgb(menubar::INK_PRIMARY))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(div().px_1().text_color(rgb(0x007c_d4ff)).child(coords))
             .children(mode_pill)
+            .children(import_pills)
             .child(Self::hud_pill("Mirror (M)".to_owned(), cur_mirrored, cx, |this| {
                 if let Some(p) = this.preset_placer.as_mut() {
                     p.mirrored = !p.mirrored;
@@ -4196,15 +4525,15 @@ impl Shell {
         let mut bar = div()
             .flex()
             .items_center()
-            .gap_1()
-            .px_2()
-            .py_1()
-            .bg(rgb(0x001f_1f1f))
+            .gap(px(5.0))
+            .px(px(10.0))
+            .py(px(6.0))
+            .bg(rgb(menubar::SURFACE))
             .border_1()
-            .border_color(rgb(0x004a_4a4a))
-            .rounded(px(3.0))
+            .border_color(rgb(menubar::SURFACE_BORDER))
+            .rounded(px(9.0))
             .text_size(px(11.0))
-            .shadow_md()
+            .shadow(menubar::popup_shadow())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
@@ -4268,6 +4597,18 @@ impl Focusable for Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.advance_playback_frame(window);
+        let popup_key = if let Some(index) = self.menu.open_index() {
+            Some(toolbar::PopupKey::TopMenu(index))
+        } else if let Some(combo) = self.combo {
+            Some(toolbar::PopupKey::Combo(combo.control))
+        } else if self.context_menu.is_some() {
+            Some(toolbar::PopupKey::Context)
+        } else if self.attribute_menu.is_some() {
+            Some(toolbar::PopupKey::Attribute)
+        } else {
+            None
+        };
+        self.ui_motion.sync(self.note_type, self.tool, popup_key, window);
         let title = self.title();
         if title != self.shown_title {
             window.set_window_title(&title);
@@ -4289,8 +4630,8 @@ impl Render for Shell {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(menubar::BAR))
-            .text_color(rgb(menubar::TEXT.0))
+            .bg(rgb(menubar::BACKDROP_BG))
+            .text_color(rgb(menubar::INK_PRIMARY))
             .text_size(px(12.0))
             .font_family(crate::fonts::UI_FONT)
             .track_focus(&self.focus)
@@ -4323,6 +4664,20 @@ impl Render for Shell {
                     }
                 }),
             )
+            // GPUI gives the release above only while nothing occludes the window (a menu, a
+            // list, a dialog); one over them still ends the drag, else its press stays open.
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                    if this.finish_bar(window) {
+                        cx.notify();
+                    }
+                    if this.any_drag_active() {
+                        this.event_click = None;
+                        this.on_up(event.position, cx);
+                    }
+                }),
+            )
             .on_drop(cx.listener(|_this, paths: &ExternalPaths, window, cx| {
                 if let Some(path) = dropped_chart_path(paths.paths()) {
                     cx.spawn_in(window, async move |this, cx| {
@@ -4331,8 +4686,7 @@ impl Render for Shell {
                     .detach();
                 }
             }))
-            .child(self.render_menu_bar(cx))
-            .child(self.render_toolbars(cx))
+            .child(self.render_top_chrome(cx))
             .child(self.render_dock(window, cx))
             .when(self.status_bar, |root| root.child(self.render_status_bar()))
             .children(self.render_menu_dismiss(cx))
@@ -4491,7 +4845,13 @@ enum PresetAlign {
 enum PendingPreset {
     Slide(slide_presets::Preset),
     Air { shape: air_shapes::Shape, flat: bool },
-    Imported { name: SharedString, mask: Rc<air_shapes::Mask> },
+    Imported {
+        name: SharedString,
+        art: Rc<air_shapes::ImportedArt>,
+        flat: bool,
+        style: air_shapes::TraceStyle,
+        use_colors: bool,
+    },
 }
 
 impl PendingPreset {
@@ -4507,7 +4867,10 @@ impl PendingPreset {
                 let base = if japanese { ja } else { en };
                 if *flat { format!("{base} (2D)") } else { format!("{base} (3D)") }
             }
-            Self::Imported { name, .. } => name.to_string(),
+            Self::Imported { name, flat, style, .. } => {
+                let dim = if *flat { "2D" } else { "3D" };
+                format!("{name} ({dim}, {})", style.label())
+            }
         }
     }
 }
@@ -4521,6 +4884,51 @@ struct PresetPlacer {
     tick: i32,
     scale: f32,
     mirrored: bool,
+}
+
+/// Identity key for caching [`timeline::PresetPreview`] across unchanged renders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PresetKindKey {
+    Slide(slide_presets::Preset),
+    Air { shape: air_shapes::Shape, flat: bool },
+    Imported { art_ptr: usize, flat: bool, style: air_shapes::TraceStyle, use_colors: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PresetPreviewKey {
+    chart_version: u64,
+    snap: i32,
+    note_width: i32,
+    kind: PresetKindKey,
+    lane_bits: u32,
+    tick: i32,
+    scale_bits: u32,
+    mirrored: bool,
+}
+
+impl PresetPreviewKey {
+    fn new(chart_version: u64, snap: i32, note_width: i32, placer: &PresetPlacer) -> Self {
+        let kind = match &placer.preset {
+            PendingPreset::Slide(p) => PresetKindKey::Slide(*p),
+            PendingPreset::Air { shape, flat } => PresetKindKey::Air { shape: *shape, flat: *flat },
+            PendingPreset::Imported { art, flat, style, use_colors, .. } => PresetKindKey::Imported {
+                art_ptr: Rc::as_ptr(art) as usize,
+                flat: *flat,
+                style: *style,
+                use_colors: *use_colors,
+            },
+        };
+        Self {
+            chart_version,
+            snap,
+            note_width,
+            kind,
+            lane_bits: placer.lane.to_bits(),
+            tick: placer.tick,
+            scale_bits: placer.scale.to_bits(),
+            mirrored: placer.mirrored,
+        }
+    }
 }
 
 /// Applies live `scale` and horizontal `mirrored` transform to preset paths around `(anchor_lane, anchor_tick)`.
@@ -4582,10 +4990,16 @@ fn snap_preset_anchor(raw_lane: f32, raw_tick: i32, snap: i32, align: PresetAlig
     (lane, tick)
 }
 
-/// Edit > Select All (`Ctrl+A`): selects only notes passing `filter` in the note timeline,
-/// excluding global/event-track markers (BPM, TimeSignature, ScrollSpeed/TIL, NoteSpeed).
+/// Edit > Select All (`Ctrl+A`): selects only notes passing `filter` in the note highway,
+/// excluding margin event markers (BPM, TimeSignature, ScrollSpeed/TIL, NoteSpeed).
 fn select_all_notes(chart: &Chart, filter: NoteFilter) -> Selection {
     ops::select_all(chart, |kind| filter.shows(kind), false)
+}
+
+/// Drag-select marquee: selects only notes passing `filter` inside `region`, excluding margin
+/// event markers (BPM, TimeSignature, ScrollSpeed/TIL, NoteSpeed).
+fn select_marquee_notes(chart: &Chart, filter: NoteFilter, region: ops::Region, each: bool) -> Selection {
+    ops::select_region(chart, |kind| filter.shows(kind), region, each)
 }
 
 /// The note brush's ghosts, each with whether it is marked red.
@@ -4951,26 +5365,91 @@ mod tests {
 
     #[test]
     fn stretch_scale_follows_the_handle_until_it_crosses_the_anchor() {
-        // A selection from tick 480 to 960.
-        let top = Stretch { span: (480, 960), bottom: false, scale: 1.0 };
-        assert_eq!((top.anchor(), top.to(1440).scale), (480, 2.0));
-        assert_eq!(top.to(600).scale, 0.25);
+        use super::{Chart, FrameHandle, Rc, Selection};
+
+        let make = |handle: FrameHandle| Stretch {
+            base_chart: Rc::new(Chart::default()),
+            base_selection: Selection::default(),
+            tick_span: (480, 960),
+            lane_span: Some((2, 10)),
+            field_lanes: (0, 16),
+            handle,
+            scale_x: 1.0,
+            scale_y: 1.0,
+        };
+        // Vertical top handle (anchor = 480).
+        let mut top = make(FrameHandle::Top);
+        assert_eq!(top.anchor_tick(), 480);
+        assert!(top.update(6.0, 1440, 1440, false, false));
+        assert!((top.scale_y - 2.0).abs() < 1e-4);
+        assert!(top.update(6.0, 600, 600, false, false));
+        assert!((top.scale_y - 0.25).abs() < 1e-4);
         // At or below the first tick the scale stays where it was.
-        assert_eq!(top.to(600).to(480).scale, 0.25);
-        let bottom = Stretch { bottom: true, ..top };
-        assert_eq!((bottom.anchor(), bottom.to(0).scale), (960, 2.0));
-        assert_eq!(bottom.to(840).to(960).scale, 0.25);
+        assert!(!top.update(6.0, 480, 480, false, false));
+        assert!((top.scale_y - 0.25).abs() < 1e-4);
+
+        // Vertical bottom handle (anchor = 960).
+        let mut bottom = make(FrameHandle::Bottom);
+        assert_eq!(bottom.anchor_tick(), 960);
+        assert!(bottom.update(6.0, 0, 0, false, false));
+        assert!((bottom.scale_y - 2.0).abs() < 1e-4);
+        assert!(bottom.update(6.0, 840, 840, false, false));
+        assert!((bottom.scale_y - 0.25).abs() < 1e-4);
+        assert!(!bottom.update(6.0, 960, 960, false, false));
+        assert!((bottom.scale_y - 0.25).abs() < 1e-4);
+
+        // The dragged edge snaps by default, Alt drags it smoothly, and a snapped tick that
+        // collapses onto the anchor falls back to the raw one.
+        let mut edge = make(FrameHandle::Top);
+        assert!(edge.update(6.0, 1450, 1440, false, false));
+        assert!((edge.scale_y - 2.0).abs() < 1e-4);
+        assert!(edge.update(6.0, 1450, 1440, false, true));
+        assert!((edge.scale_y - 970.0 / 480.0).abs() < 1e-4);
+        assert!(edge.update(6.0, 600, 480, false, false));
+        assert!((edge.scale_y - 0.25).abs() < 1e-4);
+
+        // Horizontal right handle widens from [2, 10] -> [2, 14] (1.5x) and clamps at field edge 16.
+        let mut right = make(FrameHandle::Right);
+        assert!((right.anchor_lane() - 2.0).abs() < 1e-6);
+        assert!(right.update(14.0, 720, 720, false, false));
+        assert!((right.scale_x - 1.5).abs() < 1e-4);
+        assert!((right.scale_y - 1.0).abs() < 1e-4);
+        assert!(right.update(25.0, 720, 720, false, false));
+        assert!((right.scale_x - 1.75).abs() < 1e-4);
+
+        // Corner handle with Shift locks aspect ratio to the dominant axis.
+        let mut corner = make(FrameHandle::TopRight);
+        assert!(corner.update(14.0, 1080, 1080, true, false));
+        assert!((corner.scale_x - 1.5).abs() < 1e-4);
+        assert!((corner.scale_y - 1.5).abs() < 1e-4);
+    }
+
+    /// Nearest multiple of 120, a 1/16 grid at 480 ticks a beat.
+    fn sixteenths(tick: i32) -> i32 {
+        (tick + 60).div_euclid(120) * 120
     }
 
     #[test]
     fn carry_stays_in_the_field_and_above_tick_zero() {
         // Notes on lanes 2 to 6 whose first tick is 480, grabbed at lane 3.5 and tick 960.
         let carry = Carry { start: (3.5, 960), lanes: (-2.0, 10.0), first: 480, by: (0, 0) };
-        assert_eq!(carry.to((5.9, 1200)).by, (2, 240));
-        assert_eq!(carry.to((0.0, 0)).by, (-2, -480));
-        assert_eq!(carry.to((15.0, 960)).by, (10, 0));
+        assert_eq!(carry.to((5.9, 1200), sixteenths).by, (2, 240));
+        assert_eq!(carry.to((0.0, 0), sixteenths).by, (-2, -480));
+        assert_eq!(carry.to((15.0, 960), sixteenths).by, (10, 0));
         // Lanes are cut toward zero, so the selection moves once the pointer is a whole lane away.
-        assert_eq!(carry.to((2.6, 960)).by, (0, 0));
+        assert_eq!(carry.to((2.6, 960), sixteenths).by, (0, 0));
+    }
+
+    #[test]
+    fn carry_lands_off_grid_art_on_the_grid() {
+        // Traced art starting at tick 500, off the 1/16 grid.
+        let carry = Carry { start: (3.0, 970), lanes: (-2.0, 10.0), first: 500, by: (0, 0) };
+        // Within the grab's grid cell it stays put, so a click does not move it.
+        assert_eq!(carry.to((3.0, 1000), sixteenths).by, (0, 0));
+        // Past it, the first tick lands on the grid: 500 + 140 = 640 snaps to 600.
+        assert_eq!(carry.to((3.0, 1110), sixteenths).by, (0, 100));
+        assert_eq!(carry.to((3.0, 850), sixteenths).by, (0, -140));
+        assert_eq!(carry.to((3.0, 0), sixteenths).by, (0, -500));
     }
 
     #[test]
@@ -5078,11 +5557,17 @@ mod tests {
         chart.events.note_speeds.push(NoteSpeedChange { id: ObjectId::new(), tick: Tick(480), speed: 1.25 });
 
         let filter = crate::note_filter::NoteFilter::default();
-        assert!(filter.events(), "default filter enables events for marquee/display");
+        assert!(filter.events(), "default filter enables events in Visible Notes");
 
         let selected = super::select_all_notes(&chart, filter);
         assert_eq!(selected.iter().count(), 2, "Ctrl+A must select only notes, never BPM/TimeSig/HiSpeed/TIL");
         assert!(selected.iter().all(|obj| matches!(obj, Object::Note(_))));
+
+        // Drag-select spanning well outside the note highway must also select only notes.
+        let wide = super::ops::Region { lanes: (-32, 48), ticks: (Tick(0), Tick(4000)) };
+        let dragged = super::select_marquee_notes(&chart, filter, wide, false);
+        assert_eq!(dragged.iter().count(), 2, "drag-select must select only notes, never BPM/TimeSig/HiSpeed/TIL");
+        assert!(dragged.iter().all(|obj| matches!(obj, Object::Note(_))));
     }
 
     #[test]

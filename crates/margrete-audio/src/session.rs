@@ -52,7 +52,8 @@ pub struct Step {
 #[derive(Debug, Clone)]
 pub struct Session {
     schedule: Schedule,
-    fired: Vec<bool>,
+    /// Index of the next unfired cue in `schedule.cues` (sorted by `time`).
+    next_cue: usize,
     /// The time of the start, in whole milliseconds.
     start_ms: i32,
     rate: f32,
@@ -70,8 +71,7 @@ impl Session {
     #[must_use]
     pub fn new(schedule: Schedule, rate: f32, click_first_bar: bool) -> Self {
         let start_ms = (schedule.start_time * MILLISECONDS) as i32;
-        let fired = vec![false; schedule.cues.len()];
-        Self { schedule, fired, start_ms, rate, click_first_bar, status: Status::default(), last_refresh: -i64::from(start_ms) }
+        Self { schedule, next_cue: 0, start_ms, rate, click_first_bar, status: Status::default(), last_refresh: -i64::from(start_ms) }
     }
 
     /// The status bar's values.
@@ -115,11 +115,11 @@ impl Session {
         #[expect(clippy::cast_precision_loss, reason = "Margrete converts the milliseconds to a float")]
         let time = f64::from(elapsed_ms as f32 * self.rate + self.start_ms as f32) / MILLISECONDS;
         let mut step = Step { time, ..Step::default() };
-        for (cue, fired) in self.schedule.cues.iter().zip(&mut self.fired) {
-            if *fired || cue.time > time {
-                continue;
+        while let Some(cue) = self.schedule.cues.get(self.next_cue) {
+            if cue.time > time {
+                break;
             }
-            *fired = true;
+            self.next_cue += 1;
             match cue.action {
                 Action::Tap => step.tap = true,
                 Action::Beat { bar, beat } => {

@@ -65,7 +65,8 @@ impl NoteFilter {
         self.0[usize::from(kind.to_raw().unsigned_abs())]
     }
 
-    /// Whether the events are shown, which Select All then takes in.
+    /// Whether the events row is checked in the Visible Notes pane.
+    #[cfg(test)]
     pub fn events(&self) -> bool {
         self.0[EVENTS]
     }

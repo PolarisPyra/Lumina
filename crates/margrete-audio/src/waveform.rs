@@ -19,8 +19,23 @@ const SAMPLE_BYTES: usize = 2;
 /// Mask Margrete applies to the stream's length in bytes (`FUN_14000b2e0`).
 const LENGTH_MASK: usize = 0x3ff_ffff;
 
-/// Pyramid block sizes (power-of-4 levels) for $O(1)$-per-pixel waveform queries.
-const PYRAMID_LEVELS: [usize; 4] = [64, 256, 1024, 4096];
+/// Pyramid block sizes (power-of-4 levels) for $O(\log N)$ waveform queries.
+const PYRAMID_LEVELS: [usize; 3] = [256, 1024, 4096];
+
+/// Fixed-point scale for storing mono samples as `i16` (`2^15`), keeping binary fractions exact.
+const I16_SCALE: f32 = 32_768.0;
+const INV_I16_SCALE: f32 = 1.0 / 32_768.0;
+
+#[inline]
+#[expect(clippy::cast_possible_truncation, reason = "clamped to i16 range before cast")]
+fn f32_to_i16(v: f32) -> i16 {
+    (v * I16_SCALE).round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
+}
+
+#[inline]
+fn i16_to_f32(s: i16) -> f32 {
+    f32::from(s) * INV_I16_SCALE
+}
 
 /// Aggregated statistics over a contiguous range of mono samples.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -107,8 +122,8 @@ impl WaveformBucket {
 /// A music file decoded to mono, as the Waveform pane reads it.
 #[derive(Debug, Clone)]
 pub struct Waveform {
-    /// The decoded samples, from -1 to 1.
-    samples: Arc<[f32]>,
+    /// The decoded samples quantized to `i16` (50% lower RAM than `f32`, -1 to ~1).
+    samples: Arc<[i16]>,
     /// Multi-resolution mipmap pyramid at [`PYRAMID_LEVELS`] samples per bucket.
     pyramid: Arc<[Box<[WaveformBucket]>]>,
     /// Half the samples per second, as Margrete stores it (`doc + 0x1c0`).
@@ -120,16 +135,42 @@ pub struct Waveform {
 impl Waveform {
     /// Decodes the audio file at `path`, or `None` when it cannot be read.
     ///
-    /// Several channels are mixed to one by their mean.
+    /// Several channels are mixed to one by their mean directly while streaming, avoiding a
+    /// separate full-track interleaved buffer.
     #[must_use]
     pub fn load(path: &Path) -> Option<Self> {
-        let decoder = open(path)?;
-        let channels = usize::from(decoder.channels().get());
+        let mut decoder = open(path)?;
+        let channels = usize::from(decoder.channels().get()).max(1);
         let rate = decoder.sample_rate().get();
-        let interleaved: Vec<f32> = decoder.collect();
+        let cap = decoder
+            .total_duration()
+            .map_or(0, |d| {
+                #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "duration is non-negative")]
+                let est = (d.as_secs_f64() * f64::from(rate)) as usize;
+                est.min(LENGTH_MASK)
+            });
+        let mut mono: Vec<i16> = Vec::with_capacity(cap);
         #[expect(clippy::cast_precision_loss, reason = "a file has at most a few channels")]
-        let mono = interleaved.chunks(channels).map(|frame| frame.iter().sum::<f32>() / frame.len() as f32).collect();
-        Some(Self::from_mono(mono, rate))
+        let inv_channels = 1.0 / channels as f32;
+        if channels == 1 {
+            for s in decoder {
+                mono.push(f32_to_i16(s));
+            }
+        } else {
+            while let Some(first) = decoder.next() {
+                let mut sum = first;
+                let mut count = 1usize;
+                for _ in 1..channels {
+                    let Some(s) = decoder.next() else { break };
+                    sum += s;
+                    count += 1;
+                }
+                #[expect(clippy::cast_precision_loss, reason = "a file has at most a few channels")]
+                let avg = if count == channels { sum * inv_channels } else { sum / count as f32 };
+                mono.push(f32_to_i16(avg));
+            }
+        }
+        Some(Self::from_mono_i16(mono, rate))
     }
 
     /// The waveform of mono `samples` played at `rate` samples per second.
@@ -137,8 +178,18 @@ impl Waveform {
     pub fn from_mono(samples: Vec<f32>, rate: u32) -> Self {
         let len = (samples.len() * SAMPLE_BYTES) & LENGTH_MASK;
         let kept = samples.len().min(len);
-        let mut samples = samples;
+        let quantized: Vec<i16> = samples.into_iter().take(kept).map(f32_to_i16).collect();
+        let pyramid = build_pyramid(&quantized);
+        #[expect(clippy::cast_precision_loss, reason = "sample rates are far below 2^24")]
+        let half_rate = (rate >> 1) as f32;
+        Self { samples: quantized.into(), pyramid: pyramid.into(), half_rate, len }
+    }
+
+    fn from_mono_i16(mut samples: Vec<i16>, rate: u32) -> Self {
+        let len = (samples.len() * SAMPLE_BYTES) & LENGTH_MASK;
+        let kept = samples.len().min(len);
         samples.truncate(kept);
+        samples.shrink_to_fit();
         let pyramid = build_pyramid(&samples);
         #[expect(clippy::cast_precision_loss, reason = "sample rates are far below 2^24")]
         let half_rate = (rate >> 1) as f32;
@@ -146,7 +197,8 @@ impl Waveform {
     }
 
     /// Aggregates statistics over `[start, end)` in $O(\log(\text{end}-\text{start}))$ using the
-    /// precomputed mipmap pyramid (falling back to raw samples for narrow ranges).
+    /// precomputed mipmap pyramid across all levels so unaligned edges never scan more than
+    /// `PYRAMID_LEVELS[0]` raw samples.
     #[must_use]
     pub fn query_range(&self, start: usize, end: usize) -> WaveformBucket {
         let mut out = WaveformBucket::default();
@@ -156,33 +208,7 @@ impl Waveform {
         }
         let sample_end = end.min(self.samples.len());
         if start < sample_end {
-            let span = sample_end - start;
-            if let Some((level_idx, &block)) =
-                PYRAMID_LEVELS.iter().enumerate().rev().find(|&(_, &b)| b <= span)
-            {
-                let blocks = &self.pyramid[level_idx];
-                let first_block = start.div_ceil(block);
-                let last_block = (sample_end / block).min(blocks.len());
-                if first_block < last_block {
-                    for &s in &self.samples[start..first_block * block] {
-                        out.push(s);
-                    }
-                    for b in &blocks[first_block..last_block] {
-                        out.merge(b);
-                    }
-                    for &s in &self.samples[last_block * block..sample_end] {
-                        out.push(s);
-                    }
-                } else {
-                    for &s in &self.samples[start..sample_end] {
-                        out.push(s);
-                    }
-                }
-            } else {
-                for &s in &self.samples[start..sample_end] {
-                    out.push(s);
-                }
-            }
+            self.query_level(PYRAMID_LEVELS.len() - 1, start, sample_end, &mut out);
         }
         if end > sample_end {
             let silent = end - sample_end.max(start);
@@ -191,6 +217,43 @@ impl Waveform {
             }
         }
         out
+    }
+
+    fn query_level(&self, level_idx: usize, start: usize, end: usize, out: &mut WaveformBucket) {
+        if start >= end {
+            return;
+        }
+        let block = PYRAMID_LEVELS[level_idx];
+        let blocks = &self.pyramid[level_idx];
+        let first_block = start.div_ceil(block);
+        let last_block = (end / block).min(blocks.len());
+        if first_block < last_block {
+            let head_end = first_block * block;
+            let tail_start = last_block * block;
+            if level_idx > 0 {
+                self.query_level(level_idx - 1, start, head_end, out);
+            } else {
+                for &s in &self.samples[start..head_end] {
+                    out.push(i16_to_f32(s));
+                }
+            }
+            for b in &blocks[first_block..last_block] {
+                out.merge(b);
+            }
+            if level_idx > 0 {
+                self.query_level(level_idx - 1, tail_start, end, out);
+            } else {
+                for &s in &self.samples[tail_start..end] {
+                    out.push(i16_to_f32(s));
+                }
+            }
+        } else if level_idx > 0 {
+            self.query_level(level_idx - 1, start, end, out);
+        } else {
+            for &s in &self.samples[start..end] {
+                out.push(i16_to_f32(s));
+            }
+        }
     }
 
     /// Entries the pane may read.
@@ -208,7 +271,7 @@ impl Waveform {
     /// The entry at `index`; 0 past the decoded samples.
     #[must_use]
     pub fn sample(&self, index: usize) -> f32 {
-        self.samples.get(index).copied().unwrap_or(0.0)
+        self.samples.get(index).copied().map_or(0.0, i16_to_f32)
     }
 
     /// Index of the entry at `seconds` into the music, as Margrete computes it: twice the
@@ -224,9 +287,9 @@ impl Waveform {
 
 /// Builds the multi-resolution mipmap pyramid at [`PYRAMID_LEVELS`] samples per bucket.
 ///
-/// Level 0 aggregates raw samples in blocks of 64; each higher level merges 4 blocks from the
-/// previous level in $O(N)$ total time and ~1/24th the size of the raw sample buffer.
-fn build_pyramid(samples: &[f32]) -> Vec<Box<[WaveformBucket]>> {
+/// Level 0 aggregates raw `i16` samples in blocks of 256; each higher level merges 4 blocks from
+/// the previous level in $O(N)$ total time.
+fn build_pyramid(samples: &[i16]) -> Vec<Box<[WaveformBucket]>> {
     let mut levels: Vec<Box<[WaveformBucket]>> = Vec::with_capacity(PYRAMID_LEVELS.len());
     let base = PYRAMID_LEVELS[0];
     let finest: Vec<WaveformBucket> = samples
@@ -234,7 +297,7 @@ fn build_pyramid(samples: &[f32]) -> Vec<Box<[WaveformBucket]>> {
         .map(|chunk| {
             let mut b = WaveformBucket::default();
             for &s in chunk {
-                b.push(s);
+                b.push(i16_to_f32(s));
             }
             b
         })

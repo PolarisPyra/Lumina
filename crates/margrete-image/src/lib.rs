@@ -163,14 +163,14 @@ pub fn render(chart: &Chart, options: Options, icons: &NoteIcons, font: &[u8]) -
     let extended = options.extended_field;
     let columns = layout::columns(chart, extended);
     let width = columns.last().map_or(0, |c| c.image_width(extended));
-    let mut canvas = new_canvas(width, IMAGE_HEIGHT)?;
-    for column in &columns {
-        notes::draw_column(&mut canvas, &icons.0, chart, column, extended);
+    let y_offset = if options.music_info { HEADER_HEIGHT } else { 0 };
+    let mut canvas = new_canvas(width, IMAGE_HEIGHT + y_offset)?;
+    let index = notes::ChartIndex::new(&chart.notes, &columns, chart.meta.extended_field);
+    let mut scratch = notes::DrawScratch::default();
+    for (col_idx, column) in columns.iter().enumerate() {
+        notes::draw_column(&mut canvas, &icons.0, &index, col_idx, column, y_offset, extended, &mut scratch);
     }
     if options.music_info {
-        let chart_area = canvas.into_pixmap();
-        canvas = new_canvas(width, IMAGE_HEIGHT + HEADER_HEIGHT)?;
-        canvas.paste(&chart_area, HEADER_HEIGHT);
         music_info(&mut canvas, &mut text, chart);
     }
     let corner = ((canvas.width() as f32) - CREDIT_INSET, CREDIT_INSET);

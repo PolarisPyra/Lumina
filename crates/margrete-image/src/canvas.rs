@@ -7,7 +7,7 @@
 // Rust guideline compliant 2026-10-09
 
 use tiny_skia::{
-    Color, FillRule, GradientStop, LinearGradient, Mask, Paint, PathBuilder, Pixmap, PremultipliedColorU8, Rect, Shader,
+    Color, FillRule, GradientStop, LinearGradient, Mask, Paint, PathBuilder, Pixmap, PremultipliedColorU8, Shader,
     SpreadMode, Stroke, Transform,
 };
 
@@ -30,6 +30,14 @@ impl Area {
     fn contains(self, x: i32, y: i32) -> bool {
         (self.x0..self.x1).contains(&x) && (self.y0..self.y1).contains(&y)
     }
+
+    fn clamp_to(self, width: i32, height: i32) -> (usize, usize, usize, usize) {
+        let x0 = self.x0.clamp(0, width) as usize;
+        let y0 = self.y0.clamp(0, height) as usize;
+        let x1 = self.x1.clamp(0, width) as usize;
+        let y1 = self.y1.clamp(0, height) as usize;
+        (x0, y0, x1, y1)
+    }
 }
 
 /// Where a shape's fill comes from.
@@ -43,7 +51,9 @@ pub(crate) enum Fill {
 /// The drawing surface.
 pub(crate) struct Canvas {
     pixmap: Pixmap,
-    clip: Option<(Area, Mask)>,
+    clip_area: Option<Area>,
+    /// Reusable full-image clip mask updated in-place across columns (avoids per-column allocation).
+    clip_mask: Option<Mask>,
 }
 
 impl Canvas {
@@ -51,7 +61,7 @@ impl Canvas {
     pub fn new(width: u32, height: u32) -> Option<Self> {
         let mut pixmap = Pixmap::new(width, height)?;
         pixmap.fill(Color::BLACK);
-        Some(Self { pixmap, clip: None })
+        Some(Self { pixmap, clip_area: None, clip_mask: None })
     }
 
     pub fn into_pixmap(self) -> Pixmap {
@@ -64,12 +74,52 @@ impl Canvas {
 
     /// `GdipSetClipRectI`. `None` is `GdipResetClip`.
     pub fn set_clip(&mut self, area: Option<Area>) {
-        self.clip = area.and_then(|area| {
-            let mut mask = Mask::new(self.pixmap.width(), self.pixmap.height())?;
-            let rect = Rect::from_ltrb(area.x0 as f32, area.y0 as f32, area.x1 as f32, area.y1 as f32)?;
-            mask.fill_path(&PathBuilder::from_rect(rect), FillRule::Winding, false, Transform::identity());
-            Some((area, mask))
-        });
+        let width = self.pixmap.width() as i32;
+        let height = self.pixmap.height() as i32;
+        let stride = self.pixmap.width() as usize;
+        if let (Some(old), Some(mask)) = (self.clip_area.take(), self.clip_mask.as_mut()) {
+            let (x0, y0, x1, y1) = old.clamp_to(width, height);
+            if x0 < x1 && y0 < y1 {
+                let data = mask.data_mut();
+                for y in y0..y1 {
+                    let row = y * stride;
+                    data[row + x0..row + x1].fill(0);
+                }
+            }
+        }
+        let Some(area) = area else { return };
+        if area.x1 <= area.x0 || area.y1 <= area.y0 {
+            return;
+        }
+        let mask = if let Some(m) = self.clip_mask.as_mut() {
+            m
+        } else {
+            let Some(m) = Mask::new(self.pixmap.width(), self.pixmap.height()) else { return };
+            self.clip_mask.insert(m)
+        };
+        let (x0, y0, x1, y1) = area.clamp_to(width, height);
+        if x0 < x1 && y0 < y1 {
+            let data = mask.data_mut();
+            for y in y0..y1 {
+                let row = y * stride;
+                data[row + x0..row + x1].fill(255);
+            }
+        }
+        self.clip_area = Some(area);
+    }
+
+    /// Active clip bounds intersected with the canvas rectangle.
+    fn bounds(&self) -> Area {
+        let full = Area { x0: 0, y0: 0, x1: self.pixmap.width() as i32, y1: self.pixmap.height() as i32 };
+        match self.clip_area {
+            Some(c) => Area {
+                x0: full.x0.max(c.x0),
+                y0: full.y0.max(c.y0),
+                x1: full.x1.min(c.x1),
+                y1: full.y1.min(c.y1),
+            },
+            None => full,
+        }
     }
 
     /// Blends one pixel, honoring the clip.
@@ -77,7 +127,7 @@ impl Canvas {
         if x < 0 || y < 0 || x >= self.pixmap.width() as i32 || y >= self.pixmap.height() as i32 {
             return;
         }
-        if let Some((area, _)) = &self.clip
+        if let Some(area) = self.clip_area
             && !area.contains(x, y)
         {
             return;
@@ -90,9 +140,25 @@ impl Canvas {
     /// `GdipDrawLineI` with a 1-pixel pen, axis-aligned only: both ends are drawn.
     pub fn line(&mut self, (x0, y0): (i32, i32), (x1, y1): (i32, i32), color: u32) {
         let source = premultiply(color, 255);
-        for y in y0.min(y1)..=y0.max(y1) {
-            for x in x0.min(x1)..=x0.max(x1) {
-                self.blend(x, y, source);
+        let bounds = self.bounds();
+        let xa = x0.min(x1).max(bounds.x0);
+        let xb = x0.max(x1).min(bounds.x1 - 1);
+        let ya = y0.min(y1).max(bounds.y0);
+        let yb = y0.max(y1).min(bounds.y1 - 1);
+        if xa > xb || ya > yb {
+            return;
+        }
+        let width = self.pixmap.width() as usize;
+        let opaque = source.alpha() == 255;
+        let pixels = self.pixmap.pixels_mut();
+        for y in ya..=yb {
+            let row = y as usize * width;
+            if opaque {
+                pixels[row + xa as usize..=row + xb as usize].fill(source);
+            } else {
+                for px in &mut pixels[row + xa as usize..=row + xb as usize] {
+                    *px = over(source, *px);
+                }
             }
         }
     }
@@ -103,12 +169,40 @@ impl Canvas {
         if dw <= 0 || dh <= 0 {
             return;
         }
-        for row in 0..dh {
-            let v = (sy + (row as f32 + 0.5) * sh / dh as f32).floor() as i32;
-            for column in 0..dw {
-                let u = (sx + (column as f32 + 0.5) * sw / dw as f32).floor() as i32;
-                let Some(texel) = source.pixel(u as u32, v as u32) else { continue };
-                self.blend(dx + column, dy + row, texel);
+        let bounds = self.bounds();
+        let row_lo = (bounds.y0 - dy).max(0);
+        let row_hi = (bounds.y1 - dy).min(dh);
+        let col_lo = (bounds.x0 - dx).max(0);
+        let col_hi = (bounds.x1 - dx).min(dw);
+        if row_lo >= row_hi || col_lo >= col_hi {
+            return;
+        }
+        let src_w = source.width() as i32;
+        let src_h = source.height() as i32;
+        let src_pixels = source.pixels();
+        let dst_w = self.pixmap.width() as usize;
+        let dst_pixels = self.pixmap.pixels_mut();
+        let step_v = sh / dh as f32;
+        let step_u = sw / dw as f32;
+        for row in row_lo..row_hi {
+            let v = (sy + (row as f32 + 0.5) * step_v).floor() as i32;
+            if v < 0 || v >= src_h {
+                continue;
+            }
+            let src_row = v as usize * src_w as usize;
+            let dst_row = (dy + row) as usize * dst_w;
+            for column in col_lo..col_hi {
+                let u = (sx + (column as f32 + 0.5) * step_u).floor() as i32;
+                if u < 0 || u >= src_w {
+                    continue;
+                }
+                let texel = src_pixels[src_row + u as usize];
+                let a = texel.alpha();
+                if a == 0 {
+                    continue;
+                }
+                let dst = &mut dst_pixels[dst_row + (dx + column) as usize];
+                *dst = if a == 255 { texel } else { over(texel, *dst) };
             }
         }
     }
@@ -124,7 +218,7 @@ impl Canvas {
         builder.close();
         let Some(path) = builder.finish() else { return };
         let Some(paint) = paint(fill, anti_alias) else { return };
-        let mask = self.clip.as_ref().map(|(_, mask)| mask);
+        let mask = self.clip_area.as_ref().and(self.clip_mask.as_ref());
         self.pixmap.fill_path(&path, &paint, FillRule::EvenOdd, half_pixel(), mask);
     }
 
@@ -147,7 +241,7 @@ impl Canvas {
         let Some(path) = builder.finish() else { return };
         let Some(paint) = paint(&Fill::Solid(color), anti_alias) else { return };
         let stroke = Stroke { width: 1.0, ..Stroke::default() };
-        let mask = self.clip.as_ref().map(|(_, mask)| mask);
+        let mask = self.clip_area.as_ref().and(self.clip_mask.as_ref());
         self.pixmap.stroke_path(&path, &paint, &stroke, half_pixel(), mask);
     }
 
@@ -160,11 +254,6 @@ impl Canvas {
             let (x, y) = ((i as u32 % width) as i32, (i as u32 / width) as i32);
             self.blend(left + x, top + y, premultiply(color, coverage));
         }
-    }
-
-    /// Copies `other` with its top-left corner at `(0, y)`.
-    pub fn paste(&mut self, other: &Pixmap, y: i32) {
-        self.pixmap.draw_pixmap(0, y, other.as_ref(), &tiny_skia::PixmapPaint::default(), Transform::identity(), None);
     }
 }
 

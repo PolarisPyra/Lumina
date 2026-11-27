@@ -16,9 +16,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Bounds, CursorStyle, Div, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    Pixels, PromptLevel, RenderImage, ResizeEdge, ScrollDelta, ScrollWheelEvent, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowDecorations, WindowKind, WindowOptions, div, img, point, prelude::*, px, rgb, size,
+    AnyElement, App, Bounds, CursorStyle, Div, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Pixels, PromptLevel, RenderImage, ResizeEdge, ScrollDelta, ScrollWheelEvent, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowOptions, div, img, point, prelude::*, px, rgb,
+    size,
 };
 use image::{Frame, RgbaImage};
 use margrete_image::{ChartImage, NoteIcons, Options};
@@ -26,9 +27,12 @@ use margrete_model::Chart;
 
 use super::bookmark_dialog::mnemonic;
 use super::compat_dialog::{CHECK_COLORS, CHECK_MARK, CHECK_SIZE};
-use super::menubar::{BAR, TEXT, runs};
-use super::script_dialog::{SCROLL_BAR, SCROLL_BORDER, SCROLL_FILL, SCROLL_TRACK};
-use super::snap_dialog::{BUTTON_SIZE, CAPTION, FIELD, FOCUS, THICK, dlu_x, dlu_y, render_caption};
+use super::menubar::{
+    ACCENT_BG, ACCENT_BORDER, CHROME_BORDER, HOVER_BG, INK_MUTED, INK_PRIMARY, PILL_BG, PRESSED_BG, SURFACE, SURFACE_BORDER,
+    TRAY_BG, runs,
+};
+use super::script_dialog::{SCROLL_ARROW, SCROLL_BAR, SCROLL_BORDER, SCROLL_DOWN, SCROLL_FILL, SCROLL_TRACK, SCROLL_UP};
+use super::snap_dialog::{BUTTON_SIZE, CAPTION, DIALOG_RADIUS, dlu_x, dlu_y, dialog_frame, render_caption};
 use super::{LINES_PER_NOTCH, Shell};
 use crate::{fonts, i18n, settings};
 
@@ -64,59 +68,6 @@ const GRIP: f32 = 4.0;
 /// Widest piece of the image uploaded as one texture, so that long charts stay within what
 /// a GPU texture can hold.
 const TILE: u32 = 2048;
-/// Pixels of the up and down arrows, from the arrow button's top left corner: column, row and
-/// gray level. Wine's theme draws them anti-aliased, unlike the arrows of the Script SLIDE panel.
-const ARROW_UP: [(u8, u8, u8); 23] = [
-    (7, 6, 0xfd),
-    (8, 6, 0x89),
-    (6, 7, 0xf8),
-    (7, 7, 0x5d),
-    (8, 7, 0x44),
-    (9, 7, 0x61),
-    (10, 7, 0xf9),
-    (5, 8, 0xed),
-    (6, 8, 0x47),
-    (7, 8, 0xa4),
-    (9, 8, 0x9f),
-    (10, 8, 0x49),
-    (11, 8, 0xef),
-    (4, 9, 0xe3),
-    (5, 9, 0x40),
-    (6, 9, 0xbf),
-    (10, 9, 0xbb),
-    (11, 9, 0x3c),
-    (12, 9, 0xe1),
-    (4, 10, 0xe6),
-    (5, 10, 0xd7),
-    (11, 10, 0xd2),
-    (12, 10, 0xe1),
-];
-const ARROW_DOWN: [(u8, u8, u8); 24] = [
-    (4, 6, 0xe2),
-    (5, 6, 0xd2),
-    (11, 6, 0xd7),
-    (12, 6, 0xe6),
-    (4, 7, 0xe4),
-    (5, 7, 0x3d),
-    (6, 7, 0xb5),
-    (10, 7, 0xc5),
-    (11, 7, 0x39),
-    (12, 7, 0xda),
-    (5, 8, 0xf2),
-    (6, 8, 0x4d),
-    (7, 8, 0x99),
-    (9, 8, 0xab),
-    (10, 8, 0x42),
-    (11, 8, 0xea),
-    (6, 9, 0xfa),
-    (7, 9, 0x67),
-    (8, 9, 0x48),
-    (9, 9, 0x56),
-    (10, 9, 0xf5),
-    (7, 10, 0xfd),
-    (8, 10, 0x86),
-    (9, 10, 0xfd),
-];
 
 /// A direction of the preview.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,7 +228,7 @@ impl ImageDialog {
             kind: WindowKind::Floating,
             is_resizable: true,
             is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Opaque,
+            window_background: WindowBackgroundAppearance::Transparent,
             window_decorations: Some(WindowDecorations::Client),
             app_id: Some("margrete".into()),
             ..Default::default()
@@ -418,30 +369,35 @@ impl ImageDialog {
         cx.notify();
     }
 
-    /// A push button with left, top, width and height `at` in window coordinates; the default
-    /// button gets the thick frame.
+    /// A push button with left, top, width and height `at` in window coordinates.
     fn render_button(
         at: [f32; 4],
         label: &'static str,
-        default: bool,
         click: fn(&mut Self, &mut Window, &mut Context<Self>),
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let [left, top, width, height] = at;
-        let button = div()
+        div()
             .id(label)
             .absolute()
             .left(px(left))
             .top(px(top))
             .w(px(width))
             .h(px(height))
+            .rounded(px(6.0))
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgb(FIELD))
+            .cursor_pointer()
+            .border_1()
+            .bg(rgb(PILL_BG))
+            .border_color(rgb(SURFACE_BORDER))
+            .text_color(rgb(INK_PRIMARY))
+            .font_weight(FontWeight::MEDIUM)
+            .hover(|b| b.bg(rgb(HOVER_BG)).border_color(rgb(ACCENT_BORDER)))
+            .active(|b| b.bg(rgb(PRESSED_BG)))
             .child(mnemonic(label))
-            .on_click(cx.listener(move |this, _, window, cx| click(this, window, cx)));
-        if default { button.border(px(THICK)).border_color(rgb(FOCUS.0)) } else { button }
+            .on_click(cx.listener(move |this, _, window, cx| click(this, window, cx)))
     }
 
     /// Check box `index` and its label; a click on either ticks or clears it.
@@ -458,7 +414,18 @@ impl ImageDialog {
             .absolute()
             .left(px(at.0))
             .top(px(at.1))
-            .child(div().absolute().left_0().top_0().size(px(CHECK_SIZE)).border_1().border_color(rgb(CHECK_COLORS.0)))
+            .cursor_pointer()
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .size(px(CHECK_SIZE))
+                    .rounded(px(3.5))
+                    .bg(rgb(if checked { ACCENT_BG } else { TRAY_BG }))
+                    .border_1()
+                    .border_color(rgb(if checked { ACCENT_BORDER } else { CHECK_COLORS.0 })),
+            )
             .children(mark.into_iter().flatten())
             // The label is in the flow, so that the control has its size and takes clicks.
             .pl(px(CHECK_LABEL.0))
@@ -475,13 +442,18 @@ impl ImageDialog {
             .right_0()
             .bottom_0()
             .top(px(preview_top()))
+            .rounded_b(px(DIALOG_RADIUS))
             .overflow_hidden()
-            .bg(rgb(FIELD))
+            .bg(rgb(TRAY_BG))
+            .border_t_1()
+            .border_color(rgb(CHROME_BORDER))
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel));
         let layout = self.layout(window);
         let (Ok(drawn), Some(layout)) = (&self.drawn, layout) else {
             let message = self.drawn.as_ref().err().cloned().unwrap_or_default();
-            return preview.child(message).into_any_element();
+            return preview
+                .child(div().p(px(16.0)).text_size(px(12.5)).text_color(rgb(INK_MUTED)).child(message))
+                .into_any_element();
         };
         self.scroll = layout.clamp(self.scroll);
         let (sx, sy) = self.scroll;
@@ -513,37 +485,65 @@ impl ImageDialog {
                     .left(px(layout.page.0 as f32))
                     .top(px(layout.page.1 as f32))
                     .size(px(SCROLL_BAR))
+                    .rounded_br(px(DIALOG_RADIUS))
                     .bg(rgb(SCROLL_TRACK)),
             );
         }
         preview.into_any_element()
     }
 
-    /// A scroll bar along `axis`, drawn as Wine's light theme draws it.
+    /// A dark-zinc scroll bar along `axis`.
     fn render_scroll_bar(&self, axis: Axis, layout: &Layout, cx: &mut Context<Self>) -> AnyElement {
         let (total, page) = layout.along(axis);
         let scroll = match axis {
             Axis::Horizontal => self.scroll.0,
             Axis::Vertical => self.scroll.1,
         };
-        // A raised part of the bar, `length` pixels long from `start`.
         let raised = |start: f32, length: f32| {
-            let part = div().absolute().rounded(px(2.0)).border_1().border_color(rgb(SCROLL_BORDER)).bg(rgb(SCROLL_FILL));
+            let part = div()
+                .absolute()
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(rgb(SCROLL_BORDER))
+                .bg(rgb(SCROLL_FILL))
+                .hover(|p| p.bg(rgb(HOVER_BG)).border_color(rgb(ACCENT_BORDER)));
             match axis {
-                Axis::Horizontal => part.top_0().left(px(start)).w(px(length)).h(px(SCROLL_BAR)),
-                Axis::Vertical => part.left_0().top(px(start)).w(px(SCROLL_BAR)).h(px(length)),
+                Axis::Horizontal => part.top(px(2.0)).left(px(start)).w(px(length)).h(px(SCROLL_BAR - 4.0)),
+                Axis::Vertical => part.left(px(2.0)).top(px(start)).w(px(SCROLL_BAR - 4.0)).h(px(length)),
+            }
+        };
+        let arrow_btn = |start: f32| {
+            let part = div()
+                .absolute()
+                .rounded(px(3.0))
+                .bg(rgb(PILL_BG))
+                .hover(|p| p.bg(rgb(HOVER_BG)));
+            match axis {
+                Axis::Horizontal => part.top(px(1.0)).left(px(start)).w(px(SCROLL_BAR)).h(px(SCROLL_BAR - 2.0)),
+                Axis::Vertical => part.left(px(1.0)).top(px(start)).w(px(SCROLL_BAR - 2.0)).h(px(SCROLL_BAR)),
             }
         };
         let transposed = axis == Axis::Horizontal;
         let length = page as f32;
-        let bar = div().id(("image-scroll-bar", axis as usize)).absolute().bg(rgb(SCROLL_TRACK));
+        let bar = div().id(("image-scroll-bar", axis as usize)).absolute().bg(rgb(SCROLL_TRACK)).cursor_pointer();
         let bar = match axis {
-            Axis::Horizontal => bar.left_0().top(px(layout.page.1 as f32)).w(px(length)).h(px(SCROLL_BAR)),
-            Axis::Vertical => bar.top_0().left(px(layout.page.0 as f32)).w(px(SCROLL_BAR)).h(px(length)),
+            Axis::Horizontal => bar
+                .left_0()
+                .top(px(layout.page.1 as f32))
+                .w(px(length))
+                .h(px(SCROLL_BAR))
+                .rounded_bl(px(DIALOG_RADIUS))
+                .when(!layout.bars.1, |b| b.rounded_br(px(DIALOG_RADIUS))),
+            Axis::Vertical => bar
+                .top_0()
+                .left(px(layout.page.0 as f32))
+                .w(px(SCROLL_BAR))
+                .h(px(length))
+                .when(!layout.bars.0, |b| b.rounded_br(px(DIALOG_RADIUS))),
         };
-        bar.child(raised(0.0, SCROLL_BAR).children(arrow(&ARROW_UP, transposed)))
+        bar.child(arrow_btn(0.0).children(arrow(&SCROLL_UP, transposed)))
             .children(thumb(total, page, scroll).map(|(start, length)| raised(start as f32, length as f32)))
-            .child(raised(length - SCROLL_BAR, SCROLL_BAR).children(arrow(&ARROW_DOWN, transposed)))
+            .child(arrow_btn(length - SCROLL_BAR).children(arrow(&SCROLL_DOWN, transposed)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| this.press_scroll_bar(axis, event, window, cx)),
@@ -552,13 +552,17 @@ impl ImageDialog {
     }
 }
 
-/// The pixels of an arrow, inside its button's 1-pixel frame. The horizontal bar's arrows are
-/// the vertical ones `transposed` (not observed: the reference charts fit the view's width).
-fn arrow(pixels: &'static [(u8, u8, u8)], transposed: bool) -> impl Iterator<Item = Div> {
-    pixels.iter().map(move |&(x, y, gray)| {
-        let (x, y) = if transposed { (y, x) } else { (x, y) };
-        let color = u32::from(gray) * 0x01_0101;
-        div().absolute().left(px(f32::from(x) - 1.0)).top(px(f32::from(y) - 1.0)).size(px(1.0)).bg(rgb(color))
+/// Crisp dark-theme arrow runs, optionally transposed for horizontal scroll bars.
+fn arrow(shape: &'static [(u8, u8, u8)], transposed: bool) -> impl Iterator<Item = Div> {
+    shape.iter().map(move |&(x, y, width)| {
+        let (left, top, w, h) = if transposed { (y, x, 1, width) } else { (x, y, width, 1) };
+        div()
+            .absolute()
+            .left(px(f32::from(left) - 1.0))
+            .top(px(f32::from(top) - 1.0))
+            .w(px(f32::from(w)))
+            .h(px(f32::from(h)))
+            .bg(rgb(SCROLL_ARROW))
     })
 }
 
@@ -621,8 +625,9 @@ impl Render for ImageDialog {
             .id("image-dialog")
             .relative()
             .size_full()
-            .bg(rgb(BAR))
-            .text_color(rgb(TEXT.0))
+            .rounded(px(DIALOG_RADIUS))
+            .bg(rgb(SURFACE))
+            .text_color(rgb(INK_PRIMARY))
             .text_size(px(12.0))
             .font_family(fonts::UI_FONT)
             .track_focus(&self.focus)
@@ -630,11 +635,12 @@ impl Render for ImageDialog {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.drag = None))
             .child(render_caption(title(), |_: &mut Self, window, _| window.remove_window(), cx))
-            .child(Self::render_button(save_at, i18n::dialog(496, "&Save"), false, Self::save, cx))
+            .child(Self::render_button(save_at, i18n::dialog(496, "&Save"), Self::save, cx))
             .child(self.render_check(0, cx))
             .child(self.render_check(1, cx))
-            .child(Self::render_button(close_at, i18n::dialog(496, "Close"), true, |_, window, _| window.remove_window(), cx))
+            .child(Self::render_button(close_at, i18n::dialog(496, "Close"), |_, window, _| window.remove_window(), cx))
             .child(self.render_preview(window, cx))
+            .child(dialog_frame())
             .children(render_grips())
     }
 }

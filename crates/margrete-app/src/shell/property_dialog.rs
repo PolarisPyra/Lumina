@@ -35,11 +35,13 @@ use gpui::{
 };
 use margrete_model::{Chart, ChartMeta, Difficulty, FIELD_LANES, Note};
 
-use super::menubar::{BAR, TEXT, runs};
+use super::menubar::{
+    ACCENT_BG, ACCENT_BORDER, ACCENT_INK, CHROME_BG, CHROME_BORDER, HOVER_BG, INK_DISABLED, INK_MUTED, INK_PRIMARY, PILL_BG,
+    PRESSED_BG, SUBBAR_BG, SURFACE, SURFACE_BORDER, TRAY_BG, TRAY_BORDER, popup_shadow, runs,
+};
 use super::playback::resolve_music_path;
 use super::snap_dialog::{
-    ARROW, BUTTON_SIZE, CAPTION, Edit, FIELD, FOCUS, LIST_COLORS, LIST_HOT, SELECTION, THICK, dlu_x, dlu_y, edit_line,
-    render_caption,
+    ARROW, CAPTION, DIALOG_RADIUS, Edit, LIST_COLORS, LIST_HOT, dialog_frame, edit_line, render_caption,
 };
 use super::{Shell, apply_tags_to_meta, stored_bgm_path, update_default_bpm_event};
 use crate::i18n::{self, Language};
@@ -78,32 +80,35 @@ const IMAGE_EXTS: [&str; 5] = ["png", "bmp", "jpg", "jpeg", "gif"];
 const BG_EXTS: [&str; 7] = ["png", "bmp", "jpg", "jpeg", "gif", "mp4", "avi"];
 const BGM_EXTS: [&str; 5] = ["wav", "mp3", "ogg", "m4a", "flac"];
 
-/// Measured layout dimensions (in pixels, matching `chart-property-orig.png` with full bottom buttons).
-const CLIENT_WIDTH: f32 = 580.0;
-const CLIENT_HEIGHT: f32 = 432.0;
-const OUTER_PAD: f32 = 7.0;
-const TAB_HEIGHT: f32 = 22.0;
-const PAGE_INSET: f32 = 8.0;
-const GRID_HEIGHT: f32 = 264.0;
-const ROW_HEIGHT: f32 = 17.0;
-const GUTTER_WIDTH: f32 = 17.0;
-const NAME_WIDTH: f32 = 252.0;
-const SCROLLBAR_WIDTH: f32 = 16.0;
-const DESC_GAP: f32 = 5.0;
-const DESC_HEIGHT: f32 = 54.0;
-const BUTTON_ROW_HEIGHT: f32 = 34.0;
-const BUTTON_GAP: f32 = 6.0;
+/// Modern dialog layout dimensions (in pixels).
+const CLIENT_WIDTH: f32 = 680.0;
+const CLIENT_HEIGHT: f32 = 560.0;
+const OUTER_PAD: f32 = 12.0;
+const TAB_HEIGHT: f32 = 30.0;
+const TAB_GAP: f32 = 10.0;
+const PAGE_INSET: f32 = 10.0;
+const GRID_HEIGHT: f32 = 422.0;
+const ROW_HEIGHT: f32 = 32.0;
+const ROW_PAD_X: f32 = 12.0;
+const NAME_WIDTH: f32 = 236.0;
+const COL_GAP: f32 = 12.0;
+const CONTROL_HEIGHT: f32 = 24.0;
+const SCROLLBAR_WIDTH: f32 = 12.0;
+const BUTTON_ROW_HEIGHT: f32 = 52.0;
+const BUTTON_GAP: f32 = 8.0;
 const DROPDOWN_MAX_ROWS: usize = 8;
-const DROPDOWN_ROW_HEIGHT: f32 = 16.0;
-const COMMENT_LINE_HEIGHT: f32 = 15.0;
+const DROPDOWN_ROW_HEIGHT: f32 = 24.0;
+const COMMENT_LINE_HEIGHT: f32 = 18.0;
 
-/// Colors measured from `chart-property-orig.png` and `cp45.png`.
-const PAGE_FRAME: u32 = 0x42_4242;
-const DESC_BORDER: u32 = 0xa6_a6a6;
-const INACTIVE_TAB_TEXT: u32 = 0xa8_a8a8;
-const SCROLL_TRACK: u32 = 0x2a_2a2a;
-const SCROLL_THUMB: u32 = 0x5c_5c5c;
-const DROP_BTN_BG: u32 = 0x2d_2d2d;
+/// Pixel runs for a crisp 7x4 downward chevron (expanded disclosure).
+const CHEVRON_DOWN: [(u8, u8, u8); 4] = [(0, 0, 7), (1, 1, 5), (2, 2, 3), (3, 3, 1)];
+/// Pixel runs for a crisp 4x7 rightward chevron (collapsed disclosure).
+const CHEVRON_RIGHT: [(u8, u8, u8); 7] = [(0, 0, 1), (0, 1, 2), (0, 2, 3), (0, 3, 4), (0, 4, 3), (0, 5, 2), (0, 6, 1)];
+/// Subtle tinted fill for the currently selected property row.
+const SELECTED_ROW_BG: u32 = 0x1c_1d24;
+/// On-state track fill and border for boolean toggle switches.
+const SWITCH_ON_BG: u32 = 0x4c_5061;
+const SWITCH_ON_BORDER: u32 = 0x67_6c82;
 
 /// Which tab is active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,6 +201,7 @@ enum EditorKind {
     Bool,
     StrictCombo,
     EditableCombo,
+    File,
 }
 
 impl Prop {
@@ -218,7 +224,10 @@ impl Prop {
             Self::ExLong => i18n::string(511),
             Self::ExtendedField => i18n::string(587),
             Self::BasicBpm => i18n::string(510),
-            Self::BgmFile => i18n::string(446),
+            Self::BgmFile => match i18n::language() {
+                i18n::Language::English => "Audio Source",
+                i18n::Language::Japanese => i18n::string(446),
+            },
             Self::BgmOffset => i18n::string(447),
             Self::BgmPreviewStart => i18n::string(448),
             Self::BgmPreviewEnd => i18n::string(449),
@@ -236,44 +245,6 @@ impl Prop {
             Self::LicenseUrl => i18n::string(457),
             Self::ExVersion => "EXVER",
         }
-    }
-
-    fn description(self) -> &'static str {
-        let id = match self {
-            Self::SongId => Some(458),
-            Self::Title => Some(459),
-            Self::SortKey => Some(563),
-            Self::Artist => Some(460),
-            Self::Genre => Some(551),
-            Self::Designer => Some(461),
-            Self::Difficulty => Some(462),
-            Self::WeAttribute => Some(463),
-            Self::PlayLevel => Some(464),
-            Self::ChartConstant => Some(465),
-            Self::BaseTimeline => Some(466),
-            Self::Tutorial => Some(467),
-            Self::ClickSe => Some(468),
-            Self::StartOffset => Some(469),
-            Self::ExLong => Some(512),
-            Self::ExtendedField => Some(588),
-            Self::BgmFile => Some(470),
-            Self::BgmOffset => Some(471),
-            Self::BgmPreviewStart => Some(472),
-            Self::BgmPreviewEnd => Some(473),
-            Self::Jacket => Some(475),
-            Self::Background => Some(476),
-            Self::BackgroundScene => Some(519),
-            Self::BackgroundSync => Some(517),
-            Self::FieldBackground => Some(477),
-            Self::FieldScene => Some(521),
-            Self::FieldLineColor => Some(478),
-            Self::DownloadUrl => Some(479),
-            Self::Copyright => Some(480),
-            Self::License => Some(481),
-            Self::LicenseUrl => Some(482),
-            Self::BasicBpm | Self::BgmWaitEnd | Self::ExVersion => None,
-        };
-        id.map_or("", i18n::string)
     }
 
     fn editor(self) -> EditorKind {
@@ -302,9 +273,22 @@ impl Prop {
             | Self::BgmWaitEnd
             | Self::BackgroundSync => EditorKind::Bool,
             Self::Difficulty | Self::FieldLineColor => EditorKind::StrictCombo,
-            Self::Genre | Self::PlayLevel | Self::BgmFile | Self::Jacket | Self::Background | Self::FieldBackground => {
-                EditorKind::EditableCombo
-            }
+            Self::Genre | Self::PlayLevel => EditorKind::EditableCombo,
+            Self::BgmFile | Self::Jacket | Self::Background | Self::FieldBackground => EditorKind::File,
+        }
+    }
+
+    fn file_prompt(self) -> &'static str {
+        match (i18n::language(), self) {
+            (Language::English, Self::BgmFile) => "Select BGM audio file",
+            (Language::English, Self::Jacket) => "Select jacket image",
+            (Language::English, Self::Background) => "Select background image or video",
+            (Language::English, Self::FieldBackground) => "Select field background image",
+            (Language::Japanese, Self::BgmFile) => "BGMファイルを選択",
+            (Language::Japanese, Self::Jacket) => "ジャケット画像を選択",
+            (Language::Japanese, Self::Background) => "背景画像・動画を選択",
+            (Language::Japanese, Self::FieldBackground) => "フィールド背景画像を選択",
+            _ => "Select file",
         }
     }
 
@@ -319,14 +303,6 @@ impl Row {
             Self::Group(group) => group.label(),
             Self::BgmPreviewRange => i18n::string(431),
             Self::Prop(prop) => prop.label(),
-        }
-    }
-
-    fn description(self) -> &'static str {
-        match self {
-            Self::Group(_) => "",
-            Self::BgmPreviewRange => i18n::string(474),
-            Self::Prop(prop) => prop.description(),
         }
     }
 }
@@ -467,7 +443,9 @@ impl Draft {
     fn display_value(&self, row: Row) -> String {
         match row {
             Row::Group(_) => String::new(),
-            Row::BgmPreviewRange => format!("{:.6}, {:.6}", self.meta.bgm_preview_start, self.meta.bgm_preview_end),
+            Row::BgmPreviewRange => {
+                format!("{} – {} s", format_float(self.meta.bgm_preview_start), format_float(self.meta.bgm_preview_end))
+            }
             Row::Prop(prop) => self.prop_value(prop),
         }
     }
@@ -484,18 +462,18 @@ impl Draft {
             Prop::Difficulty => m.difficulty.label().to_owned(),
             Prop::WeAttribute => m.we_attribute.clone(),
             Prop::PlayLevel => m.play_level.clone(),
-            Prop::ChartConstant => format!("{:.6}", m.chart_constant),
+            Prop::ChartConstant => format_float(m.chart_constant),
             Prop::BaseTimeline => m.main_timeline.to_string(),
             Prop::Tutorial => Self::bool_label(m.tutorial).to_owned(),
             Prop::ClickSe => Self::bool_label(m.use_click).to_owned(),
             Prop::StartOffset => Self::bool_label(m.start_offset).to_owned(),
             Prop::ExLong => Self::bool_label(m.ex_long).to_owned(),
             Prop::ExtendedField => Self::bool_label(m.extended_field).to_owned(),
-            Prop::BasicBpm => format!("{:.6}", m.main_bpm),
+            Prop::BasicBpm => format_float(m.main_bpm),
             Prop::BgmFile => m.bgm_file.clone(),
-            Prop::BgmOffset => format!("{:.6}", m.bgm_offset),
-            Prop::BgmPreviewStart => format!("{:.6}", m.bgm_preview_start),
-            Prop::BgmPreviewEnd => format!("{:.6}", m.bgm_preview_end),
+            Prop::BgmOffset => format_float(m.bgm_offset),
+            Prop::BgmPreviewStart => format_float(m.bgm_preview_start),
+            Prop::BgmPreviewEnd => format_float(m.bgm_preview_end),
             Prop::BgmWaitEnd => Self::bool_label(m.bgm_wait_end).to_owned(),
             Prop::Jacket => m.jacket.clone(),
             Prop::Background => m.background.clone(),
@@ -509,6 +487,20 @@ impl Draft {
             Prop::License => m.license.clone(),
             Prop::LicenseUrl => m.license_url.clone(),
             Prop::ExVersion => m.ex_version.to_string(),
+        }
+    }
+
+    fn bool_value(&self, prop: Prop) -> bool {
+        let m = &self.meta;
+        match prop {
+            Prop::Tutorial => m.tutorial,
+            Prop::ClickSe => m.use_click,
+            Prop::StartOffset => m.start_offset,
+            Prop::ExLong => m.ex_long,
+            Prop::ExtendedField => m.extended_field,
+            Prop::BgmWaitEnd => m.bgm_wait_end,
+            Prop::BackgroundSync => m.background_sync,
+            _ => false,
         }
     }
 
@@ -674,6 +666,29 @@ impl Draft {
         }
         self.meta.comment = comment;
         self.meta
+    }
+}
+
+/// Formats a float cleanly without noisy trailing zeros (e.g. `120.0` -> `"120"`, `14.5` -> `"14.5"`).
+fn format_float(value: f64) -> String {
+    let normalized = if value == 0.0 { 0.0 } else { value };
+    let formatted = format!("{normalized:.6}");
+    formatted.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+/// Optional swatch color for [`FIELD_COLORS`] names (`"Auto"` has no fixed color).
+fn field_color_swatch(name: &str) -> Option<u32> {
+    match name {
+        "White" => Some(0xe8_e9ef),
+        "Red" => Some(0xef_4444),
+        "Orange" => Some(0xf9_7316),
+        "Yellow" => Some(0xea_b308),
+        "Lime" => Some(0x84_cc16),
+        "Green" => Some(0x22_c55e),
+        "Teal" => Some(0x14_b8a6),
+        "Blue" => Some(0x3b_82f6),
+        "Purple" => Some(0xa8_55f7),
+        _ => None,
     }
 }
 
@@ -954,7 +969,7 @@ impl PropertyDialog {
             kind: WindowKind::Floating,
             is_resizable: false,
             is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Opaque,
+            window_background: WindowBackgroundAppearance::Transparent,
             window_decorations: Some(WindowDecorations::Client),
             app_id: Some("margrete".into()),
             ..Default::default()
@@ -962,12 +977,11 @@ impl PropertyDialog {
     }
 
     fn visible_grid_rows() -> usize {
-        (GRID_HEIGHT / ROW_HEIGHT) as usize
+        ((GRID_HEIGHT - 2.0) / ROW_HEIGHT) as usize
     }
 
     fn visible_comment_lines() -> usize {
-        let edit_height = GRID_HEIGHT + DESC_GAP + DESC_HEIGHT;
-        ((edit_height - 10.0) / COMMENT_LINE_HEIGHT) as usize
+        ((GRID_HEIGHT - 20.0) / COMMENT_LINE_HEIGHT) as usize
     }
 
     fn commit_edit(&mut self) {
@@ -1006,12 +1020,53 @@ impl PropertyDialog {
         self.ensure_selected_visible(rows.len());
         if begin_edit && let Row::Prop(prop) = rows[self.selected] {
             match prop.editor() {
-                EditorKind::Text | EditorKind::Int | EditorKind::Float | EditorKind::EditableCombo => {
+                EditorKind::Text | EditorKind::Int | EditorKind::Float | EditorKind::EditableCombo | EditorKind::File => {
                     self.active_edit = Some(ActiveEdit { prop, edit: Edit::selected(&self.draft.prop_value(prop)) });
                 }
                 EditorKind::Bool | EditorKind::StrictCombo => {}
             }
         }
+    }
+
+    fn toggle_bool_prop(&mut self, prop: Prop) {
+        self.commit_edit();
+        self.dropdown = None;
+        self.draft.cycle_prop(prop);
+        let rows = self.draft.rows();
+        if let Some(pos) = rows.iter().position(|&r| r == Row::Prop(prop)) {
+            self.selected = pos;
+        }
+        self.ensure_selected_visible(rows.len());
+    }
+
+    fn browse_file(&mut self, prop: Prop, row_index: usize, window: &Window, cx: &mut Context<Self>) {
+        self.select_row(row_index, false);
+        let options =
+            PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some(prop.file_prompt().into()) };
+        let chosen = cx.prompt_for_paths(options);
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            this.update(cx, |this, cx| {
+                this.commit_edit();
+                this.dropdown = None;
+                let stored = stored_bgm_path(this.chart_path.as_deref(), &path);
+                this.draft.set_prop(prop, &stored);
+                let rows = this.draft.rows();
+                if let Some(pos) = rows.iter().position(|&r| r == Row::Prop(prop)) {
+                    this.selected = pos;
+                }
+                this.ensure_selected_visible(rows.len());
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn clear_file(&mut self, prop: Prop, row_index: usize) {
+        self.select_row(row_index, false);
+        self.draft.set_prop(prop, "");
     }
 
     fn toggle_group_or_range(&mut self, row: Row) {
@@ -1083,6 +1138,27 @@ impl PropertyDialog {
         window.remove_window();
     }
 
+    fn browse_label() -> &'static str {
+        match i18n::language() {
+            Language::English => "Browse...",
+            Language::Japanese => "参照...",
+        }
+    }
+
+    fn empty_file_placeholder() -> &'static str {
+        match i18n::language() {
+            Language::English => "No file selected",
+            Language::Japanese => "未選択",
+        }
+    }
+
+    fn empty_comment_placeholder() -> &'static str {
+        match i18n::language() {
+            Language::English => "Add chart comments or notes...",
+            Language::Japanese => "譜面のコメントを入力...",
+        }
+    }
+
     fn help_label() -> &'static str {
         match i18n::language() {
             Language::English => "Help",
@@ -1092,7 +1168,7 @@ impl PropertyDialog {
 
     fn scan_metadata_label() -> &'static str {
         match i18n::language() {
-            Language::English => "Scan Metadata",
+            Language::English => "Fetch Metadata",
             Language::Japanese => "メタデータ読込",
         }
     }
@@ -1224,9 +1300,20 @@ impl PropertyDialog {
                     match row {
                         Row::Group(_) | Row::BgmPreviewRange => self.toggle_group_or_range(row),
                         Row::Prop(prop) => match prop.editor() {
-                            EditorKind::Bool | EditorKind::StrictCombo => self.toggle_dropdown(prop),
+                            EditorKind::Bool => self.toggle_bool_prop(prop),
+                            EditorKind::StrictCombo => self.toggle_dropdown(prop),
                             _ => self.select_row(self.selected, true),
                         },
+                    }
+                }
+            }
+            "left" | "right" => {
+                if let Some(&row) = rows.get(self.selected) {
+                    let expand = key == "right";
+                    match row {
+                        Row::Group(group) if self.draft.collapsed[group.index()] == expand => self.toggle_group_or_range(row),
+                        Row::BgmPreviewRange if self.draft.preview_expanded != expand => self.toggle_group_or_range(row),
+                        _ => return,
                     }
                 }
             }
@@ -1310,16 +1397,24 @@ impl PropertyDialog {
             let active = self.tab == which;
             div()
                 .id(("prop-tab", which as usize))
-                .h(px(TAB_HEIGHT))
-                .px(px(10.0))
+                .h(px(TAB_HEIGHT - 6.0))
+                .px(px(14.0))
+                .rounded(px(5.0))
+                .border_1()
                 .flex()
                 .items_center()
-                .bg(rgb(if active { FIELD } else { BAR }))
-                .text_color(rgb(if active { TEXT.0 } else { INACTIVE_TAB_TEXT }))
-                .border_t_1()
-                .border_l_1()
-                .border_r_1()
-                .border_color(rgb(if active { PAGE_FRAME } else { BAR }))
+                .cursor_pointer()
+                .when(active, |d| {
+                    d.bg(rgb(ACCENT_BG))
+                        .border_color(rgb(ACCENT_BORDER))
+                        .text_color(rgb(ACCENT_INK))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                })
+                .when(!active, |d| {
+                    d.border_color(rgb(TRAY_BG))
+                        .text_color(rgb(INK_MUTED))
+                        .hover(|h| h.bg(rgb(HOVER_BG)).text_color(rgb(INK_PRIMARY)))
+                })
                 .child(label)
                 .on_mouse_down(
                     MouseButton::Left,
@@ -1331,34 +1426,48 @@ impl PropertyDialog {
                     }),
                 )
         };
-        div()
-            .flex()
-            .items_end()
-            .gap(px(2.0))
-            .child(tab(Tab::BasicInfo, i18n::dialog(106, "Basic Info")))
-            .child(tab(Tab::Comments, i18n::dialog(320, "Comments")))
+        div().mb(px(TAB_GAP)).flex().child(
+            div()
+                .h(px(TAB_HEIGHT))
+                .p(px(2.0))
+                .rounded(px(7.0))
+                .bg(rgb(TRAY_BG))
+                .border_1()
+                .border_color(rgb(TRAY_BORDER))
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .child(tab(Tab::BasicInfo, i18n::dialog(106, "Basic Info")))
+                .child(tab(Tab::Comments, i18n::dialog(320, "Comments"))),
+        )
     }
 
-    fn render_expand_box(expanded: bool) -> Div {
+    fn render_disclosure(expanded: bool, tint: u32) -> Div {
         div()
-            .w(px(9.0))
-            .h(px(9.0))
-            .border_1()
-            .border_color(rgb(TEXT.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(9.0))
-            .line_height(px(8.0))
-            .child(if expanded { "-" } else { "+" })
+            .relative()
+            .w(px(12.0))
+            .h(px(12.0))
+            .flex_shrink_0()
+            .child(if expanded {
+                div().absolute().left(px(2.0)).top(px(4.0)).children(runs(&CHEVRON_DOWN, rgb(tint)))
+            } else {
+                div().absolute().left(px(4.0)).top(px(2.0)).children(runs(&CHEVRON_RIGHT, rgb(tint)))
+            })
     }
 
     fn render_basic_info(&self, cx: &mut Context<Self>) -> Div {
         let rows = self.draft.rows();
         let visible = Self::visible_grid_rows();
-        let grid_width = CLIENT_WIDTH - OUTER_PAD * 2.0 - PAGE_INSET * 2.0;
-        let value_width = grid_width - GUTTER_WIDTH - NAME_WIDTH - SCROLLBAR_WIDTH - 2.0;
-        let mut list = div().flex().flex_col().w(px(grid_width - SCROLLBAR_WIDTH - 2.0)).h(px(GRID_HEIGHT)).overflow_hidden();
+        let grid_width = CLIENT_WIDTH - OUTER_PAD * 2.0 - PAGE_INSET * 2.0 - 2.0;
+        let list_width = grid_width - SCROLLBAR_WIDTH - 2.0;
+        let value_width = list_width - ROW_PAD_X * 2.0 - NAME_WIDTH - COL_GAP;
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .w(px(list_width))
+            .h(px(GRID_HEIGHT - 2.0))
+            .rounded_l(px(6.0))
+            .overflow_hidden();
 
         for (offset, &row) in rows.iter().skip(self.scroll).take(visible).enumerate() {
             let row_index = self.scroll + offset;
@@ -1368,36 +1477,28 @@ impl PropertyDialog {
 
         let scrollbar = self.render_grid_scrollbar(rows.len(), visible, cx);
         let grid_box = div()
+            .id("prop-grid")
             .relative()
             .w(px(grid_width))
             .h(px(GRID_HEIGHT))
-            .bg(rgb(BAR))
+            .rounded(px(7.0))
+            .bg(rgb(TRAY_BG))
             .border_1()
-            .border_color(rgb(PAGE_FRAME))
+            .border_color(rgb(TRAY_BORDER))
             .flex()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.commit_edit();
+                    this.dropdown = None;
+                    cx.notify();
+                }),
+            )
             .child(list)
             .child(scrollbar)
-            .when_some(self.render_dropdown(&rows, value_width, cx), Div::child);
+            .when_some(self.render_dropdown(&rows, value_width, cx), Stateful::child);
 
-        let desc_row = rows.get(self.selected).copied();
-        let desc_title = desc_row.map_or("", Row::label);
-        let desc_body = desc_row.map_or("", Row::description);
-        let desc_box = div()
-            .mt(px(DESC_GAP))
-            .w(px(grid_width))
-            .h(px(DESC_HEIGHT))
-            .bg(rgb(BAR))
-            .border_1()
-            .border_color(rgb(DESC_BORDER))
-            .px(px(4.0))
-            .py(px(2.0))
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .child(div().font_weight(gpui::FontWeight::BOLD).text_size(px(11.0)).line_height(px(14.0)).child(desc_title))
-            .child(div().text_size(px(11.0)).line_height(px(13.0)).child(desc_body));
-
-        div().flex().flex_col().child(grid_box).child(desc_box)
+        div().flex().flex_col().child(grid_box)
     }
 
     fn render_row(&self, row_index: usize, row: Row, selected: bool, value_width: f32, cx: &mut Context<Self>) -> AnyElement {
@@ -1413,37 +1514,32 @@ impl PropertyDialog {
         let row = Row::Group(group);
         div()
             .id(("prop-row", row_index))
+            .relative()
             .h(px(ROW_HEIGHT))
             .w_full()
+            .px(px(ROW_PAD_X))
             .flex()
             .items_center()
-            .bg(rgb(FIELD))
+            .gap(px(7.0))
+            .bg(rgb(if selected { ACCENT_BG } else { CHROME_BG }))
             .border_b_1()
-            .border_color(rgb(PAGE_FRAME))
+            .border_color(rgb(CHROME_BORDER))
+            .hover(|d| d.bg(rgb(if selected { ACCENT_BG } else { HOVER_BG })))
+            .cursor_pointer()
+            .child(Self::render_disclosure(expanded, if selected { ACCENT_INK } else { INK_MUTED }))
             .child(
                 div()
-                    .w(px(GUTTER_WIDTH))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(Self::render_expand_box(expanded)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .px(px(4.0))
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .when(selected, |d| d.bg(rgb(SELECTION.0)).text_color(rgb(SELECTION.1)))
+                    .text_size(px(11.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(if selected { ACCENT_INK } else { INK_PRIMARY }))
                     .child(group.label()),
             )
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, _, _, cx| {
                     this.select_row(row_index, false);
-                    if event.click_count >= 2 || f32::from(event.position.x) < OUTER_PAD + PAGE_INSET + GUTTER_WIDTH + 6.0 {
-                        this.toggle_group_or_range(row);
-                    }
+                    this.toggle_group_or_range(row);
+                    cx.stop_propagation();
                     cx.notify();
                 }),
             )
@@ -1456,63 +1552,308 @@ impl PropertyDialog {
         let value = self.draft.display_value(row);
         div()
             .id(("prop-row", row_index))
+            .relative()
             .h(px(ROW_HEIGHT))
             .w_full()
+            .px(px(ROW_PAD_X))
             .flex()
             .items_center()
-            .bg(rgb(BAR))
+            .gap(px(COL_GAP))
+            .bg(rgb(if selected { SELECTED_ROW_BG } else { SUBBAR_BG }))
             .border_b_1()
-            .border_color(rgb(PAGE_FRAME))
-            .child(div().w(px(GUTTER_WIDTH)).h_full().bg(rgb(FIELD)))
+            .border_color(rgb(TRAY_BORDER))
+            .hover(|d| d.bg(rgb(HOVER_BG)))
+            .cursor_pointer()
+            .when(selected, |d| d.child(div().absolute().left_0().top_0().bottom_0().w(px(2.0)).bg(rgb(ACCENT_BORDER))))
             .child(
                 div()
                     .w(px(NAME_WIDTH))
-                    .h_full()
-                    .px(px(4.0))
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
-                    .border_r_1()
-                    .border_color(rgb(PAGE_FRAME))
-                    .when(selected, |d| d.bg(rgb(SELECTION.0)).text_color(rgb(SELECTION.1)))
-                    .child(Self::render_expand_box(expanded))
+                    .gap(px(6.0))
+                    .overflow_hidden()
+                    .text_color(rgb(if selected { INK_PRIMARY } else { INK_MUTED }))
+                    .child(Self::render_disclosure(expanded, if selected { INK_PRIMARY } else { INK_MUTED }))
                     .child(row.label()),
             )
-            .child(div().w(px(value_width)).h_full().px(px(4.0)).flex().items_center().overflow_hidden().child(value))
+            .child(
+                div()
+                    .w(px(value_width))
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .h(px(CONTROL_HEIGHT))
+                            .px(px(9.0))
+                            .rounded(px(5.0))
+                            .bg(rgb(TRAY_BG))
+                            .border_1()
+                            .border_color(rgb(TRAY_BORDER))
+                            .text_size(px(11.5))
+                            .text_color(rgb(INK_MUTED))
+                            .flex()
+                            .items_center()
+                            .child(value),
+                    ),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
                     this.select_row(row_index, false);
                     this.toggle_group_or_range(row);
+                    cx.stop_propagation();
                     cx.notify();
                 }),
             )
             .into_any_element()
     }
 
-    fn render_prop_value_cell(&self, prop: Prop) -> AnyElement {
-        if let Some(active) = self.active_edit.as_ref().filter(|active| active.prop == prop) {
+    fn render_bool_control(&self, row_index: usize, prop: Prop, cx: &mut Context<Self>) -> AnyElement {
+        let on = self.draft.bool_value(prop);
+        let label = Draft::bool_label(on);
+        div()
+            .id(("prop-bool", row_index))
+            .h(px(CONTROL_HEIGHT))
+            .flex()
+            .items_center()
+            .gap(px(9.0))
+            .cursor_pointer()
+            .child(
+                div()
+                    .w(px(30.0))
+                    .h(px(16.0))
+                    .px(px(2.0))
+                    .rounded_full()
+                    .border_1()
+                    .flex()
+                    .items_center()
+                    .when(on, |d| d.justify_end().bg(rgb(SWITCH_ON_BG)).border_color(rgb(SWITCH_ON_BORDER)))
+                    .when(!on, |d| d.justify_start().bg(rgb(TRAY_BG)).border_color(rgb(SURFACE_BORDER)))
+                    .child(
+                        div()
+                            .w(px(10.0))
+                            .h(px(10.0))
+                            .rounded_full()
+                            .bg(rgb(if on { ACCENT_INK } else { INK_MUTED })),
+                    ),
+            )
+            .child(div().text_size(px(11.5)).text_color(rgb(if on { INK_PRIMARY } else { INK_MUTED })).child(label))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.toggle_bool_prop(prop);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
+    }
+
+    fn render_strict_combo_control(&self, row_index: usize, prop: Prop, cx: &mut Context<Self>) -> AnyElement {
+        let value = self.draft.prop_value(prop);
+        let open = self.dropdown.as_ref().is_some_and(|d| d.prop == prop);
+        let swatch = (prop == Prop::FieldLineColor).then(|| field_color_swatch(&value)).flatten();
+        div()
+            .id(("prop-select", row_index))
+            .w_full()
+            .h(px(CONTROL_HEIGHT))
+            .px(px(8.0))
+            .rounded(px(5.0))
+            .bg(rgb(PILL_BG))
+            .border_1()
+            .border_color(rgb(if open { ACCENT_BORDER } else { SURFACE_BORDER }))
+            .hover(|d| d.bg(rgb(HOVER_BG)))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .overflow_hidden()
+                    .when_some(swatch, |d, color| {
+                        d.child(div().w(px(8.0)).h(px(8.0)).rounded_full().flex_shrink_0().bg(rgb(color)))
+                    })
+                    .child(div().text_size(px(11.5)).text_color(rgb(INK_PRIMARY)).child(value)),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w(px(10.0))
+                    .h(px(10.0))
+                    .flex_shrink_0()
+                    .child(div().absolute().left(px(1.0)).top(px(3.0)).children(runs(&ARROW, rgb(INK_MUTED)))),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.select_row(row_index, false);
+                    this.toggle_dropdown(prop);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
+    }
+
+    fn render_text_input(&self, row_index: usize, prop: Prop, placeholder: Option<&'static str>, cx: &mut Context<Self>) -> Stateful<Div> {
+        let editing = self.active_edit.as_ref().filter(|active| active.prop == prop);
+        let value = self.draft.prop_value(prop);
+        let is_empty = value.is_empty();
+        div()
+            .id(("prop-input", row_index))
+            .flex_1()
+            .h(px(CONTROL_HEIGHT))
+            .px(px(8.0))
+            .rounded(px(5.0))
+            .bg(rgb(TRAY_BG))
+            .border_1()
+            .border_color(rgb(if editing.is_some() { ACCENT_BORDER } else { TRAY_BORDER }))
+            .hover(|d| d.border_color(rgb(if editing.is_some() { ACCENT_BORDER } else { SURFACE_BORDER })))
+            .cursor_text()
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .child(if let Some(active) = editing {
+                edit_line(&active.edit, true, 14.0).into_any_element()
+            } else if is_empty && let Some(hint) = placeholder {
+                div().text_size(px(11.5)).text_color(rgb(INK_DISABLED)).child(hint).into_any_element()
+            } else {
+                div().text_size(px(11.5)).text_color(rgb(INK_PRIMARY)).child(value).into_any_element()
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.select_row(row_index, true);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+    }
+
+    fn render_editable_combo_control(&self, row_index: usize, prop: Prop, cx: &mut Context<Self>) -> AnyElement {
+        let open = self.dropdown.as_ref().is_some_and(|d| d.prop == prop);
+        let input = self.render_text_input(row_index, prop, None, cx);
+        let trigger = div()
+            .id(("prop-drop", row_index))
+            .relative()
+            .w(px(24.0))
+            .h(px(CONTROL_HEIGHT))
+            .rounded(px(5.0))
+            .bg(rgb(if open { ACCENT_BG } else { PILL_BG }))
+            .border_1()
+            .border_color(rgb(if open { ACCENT_BORDER } else { SURFACE_BORDER }))
+            .hover(|d| d.bg(rgb(HOVER_BG)))
+            .cursor_pointer()
+            .flex_shrink_0()
+            .child(div().absolute().left(px(8.0)).top(px(9.0)).children(runs(&ARROW, rgb(INK_MUTED))))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.select_row(row_index, false);
+                    this.toggle_dropdown(prop);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            );
+        div().w_full().flex().items_center().gap(px(4.0)).child(input).child(trigger).into_any_element()
+    }
+
+    fn render_file_control(&self, row_index: usize, prop: Prop, cx: &mut Context<Self>) -> AnyElement {
+        let open = self.dropdown.as_ref().is_some_and(|d| d.prop == prop);
+        let has_value = !self.draft.prop_value(prop).is_empty();
+        let editing = self.active_edit.as_ref().is_some_and(|active| active.prop == prop);
+        let has_folder_options = !self.draft.options(prop, &self.files).is_empty();
+        let input = self.render_text_input(row_index, prop, Some(Self::empty_file_placeholder()), cx);
+
+        let clear_btn = (has_value && !editing).then(|| {
             div()
-                .flex_1()
-                .h_full()
-                .px(px(3.0))
-                .bg(rgb(FIELD))
+                .id(("prop-clear", row_index))
+                .w(px(22.0))
+                .h(px(CONTROL_HEIGHT))
+                .rounded(px(5.0))
+                .bg(rgb(TRAY_BG))
+                .border_1()
+                .border_color(rgb(TRAY_BORDER))
+                .text_size(px(12.0))
+                .text_color(rgb(INK_MUTED))
+                .hover(|d| d.bg(rgb(HOVER_BG)).border_color(rgb(SURFACE_BORDER)).text_color(rgb(INK_PRIMARY)))
+                .active(|d| d.bg(rgb(PRESSED_BG)))
+                .cursor_pointer()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
-                .overflow_hidden()
-                .child(edit_line(&active.edit, true, 13.0))
-                .into_any_element()
-        } else {
+                .justify_center()
+                .child("×")
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.clear_file(prop, row_index);
+                    cx.notify();
+                }))
+        });
+
+        let folder_dropdown_btn = has_folder_options.then(|| {
             div()
-                .flex_1()
-                .h_full()
-                .px(px(4.0))
-                .flex()
-                .items_center()
-                .overflow_hidden()
-                .child(self.draft.prop_value(prop))
-                .into_any_element()
-        }
+                .id(("prop-drop", row_index))
+                .relative()
+                .w(px(22.0))
+                .h(px(CONTROL_HEIGHT))
+                .rounded(px(5.0))
+                .bg(rgb(if open { ACCENT_BG } else { PILL_BG }))
+                .border_1()
+                .border_color(rgb(if open { ACCENT_BORDER } else { SURFACE_BORDER }))
+                .hover(|d| d.bg(rgb(HOVER_BG)))
+                .cursor_pointer()
+                .flex_shrink_0()
+                .child(div().absolute().left(px(7.0)).top(px(9.0)).children(runs(&ARROW, rgb(INK_MUTED))))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.select_row(row_index, false);
+                        this.toggle_dropdown(prop);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+        });
+
+        let browse_btn = div()
+            .id(("prop-browse", row_index))
+            .h(px(CONTROL_HEIGHT))
+            .px(px(9.0))
+            .rounded(px(5.0))
+            .bg(rgb(PILL_BG))
+            .border_1()
+            .border_color(rgb(SURFACE_BORDER))
+            .text_size(px(11.0))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(rgb(INK_PRIMARY))
+            .hover(|d| d.bg(rgb(HOVER_BG)).border_color(rgb(ACCENT_BORDER)))
+            .active(|d| d.bg(rgb(PRESSED_BG)))
+            .cursor_pointer()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(Self::browse_label())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.browse_file(prop, row_index, window, cx);
+            }));
+
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(input)
+            .when_some(clear_btn, Div::child)
+            .when_some(folder_dropdown_btn, Div::child)
+            .child(browse_btn)
+            .into_any_element()
     }
 
     fn render_prop_row(
@@ -1523,50 +1864,41 @@ impl PropertyDialog {
         value_width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let indent = if prop.indent_level() > 0 { 16.0 } else { 4.0 };
-        let has_combo = matches!(prop.editor(), EditorKind::Bool | EditorKind::StrictCombo | EditorKind::EditableCombo);
-        let value_cell = self.render_prop_value_cell(prop);
-        let arrow_button = (selected && has_combo).then(|| {
-            div()
-                .id(("prop-drop", row_index))
-                .relative()
-                .w(px(16.0))
-                .h_full()
-                .bg(rgb(DROP_BTN_BG))
-                .border_l_1()
-                .border_color(rgb(PAGE_FRAME))
-                .child(div().absolute().left(px(5.0)).top(px(6.0)).children(runs(&ARROW, rgb(TEXT.0))))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.toggle_dropdown(prop);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }),
-                )
-        });
+        let indent = if prop.indent_level() > 0 { 16.0 } else { 0.0 };
+        let control = match prop.editor() {
+            EditorKind::Bool => self.render_bool_control(row_index, prop, cx),
+            EditorKind::StrictCombo => self.render_strict_combo_control(row_index, prop, cx),
+            EditorKind::EditableCombo => self.render_editable_combo_control(row_index, prop, cx),
+            EditorKind::File => self.render_file_control(row_index, prop, cx),
+            EditorKind::Text | EditorKind::Int | EditorKind::Float => {
+                self.render_text_input(row_index, prop, None, cx).into_any_element()
+            }
+        };
         div()
             .id(("prop-row", row_index))
+            .relative()
             .h(px(ROW_HEIGHT))
             .w_full()
+            .px(px(ROW_PAD_X))
             .flex()
             .items_center()
-            .bg(rgb(BAR))
+            .gap(px(COL_GAP))
+            .bg(rgb(if selected { SELECTED_ROW_BG } else { SUBBAR_BG }))
             .border_b_1()
-            .border_color(rgb(PAGE_FRAME))
-            .child(div().w(px(GUTTER_WIDTH)).h_full().bg(rgb(FIELD)))
+            .border_color(rgb(TRAY_BORDER))
+            .when(!selected, |d| d.hover(|h| h.bg(rgb(0x19_1a21))))
+            .when(selected, |d| d.child(div().absolute().left_0().top_0().bottom_0().w(px(2.0)).bg(rgb(ACCENT_BORDER))))
             .child(
                 div()
                     .w(px(NAME_WIDTH))
-                    .h_full()
                     .pl(px(indent))
-                    .pr(px(4.0))
+                    .h_full()
                     .flex()
                     .items_center()
                     .overflow_hidden()
-                    .border_r_1()
-                    .border_color(rgb(PAGE_FRAME))
-                    .when(selected, |d| d.bg(rgb(SELECTION.0)).text_color(rgb(SELECTION.1)))
+                    .cursor_pointer()
+                    .text_size(px(12.0))
+                    .text_color(rgb(if selected { INK_PRIMARY } else { INK_MUTED }))
                     .child(prop.label())
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1580,32 +1912,7 @@ impl PropertyDialog {
                         }),
                     ),
             )
-            .child(
-                div()
-                    .id(("prop-val", row_index))
-                    .w(px(value_width))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .child(value_cell)
-                    .when_some(arrow_button, Stateful::child)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                            if event.click_count >= 2 && matches!(prop.editor(), EditorKind::Bool | EditorKind::StrictCombo) {
-                                this.select_row(row_index, false);
-                                this.draft.cycle_prop(prop);
-                            } else if matches!(prop.editor(), EditorKind::Bool | EditorKind::StrictCombo) {
-                                this.select_row(row_index, false);
-                                this.toggle_dropdown(prop);
-                            } else {
-                                this.select_row(row_index, true);
-                            }
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    ),
-            )
+            .child(div().w(px(value_width)).h_full().flex().items_center().child(control))
             .into_any_element()
     }
 
@@ -1614,38 +1921,49 @@ impl PropertyDialog {
         let row_index = rows.iter().position(|&r| r == Row::Prop(dropdown.prop))?;
         let offset = row_index.checked_sub(self.scroll)?;
         let shown = dropdown.options.len().min(DROPDOWN_MAX_ROWS);
-        let height = shown as f32 * DROPDOWN_ROW_HEIGHT + 2.0;
-        let row_bottom = (offset + 1) as f32 * ROW_HEIGHT;
-        let top = if row_bottom + height <= GRID_HEIGHT + DESC_HEIGHT {
+        let height = shown as f32 * DROPDOWN_ROW_HEIGHT + 8.0;
+        let row_bottom = (offset + 1) as f32 * ROW_HEIGHT - 2.0;
+        let top = if row_bottom + height <= GRID_HEIGHT {
             row_bottom
         } else {
-            (offset as f32 * ROW_HEIGHT - height).max(0.0)
+            (offset as f32 * ROW_HEIGHT - height + 2.0).max(0.0)
         };
+        let is_field_color = dropdown.prop == Prop::FieldLineColor;
         let mut popup = div()
             .id("prop-dropdown")
             .absolute()
-            .left(px(GUTTER_WIDTH + NAME_WIDTH))
+            .left(px(ROW_PAD_X + NAME_WIDTH + COL_GAP))
             .top(px(top))
             .w(px(value_width))
             .h(px(height))
+            .py(px(3.0))
+            .rounded(px(6.0))
             .bg(rgb(LIST_COLORS.1))
             .border_1()
             .border_color(rgb(LIST_COLORS.0))
+            .shadow(popup_shadow())
             .flex()
             .flex_col()
             .overflow_hidden();
         for (i, option) in dropdown.options.iter().enumerate().skip(dropdown.scroll).take(DROPDOWN_MAX_ROWS) {
             let hot = i == dropdown.hot;
+            let swatch = is_field_color.then(|| field_color_swatch(option)).flatten();
             popup = popup.child(
                 div()
                     .id(("prop-opt", i))
                     .h(px(DROPDOWN_ROW_HEIGHT))
-                    .px(px(4.0))
+                    .px(px(10.0))
+                    .cursor_pointer()
                     .flex()
                     .items_center()
+                    .gap(px(7.0))
+                    .text_size(px(11.5))
                     .bg(rgb(if hot { LIST_HOT.0 } else { LIST_COLORS.1 }))
                     .text_color(rgb(if hot { LIST_HOT.1 } else { LIST_COLORS.2 }))
                     .hover(|d| d.bg(rgb(LIST_HOT.0)).text_color(rgb(LIST_HOT.1)))
+                    .when_some(swatch, |d, color| {
+                        d.child(div().w(px(8.0)).h(px(8.0)).rounded_full().flex_shrink_0().bg(rgb(color)))
+                    })
                     .child(option.clone())
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1663,24 +1981,38 @@ impl PropertyDialog {
     fn render_grid_scrollbar(&self, total: usize, visible: usize, cx: &mut Context<Self>) -> Stateful<Div> {
         let max_scroll = total.saturating_sub(visible);
         let track_h = GRID_HEIGHT - 2.0;
-        let thumb_h = if total <= visible { track_h } else { (track_h * (visible as f32 / total as f32)).max(20.0) };
+        let thumb_h = if total <= visible { track_h } else { (track_h * (visible as f32 / total as f32)).max(24.0) };
         let thumb_top = if max_scroll == 0 { 0.0 } else { (track_h - thumb_h) * (self.scroll as f32 / max_scroll as f32) };
         div()
             .id("prop-scroll")
             .relative()
             .w(px(SCROLLBAR_WIDTH))
             .h_full()
-            .bg(rgb(SCROLL_TRACK))
+            .rounded_r(px(6.0))
+            .bg(rgb(TRAY_BG))
             .border_l_1()
-            .border_color(rgb(PAGE_FRAME))
-            .child(div().absolute().left(px(2.0)).right(px(2.0)).top(px(thumb_top)).h(px(thumb_h)).bg(rgb(SCROLL_THUMB)))
+            .border_color(rgb(TRAY_BORDER))
+            .cursor_pointer()
+            .child(
+                div()
+                    .absolute()
+                    .left(px(3.0))
+                    .right(px(3.0))
+                    .top(px(thumb_top + 3.0))
+                    .h(px((thumb_h - 6.0).max(16.0)))
+                    .rounded_full()
+                    .bg(rgb(ACCENT_BG))
+                    .border_1()
+                    .border_color(rgb(SURFACE_BORDER)),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
                     if max_scroll == 0 {
                         return;
                     }
-                    let y = f32::from(event.position.y) - CAPTION.0 - OUTER_PAD - TAB_HEIGHT - PAGE_INSET;
+                    let y = f32::from(event.position.y) - CAPTION.0 - OUTER_PAD - TAB_HEIGHT - TAB_GAP - PAGE_INSET - 2.0;
                     let ratio = (y / track_h).clamp(0.0, 1.0);
                     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to 0..=max_scroll")]
                     let next = (ratio * max_scroll as f32).round() as usize;
@@ -1691,43 +2023,57 @@ impl PropertyDialog {
     }
 
     fn render_comments(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let width = CLIENT_WIDTH - OUTER_PAD * 2.0 - PAGE_INSET * 2.0;
-        let height = GRID_HEIGHT + DESC_GAP + DESC_HEIGHT;
+        let width = CLIENT_WIDTH - OUTER_PAD * 2.0 - PAGE_INSET * 2.0 - 2.0;
+        let height = GRID_HEIGHT;
         let visible = Self::visible_comment_lines();
         let (caret_line, caret_col) = self.comment.line_col(self.comment.caret);
         let lines: Vec<&str> = self.comment.text.split('\n').collect();
-        let mut body = div().flex().flex_col().size_full().p(px(5.0)).overflow_hidden();
-        for (idx, line) in lines.iter().enumerate().skip(self.comment.scroll_line).take(visible) {
-            if idx == caret_line {
-                let mut before = String::new();
-                let mut after = String::new();
-                for (c_idx, ch) in line.chars().enumerate() {
-                    if c_idx < caret_col {
-                        before.push(ch);
-                    } else {
-                        after.push(ch);
+        let is_empty = self.comment.text.is_empty();
+        let mut body = div().flex().flex_col().size_full().p(px(10.0)).overflow_hidden();
+        if is_empty {
+            body = body.child(
+                div()
+                    .h(px(COMMENT_LINE_HEIGHT))
+                    .flex()
+                    .items_center()
+                    .child(div().w(px(1.0)).h(px(14.0)).bg(rgb(INK_PRIMARY)))
+                    .child(div().ml(px(2.0)).text_color(rgb(INK_DISABLED)).child(Self::empty_comment_placeholder())),
+            );
+        } else {
+            for (idx, line) in lines.iter().enumerate().skip(self.comment.scroll_line).take(visible) {
+                if idx == caret_line {
+                    let mut before = String::new();
+                    let mut after = String::new();
+                    for (c_idx, ch) in line.chars().enumerate() {
+                        if c_idx < caret_col {
+                            before.push(ch);
+                        } else {
+                            after.push(ch);
+                        }
                     }
+                    body = body.child(
+                        div()
+                            .h(px(COMMENT_LINE_HEIGHT))
+                            .flex()
+                            .items_center()
+                            .child(before)
+                            .child(div().w(px(1.0)).h(px(14.0)).bg(rgb(INK_PRIMARY)))
+                            .child(after),
+                    );
+                } else {
+                    body = body.child(div().h(px(COMMENT_LINE_HEIGHT)).flex().items_center().child((*line).to_owned()));
                 }
-                body = body.child(
-                    div()
-                        .h(px(COMMENT_LINE_HEIGHT))
-                        .flex()
-                        .items_center()
-                        .child(before)
-                        .child(div().w(px(1.0)).h(px(13.0)).bg(rgb(TEXT.0)))
-                        .child(after),
-                );
-            } else {
-                body = body.child(div().h(px(COMMENT_LINE_HEIGHT)).flex().items_center().child((*line).to_owned()));
             }
         }
         div()
             .id("prop-comments")
             .w(px(width))
             .h(px(height))
-            .bg(rgb(FIELD))
+            .rounded(px(7.0))
+            .bg(rgb(TRAY_BG))
             .border_1()
-            .border_color(rgb(PAGE_FRAME))
+            .border_color(rgb(SURFACE_BORDER))
+            .cursor_text()
             .child(body)
             .on_mouse_down(
                 MouseButton::Left,
@@ -1740,34 +2086,46 @@ impl PropertyDialog {
     }
 
     fn render_buttons(&self, cx: &mut Context<Self>) -> Div {
-        let bw = dlu_x(BUTTON_SIZE.0);
-        let bh = dlu_y(BUTTON_SIZE.1);
-        let button =
-            |id: &'static str, label: &'static str, default: bool, action: fn(&mut Self, &mut Window, &mut Context<Self>)| {
-                div()
-                    .id(id)
-                    .w(px(bw))
-                    .h(px(bh))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(rgb(FIELD))
-                    .hover(|d| d.bg(rgb(FOCUS.1)))
-                    .when(default, |d| d.border(px(THICK)).border_color(rgb(FOCUS.0)))
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, window, cx| action(this, window, cx)))
-            };
+        let bh = 30.0;
+        let button = |id: &'static str, label: &'static str, action: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+            div()
+                .id(id)
+                .min_w(px(82.0))
+                .h(px(bh))
+                .px(px(14.0))
+                .rounded(px(6.0))
+                .border_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_size(px(12.5))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .bg(rgb(PILL_BG))
+                .border_color(rgb(SURFACE_BORDER))
+                .text_color(rgb(INK_PRIMARY))
+                .hover(|h| h.bg(rgb(HOVER_BG)).border_color(rgb(ACCENT_BORDER)))
+                .active(|d| d.bg(rgb(PRESSED_BG)))
+                .child(label)
+                .on_click(cx.listener(move |this, _, window, cx| action(this, window, cx)))
+        };
         let scan_button = div()
             .id("prop-scan-meta")
             .h(px(bh))
-            .px(px(10.0))
+            .px(px(12.0))
+            .rounded(px(6.0))
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgb(FIELD))
+            .bg(rgb(PILL_BG))
             .border_1()
-            .border_color(rgb(PAGE_FRAME))
-            .hover(|d| d.bg(rgb(FOCUS.1)))
+            .border_color(rgb(SURFACE_BORDER))
+            .text_size(px(12.5))
+            .text_color(rgb(INK_PRIMARY))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .hover(|d| d.bg(rgb(HOVER_BG)).border_color(rgb(ACCENT_BORDER)))
+            .active(|d| d.bg(rgb(PRESSED_BG)))
+            .cursor_pointer()
             .child(Self::scan_metadata_label())
             .on_click(cx.listener(|this, _, window, cx| this.scan_metadata(window, cx)));
         let left = div()
@@ -1777,16 +2135,28 @@ impl PropertyDialog {
             .overflow_hidden()
             .child(scan_button)
             .when_some(self.scan_status.as_ref(), |d, status| {
-                d.child(div().text_size(px(11.0)).text_color(rgb(INACTIVE_TAB_TEXT)).child(status.clone()))
+                d.child(div().text_size(px(11.0)).text_color(rgb(INK_MUTED)).child(status.clone()))
             });
         let right = div()
             .flex()
             .items_center()
             .gap(px(BUTTON_GAP))
-            .child(button("prop-ok", i18n::string(OK_LABEL), true, |this, window, cx| this.finish(true, window, cx)))
-            .child(button("prop-cancel", i18n::dialog(329, "Cancel"), false, |this, window, cx| this.finish(false, window, cx)))
-            .child(button("prop-help", Self::help_label(), false, |_, _, cx| cx.open_url(HELP_URL)));
-        div().h(px(BUTTON_ROW_HEIGHT)).w_full().flex().items_center().justify_between().child(left).child(right)
+            .child(button("prop-help", Self::help_label(), |_, _, cx| cx.open_url(HELP_URL)))
+            .child(button("prop-cancel", i18n::dialog(329, "Cancel"), |this, window, cx| this.finish(false, window, cx)))
+            .child(button("prop-ok", i18n::string(OK_LABEL), |this, window, cx| this.finish(true, window, cx)));
+        div()
+            .h(px(BUTTON_ROW_HEIGHT))
+            .w_full()
+            .px(px(16.0))
+            .rounded_b(px(DIALOG_RADIUS))
+            .bg(rgb(CHROME_BG))
+            .border_t_1()
+            .border_color(rgb(CHROME_BORDER))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(left)
+            .child(right)
     }
 }
 
@@ -1802,26 +2172,42 @@ impl Render for PropertyDialog {
             Tab::BasicInfo => self.render_basic_info(cx).into_any_element(),
             Tab::Comments => self.render_comments(cx).into_any_element(),
         };
-        let page =
-            div().w_full().flex_1().bg(rgb(BAR)).border_1().border_color(rgb(PAGE_FRAME)).p(px(PAGE_INSET)).child(page_content);
-        let client = div()
-            .w(px(CLIENT_WIDTH))
-            .h(px(CLIENT_HEIGHT))
-            .bg(rgb(BAR))
+        let page = div()
+            .w_full()
+            .flex_1()
+            .rounded(px(8.0))
+            .bg(rgb(SUBBAR_BG))
+            .border_1()
+            .border_color(rgb(CHROME_BORDER))
+            .p(px(PAGE_INSET))
+            .child(page_content);
+        let body = div()
+            .w_full()
+            .flex_1()
             .px(px(OUTER_PAD))
-            .pt(px(OUTER_PAD))
+            .py(px(OUTER_PAD))
             .flex()
             .flex_col()
             .child(self.render_tabs(cx))
-            .child(page)
+            .child(page);
+        let client = div()
+            .w(px(CLIENT_WIDTH))
+            .h(px(CLIENT_HEIGHT))
+            .rounded_b(px(DIALOG_RADIUS))
+            .bg(rgb(SURFACE))
+            .flex()
+            .flex_col()
+            .child(body)
             .child(self.render_buttons(cx));
         div()
             .id("property-dialog")
+            .relative()
             .size_full()
+            .rounded(px(DIALOG_RADIUS))
             .flex()
             .flex_col()
-            .bg(rgb(BAR))
-            .text_color(rgb(TEXT.0))
+            .bg(rgb(SURFACE))
+            .text_color(rgb(INK_PRIMARY))
             .text_size(px(12.0))
             .font_family(crate::fonts::UI_FONT)
             .track_focus(&self.focus)
@@ -1829,6 +2215,7 @@ impl Render for PropertyDialog {
             .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| this.on_wheel(event, cx)))
             .child(render_caption(i18n::string(TITLE), |this: &mut Self, window, cx| this.finish(false, window, cx), cx))
             .child(client)
+            .child(dialog_frame())
     }
 }
 
@@ -1884,7 +2271,10 @@ impl Shell {
 mod tests {
     use margrete_model::{Chart, ChartMeta, Difficulty, LongAttr, Note, NoteKind, Tick};
 
-    use super::{Draft, EX_PREFIX, Group, MultiEdit, Prop, Row, field_color_name, has_notes_outside_field, leading_int};
+    use super::{
+        Draft, EX_PREFIX, EditorKind, Group, MultiEdit, Prop, Row, field_color_name, format_float, has_notes_outside_field,
+        leading_int,
+    };
 
     #[test]
     fn difficulty_and_exver_control_conditional_rows() {
@@ -2007,5 +2397,22 @@ mod tests {
         assert_eq!(draft.meta.comment, "Picard");
         assert_eq!(draft.meta.genre, "ORIGINAL");
         assert_eq!(draft.meta.designer, "Mapper");
+    }
+
+    #[test]
+    fn file_properties_use_file_picker_editor_and_format_floats_cleanly() {
+        for prop in [Prop::BgmFile, Prop::Jacket, Prop::Background, Prop::FieldBackground] {
+            assert_eq!(prop.editor(), EditorKind::File);
+            assert_ne!(prop.file_prompt(), "");
+        }
+        assert_eq!(Prop::Genre.editor(), EditorKind::EditableCombo);
+        assert_eq!(Prop::Difficulty.editor(), EditorKind::StrictCombo);
+
+        assert_eq!(format_float(0.0), "0");
+        assert_eq!(format_float(-0.0), "0");
+        assert_eq!(format_float(120.0), "120");
+        assert_eq!(format_float(14.5), "14.5");
+        assert_eq!(format_float(-0.025), "-0.025");
+        assert_eq!(format_float(100.0), "100");
     }
 }

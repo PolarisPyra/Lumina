@@ -19,16 +19,19 @@
 
 
 use gpui::{
-    App, Bounds, Div, FocusHandle, Focusable, KeyDownEvent, MouseButton, Pixels, Point, PromptLevel, Size, Stateful, WeakEntity,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowOptions, div, point, prelude::*, px,
-    rgb, size,
+    App, Bounds, Div, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, Pixels, Point, PromptLevel, Size, Stateful,
+    WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowOptions, div, point,
+    prelude::*, px, rgb, rgba, size,
 };
 use margrete_edit::{NotePath, attributes, events};
 use margrete_model::{CRUSH_HEAD_ONLY, TICKS_PER_BAR, Tick, TimeSignature};
 
 use super::Shell;
 use super::bookmark_dialog::mnemonic;
-use super::menubar::{BAR, MENU_BORDER, TEXT, frame, runs};
+use super::menubar::{
+    ACCENT_BG, ACCENT_BORDER, ACCENT_INK, CHROME_BG, CHROME_BORDER, DIVIDER, HOVER_BG, INK_DISABLED, INK_MUTED, INK_PRIMARY,
+    PILL_BG, PRESSED_BG, SUBBAR_BG, SURFACE, SURFACE_BORDER, TRAY_BG, popup_shadow, runs,
+};
 use crate::i18n;
 
 /// Titles of the dialogs (templates 319 and 317).
@@ -72,112 +75,72 @@ const RADIOS: [(Choice, i18n::Text, (i32, i32, i32)); 3] = [
 const RADIO_HEIGHT: i32 = 10;
 pub(super) const BUTTON_SIZE: (i32, i32) = (50, 14);
 
-/// Height of the caption Margrete draws itself (`CMargreteCustomWndFrame`), and the space left of
-/// its title.
-pub(super) const CAPTION: (f32, f32) = (22.0, 4.0);
-/// Where the caption's close glyph is, from the right edge of the window and from its top, and
-/// the size of the square around it that takes clicks; the square was not measured.
-const CLOSE_GLYPH: (f32, f32) = (18.0, 5.0);
-const CLOSE_BUTTON: f32 = 22.0;
+/// Outer corner radius of all dialog cards, and inner radius for flush bars inside a 1px border.
+pub(super) const DIALOG_RADIUS: f32 = 10.0;
+pub(super) const DIALOG_INNER_RADIUS: f32 = 9.0;
+/// Height of the custom dialog titlebar and the space left of its title.
+pub(super) const CAPTION: (f32, f32) = (34.0, 14.0);
+/// Close button width and hover/active tints shared by dialog titlebars.
+const CLOSE_BUTTON_WIDTH: f32 = 36.0;
+pub(super) const CLOSE_HOVER: u32 = 0xc4_2b1c;
+pub(super) const CLOSE_ACTIVE: u32 = 0x9b_1c1c;
 /// Width and height of the close glyph.
-const CLOSE_GLYPH_SIZE: f32 = 12.0;
-/// Runs of the close glyph's solid pixels and of its smoothed edge, and their colors.
-const CLOSE_CORE: [(u8, u8, u8); 18] = [
-    (1, 1, 1),
-    (10, 1, 1),
-    (2, 2, 1),
-    (9, 2, 1),
-    (3, 3, 1),
-    (8, 3, 1),
-    (4, 4, 1),
-    (7, 4, 1),
-    (5, 5, 2),
-    (5, 6, 2),
-    (4, 7, 1),
-    (7, 7, 1),
-    (3, 8, 1),
-    (8, 8, 1),
-    (2, 9, 1),
-    (9, 9, 1),
-    (1, 10, 1),
-    (10, 10, 1),
+const CLOSE_GLYPH_SIZE: f32 = 10.0;
+/// Runs of the crisp 10x10 close cross.
+const CLOSE_CROSS: [(u8, u8, u8); 16] = [
+    (0, 0, 2),
+    (8, 0, 2),
+    (0, 1, 3),
+    (7, 1, 3),
+    (1, 2, 3),
+    (6, 2, 3),
+    (2, 3, 6),
+    (3, 4, 4),
+    (3, 5, 4),
+    (2, 6, 6),
+    (1, 7, 3),
+    (6, 7, 3),
+    (0, 8, 3),
+    (7, 8, 3),
+    (0, 9, 2),
+    (8, 9, 2),
 ];
-const CLOSE_EDGE: [(u8, u8, u8); 30] = [
-    (2, 1, 1),
-    (9, 1, 1),
-    (1, 2, 1),
-    (3, 2, 1),
-    (8, 2, 1),
-    (10, 2, 1),
-    (2, 3, 1),
-    (4, 3, 1),
-    (7, 3, 1),
-    (9, 3, 1),
-    (3, 4, 1),
-    (5, 4, 2),
-    (8, 4, 1),
-    (4, 5, 1),
-    (7, 5, 1),
-    (4, 6, 1),
-    (7, 6, 1),
-    (3, 7, 1),
-    (5, 7, 2),
-    (8, 7, 1),
-    (2, 8, 1),
-    (4, 8, 1),
-    (7, 8, 1),
-    (9, 8, 1),
-    (1, 9, 1),
-    (3, 9, 1),
-    (8, 9, 1),
-    (10, 9, 1),
-    (2, 10, 1),
-    (9, 10, 1),
-];
-const CLOSE_COLORS: (u32, u32) = (0xfa_fafa, 0x78_7878);
 /// Height of a closed combo box in pixels; Windows sizes it from the font, not the template.
 pub(super) const COMBO_HEIGHT: f32 = 22.0;
 /// Space left of the text of the numerator's edit field and of the denominator's text, and the
 /// top and height of the edit field's selection.
-pub(super) const COMBO_TEXT: (f32, f32) = (6.0, 3.0);
-pub(super) const EDIT_LINE: (f32, f32) = (3.0, 13.0);
+pub(super) const COMBO_TEXT: (f32, f32) = (6.0, 6.0);
+pub(super) const EDIT_LINE: (f32, f32) = (4.0, 14.0);
 /// Width of the part of the numerator's combo box at its right end that opens its list.
 pub(super) const DROP_BUTTON: f32 = 17.0;
 /// Where the arrow of a combo box is, from its top left corner.
 pub(super) const COMBO_ARROW: (f32, f32) = (71.0, 10.0);
 /// Height of the etched line.
-const LINE_HEIGHT: f32 = 2.0;
-/// Where the box of a radio button is, from the left of the button, and its size; it is centered
-/// vertically, rounded down. The space left of the label.
-const RADIO_BOX: (f32, f32) = (2.0, 13.0);
-const RADIO_LABEL: f32 = 20.0;
-/// Runs of the dot of the checked radio button, from the box's top left corner.
-const RADIO_DOT: [(u8, u8, u8); 5] = [(5, 4, 3), (4, 5, 5), (4, 6, 5), (4, 7, 5), (5, 8, 3)];
-/// Width of the frame of the default button and of a combo box with the focus.
-pub(super) const THICK: f32 = 2.0;
+const LINE_HEIGHT: f32 = 1.0;
+/// Where the circle of a radio button is, from the left of the button, and its size; it is
+/// centered vertically, rounded down. The space left of the label.
+const RADIO_BOX: (f32, f32) = (2.0, 14.0);
+const RADIO_LABEL: f32 = 22.0;
 /// Line spacing of the static text, measured under Wine, whose substitute for Segoe UI is
 /// smaller than the font the port draws with.
 pub(super) const LINE_SPACING: f32 = 14.0;
 /// Height of an entry of a drop-down list and the space left of its text; the list has a
 /// border of a pixel.
-pub(super) const LIST_ENTRY: (f32, f32) = (14.0, 1.0);
+pub(super) const LIST_ENTRY: (f32, f32) = (20.0, 8.0);
 
-/// Fill of the combo boxes and buttons.
-pub(super) const FIELD: u32 = 0x38_3838;
-/// Frame and fill of a combo box with the focus and of the default button, and the fill of a
-/// button under the pointer.
-pub(super) const FOCUS: (u32, u32) = (0x70_7070, 0x4d_4d4d);
-/// The etched line.
-const LINE: u32 = 0x6a_6a6a;
-/// Text and arrow of a disabled combo box, which is filled like the dialog.
-const DISABLED: (u32, u32) = (0x6a_6a6a, TEXT.2);
+/// Fill of resting buttons and legacy fields.
+pub(super) const FIELD: u32 = PILL_BG;
+/// The separator line between numerator and denominator.
+const LINE: u32 = DIVIDER;
+/// Text and arrow of a disabled combo box.
+const DISABLED: (u32, u32) = (INK_DISABLED, INK_DISABLED);
 /// Fill and text of the selection of the edit field, and its caret.
-pub(super) const SELECTION: (u32, u32) = (0x30_96fa, 0xff_ffff);
-pub(super) const CARET: u32 = 0xc7_c7c7;
+pub(super) const SELECTION: (u32, u32) = (0x3e_4150, ACCENT_INK);
+pub(super) const CARET: u32 = INK_PRIMARY;
 /// Border, fill and text of a drop-down list, and the fill and text of its entry under the
 /// pointer.
-pub(super) const LIST_COLORS: (u32, u32, u32) = (0x9e_9e9e, 0x38_3838, 0xd6_d6d6);
-pub(super) const LIST_HOT: (u32, u32) = (0x30_96fa, 0xff_ffff);
+pub(super) const LIST_COLORS: (u32, u32, u32) = (SURFACE_BORDER, SURFACE, INK_PRIMARY);
+pub(super) const LIST_HOT: (u32, u32) = (ACCENT_BG, ACCENT_INK);
 
 /// Runs of the arrow of a combo box.
 pub(super) const ARROW: [(u8, u8, u8); 3] = [(0, 0, 5), (1, 1, 3), (2, 2, 1)];
@@ -758,19 +721,20 @@ impl FractionDialog {
     }
 
     /// A combo box: an edit field with a drop-down button, or in the snap dialog the
-    /// denominator's drop-down list, which is framed thicker while it has the focus. A disabled
-    /// one is filled like the dialog, with grey text, and ignores the mouse.
+    /// denominator's drop-down list. A disabled one is dimmed and ignores the mouse.
     fn render_combo(&self, field: Field, cx: &mut Context<Self>) -> impl IntoElement {
         let at = field.combo_at();
         let focused = self.focused == field;
         let editable = self.kind.editable(field);
         let enabled = self.combos;
-        let thick = focused && !editable;
-        let outline = if thick {
-            div().absolute().inset_0().border(px(THICK)).border_color(rgb(FOCUS.0)).bg(rgb(FOCUS.1))
+        let (fill, border) = if !enabled {
+            (SUBBAR_BG, CHROME_BORDER)
+        } else if focused {
+            (0x16_171d, ACCENT_BORDER)
         } else {
-            div().absolute().inset_0().child(frame(MENU_BORDER, if enabled { FIELD } else { BAR }, true))
+            (TRAY_BG, SURFACE_BORDER)
         };
+        let outline = div().absolute().inset_0().rounded(px(5.0)).bg(rgb(fill)).border_1().border_color(rgb(border));
         let text = if editable {
             self.render_edit(field, focused).into_any_element()
         } else {
@@ -785,7 +749,7 @@ impl FractionDialog {
                 .child(self.denominator.text.clone())
                 .into_any_element()
         };
-        let arrow_color = if enabled { TEXT.0 } else { DISABLED.1 };
+        let arrow_color = if enabled { INK_MUTED } else { DISABLED.1 };
         let arrow = div().absolute().left(px(COMBO_ARROW.0)).top(px(COMBO_ARROW.1)).children(runs(&ARROW, rgb(arrow_color)));
         let press = move |this: &mut Self, event: &gpui::MouseDownEvent, window: &mut Window, cx: &mut Context<Self>| {
             this.focused = field;
@@ -807,6 +771,8 @@ impl FractionDialog {
             .top(at.y)
             .w(px(dlu_x(COMBO_WIDTH)))
             .h(px(COMBO_HEIGHT))
+            .when(enabled && !editable, gpui::Styled::cursor_pointer)
+            .when(enabled && editable, gpui::Styled::cursor_text)
             .when(!enabled, |combo| combo.text_color(rgb(DISABLED.0)))
             .child(outline)
             .child(text)
@@ -814,7 +780,7 @@ impl FractionDialog {
             .when(enabled, |combo| combo.on_mouse_down(MouseButton::Left, cx.listener(press)))
     }
 
-    /// A radio button of dialog 571: a box, with a dot while it is checked, and its label. A
+    /// A radio button of dialog 571: a circle, with a dot while it is checked, and its label. A
     /// click checks it, takes the focus and enables the combo boxes only for Custom
     /// (`FUN_140004e70`).
     fn render_radio(
@@ -826,13 +792,20 @@ impl FractionDialog {
     ) -> Stateful<Div> {
         let height = dlu_y(RADIO_HEIGHT);
         let (offset, side) = RADIO_BOX;
+        let checked = self.choice == choice;
         let radio_box = div()
             .absolute()
             .left(px(offset))
             .top(px(((height - side) / 2.0).floor()))
             .size(px(side))
-            .child(div().absolute().inset_0().border_1().border_color(rgb(FOCUS.0)))
-            .when(self.choice == choice, |radio_box| radio_box.children(runs(&RADIO_DOT, rgb(TEXT.0))));
+            .rounded_full()
+            .bg(rgb(if checked { ACCENT_BG } else { TRAY_BG }))
+            .border_1()
+            .border_color(rgb(if checked { ACCENT_BORDER } else { SURFACE_BORDER }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(checked, |radio_box| radio_box.child(div().size(px(6.0)).rounded_full().bg(rgb(ACCENT_INK))));
         div()
             .id(("crush-radio", choice as usize))
             .absolute()
@@ -840,6 +813,7 @@ impl FractionDialog {
             .top(px(dlu_y(top)))
             .w(px(dlu_x(width)))
             .h(px(height))
+            .cursor_pointer()
             .child(radio_box)
             .child(
                 div()
@@ -874,7 +848,7 @@ impl FractionDialog {
         div().absolute().left(px(COMBO_TEXT.0)).top(px(EDIT_LINE.0)).child(edit_line(self.edit(field), focused, EDIT_LINE.1))
     }
 
-    /// A push button, framed while it is the default button and filled lighter under the pointer.
+    /// A unified modern push button.
     fn render_button(&self, field: Field, cx: &mut Context<Self>) -> impl IntoElement {
         let [confirm, cancel] = self.kind.buttons();
         let [confirm_label, cancel_label] = self.kind.button_labels();
@@ -882,8 +856,6 @@ impl FractionDialog {
             Field::Confirm => (confirm, confirm_label),
             _ => (cancel, cancel_label),
         };
-        // The focused button is the default one; while a combo box has the focus, Confirm is.
-        let default = self.focused == field || (field == Field::Confirm && self.focused != Field::Cancel);
         div()
             .id(("snap-button", field as usize))
             .absolute()
@@ -891,12 +863,18 @@ impl FractionDialog {
             .top(px(dlu_y(top)))
             .w(px(dlu_x(BUTTON_SIZE.0)))
             .h(px(dlu_y(BUTTON_SIZE.1)))
+            .rounded(px(6.0))
             .flex()
             .items_center()
             .justify_center()
+            .cursor_pointer()
+            .border_1()
             .bg(rgb(FIELD))
-            .hover(|button| button.bg(rgb(FOCUS.1)))
-            .when(default, |button| button.border(px(THICK)).border_color(rgb(FOCUS.0)))
+            .border_color(rgb(SURFACE_BORDER))
+            .text_color(rgb(INK_PRIMARY))
+            .font_weight(FontWeight::MEDIUM)
+            .hover(|button| button.bg(rgb(HOVER_BG)).border_color(rgb(ACCENT_BORDER)))
+            .active(|button| button.bg(rgb(PRESSED_BG)))
             .child(label)
             .on_mouse_down(
                 MouseButton::Left,
@@ -928,6 +906,7 @@ impl Render for FractionDialog {
                 .w(px(dlu_x(width)))
                 .h(px(dlu_y(height)))
                 .line_height(px(LINE_SPACING))
+                .text_color(rgb(INK_MUTED))
                 .child(text)
         });
         let mut radios = Vec::new();
@@ -943,11 +922,24 @@ impl Render for FractionDialog {
             .w(px(dlu_x(LINE_AT.2)))
             .h(px(LINE_HEIGHT))
             .bg(rgb(LINE));
+        let confirm_top = dlu_y(self.kind.buttons()[0].1);
+        let footer = div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(px(confirm_top - 10.0))
+            .bottom_0()
+            .rounded_b(px(DIALOG_RADIUS))
+            .bg(rgb(CHROME_BG))
+            .border_t_1()
+            .border_color(rgb(CHROME_BORDER));
         let client = div()
             .relative()
             .w(client_size(self.kind).width)
             .h(client_size(self.kind).height)
-            .bg(rgb(BAR))
+            .rounded_b(px(DIALOG_RADIUS))
+            .bg(rgb(SURFACE))
+            .child(footer)
             .children(prompt)
             .children(radios)
             .child(line)
@@ -955,13 +947,22 @@ impl Render for FractionDialog {
             .child(self.render_combo(Field::Denominator, cx))
             .child(self.render_button(Field::Confirm, cx))
             .child(self.render_button(Field::Cancel, cx));
+        let frame_box = div()
+            .relative()
+            .rounded(px(DIALOG_RADIUS))
+            .bg(rgb(SURFACE))
+            .flex()
+            .flex_col()
+            .child(render_caption(self.kind.title(), |this: &mut Self, window, cx| this.finish(false, window, cx), cx))
+            .child(client)
+            .child(dialog_frame());
         div()
             .id("snap-dialog")
             .relative()
             .size_full()
             .flex()
             .flex_col()
-            .text_color(rgb(TEXT.0))
+            .text_color(rgb(INK_PRIMARY))
             .text_size(px(12.0))
             .font_family(crate::fonts::UI_FONT)
             .track_focus(&self.focus)
@@ -974,10 +975,15 @@ impl Render for FractionDialog {
                     cx.notify();
                 }),
             )
-            .child(render_caption(self.kind.title(), |this: &mut Self, window, cx| this.finish(false, window, cx), cx))
-            .child(client)
+            .child(frame_box)
             .children(self.list.map(|list| self.render_list(list, cx)))
     }
+}
+
+/// Crisp 1px rounded perimeter border overlaid on client-decorated floating dialog windows
+/// without shifting inner coordinates.
+pub(super) fn dialog_frame() -> Div {
+    div().absolute().inset_0().rounded(px(DIALOG_RADIUS)).border_1().border_color(rgb(SURFACE_BORDER))
 }
 
 /// The text of `edit` on one line `height` pixels high, with its selection and, while it has the
@@ -1008,8 +1014,8 @@ pub(super) fn edit_line(edit: &Edit, focused: bool, height: f32) -> Div {
         .child(after.to_owned())
 }
 
-/// The caption of a dialog: `title`, and a close glyph that runs `close`. Dragging the caption
-/// moves the window.
+/// The modern dark-zinc caption of a dialog: `title`, and a close button that runs `close`.
+/// Dragging the caption moves the window.
 pub(super) fn render_caption<T: 'static>(
     title: &'static str,
     close: fn(&mut T, &mut Window, &mut Context<T>),
@@ -1017,28 +1023,34 @@ pub(super) fn render_caption<T: 'static>(
 ) -> impl IntoElement {
     let close = div()
         .id("snap-close")
-        .absolute()
-        .top(px(CLOSE_GLYPH.1 - (CLOSE_BUTTON - CLOSE_GLYPH_SIZE) / 2.0))
-        .right(px(CLOSE_GLYPH.0 - (CLOSE_BUTTON - CLOSE_GLYPH_SIZE) / 2.0))
-        .size(px(CLOSE_BUTTON))
-        .child(
-            div()
-                .absolute()
-                .left(px((CLOSE_BUTTON - CLOSE_GLYPH_SIZE) / 2.0))
-                .top(px((CLOSE_BUTTON - CLOSE_GLYPH_SIZE) / 2.0))
-                .children(runs(&CLOSE_EDGE, rgb(CLOSE_COLORS.1)))
-                .children(runs(&CLOSE_CORE, rgb(CLOSE_COLORS.0))),
-        )
+        .w(px(CLOSE_BUTTON_WIDTH))
+        .h_full()
+        .rounded_tr(px(DIALOG_RADIUS))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(CLOSE_HOVER)))
+        .active(|s| s.bg(rgb(CLOSE_ACTIVE)))
+        .child(div().relative().size(px(CLOSE_GLYPH_SIZE)).children(runs(&CLOSE_CROSS, rgb(INK_PRIMARY))))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(move |this, _, window, cx| close(this, window, cx)));
     div()
         .relative()
+        .w_full()
         .h(px(CAPTION.0))
         .pl(px(CAPTION.1))
+        .rounded_t(px(DIALOG_RADIUS))
         .flex()
+        .flex_row()
         .items_center()
-        .bg(rgb(BAR))
-        .text_color(rgb(TEXT.1))
+        .justify_between()
+        .bg(rgb(CHROME_BG))
+        .border_b_1()
+        .border_color(rgb(CHROME_BORDER))
+        .text_size(px(12.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(INK_PRIMARY))
         .child(title)
         .child(close)
         .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
@@ -1058,6 +1070,7 @@ impl FractionDialog {
                 .flex()
                 .items_center()
                 .whitespace_nowrap()
+                .cursor_pointer()
                 .when(index == list.hot, |entry| entry.bg(rgb(LIST_HOT.0)).text_color(rgb(LIST_HOT.1)))
                 .child(entry)
                 .on_hover(cx.listener(move |this, &entered, _, cx| {
@@ -1074,10 +1087,13 @@ impl FractionDialog {
             .left(at.x)
             .top(at.y + px(CAPTION.0 + COMBO_HEIGHT))
             .w(px(dlu_x(COMBO_WIDTH)))
+            .rounded(px(6.0))
+            .overflow_hidden()
             .border_1()
             .border_color(rgb(border))
             .bg(rgb(fill))
             .text_color(rgb(text))
+            .shadow(popup_shadow())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .children(entries)
     }
@@ -1158,7 +1174,7 @@ impl Shell {
     /// it brings the dialog to the front and closes the open list of this dialog.
     pub(super) fn render_dialog_cover(&self) -> Option<impl IntoElement> {
         let dialog = self.dialog?.0;
-        let cover = div().absolute().inset_0().occlude().on_any_mouse_down(move |_, _, cx| {
+        let cover = div().absolute().inset_0().bg(rgba(0x0000_0048)).occlude().on_any_mouse_down(move |_, _, cx| {
             if let Some(snap) = dialog.downcast::<FractionDialog>() {
                 snap.update(cx, |dialog, window, cx| {
                     dialog.close_list(window);

@@ -8,22 +8,20 @@
 // Rust guideline compliant 2026-10-09
 
 use gpui::{
-    App, AppContext as _, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, PromptButton, PromptHandle,
-    PromptLevel, PromptResponse, RenderablePromptHandle, Window, div, prelude::*, px, rgb, rgba,
+    App, AppContext as _, BoxShadow, EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, PromptButton,
+    PromptHandle, PromptLevel, PromptResponse, RenderablePromptHandle, Window, div, hsla, point, prelude::*, px, rgb, rgba,
 };
 
-use super::menubar::{BAR, MENU_BORDER, TEXT, runs};
+use super::menubar::{
+    ACCENT_BG, ACCENT_BORDER, ACCENT_INK, CHROME_BG, CHROME_BORDER, HOVER_BG, INK_MUTED, INK_PRIMARY, PILL_BG, PRESSED_BG,
+    SURFACE, SURFACE_BORDER, runs,
+};
+use super::snap_dialog::{CLOSE_ACTIVE, CLOSE_HOVER, DIALOG_INNER_RADIUS, DIALOG_RADIUS};
 
 /// Dialog title matching `Margrete.exe`'s message boxes.
 const TITLE: &str = "Margrete";
-/// Button background, hover, and active colors.
-const BUTTON_BG: u32 = 0x38_3838;
-const BUTTON_HOVER: u32 = 0x4a_4a4a;
-const BUTTON_ACTIVE: u32 = 0x2b_2b2b;
-/// Focused button border color.
-const BUTTON_FOCUS_BORDER: u32 = 0x70_7070;
-/// Dimmed backdrop behind the prompt.
-const BACKDROP: u32 = 0x0000_0070;
+/// Dimmed modal scrim behind the popup.
+const BACKDROP: u32 = 0x0000_00a8;
 /// Runs of the 10x10 close cross, matching `notice_dialog`.
 const CLOSE_CROSS: [(u8, u8, u8); 16] = [
     (0, 0, 2),
@@ -46,7 +44,7 @@ const CLOSE_CROSS: [(u8, u8, u8); 16] = [
 
 /// Registers Margrete's dark prompt renderer with [`App::set_prompt_builder`].
 pub(crate) fn build(
-    _level: PromptLevel,
+    level: PromptLevel,
     message: &str,
     detail: Option<&str>,
     actions: &[PromptButton],
@@ -55,6 +53,7 @@ pub(crate) fn build(
     cx: &mut App,
 ) -> RenderablePromptHandle {
     let view = cx.new(|cx| DarkPrompt {
+        level,
         message: message.to_owned(),
         detail: detail.map(ToOwned::to_owned),
         actions: actions.to_vec(),
@@ -65,6 +64,7 @@ pub(crate) fn build(
 }
 
 struct DarkPrompt {
+    level: PromptLevel,
     message: String,
     detail: Option<String>,
     actions: Vec<PromptButton>,
@@ -115,6 +115,142 @@ impl DarkPrompt {
         }
         cx.stop_propagation();
     }
+    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let cancel = self.cancel_index();
+        let close = div()
+            .id("prompt-close")
+            .w(px(36.0))
+            .h_full()
+            .rounded_tr(px(DIALOG_INNER_RADIUS))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(CLOSE_HOVER)))
+            .active(|s| s.bg(rgb(CLOSE_ACTIVE)))
+            .child(div().relative().size(px(10.0)).children(runs(&CLOSE_CROSS, rgb(INK_PRIMARY))))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.choose(cancel, cx);
+                }),
+            );
+
+        div()
+            .w_full()
+            .h(px(34.0))
+            .pl(px(14.0))
+            .rounded_t(px(DIALOG_INNER_RADIUS))
+            .bg(rgb(CHROME_BG))
+            .border_b_1()
+            .border_color(rgb(CHROME_BORDER))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .text_size(px(12.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(INK_PRIMARY))
+            .child(TITLE)
+            .child(close)
+    }
+
+    fn render_body(&self) -> impl IntoElement {
+        let (fill_color, rim_color, ink_color, glyph) = match self.level {
+            PromptLevel::Info if self.message.trim_end().ends_with('?') => (ACCENT_BG, ACCENT_BORDER, ACCENT_INK, "?"),
+            PromptLevel::Info => (ACCENT_BG, ACCENT_BORDER, ACCENT_INK, "i"),
+            PromptLevel::Warning => (0x45_2d0f, 0xf5_9e0b, 0xfc_d34d, "!"),
+            PromptLevel::Critical => (0x4a_1820, 0xef_4444, 0xfc_a5a5, "!"),
+        };
+        let badge = div()
+            .flex_shrink_0()
+            .size(px(32.0))
+            .rounded(px(16.0))
+            .bg(rgb(fill_color))
+            .border_1()
+            .border_color(rgb(rim_color))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(16.0))
+            .font_weight(FontWeight::BOLD)
+            .text_color(rgb(ink_color))
+            .child(glyph);
+
+        let text = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(ACCENT_INK))
+                    .child(self.message.clone()),
+            )
+            .children(
+                self.detail
+                    .clone()
+                    .map(|detail| div().text_size(px(12.5)).text_color(rgb(INK_MUTED)).child(detail)),
+            );
+
+        div()
+            .w_full()
+            .px(px(20.0))
+            .py(px(20.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(14.0))
+            .child(badge)
+            .child(text)
+    }
+
+    fn render_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w_full()
+            .px(px(16.0))
+            .py(px(12.0))
+            .rounded_b(px(DIALOG_INNER_RADIUS))
+            .bg(rgb(CHROME_BG))
+            .border_t_1()
+            .border_color(rgb(CHROME_BORDER))
+            .flex()
+            .flex_row()
+            .justify_end()
+            .gap(px(8.0))
+            .children(self.actions.iter().enumerate().map(|(ix, action)| {
+                div()
+                    .id(("prompt-action", ix))
+                    .min_w(px(86.0))
+                    .h(px(30.0))
+                    .px(px(14.0))
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgb(PILL_BG))
+                    .border_1()
+                    .border_color(rgb(SURFACE_BORDER))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(INK_PRIMARY))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(HOVER_BG)).border_color(rgb(ACCENT_BORDER)))
+                    .active(|s| s.bg(rgb(PRESSED_BG)))
+                    .child(action.label().clone())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.choose(ix, cx);
+                        }),
+                    )
+            }))
+    }
 }
 
 impl EventEmitter<PromptResponse> for DarkPrompt {}
@@ -127,94 +263,35 @@ impl Focusable for DarkPrompt {
 
 impl Render for DarkPrompt {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let cancel = self.cancel_index();
-        let close = div()
-            .id("prompt-close")
-            .w(px(28.0))
-            .h(px(28.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(BUTTON_BG)))
-            .active(|s| s.bg(rgb(BUTTON_ACTIVE)))
-            .child(div().relative().size(px(10.0)).children(runs(&CLOSE_CROSS, rgb(TEXT.0))))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.choose(cancel, cx);
-                }),
-            );
-
-        let header = div()
-            .w_full()
-            .h(px(28.0))
-            .pl(px(12.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .text_size(px(12.0))
-            .text_color(rgb(TEXT.0))
-            .child(TITLE)
-            .child(close);
-
-        let body = div()
-            .w_full()
-            .px(px(20.0))
-            .pt(px(12.0))
-            .pb(px(22.0))
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(div().text_size(px(14.0)).text_color(rgb(TEXT.0)).child(self.message.clone()))
-            .children(self.detail.clone().map(|detail| div().text_size(px(12.0)).text_color(rgb(TEXT.1)).child(detail)));
-
-        let buttons = div().w_full().px(px(16.0)).pb(px(14.0)).flex().flex_row().justify_end().gap(px(8.0)).children(
-            self.actions.iter().enumerate().map(|(ix, action)| {
-                let focused = ix == self.selected;
-                div()
-                    .id(("prompt-action", ix))
-                    .min_w(px(84.0))
-                    .h(px(26.0))
-                    .px(px(12.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(rgb(BUTTON_BG))
-                    .border_1()
-                    .border_color(rgb(if focused { BUTTON_FOCUS_BORDER } else { MENU_BORDER }))
-                    .text_size(px(12.0))
-                    .text_color(rgb(TEXT.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(BUTTON_HOVER)))
-                    .active(|s| s.bg(rgb(BUTTON_ACTIVE)))
-                    .child(action.label().clone())
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.choose(ix, cx);
-                        }),
-                    )
-            }),
-        );
-
         let dialog = div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
-            .min_w(px(330.0))
-            .max_w(px(460.0))
-            .bg(rgb(BAR))
+            .min_w(px(360.0))
+            .max_w(px(480.0))
+            .rounded(px(DIALOG_RADIUS))
+            .bg(rgb(SURFACE))
             .border_1()
-            .border_color(rgb(MENU_BORDER))
+            .border_color(rgb(SURFACE_BORDER))
+            .shadow(vec![
+                BoxShadow {
+                    color: hsla(0.0, 0.0, 0.0, 0.65),
+                    offset: point(px(0.0), px(18.0)),
+                    blur_radius: px(42.0),
+                    spread_radius: px(4.0),
+                },
+                BoxShadow {
+                    color: hsla(0.0, 0.0, 0.0, 0.45),
+                    offset: point(px(0.0), px(4.0)),
+                    blur_radius: px(12.0),
+                    spread_radius: px(0.0),
+                },
+            ])
             .flex()
             .flex_col()
             .cursor_default()
-            .child(header)
-            .child(body)
-            .child(buttons);
+            .child(self.render_header(cx))
+            .child(self.render_body())
+            .child(self.render_buttons(cx));
 
         div()
             .size_full()

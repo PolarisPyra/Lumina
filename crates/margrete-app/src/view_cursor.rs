@@ -34,6 +34,10 @@ pub enum ViewCursor {
     SizeWe,
     /// An up-down arrow (`IDC_SIZENS`).
     SizeNs,
+    /// A top-left to bottom-right diagonal arrow (`IDC_SIZENWSE`).
+    SizeNwse,
+    /// A top-right to bottom-left diagonal arrow (`IDC_SIZENESW`).
+    SizeNesw,
     /// A four-way arrow (`IDC_SIZEALL`).
     SizeAll,
     /// The Eraser tool's cursor (resource `0x214`).
@@ -71,6 +75,8 @@ impl ViewCursor {
             Self::Arrow | Self::NotAllowed => return None,
             Self::SizeWe => Source::Svg(include_bytes!("../assets/cursors/size-we.svg"), (8.5, 4.5)),
             Self::SizeNs => Source::Svg(include_bytes!("../assets/cursors/size-ns.svg"), (4.5, 8.5)),
+            Self::SizeNwse => Source::Svg(include_bytes!("../assets/cursors/size-nwse.svg"), (7.5, 7.5)),
+            Self::SizeNesw => Source::Svg(include_bytes!("../assets/cursors/size-nesw.svg"), (7.5, 7.5)),
             Self::SizeAll => Source::Svg(include_bytes!("../assets/cursors/size-all.svg"), (8.5, 8.5)),
             Self::Eraser => Source::Png(include_bytes!("../assets/cursors/cursor-214.png")),
             Self::Select => Source::Png(include_bytes!("../assets/cursors/cursor-215.png")),
@@ -274,9 +280,11 @@ fn pixel_scale(scale_factor: f32) -> u32 {
 mod tests {
     use super::*;
 
-    const DRAWN: [ViewCursor; 7] = [
+    const DRAWN: [ViewCursor; 9] = [
         ViewCursor::SizeWe,
         ViewCursor::SizeNs,
+        ViewCursor::SizeNwse,
+        ViewCursor::SizeNesw,
         ViewCursor::SizeAll,
         ViewCursor::Eraser,
         ViewCursor::Select,

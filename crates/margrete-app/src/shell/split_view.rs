@@ -199,7 +199,7 @@ impl Shell {
 
     /// Width of the splitter, which fills the frame's client area left of the right panes.
     fn splitter_width(&self, window: &Window) -> i32 {
-        (f32::from(window.viewport_size().width) - self.panes.right_width()) as i32
+        (f32::from(window.viewport_size().width) - self.panes.right_width() - 2.0 * super::panes::DOCK_PAD) as i32
     }
 
     /// Whether `position` is in the active view.

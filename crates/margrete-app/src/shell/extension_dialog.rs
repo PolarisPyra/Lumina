@@ -11,14 +11,17 @@
 // Rust guideline compliant 2026-10-09
 
 use gpui::{
-    App, Bounds, FocusHandle, Focusable, KeyDownEvent, MouseButton, Pixels, SharedString, WeakEntity, Window,
+    App, Bounds, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, Pixels, SharedString, WeakEntity, Window,
     WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowOptions, div, point, prelude::*, px, rgb,
     size,
 };
 
 use super::Shell;
-use super::menubar::{BAR, CHECK, MENU_BORDER, TEXT, frame, runs};
-use super::snap_dialog::{CAPTION, FIELD, FOCUS, LIST_HOT, THICK, dlu_x, dlu_y, render_caption};
+use super::menubar::{
+    ACCENT_BG, ACCENT_BORDER, ACCENT_INK, CHECK, CHROME_BG, CHROME_BORDER, HOVER_BG, INK_MUTED, INK_PRIMARY, PILL_BG, PRESSED_BG,
+    SURFACE, SURFACE_BORDER, TRAY_BG, TRAY_BORDER, runs,
+};
+use super::snap_dialog::{CAPTION, DIALOG_RADIUS, LIST_HOT, dlu_x, dlu_y, dialog_frame, render_caption};
 use crate::i18n;
 
 /// Title of the dialog (template 570).
@@ -110,7 +113,7 @@ impl ExtensionDialog {
             kind: WindowKind::Floating,
             is_resizable: false,
             is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Opaque,
+            window_background: WindowBackgroundAppearance::Transparent,
             window_decorations: Some(WindowDecorations::Client),
             app_id: Some("margrete".into()),
             ..Default::default()
@@ -165,7 +168,7 @@ impl ExtensionDialog {
         cx.notify();
     }
 
-    /// The list of extensions: a check box and the file name per row, the chosen row filled.
+    /// The list of extensions: a check box and the file name per row, the chosen row highlighted.
     fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let at = bounds_of(LIST_AT);
         let rows = self.rows.iter().enumerate().map(|(index, row)| {
@@ -175,10 +178,13 @@ impl ExtensionDialog {
                 .left(px(CHECK_BOX.0))
                 .top(px((ROW_HEIGHT - CHECK_BOX.1) / 2.0))
                 .size(px(CHECK_BOX.1))
+                .rounded(px(3.5))
+                .bg(rgb(if row.checked { ACCENT_BG } else { TRAY_BG }))
                 .border_1()
-                .border_color(rgb(TEXT.0))
+                .border_color(rgb(if row.checked { ACCENT_BORDER } else { SURFACE_BORDER }))
+                .cursor_pointer()
                 .when(row.checked, |check| {
-                    check.child(div().absolute().left(px(CHECK_SHIFT)).top(px(CHECK_SHIFT)).children(runs(&CHECK, rgb(TEXT.1))))
+                    check.child(div().absolute().left(px(CHECK_SHIFT)).top(px(CHECK_SHIFT)).children(runs(&CHECK, rgb(ACCENT_INK))))
                 })
                 .on_mouse_down(
                     MouseButton::Left,
@@ -193,18 +199,23 @@ impl ExtensionDialog {
             let text = div()
                 .absolute()
                 .left(px(CHECK_BOX.2))
+                .right(px(4.0))
                 .top_0()
                 .bottom_0()
                 .flex()
                 .items_center()
-                .px(px(1.0))
-                .when(chosen, |text| text.bg(rgb(LIST_HOT.0)).text_color(rgb(LIST_HOT.1)))
+                .px(px(4.0))
+                .when(chosen, |text| text.text_color(rgb(LIST_HOT.1)))
                 .child(row.name.clone());
             div()
                 .id(("extension-row", index))
                 .relative()
                 .h(px(ROW_HEIGHT))
+                .rounded(px(4.0))
                 .whitespace_nowrap()
+                .cursor_pointer()
+                .when(chosen, |r| r.bg(rgb(LIST_HOT.0)))
+                .hover(move |r| if chosen { r } else { r.bg(rgb(HOVER_BG)) })
                 .child(check)
                 .child(text)
                 .on_mouse_down(
@@ -216,7 +227,7 @@ impl ExtensionDialog {
                     }),
                 )
         });
-        let thick = self.focused == Field::List;
+        let focused = self.focused == Field::List;
         div()
             .id("extension-list")
             .absolute()
@@ -224,10 +235,12 @@ impl ExtensionDialog {
             .top(at.origin.y)
             .w(at.size.width)
             .h(at.size.height)
+            .p(px(2.0))
+            .rounded(px(6.0))
             .overflow_y_scroll()
-            .bg(rgb(FIELD))
-            .border(px(if thick { THICK } else { 1.0 }))
-            .border_color(rgb(if thick { FOCUS.0 } else { MENU_BORDER }))
+            .bg(rgb(TRAY_BG))
+            .border_1()
+            .border_color(rgb(if focused { ACCENT_BORDER } else { TRAY_BORDER }))
             .children(rows)
             .on_mouse_down(
                 MouseButton::Left,
@@ -238,14 +251,12 @@ impl ExtensionDialog {
             )
     }
 
-    /// A push button, framed while it is the default button and filled lighter under the pointer.
-    fn render_button(&self, field: Field, cx: &mut Context<Self>) -> impl IntoElement {
+    /// A push button with the unified modern dialog style.
+    fn render_button(field: Field, cx: &mut Context<Self>) -> impl IntoElement {
         let (at, label) = match field {
             Field::Confirm => (bounds_of(CONFIRM_AT), i18n::dialog(570, "Confirm")),
             _ => (bounds_of(CANCEL_AT), i18n::dialog(570, "Cancel")),
         };
-        // The focused button is the default one; while the list has the focus, Confirm is.
-        let default = self.focused == field || (field == Field::Confirm && self.focused == Field::List);
         div()
             .id(("extension-button", field as usize))
             .absolute()
@@ -253,12 +264,18 @@ impl ExtensionDialog {
             .top(at.origin.y)
             .w(at.size.width)
             .h(at.size.height)
+            .rounded(px(6.0))
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgb(FIELD))
-            .hover(|button| button.bg(rgb(FOCUS.1)))
-            .when(default, |button| button.border(px(THICK)).border_color(rgb(FOCUS.0)))
+            .cursor_pointer()
+            .border_1()
+            .bg(rgb(PILL_BG))
+            .border_color(rgb(SURFACE_BORDER))
+            .text_color(rgb(INK_PRIMARY))
+            .font_weight(FontWeight::MEDIUM)
+            .hover(|button| button.bg(rgb(HOVER_BG)).border_color(rgb(ACCENT_BORDER)))
+            .active(|button| button.bg(rgb(PRESSED_BG)))
             .child(label)
             .on_mouse_down(
                 MouseButton::Left,
@@ -275,7 +292,14 @@ impl ExtensionDialog {
 /// A static text at `at` in dialog units, without its mnemonic mark.
 fn render_label(at: [i32; 4], text: &'static str) -> impl IntoElement {
     let at = bounds_of(at);
-    div().absolute().left(at.origin.x).top(at.origin.y).w(at.size.width).whitespace_nowrap().child(text.replace('&', ""))
+    div()
+        .absolute()
+        .left(at.origin.x)
+        .top(at.origin.y)
+        .w(at.size.width)
+        .text_color(rgb(INK_MUTED))
+        .whitespace_nowrap()
+        .child(text.replace('&', ""))
 }
 
 /// A read-only edit field at `at` in dialog units showing `text`; a tall one wraps its lines.
@@ -287,9 +311,12 @@ fn render_edit(at: [i32; 4], text: SharedString) -> impl IntoElement {
         .top(at.origin.y)
         .w(at.size.width)
         .h(at.size.height)
+        .rounded(px(5.0))
         .overflow_hidden()
-        .child(frame(MENU_BORDER, FIELD, true))
-        .child(div().relative().pl(px(EDIT_INSET.0)).pt(px(EDIT_INSET.1)).pr(px(EDIT_INSET.0)).child(text))
+        .bg(rgb(TRAY_BG))
+        .border_1()
+        .border_color(rgb(TRAY_BORDER))
+        .child(div().relative().pl(px(EDIT_INSET.0 + 3.0)).pt(px(EDIT_INSET.1)).pr(px(EDIT_INSET.0 + 3.0)).child(text))
 }
 
 impl Focusable for ExtensionDialog {
@@ -302,11 +329,22 @@ impl Render for ExtensionDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let shown = self.chosen.and_then(|index| self.rows.get(index));
         let field = |pick: fn(&Row) -> &SharedString| shown.map(|row| pick(row).clone()).unwrap_or_default();
+        let footer = div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(px(dlu_y(CONFIRM_AT[1]) - 11.0))
+            .bottom_0()
+            .rounded_b(px(DIALOG_RADIUS))
+            .bg(rgb(CHROME_BG))
+            .border_t_1()
+            .border_color(rgb(CHROME_BORDER));
         let client = div()
             .relative()
             .w(px(dlu_x(CLIENT.0)))
             .h(px(dlu_y(CLIENT.1)))
-            .bg(rgb(BAR))
+            .rounded_b(px(DIALOG_RADIUS))
+            .bg(rgb(SURFACE))
             .child(render_label(AVAILABLE_AT, i18n::dialog(570, "&Available extentions:")))
             .child(self.render_list(cx))
             .child(render_label(NAME_LABEL_AT, i18n::dialog(570, "&Name:")))
@@ -315,21 +353,25 @@ impl Render for ExtensionDialog {
             .child(render_edit(DEVELOPER_AT, field(|row| &row.developer)))
             .child(render_label(DESCRIPTION_LABEL_AT, i18n::dialog(570, "D&escription:")))
             .child(render_edit(DESCRIPTION_AT, field(|row| &row.description)))
-            .child(self.render_button(Field::Confirm, cx))
-            .child(self.render_button(Field::Cancel, cx));
+            .child(footer)
+            .child(Self::render_button(Field::Confirm, cx))
+            .child(Self::render_button(Field::Cancel, cx));
         div()
             .id("extension-dialog")
+            .relative()
             .size_full()
+            .rounded(px(DIALOG_RADIUS))
             .flex()
             .flex_col()
-            .bg(rgb(BAR))
-            .text_color(rgb(TEXT.0))
+            .bg(rgb(SURFACE))
+            .text_color(rgb(INK_PRIMARY))
             .text_size(px(12.0))
             .font_family(crate::fonts::UI_FONT)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
             .child(render_caption(title(), |this: &mut Self, window, cx| this.finish(false, window, cx), cx))
             .child(client)
+            .child(dialog_frame())
     }
 }
 

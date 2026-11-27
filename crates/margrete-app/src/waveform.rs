@@ -39,8 +39,12 @@ const NUMBER_OFFSET: (f32, f32) = (5.0, 16.0);
 pub struct Scene<'a> {
     /// The chart whose bars and tempo place the music.
     pub chart: &'a Chart,
+    /// Chart mutation version, used to invalidate the cached waveform outline.
+    pub chart_version: u64,
     /// The decoded music, or `None` while it loads or when there is none.
     pub wave: Option<&'a Waveform>,
+    /// Monotonic generation identifying the loaded waveform buffer.
+    pub wave_gen: u64,
     /// The chart view's zoom.
     pub zoom: i32,
     /// The chart view's scroll.
@@ -51,6 +55,33 @@ pub struct Scene<'a> {
     pub hover: Option<f32>,
     /// Tooltip label shown beside the hover line (time / BGM offset).
     pub tooltip: Option<&'a str>,
+}
+
+/// Key identifying the exact geometry inputs of a computed [`Trace`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct TraceKey {
+    chart_version: u64,
+    wave_gen: u64,
+    bgm_offset_bits: u64,
+    zoom: i32,
+    scroll: i32,
+    width_bits: u32,
+    height_bits: u32,
+    extended_field: bool,
+}
+
+/// Cached waveform outline across hover / cursor / playhead repaints.
+#[derive(Debug, Default)]
+pub struct TraceCache {
+    key: TraceKey,
+    trace: Option<Trace>,
+}
+
+impl TraceCache {
+    /// Drops any cached outline polygons to release memory.
+    pub fn clear(&mut self) {
+        self.trace = None;
+    }
 }
 
 /// Converts a window `y` coordinate over the waveform pane into its chart tick.
@@ -68,8 +99,8 @@ pub fn tick_at(bounds: Bounds<Pixels>, zoom: i32, scroll: i32, extended_field: b
     layout.tick_at(f32::from(y - bounds.origin.y) as i32)
 }
 
-/// Paints the pane into `bounds`.
-pub fn paint(bounds: Bounds<Pixels>, scene: &Scene<'_>, window: &mut Window, cx: &mut App) {
+/// Paints the pane into `bounds`, reusing `cache` when only the playhead or hover line moved.
+pub fn paint(bounds: Bounds<Pixels>, scene: &Scene<'_>, cache: &mut TraceCache, window: &mut Window, cx: &mut App) {
     let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
     #[expect(clippy::cast_possible_truncation, reason = "pane sizes are small whole pixels")]
     let state = ViewState {
@@ -85,12 +116,28 @@ pub fn paint(bounds: Bounds<Pixels>, scene: &Scene<'_>, window: &mut Window, cx:
     painter.measures(scene.chart, &layout);
     painter.rect(width * 0.5 - 0.5, 0.0, width * 0.5 + 0.5, height, colorref(palette::GRID_MAJOR, 1.0));
     if let Some(wave) = scene.wave.filter(|wave| !wave.is_empty()) {
-        match trace(scene.chart, wave, &layout, scene.zoom, width) {
-            Trace::Envelope { outer, inner } => {
-                painter.polygon(&outer, colorref(ENVELOPE, 1.0));
-                painter.polygon(&inner, colorref(RMS, 1.0));
+        let key = TraceKey {
+            chart_version: scene.chart_version,
+            wave_gen: scene.wave_gen,
+            bgm_offset_bits: scene.chart.meta.bgm_offset.to_bits(),
+            zoom: scene.zoom,
+            scroll: scene.scroll,
+            width_bits: width.to_bits(),
+            height_bits: height.to_bits(),
+            extended_field: scene.chart.meta.extended_field,
+        };
+        if cache.trace.is_none() || cache.key != key {
+            cache.trace = Some(trace(scene.chart, wave, &layout, scene.zoom, width));
+            cache.key = key;
+        }
+        if let Some(cached) = &cache.trace {
+            match cached {
+                Trace::Envelope { outer, inner } => {
+                    painter.polygon(outer, colorref(ENVELOPE, 1.0));
+                    painter.polygon(inner, colorref(RMS, 1.0));
+                }
+                Trace::Mean(points) => painter.polyline(points, colorref(ENVELOPE, 1.0)),
             }
-            Trace::Mean(points) => painter.polyline(&points, colorref(ENVELOPE, 1.0)),
         }
     }
     if layout.shows(scene.line_tick) {

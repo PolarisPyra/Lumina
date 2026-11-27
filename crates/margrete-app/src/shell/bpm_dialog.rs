@@ -11,23 +11,25 @@
 use std::path::PathBuf;
 
 use gpui::{
-    App, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseMoveEvent, PromptLevel, ScrollWheelEvent, WeakEntity, Window,
-    div, prelude::*, px, rgb, rgba,
+    App, BoxShadow, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, MouseMoveEvent, PromptLevel, ScrollWheelEvent,
+    WeakEntity, Window, div, hsla, point, prelude::*, px, rgb, rgba,
 };
 use margrete_audio::bpm::{self, BpmAnalysis, BpmOptions, DecodedAudio};
 use margrete_edit::events;
 use margrete_model::Tick;
 
 use super::Shell;
-use super::menubar::{BAR, MENU_BORDER, TEXT, runs};
+use super::menubar::{
+    ACCENT_BG, ACCENT_BORDER, ACCENT_INK, CHROME_BG, CHROME_BORDER, HOVER_BG, INK_MUTED, INK_PRIMARY, PILL_BG, PRESSED_BG,
+    SURFACE, SURFACE_BORDER, TRAY_BG, TRAY_BORDER, runs,
+};
 use super::playback::resolve_music_path;
-use super::snap_dialog::{Edit, FIELD, edit_line};
-use super::value_dialog::EDIT_FRAME;
+use super::snap_dialog::{CLOSE_ACTIVE, CLOSE_HOVER, DIALOG_INNER_RADIUS, DIALOG_RADIUS, Edit, edit_line};
 
 /// Modal panel width in pixels.
-const PANEL_WIDTH: f32 = 412.0;
+const PANEL_WIDTH: f32 = 424.0;
 /// Dimmed backdrop color behind the modal panel.
-const BACKDROP: u32 = 0x0000_0070;
+const BACKDROP: u32 = 0x0000_00a8;
 /// Allowed bounds for user-entered Min/Max BPM search range.
 const RANGE_BOUNDS: (f64, f64) = (20.0, 600.0);
 /// Default BPM search range: `120–239` satisfies `max < 2 * min`, preventing half-time octave
@@ -37,14 +39,8 @@ const DEFAULT_RANGE: BpmOptions = BpmOptions { min_bpm: 120.0, max_bpm: 239.0 };
 /// The first three satisfy `max < 2 * min` (octave-free); the fourth is a wide fallback.
 const RANGE_PRESETS: [(&str, f64, f64); 4] =
     [("80–159", 80.0, 159.0), ("120–239", 120.0, 239.0), ("160–319", 160.0, 319.0), ("60–240", 60.0, 240.0)];
-/// Button fill colors matching the dark visual manager.
-const BUTTON_BG: u32 = 0x38_3838;
-const BUTTON_HOVER: u32 = 0x4a_4a4a;
-const BUTTON_ACTIVE: u32 = 0x2b_2b2b;
-/// Check box frame and mark colors.
-const CHECK_COLORS: (u32, u32) = (0x70_7070, 0xd6_d6d6);
 /// Inline validation error color.
-const ERROR_TEXT: u32 = 0xe0_7878;
+const ERROR_TEXT: u32 = 0xfc_a5a5;
 /// Runs of the 10x10 close cross.
 const CLOSE_CROSS: [(u8, u8, u8); 16] = [
     (0, 0, 2),
@@ -281,22 +277,23 @@ impl BpmDialog {
     }
 
     fn small_btn(id: &'static str, label: &'static str, selected: bool) -> gpui::Stateful<gpui::Div> {
-        let border = if selected { CHECK_COLORS.0 } else { MENU_BORDER };
         div()
             .id(id)
-            .h(px(22.0))
+            .h(px(24.0))
             .px(px(8.0))
+            .rounded(px(5.0))
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgb(BUTTON_BG))
+            .bg(rgb(if selected { ACCENT_BG } else { PILL_BG }))
             .border_1()
-            .border_color(rgb(border))
+            .border_color(rgb(if selected { ACCENT_BORDER } else { SURFACE_BORDER }))
             .text_size(px(11.0))
-            .text_color(rgb(TEXT.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(INK_PRIMARY))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(BUTTON_HOVER)))
-            .active(|s| s.bg(rgb(BUTTON_ACTIVE)))
+            .hover(|s| s.bg(rgb(HOVER_BG)).border_color(rgb(ACCENT_BORDER)))
+            .active(|s| s.bg(rgb(PRESSED_BG)))
             .child(label)
     }
 
@@ -306,19 +303,19 @@ impl BpmDialog {
             _ => &self.max_edit,
         };
         let focused = self.active_field == field;
-        let outer = if focused { EDIT_FRAME.0 } else { EDIT_FRAME.1 };
         div()
             .id(id)
             .w(px(56.0))
-            .h(px(22.0))
-            .px(px(5.0))
+            .h(px(24.0))
+            .px(px(6.0))
+            .rounded(px(5.0))
             .flex()
             .items_center()
-            .bg(rgb(FIELD))
+            .bg(rgb(TRAY_BG))
             .border_1()
-            .border_color(rgb(outer))
+            .border_color(rgb(if focused { ACCENT_BORDER } else { SURFACE_BORDER }))
             .text_size(px(12.0))
-            .text_color(rgb(TEXT.0))
+            .text_color(rgb(INK_PRIMARY))
             .cursor_text()
             .child(edit_line(edit, focused, 14.0))
             .on_mouse_down(
@@ -362,14 +359,14 @@ impl BpmDialog {
         div()
             .w_full()
             .px(px(18.0))
-            .pt(px(6.0))
-            .pb(px(10.0))
+            .pt(px(12.0))
+            .pb(px(12.0))
             .border_b_1()
-            .border_color(rgb(MENU_BORDER))
+            .border_color(rgb(CHROME_BORDER))
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .child(div().text_size(px(12.0)).text_color(rgb(TEXT.1)).child(self.file_name.clone()))
+            .gap(px(9.0))
+            .child(div().text_size(px(12.0)).text_color(rgb(INK_MUTED)).child(self.file_name.clone()))
             .child(
                 div()
                     .w_full()
@@ -383,11 +380,11 @@ impl BpmDialog {
                             .flex_row()
                             .items_center()
                             .gap(px(6.0))
-                            .child(div().w(px(50.0)).text_size(px(11.0)).text_color(rgb(TEXT.1)).child("Range:"))
+                            .child(div().w(px(50.0)).text_size(px(11.5)).text_color(rgb(INK_MUTED)).child("Range:"))
                             .child(self.render_range_input("bpm-min-input", ActiveField::MinBpm, cx))
-                            .child(div().text_size(px(11.0)).text_color(rgb(TEXT.1)).child("–"))
+                            .child(div().text_size(px(11.5)).text_color(rgb(INK_MUTED)).child("–"))
                             .child(self.render_range_input("bpm-max-input", ActiveField::MaxBpm, cx))
-                            .child(div().text_size(px(11.0)).text_color(rgb(TEXT.1)).child("BPM")),
+                            .child(div().text_size(px(11.5)).text_color(rgb(INK_MUTED)).child("BPM")),
                     )
                     .children(can_reanalyze.then(|| {
                         Self::small_btn("bpm-reanalyze", "Analyze", false).px(px(12.0)).on_mouse_down(
@@ -407,20 +404,20 @@ impl BpmDialog {
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .child(div().w(px(50.0)).text_size(px(11.0)).text_color(rgb(TEXT.1)).child("Presets:"))
+                    .child(div().w(px(50.0)).text_size(px(11.5)).text_color(rgb(INK_MUTED)).child("Presets:"))
                     .child(div().flex_1().flex().flex_row().gap(px(6.0)).children(presets)),
             )
-            .children(self.range_error.map(|msg| div().text_size(px(11.0)).text_color(rgb(ERROR_TEXT)).child(msg)))
+            .children(self.range_error.map(|msg| div().text_size(px(11.5)).text_color(rgb(ERROR_TEXT)).child(msg)))
     }
 
     fn render_ready(&self, analysis: BpmAnalysis, bpm: f64, cx: &mut Context<Self>) -> gpui::Div {
-        let mark = self.apply_offset.then(|| runs(&CHECK_MARK, rgb(CHECK_COLORS.1)));
+        let mark = self.apply_offset.then(|| runs(&CHECK_MARK, rgb(ACCENT_INK)));
         let offset_check = div()
             .id("bpm-offset-check")
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(8.0))
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
@@ -432,34 +429,71 @@ impl BpmDialog {
                 }),
             )
             .child(
-                div().relative().size(px(13.0)).border_1().border_color(rgb(CHECK_COLORS.0)).children(mark.into_iter().flatten()),
+                div()
+                    .relative()
+                    .size(px(14.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(if self.apply_offset { ACCENT_BG } else { TRAY_BG }))
+                    .border_1()
+                    .border_color(rgb(if self.apply_offset { ACCENT_BORDER } else { SURFACE_BORDER }))
+                    .children(mark.into_iter().flatten()),
             )
             .child(
                 div()
                     .text_size(px(12.0))
-                    .text_color(rgb(TEXT.0))
+                    .text_color(rgb(INK_PRIMARY))
                     .child(format!("Also set Music Offset ({:.3} s)", -analysis.grid_offset)),
             );
+
+        let adjust_btn = |id: &'static str, label: &'static str, wide: bool, f: fn(f64, &BpmAnalysis) -> f64, cx: &mut Context<Self>| {
+            let btn = Self::small_btn(id, label, false);
+            let btn = if wide { btn.px(px(10.0)) } else { btn.min_w(px(38.0)) };
+            btn.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.adjust_bpm(f, cx);
+                }),
+            )
+        };
 
         div()
             .w_full()
             .px(px(18.0))
-            .py(px(12.0))
+            .py(px(14.0))
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(12.0))
             .child(
                 div()
                     .w_full()
+                    .px(px(14.0))
+                    .py(px(11.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(TRAY_BG))
+                    .border_1()
+                    .border_color(rgb(TRAY_BORDER))
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .child(div().text_size(px(22.0)).text_color(rgb(TEXT.0)).child(format!("{bpm:.2} BPM")))
                     .child(
                         div()
-                            .text_size(px(12.0))
-                            .text_color(rgb(TEXT.1))
+                            .text_size(px(23.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(ACCENT_INK))
+                            .child(format!("{bpm:.2} BPM")),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .bg(rgb(PILL_BG))
+                            .border_1()
+                            .border_color(rgb(CHROME_BORDER))
+                            .text_size(px(11.5))
+                            .text_color(rgb(INK_MUTED))
                             .child(format!("Confidence: {:.0}%", analysis.confidence * 100.0)),
                     ),
             )
@@ -468,34 +502,10 @@ impl BpmDialog {
                     .flex()
                     .flex_row()
                     .gap(px(6.0))
-                    .child(Self::small_btn("bpm-half", "÷2", false).min_w(px(36.0)).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.adjust_bpm(|b, _| b * 0.5, cx);
-                        }),
-                    ))
-                    .child(Self::small_btn("bpm-double", "×2", false).min_w(px(36.0)).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.adjust_bpm(|b, _| b * 2.0, cx);
-                        }),
-                    ))
-                    .child(Self::small_btn("bpm-round", "Round", false).px(px(10.0)).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.adjust_bpm(|b, _| b.round(), cx);
-                        }),
-                    ))
-                    .child(Self::small_btn("bpm-reset", "Reset", false).px(px(10.0)).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.adjust_bpm(|_, a| a.bpm, cx);
-                        }),
-                    )),
+                    .child(adjust_btn("bpm-half", "÷2", false, |b, _| b * 0.5, cx))
+                    .child(adjust_btn("bpm-double", "×2", false, |b, _| b * 2.0, cx))
+                    .child(adjust_btn("bpm-round", "Round", true, |b, _| b.round(), cx))
+                    .child(adjust_btn("bpm-reset", "Reset", true, |_, a| a.bpm, cx)),
             )
             .child(offset_check)
     }
@@ -504,9 +514,12 @@ impl BpmDialog {
         let ready = matches!(self.state, State::Ready { .. });
         div()
             .w_full()
-            .px(px(18.0))
-            .pt(px(2.0))
-            .pb(px(14.0))
+            .px(px(16.0))
+            .py(px(12.0))
+            .rounded_b(px(DIALOG_INNER_RADIUS))
+            .bg(rgb(CHROME_BG))
+            .border_t_1()
+            .border_color(rgb(CHROME_BORDER))
             .flex()
             .flex_row()
             .justify_end()
@@ -514,20 +527,22 @@ impl BpmDialog {
             .children(ready.then(|| {
                 div()
                     .id("bpm-apply")
-                    .min_w(px(84.0))
-                    .h(px(26.0))
-                    .px(px(12.0))
+                    .min_w(px(86.0))
+                    .h(px(30.0))
+                    .px(px(14.0))
+                    .rounded(px(6.0))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(rgb(BUTTON_BG))
+                    .bg(rgb(PILL_BG))
                     .border_1()
-                    .border_color(rgb(CHECK_COLORS.0))
-                    .text_size(px(12.0))
-                    .text_color(rgb(TEXT.0))
+                    .border_color(rgb(SURFACE_BORDER))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(INK_PRIMARY))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(BUTTON_HOVER)))
-                    .active(|s| s.bg(rgb(BUTTON_ACTIVE)))
+                    .hover(|s| s.bg(rgb(HOVER_BG)).border_color(rgb(ACCENT_BORDER)))
+                    .active(|s| s.bg(rgb(PRESSED_BG)))
                     .child("Apply")
                     .on_mouse_down(
                         MouseButton::Left,
@@ -540,21 +555,62 @@ impl BpmDialog {
             .child(
                 div()
                     .id("bpm-cancel")
-                    .min_w(px(84.0))
-                    .h(px(26.0))
-                    .px(px(12.0))
+                    .min_w(px(86.0))
+                    .h(px(30.0))
+                    .px(px(14.0))
+                    .rounded(px(6.0))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(rgb(BUTTON_BG))
+                    .bg(rgb(PILL_BG))
                     .border_1()
-                    .border_color(rgb(MENU_BORDER))
-                    .text_size(px(12.0))
-                    .text_color(rgb(TEXT.0))
+                    .border_color(rgb(SURFACE_BORDER))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(INK_PRIMARY))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(BUTTON_HOVER)))
-                    .active(|s| s.bg(rgb(BUTTON_ACTIVE)))
+                    .hover(|s| s.bg(rgb(HOVER_BG)).border_color(rgb(ACCENT_BORDER)))
+                    .active(|s| s.bg(rgb(PRESSED_BG)))
                     .child("Close")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.close(window, cx);
+                        }),
+                    ),
+            )
+    }
+    fn render_header(cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .w_full()
+            .h(px(34.0))
+            .pl(px(14.0))
+            .rounded_t(px(DIALOG_INNER_RADIUS))
+            .bg(rgb(CHROME_BG))
+            .border_b_1()
+            .border_color(rgb(CHROME_BORDER))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .text_size(px(12.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(INK_PRIMARY))
+            .child("BPM Analyze (open-bpm)")
+            .child(
+                div()
+                    .id("bpm-close")
+                    .w(px(36.0))
+                    .h_full()
+                    .rounded_tr(px(DIALOG_INNER_RADIUS))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(CLOSE_HOVER)))
+                    .active(|s| s.bg(rgb(CLOSE_ACTIVE)))
+                    .child(div().relative().size(px(10.0)).children(runs(&CLOSE_CROSS, rgb(INK_PRIMARY))))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| {
@@ -574,49 +630,17 @@ impl Focusable for BpmDialog {
 
 impl Render for BpmDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let header = div()
-            .w_full()
-            .h(px(28.0))
-            .pl(px(12.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .text_size(px(12.0))
-            .text_color(rgb(TEXT.0))
-            .child("BPM Analyze (open-bpm)")
-            .child(
-                div()
-                    .id("bpm-close")
-                    .w(px(28.0))
-                    .h(px(28.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(BUTTON_BG)))
-                    .active(|s| s.bg(rgb(BUTTON_ACTIVE)))
-                    .child(div().relative().size(px(10.0)).children(runs(&CLOSE_CROSS, rgb(TEXT.0))))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.close(window, cx);
-                        }),
-                    ),
-            );
-
         let content = match self.state {
             State::Analyzing => div()
-                .min_h(px(92.0))
+                .min_h(px(96.0))
                 .px(px(18.0))
-                .py(px(8.0))
+                .py(px(12.0))
                 .flex()
                 .flex_col()
                 .justify_center()
-                .child(div().text_size(px(14.0)).text_color(rgb(TEXT.0)).child("Analyzing BPM...")),
-            State::Failed => div().min_h(px(92.0)).px(px(18.0)).py(px(8.0)).flex().flex_col().justify_center().child(
-                div().text_size(px(13.0)).text_color(rgb(TEXT.0)).child(if self.audio.is_some() {
+                .child(div().text_size(px(13.5)).text_color(rgb(INK_PRIMARY)).child("Analyzing BPM...")),
+            State::Failed => div().min_h(px(96.0)).px(px(18.0)).py(px(12.0)).flex().flex_col().justify_center().child(
+                div().text_size(px(13.0)).text_color(rgb(ERROR_TEXT)).child(if self.audio.is_some() {
                     "Could not detect BPM in this range."
                 } else {
                     "Could not decode the music file."
@@ -627,11 +651,27 @@ impl Render for BpmDialog {
 
         let panel = div()
             .w(px(PANEL_WIDTH))
-            .bg(rgb(BAR))
+            .rounded(px(DIALOG_RADIUS))
+            .bg(rgb(SURFACE))
             .border_1()
-            .border_color(rgb(MENU_BORDER))
+            .border_color(rgb(SURFACE_BORDER))
+            .shadow(vec![
+                BoxShadow {
+                    color: hsla(0.0, 0.0, 0.0, 0.65),
+                    offset: point(px(0.0), px(18.0)),
+                    blur_radius: px(42.0),
+                    spread_radius: px(4.0),
+                },
+                BoxShadow {
+                    color: hsla(0.0, 0.0, 0.0, 0.45),
+                    offset: point(px(0.0), px(4.0)),
+                    blur_radius: px(12.0),
+                    spread_radius: px(0.0),
+                },
+            ])
             .flex()
             .flex_col()
+            .cursor_default()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -642,7 +682,7 @@ impl Render for BpmDialog {
                     }
                 }),
             )
-            .child(header)
+            .child(Self::render_header(cx))
             .child(self.render_range_controls(cx))
             .child(content)
             .child(self.render_footer(cx));

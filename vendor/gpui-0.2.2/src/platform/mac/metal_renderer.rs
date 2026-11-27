@@ -522,6 +522,7 @@ impl MetalRenderer {
                     viewport_size,
                     command_encoder,
                 ),
+                PrimitiveBatch::Meshes(_) => true,
             };
             if !ok {
                 command_encoder.end_encoding();

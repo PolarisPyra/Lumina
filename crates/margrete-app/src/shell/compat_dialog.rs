@@ -13,13 +13,18 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, FocusHandle, Focusable, KeyDownEvent, MouseButton, Pixels, WeakEntity, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowDecorations, WindowKind, WindowOptions, div, point, prelude::*, px, rgb, size,
+    App, Bounds, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, Pixels, WeakEntity, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowOptions, div, point, prelude::*, px, rgb,
+    size,
 };
 use margrete_model::EX_VERSION_NEXT;
 
 use super::Shell;
-use super::menubar::{BAR, TEXT, runs};
+use super::menubar::{
+    ACCENT_BG, ACCENT_BORDER, ACCENT_INK, CHROME_BG, CHROME_BORDER, HOVER_BG, INK_MUTED, INK_PRIMARY, PILL_BG, PRESSED_BG,
+    SURFACE, SURFACE_BORDER, TRAY_BG, runs,
+};
+use super::snap_dialog::{CAPTION, DIALOG_RADIUS, dialog_frame};
 use crate::i18n;
 
 /// The instruction, its content and the label of the check box (string table).
@@ -31,57 +36,14 @@ const YES: &str = "Yes";
 const NO: &str = "No";
 
 /// Size of the window in pixels, its caption included.
-const WINDOW: (f32, f32) = (418.0, 169.0);
-/// Height of the caption Margrete draws itself, and the space left of its title.
-const CAPTION: (f32, f32) = (22.0, 4.0);
-/// Left and top of the information icon, and its size.
-const ICON_AT: (f32, f32) = (19.0, 36.0);
-const ICON_SIZE: f32 = 29.0;
-/// Left of the instruction and of the content, and where their text ends on the right.
-const TEXT_LEFT: f32 = 63.0;
-const TEXT_RIGHT: f32 = 402.0;
-/// Top, font size and line spacing of the instruction and of the content. The tops are of the
-/// line boxes, so that the glyphs start where they were measured (at 38 and 82). The instruction
-/// is a point smaller than measured because the system UI font draws taller capitals than Wine's.
-const INSTRUCTION_TEXT: (f32, f32, f32) = (36.0, 13.0, 16.0);
-const CONTENT_TEXT: (f32, f32, f32) = (81.0, 12.0, 13.0);
-/// Left and top of the check box, its size, and the left and top of its label's line box.
-const CHECK_AT: (f32, f32) = (20.0, 136.0);
+const WINDOW: (f32, f32) = (440.0, 202.0);
+/// Size of the check box (shared with `image_dialog`).
 pub(super) const CHECK_SIZE: f32 = 13.0;
-const CHECK_LABEL: (f32, f32) = (39.0, 135.0);
-/// Left and top of the Yes and No buttons, and their size.
-const YES_AT: (f32, f32) = (228.0, 132.0);
-const NO_AT: (f32, f32) = (318.0, 132.0);
-const BUTTON_SIZE: (f32, f32) = (84.0, 22.0);
-
-/// Fill of the buttons.
-const FIELD: u32 = 0x38_3838;
-/// Frame of the check box and color of its mark.
-pub(super) const CHECK_COLORS: (u32, u32) = (0x70_7070, 0xd6_d6d6);
+/// Frame of the check box and color of its mark (shared with `image_dialog`).
+pub(super) const CHECK_COLORS: (u32, u32) = (SURFACE_BORDER, ACCENT_INK);
 /// Runs of the check mark, from the check box's top left corner.
 pub(super) const CHECK_MARK: [(u8, u8, u8); 8] =
     [(9, 4, 1), (8, 5, 2), (3, 6, 1), (7, 6, 2), (3, 7, 2), (6, 7, 2), (4, 8, 3), (5, 9, 1)];
-/// Fill and rim of the information icon, and the color of its "i".
-const ICON_COLORS: (u32, u32, u32) = (0x34_65a4, 0x49_75ad, 0xff_ffff);
-/// Runs of the "i" from the icon's top left corner: the dot, the top serif, the stem and the
-/// bottom serif. Drawn after Wine's icon, which the port cannot ship.
-const ICON_LETTER: [(u8, u8, u8); 15] = [
-    (15, 6, 2),
-    (15, 7, 2),
-    (13, 11, 4),
-    (15, 12, 2),
-    (15, 13, 2),
-    (15, 14, 2),
-    (15, 15, 2),
-    (15, 16, 2),
-    (15, 17, 2),
-    (15, 18, 2),
-    (15, 19, 2),
-    (15, 20, 2),
-    (15, 21, 2),
-    (15, 22, 4),
-    (15, 23, 4),
-];
 
 /// The answer remembered in `ConvertNextChart` when the check box was ticked
 /// (`DAT_140406704`).
@@ -200,20 +162,26 @@ impl CompatDialog {
         }
     }
 
-    /// A push button: the label centered on a flat fill, with no frame and no hover change, as
-    /// measured.
-    fn render_button(at: (f32, f32), label: &'static str, yes: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    /// A unified modern rounded action button.
+    fn render_button(label: &'static str, yes: bool, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id(label)
-            .absolute()
-            .left(px(at.0))
-            .top(px(at.1))
-            .w(px(BUTTON_SIZE.0))
-            .h(px(BUTTON_SIZE.1))
+            .min_w(px(86.0))
+            .h(px(30.0))
+            .px(px(14.0))
+            .rounded(px(6.0))
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgb(FIELD))
+            .border_1()
+            .bg(rgb(PILL_BG))
+            .border_color(rgb(SURFACE_BORDER))
+            .text_size(px(12.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(INK_PRIMARY))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(HOVER_BG)).border_color(rgb(ACCENT_BORDER)))
+            .active(|s| s.bg(rgb(PRESSED_BG)))
             .child(label)
             .on_click(cx.listener(move |this, _, window, cx| this.finish(Some(yes), window, cx)))
     }
@@ -221,54 +189,47 @@ impl CompatDialog {
     /// The check box and its label; a click on either ticks or clears it.
     fn render_check(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mark = self.dont_ask.then(|| runs(&CHECK_MARK, rgb(CHECK_COLORS.1)));
-        let check_box = div()
-            .absolute()
-            .left(px(CHECK_AT.0))
-            .top(px(CHECK_AT.1))
-            .size(px(CHECK_SIZE))
-            .border_1()
-            .border_color(rgb(CHECK_COLORS.0));
         div()
             .id("compat-check")
-            .absolute()
-            .inset_0()
-            .child(check_box)
-            .child(div().absolute().left(px(CHECK_AT.0)).top(px(CHECK_AT.1)).children(mark.into_iter().flatten()))
-            .child(
-                div().absolute().left(px(CHECK_LABEL.0)).top(px(CHECK_LABEL.1)).whitespace_nowrap().child(i18n::string(DONT_ASK)),
-            )
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .cursor_pointer()
             .on_click(cx.listener(|this, _, _, cx| {
                 this.dont_ask = !this.dont_ask;
                 cx.notify();
             }))
+            .child(
+                div()
+                    .relative()
+                    .size(px(CHECK_SIZE))
+                    .rounded(px(4.0))
+                    .bg(rgb(if self.dont_ask { ACCENT_BG } else { TRAY_BG }))
+                    .border_1()
+                    .border_color(rgb(if self.dont_ask { ACCENT_BORDER } else { CHECK_COLORS.0 }))
+                    .children(mark.into_iter().flatten()),
+            )
+            .child(div().text_size(px(12.0)).text_color(rgb(INK_PRIMARY)).whitespace_nowrap().child(i18n::string(DONT_ASK)))
     }
 }
 
-/// The information icon: a blue disc with a lighter rim and a white "i", drawn after Wine's.
+/// Neutral grey information badge matching [`super::prompt`].
 fn render_icon() -> impl IntoElement {
-    let (fill, rim, letter) = ICON_COLORS;
     div()
-        .absolute()
-        .left(px(ICON_AT.0))
-        .top(px(ICON_AT.1))
-        .size(px(ICON_SIZE))
+        .flex_shrink_0()
+        .size(px(32.0))
         .rounded_full()
+        .bg(rgb(ACCENT_BG))
         .border_1()
-        .border_color(rgb(rim))
-        .bg(rgb(fill))
-        .children(runs(&ICON_LETTER, rgb(letter)))
-}
-
-/// A block of wrapped text at the left of the text column.
-fn render_text(text: &'static str, (top, font, line): (f32, f32, f32)) -> impl IntoElement {
-    div()
-        .absolute()
-        .left(px(TEXT_LEFT))
-        .top(px(top))
-        .w(px(TEXT_RIGHT - TEXT_LEFT))
-        .text_size(px(font))
-        .line_height(px(line))
-        .child(text)
+        .border_color(rgb(ACCENT_BORDER))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(16.0))
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(ACCENT_INK))
+        .child("i")
 }
 
 impl Focusable for CompatDialog {
@@ -279,36 +240,84 @@ impl Focusable for CompatDialog {
 
 impl Render for CompatDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Everything is placed in window coordinates, the caption included.
         let caption = div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .right_0()
+            .w_full()
             .h(px(CAPTION.0))
-            .pl(px(CAPTION.1))
+            .px(px(CAPTION.1))
+            .rounded_t(px(DIALOG_RADIUS))
+            .bg(rgb(CHROME_BG))
+            .border_b_1()
+            .border_color(rgb(CHROME_BORDER))
             .flex()
             .items_center()
-            .text_color(rgb(TEXT.1))
+            .text_size(px(12.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(INK_PRIMARY))
             .child(self.title.clone())
             .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move());
+        let body = div()
+            .flex_1()
+            .px(px(18.0))
+            .py(px(14.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(14.0))
+            .child(render_icon())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(ACCENT_INK))
+                            .child(i18n::string(INSTRUCTION)),
+                    )
+                    .child(div().text_size(px(12.0)).text_color(rgb(INK_MUTED)).child(i18n::string(CONTENT))),
+            );
+        let footer = div()
+            .w_full()
+            .px(px(16.0))
+            .py(px(12.0))
+            .rounded_b(px(DIALOG_RADIUS))
+            .bg(rgb(CHROME_BG))
+            .border_t_1()
+            .border_color(rgb(CHROME_BORDER))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(self.render_check(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .child(Self::render_button(YES, true, cx))
+                    .child(Self::render_button(NO, false, cx)),
+            );
         div()
             .id("compat-dialog")
             .relative()
             .size_full()
-            .bg(rgb(BAR))
-            .text_color(rgb(TEXT.0))
+            .rounded(px(DIALOG_RADIUS))
+            .bg(rgb(SURFACE))
+            .flex()
+            .flex_col()
+            .text_color(rgb(INK_PRIMARY))
             .text_size(px(12.0))
             .font_family(crate::fonts::UI_FONT)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
             .child(caption)
-            .child(render_icon())
-            .child(render_text(i18n::string(INSTRUCTION), INSTRUCTION_TEXT))
-            .child(render_text(i18n::string(CONTENT), CONTENT_TEXT))
-            .child(self.render_check(cx))
-            .child(Self::render_button(YES_AT, YES, true, cx))
-            .child(Self::render_button(NO_AT, NO, false, cx))
+            .child(body)
+            .child(footer)
+            .child(dialog_frame())
     }
 }
 

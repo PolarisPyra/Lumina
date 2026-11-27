@@ -16,17 +16,20 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyWindowHandle, App, Bounds, Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, Pixels, PromptLevel,
-    ScrollHandle, Size, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowHandle,
-    WindowKind, WindowOptions, div, point, prelude::*, px, rgb, size,
+    AnyWindowHandle, App, Bounds, Div, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, Pixels,
+    PromptLevel, ScrollHandle, Size, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
+    WindowHandle, WindowKind, WindowOptions, div, point, prelude::*, px, rgb, rgba, size,
 };
 use margrete_edit::events;
 use margrete_model::Bookmark;
 
 use super::Shell;
 use super::bookmark_dialog::{BookmarkDialog, Done, Mode, NEW_BOOKMARK_COLOR, mnemonic};
-use super::menubar::{BAR, HOT, MENU_BORDER, TEXT};
-use super::snap_dialog::{BUTTON_SIZE, CAPTION, FIELD, FOCUS, THICK, dlu_x, dlu_y, render_caption};
+use super::menubar::{
+    ACCENT_BG, ACCENT_BORDER, ACCENT_INK, CHROME_BG, CHROME_BORDER, HOVER_BG, INK_DISABLED, INK_MUTED, INK_PRIMARY, PILL_BG,
+    PRESSED_BG, SURFACE, SURFACE_BORDER, TRAY_BG, TRAY_BORDER,
+};
+use super::snap_dialog::{BUTTON_SIZE, CAPTION, DIALOG_RADIUS, dlu_x, dlu_y, dialog_frame, render_caption};
 use crate::i18n;
 use crate::layout::bottom_margin;
 
@@ -62,7 +65,7 @@ const ROW_SPAN: (f32, f32) = (3.0, 421.0);
 const HEADER_TEXT: f32 = 3.0;
 const ROW_TEXT: [f32; 2] = [4.0, 3.0];
 /// Text of a disabled button.
-const DISABLED_TEXT: u32 = TEXT.2;
+const DISABLED_TEXT: u32 = INK_DISABLED;
 
 /// Size of the dialog's client area in pixels.
 fn client_size() -> Size<Pixels> {
@@ -117,7 +120,7 @@ impl BookmarksDialog {
             kind: WindowKind::Floating,
             is_resizable: false,
             is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Opaque,
+            window_background: WindowBackgroundAppearance::Transparent,
             window_decorations: Some(WindowDecorations::Client),
             app_id: Some("margrete".into()),
             ..Default::default()
@@ -328,19 +331,25 @@ impl BookmarksDialog {
         let focused = self.focused == Field::List;
         let rows = events.bookmarks.iter().enumerate().map(|(index, mark)| {
             let texts = [events::position_text(&events, mark.tick), mark.name.clone()];
-            let mut row = div().id(("bookmark-row", index)).relative().h(px(ROW_HEIGHT)).w(px(total + 1.0));
-            if self.selected == Some(index) {
-                // Without the focus, the port leaves out the focus frame; how Margrete draws the
-                // selection then was not measured.
+            let selected = self.selected == Some(index);
+            let mut row = div()
+                .id(("bookmark-row", index))
+                .relative()
+                .h(px(ROW_HEIGHT))
+                .w(px(total + 1.0))
+                .cursor_pointer()
+                .when(!selected, |r| r.hover(|r| r.bg(rgb(HOVER_BG))));
+            if selected {
                 let fill = div()
                     .absolute()
                     .left(px(ROW_SPAN.0))
                     .top_0()
                     .w(px(ROW_SPAN.1 - ROW_SPAN.0))
                     .h(px(ROW_HEIGHT))
-                    .bg(rgb(HOT.0))
-                    .when(focused, |fill| fill.border_1().border_color(rgb(HOT.1)));
-                row = row.child(fill);
+                    .rounded(px(3.0))
+                    .bg(rgb(ACCENT_BG))
+                    .when(focused, |fill| fill.border_1().border_color(rgb(ACCENT_BORDER)));
+                row = row.text_color(rgb(ACCENT_INK)).child(fill);
             }
             let mut column_left = 0.0;
             for ((text, column_width), text_left) in texts.into_iter().zip(COLUMN_WIDTHS).zip(ROW_TEXT) {
@@ -392,9 +401,10 @@ impl BookmarksDialog {
             .top(px(top))
             .w(px(width))
             .h(px(height))
+            .rounded(px(6.0))
             .border_1()
-            .border_color(rgb(MENU_BORDER))
-            .bg(rgb(BAR))
+            .border_color(rgb(if focused { ACCENT_BORDER } else { TRAY_BORDER }))
+            .bg(rgb(TRAY_BG))
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -402,13 +412,10 @@ impl BookmarksDialog {
             .child(body)
     }
 
-    /// A push button: framed while it is the default button, filled lighter under the pointer,
-    /// and grayed while disabled.
+    /// A push button with the unified modern dialog style, dimmed while disabled.
     fn render_button(&self, field: Field, cx: &mut Context<Self>) -> impl IntoElement {
         let (label, (left, top)) = field.button();
         let enabled = self.enabled(field);
-        // The focused button is the default one; while no button has the focus, Close is.
-        let default = self.focused == field || (field == Field::Close && self.focused == Field::List);
         let button = div()
             .id(("bookmarks-button", field as usize))
             .absolute()
@@ -416,17 +423,23 @@ impl BookmarksDialog {
             .top(px(dlu_y(top)))
             .w(px(dlu_x(BUTTON_SIZE.0)))
             .h(px(dlu_y(BUTTON_SIZE.1)))
+            .rounded(px(6.0))
             .flex()
             .items_center()
             .justify_center()
+            .border_1()
+            .font_weight(FontWeight::MEDIUM)
             .child(mnemonic(label));
         if !enabled {
-            return button.border_1().border_color(rgb(MENU_BORDER)).bg(rgb(BAR)).text_color(rgb(DISABLED_TEXT));
+            return button.border_color(rgb(CHROME_BORDER)).bg(rgb(CHROME_BG)).text_color(rgb(DISABLED_TEXT));
         }
         button
-            .bg(rgb(FIELD))
-            .hover(|button| button.bg(rgb(FOCUS.1)))
-            .when(default, |button| button.border(px(THICK)).border_color(rgb(FOCUS.0)))
+            .cursor_pointer()
+            .bg(rgb(PILL_BG))
+            .border_color(rgb(SURFACE_BORDER))
+            .text_color(rgb(INK_PRIMARY))
+            .hover(|button| button.bg(rgb(HOVER_BG)).border_color(rgb(ACCENT_BORDER)))
+            .active(|button| button.bg(rgb(PRESSED_BG)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -445,7 +458,13 @@ impl BookmarksDialog {
     /// brings dialog 536 to the front and closes its color bar.
     fn render_child_cover(&self) -> Option<impl IntoElement> {
         let child = self.child?;
-        let cover = div().absolute().inset_0().occlude().on_any_mouse_down(move |_, _, cx| raise(child, cx));
+        let cover = div()
+            .absolute()
+            .inset_0()
+            .rounded(px(DIALOG_RADIUS))
+            .bg(rgba(0x0000_0048))
+            .occlude()
+            .on_any_mouse_down(move |_, _, cx| raise(child, cx));
         Some(gpui::deferred(cover).with_priority(2))
     }
 }
@@ -453,7 +472,14 @@ impl BookmarksDialog {
 /// The list's header: the column titles, the separators between them and the bottom line.
 fn render_header() -> Div {
     let total: f32 = COLUMN_WIDTHS.iter().sum();
-    let mut header = div().relative().flex_none().h(px(HEADER_HEIGHT + 1.0)).w_full();
+    let mut header = div()
+        .relative()
+        .flex_none()
+        .h(px(HEADER_HEIGHT + 1.0))
+        .w_full()
+        .bg(rgb(CHROME_BG))
+        .text_color(rgb(INK_MUTED))
+        .font_weight(FontWeight::MEDIUM);
     let mut column_left = 0.0;
     for (title, column_width) in COLUMNS.into_iter().zip(COLUMN_WIDTHS) {
         header = header
@@ -473,12 +499,11 @@ fn render_header() -> Div {
                     .top(px(HEADER_SEPARATOR.0))
                     .w(px(1.0))
                     .h(px(HEADER_SEPARATOR.1 - HEADER_SEPARATOR.0))
-                    .bg(rgb(MENU_BORDER)),
+                    .bg(rgb(CHROME_BORDER)),
             );
         column_left += column_width;
     }
-    // The header's bottom line starts a pixel in and ends under the last separator.
-    header = header.child(div().absolute().left(px(1.0)).top(px(HEADER_HEIGHT)).w(px(total)).h(px(1.0)).bg(rgb(MENU_BORDER)));
+    header = header.child(div().absolute().left_0().right_0().top(px(HEADER_HEIGHT)).min_w(px(total)).h(px(1.0)).bg(rgb(CHROME_BORDER)));
     header
 }
 
@@ -511,7 +536,8 @@ impl Render for BookmarksDialog {
             .relative()
             .w(client_size().width)
             .h(client_size().height)
-            .bg(rgb(BAR))
+            .rounded_b(px(DIALOG_RADIUS))
+            .bg(rgb(SURFACE))
             .child(self.render_list(cx))
             .child(self.render_button(Field::Insert, cx))
             .child(self.render_button(Field::Edit, cx))
@@ -521,16 +547,18 @@ impl Render for BookmarksDialog {
             .id("bookmarks-dialog")
             .relative()
             .size_full()
+            .rounded(px(DIALOG_RADIUS))
             .flex()
             .flex_col()
-            .bg(rgb(BAR))
-            .text_color(rgb(TEXT.0))
+            .bg(rgb(SURFACE))
+            .text_color(rgb(INK_PRIMARY))
             .text_size(px(12.0))
             .font_family(crate::fonts::UI_FONT)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
             .child(render_caption(title(), |_: &mut Self, window, _| window.remove_window(), cx))
             .child(client)
+            .child(dialog_frame())
             .children(self.render_child_cover())
     }
 }

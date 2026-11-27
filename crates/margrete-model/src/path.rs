@@ -80,14 +80,32 @@ fn truncate(value: f64) -> i32 {
 }
 
 /// A Bezier curve over `(value, t)` pairs, evaluated by De Casteljau as `FUN_140008fe0` does.
-fn bezier(points: &[(f64, f64)], u: f64) -> (f64, f64) {
-    let mut p = points.to_vec();
-    for n in (1..p.len()).rev() {
-        for j in 0..n {
-            p[j] = (u * p[j + 1].0 + (1.0 - u) * p[j].0, u * p[j + 1].1 + (1.0 - u) * p[j].1);
+///
+/// Uses a fixed stack buffer for up to 16 control points (covering all practical curves without
+/// heap allocation) and reuses `scratch` for larger control lists.
+fn bezier(points: &[(f64, f64)], u: f64, scratch: &mut Vec<(f64, f64)>) -> (f64, f64) {
+    let len = points.len();
+    let one_minus_u = 1.0 - u;
+    if len <= 16 {
+        let mut buf = [(0.0_f64, 0.0_f64); 16];
+        buf[..len].copy_from_slice(points);
+        for n in (1..len).rev() {
+            for j in 0..n {
+                buf[j] = (u * buf[j + 1].0 + one_minus_u * buf[j].0, u * buf[j + 1].1 + one_minus_u * buf[j].1);
+            }
         }
+        buf[0]
+    } else {
+        scratch.clear();
+        scratch.extend_from_slice(points);
+        for n in (1..len).rev() {
+            for j in 0..n {
+                scratch[j] =
+                    (u * scratch[j + 1].0 + one_minus_u * scratch[j].0, u * scratch[j + 1].1 + one_minus_u * scratch[j].1);
+            }
+        }
+        scratch[0]
     }
-    p[0]
 }
 
 /// Builds the outline of `head`, which should be the begin of a long note.
@@ -172,10 +190,11 @@ fn sample(points: &mut Vec<PathPoint>, start: &Note, controls: &[&Note], end: &N
     let anchor = points.len() - 1;
     let scale = 1.0 / f64::from(LANE_SCALE);
     let mut last = 0;
+    let mut scratch = Vec::new();
     for i in 0..SAMPLES {
         let u = f64::from(i) * (1.0 / f64::from(SAMPLES));
-        let (l, lt) = bezier(&left, u);
-        let (r, _) = bezier(&right, u);
+        let (l, lt) = bezier(&left, u, &mut scratch);
+        let (r, _) = bezier(&right, u, &mut scratch);
         let (lc, rc) = (clamp(l), clamp(r));
         if (lc - lc.round()).abs() > SNAP_TOLERANCE || (rc - rc.round()).abs() > SNAP_TOLERANCE {
             continue;
@@ -186,7 +205,7 @@ fn sample(points: &mut Vec<PathPoint>, start: &Note, controls: &[&Note], end: &N
                 tick: Tick(tick),
                 left: (lc.round() * scale) as f32,
                 right: (rc.round() * scale) as f32,
-                height: (bezier(&height, u).0 * scale) as f32,
+                height: (bezier(&height, u, &mut scratch).0 * scale) as f32,
                 step: false,
                 timeline: start.timeline,
             });

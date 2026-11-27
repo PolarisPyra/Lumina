@@ -14,9 +14,12 @@ use gpui::{
 
 use super::Shell;
 use super::bookmark_dialog::mnemonic;
-use super::menubar::{BAR, MENU_BORDER, TEXT};
+use super::menubar::{
+    ACCENT_BG, ACCENT_BORDER, ACCENT_INK, CHROME_BG, CHROME_BORDER, HOVER_BG, INK_MUTED, INK_PRIMARY, PILL_BG, PRESSED_BG,
+    SUBBAR_BG, SURFACE, SURFACE_BORDER, TRAY_BG, TRAY_BORDER,
+};
 use super::playback::{VOLUME_RANGE, volume_position};
-use super::snap_dialog::{BUTTON_SIZE, CAPTION, Edit, FIELD, FOCUS, SELECTION, THICK, dlu_x, dlu_y, edit_line, render_caption};
+use super::snap_dialog::{CAPTION, DIALOG_RADIUS, Edit, dialog_frame, edit_line, render_caption};
 use crate::i18n;
 use crate::settings::Settings;
 
@@ -25,16 +28,13 @@ const OK_LABEL: u16 = 542;
 const CONVERT_OPTIONS: [u16; 3] = [569, 570, 571];
 /// Client dimensions in pixels.
 const CLIENT_WIDTH: f32 = 524.0;
-const CLIENT_HEIGHT: f32 = 436.0;
-const OUTER_PAD: f32 = 8.0;
-const TAB_HEIGHT: f32 = 22.0;
+const CLIENT_HEIGHT: f32 = 462.0;
+const OUTER_PAD: f32 = 10.0;
+const TAB_HEIGHT: f32 = 24.0;
 const PAGE_INSET: f32 = 12.0;
-const BUTTON_ROW_HEIGHT: f32 = 34.0;
+const BUTTON_ROW_HEIGHT: f32 = 52.0;
 const SLIDER_TRACK_WIDTH: f32 = 180.0;
 const SLIDER_THUMB_WIDTH: f32 = 10.0;
-const INACTIVE_TAB_TEXT: u32 = 0xa8_a8a8;
-const MUTED_TEXT: u32 = 0x9c_9c9c;
-const THUMB_FILL: u32 = 0x5c_5c5c;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -102,7 +102,7 @@ impl PreferenceDialog {
             kind: WindowKind::Floating,
             is_resizable: false,
             is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Opaque,
+            window_background: WindowBackgroundAppearance::Transparent,
             window_decorations: Some(WindowDecorations::Client),
             app_id: Some("margrete".into()),
             ..Default::default()
@@ -199,14 +199,22 @@ impl PreferenceDialog {
                 .id(("pref-tab", which as usize))
                 .h(px(TAB_HEIGHT))
                 .px(px(12.0))
+                .rounded(px(4.0))
+                .border_1()
                 .flex()
                 .items_center()
-                .bg(rgb(if active { FIELD } else { BAR }))
-                .text_color(rgb(if active { TEXT.0 } else { INACTIVE_TAB_TEXT }))
-                .border_t_1()
-                .border_l_1()
-                .border_r_1()
-                .border_color(rgb(if active { MENU_BORDER } else { BAR }))
+                .cursor_pointer()
+                .when(active, |d| {
+                    d.bg(rgb(ACCENT_BG))
+                        .border_color(rgb(ACCENT_BORDER))
+                        .text_color(rgb(ACCENT_INK))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                })
+                .when(!active, |d| {
+                    d.border_color(rgb(TRAY_BG))
+                        .text_color(rgb(INK_MUTED))
+                        .hover(|h| h.bg(rgb(HOVER_BG)).text_color(rgb(INK_PRIMARY)))
+                })
                 .child(label)
                 .on_mouse_down(
                     MouseButton::Left,
@@ -217,13 +225,20 @@ impl PreferenceDialog {
                     }),
                 )
         };
-        div()
-            .flex()
-            .items_end()
-            .gap(px(2.0))
-            .child(tab(Tab::General, i18n::dialog(330, "General")))
-            .child(tab(Tab::Play, i18n::dialog(331, "Play")))
-            .child(tab(Tab::Umiguri, "UMIGURI"))
+        div().mb(px(6.0)).flex().child(
+            div()
+                .p(px(2.0))
+                .rounded(px(6.0))
+                .bg(rgb(TRAY_BG))
+                .border_1()
+                .border_color(rgb(TRAY_BORDER))
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .child(tab(Tab::General, i18n::dialog(330, "General")))
+                .child(tab(Tab::Play, i18n::dialog(331, "Play")))
+                .child(tab(Tab::Umiguri, "UMIGURI")),
+        )
     }
 
     fn render_checkbox(
@@ -237,14 +252,16 @@ impl PreferenceDialog {
             .id(id)
             .flex()
             .items_center()
-            .gap(px(7.0))
+            .gap(px(8.0))
+            .cursor_pointer()
             .child(
                 div()
-                    .w(px(13.0))
-                    .h(px(13.0))
-                    .bg(rgb(FIELD))
+                    .w(px(14.0))
+                    .h(px(14.0))
+                    .rounded(px(4.0))
                     .border_1()
-                    .border_color(rgb(if checked { SELECTION.0 } else { FOCUS.0 }))
+                    .when(checked, |d| d.bg(rgb(ACCENT_BG)).border_color(rgb(ACCENT_BORDER)).text_color(rgb(ACCENT_INK)))
+                    .when(!checked, |d| d.bg(rgb(TRAY_BG)).border_color(rgb(SURFACE_BORDER)))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -272,10 +289,14 @@ impl PreferenceDialog {
                 .id(id)
                 .w(px(18.0))
                 .h(px(18.0))
-                .bg(rgb(FIELD))
+                .rounded(px(4.0))
+                .bg(rgb(PILL_BG))
                 .border_1()
-                .border_color(rgb(MENU_BORDER))
-                .hover(|d| d.bg(rgb(FOCUS.1)))
+                .border_color(rgb(SURFACE_BORDER))
+                .text_color(rgb(INK_PRIMARY))
+                .hover(|d| d.bg(rgb(HOVER_BG)))
+                .active(|d| d.bg(rgb(PRESSED_BG)))
+                .cursor_pointer()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -294,20 +315,31 @@ impl PreferenceDialog {
             .relative()
             .w(px(SLIDER_TRACK_WIDTH))
             .h(px(18.0))
+            .cursor_pointer()
             .flex()
             .items_center()
-            .child(div().w_full().h(px(4.0)).bg(rgb(FIELD)).border_1().border_color(rgb(MENU_BORDER)))
-            .child(div().absolute().left(px(0.0)).top(px(7.0)).w(px(fill_w)).h(px(4.0)).bg(rgb(SELECTION.0)))
+            .child(div().w_full().h(px(4.0)).rounded_full().bg(rgb(TRAY_BG)).border_1().border_color(rgb(TRAY_BORDER)))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(7.0))
+                    .w(px(fill_w))
+                    .h(px(4.0))
+                    .rounded_full()
+                    .bg(rgb(ACCENT_BORDER)),
+            )
             .child(
                 div()
                     .absolute()
                     .left(px(thumb_left))
-                    .top(px(1.0))
+                    .top(px(2.0))
                     .w(px(SLIDER_THUMB_WIDTH))
-                    .h(px(16.0))
-                    .bg(rgb(THUMB_FILL))
+                    .h(px(14.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(ACCENT_INK))
                     .border_1()
-                    .border_color(rgb(FOCUS.0)),
+                    .border_color(rgb(ACCENT_BORDER)),
             )
             .on_mouse_down(
                 MouseButton::Left,
@@ -323,23 +355,25 @@ impl PreferenceDialog {
             .flex()
             .items_center()
             .gap(px(6.0))
-            .child(div().w(px(96.0)).child(mnemonic(label)))
+            .child(div().w(px(96.0)).text_color(rgb(INK_PRIMARY)).child(mnemonic(label)))
             .child(step_btn(("pref-vol-dec", kind as usize), "-", -1))
             .child(track)
             .child(step_btn(("pref-vol-inc", kind as usize), "+", 1))
-            .child(div().w(px(28.0)).flex().justify_end().child(format!("{value}")))
+            .child(div().w(px(28.0)).flex().justify_end().text_color(rgb(INK_MUTED)).child(format!("{value}")))
     }
 
     fn render_play_tab(&self, cx: &mut Context<Self>) -> Div {
         let volume_group = div()
             .w_full()
+            .rounded(px(6.0))
+            .bg(rgb(CHROME_BG))
             .border_1()
-            .border_color(rgb(MENU_BORDER))
+            .border_color(rgb(CHROME_BORDER))
             .p(px(10.0))
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .child(div().font_weight(gpui::FontWeight::BOLD).child(i18n::dialog(331, "Volume")))
+            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(INK_PRIMARY)).child(i18n::dialog(331, "Volume")))
             .child(self.render_volume_row(VolumeKind::Bgm, i18n::dialog(331, "&BGM:"), cx))
             .child(self.render_volume_row(VolumeKind::Note, i18n::dialog(331, "&Note SE:"), cx))
             .child(self.render_volume_row(VolumeKind::Metronome, i18n::dialog(331, "&Metronome:"), cx));
@@ -357,9 +391,9 @@ impl PreferenceDialog {
             ))
             .child(
                 div()
-                    .pl(px(20.0))
+                    .pl(px(22.0))
                     .text_size(px(11.0))
-                    .text_color(rgb(MUTED_TEXT))
+                    .text_color(rgb(INK_MUTED))
                     .child(i18n::dialog(331, "When it's enabled, refresh rate will be 30 times per sec during playing.")),
             )
             .child(Self::render_checkbox(
@@ -383,11 +417,13 @@ impl PreferenceDialog {
         div()
             .id(id)
             .w(px(width))
-            .h(px(21.0))
-            .bg(rgb(FIELD))
+            .h(px(22.0))
+            .rounded(px(5.0))
+            .bg(rgb(TRAY_BG))
             .border_1()
-            .border_color(rgb(if focused { FOCUS.0 } else { MENU_BORDER }))
-            .px(px(5.0))
+            .border_color(rgb(if focused { ACCENT_BORDER } else { SURFACE_BORDER }))
+            .px(px(6.0))
+            .cursor_text()
             .flex()
             .items_center()
             .overflow_hidden()
@@ -406,12 +442,16 @@ impl PreferenceDialog {
         let convert_btn = div()
             .id("pref-convert")
             .w(px(160.0))
-            .h(px(21.0))
-            .bg(rgb(FIELD))
+            .h(px(22.0))
+            .rounded(px(5.0))
+            .bg(rgb(PILL_BG))
             .border_1()
-            .border_color(rgb(MENU_BORDER))
-            .hover(|d| d.bg(rgb(FOCUS.1)))
-            .px(px(6.0))
+            .border_color(rgb(SURFACE_BORDER))
+            .text_color(rgb(INK_PRIMARY))
+            .hover(|d| d.bg(rgb(HOVER_BG)))
+            .active(|d| d.bg(rgb(PRESSED_BG)))
+            .cursor_pointer()
+            .px(px(7.0))
             .flex()
             .items_center()
             .child(i18n::string(CONVERT_OPTIONS[convert_idx]))
@@ -425,7 +465,7 @@ impl PreferenceDialog {
         div()
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(9.0))
             .child(
                 div()
                     .flex()
@@ -494,10 +534,14 @@ impl PreferenceDialog {
                     .id((id, suffix))
                     .w(px(18.0))
                     .h(px(18.0))
-                    .bg(rgb(FIELD))
+                    .rounded(px(4.0))
+                    .bg(rgb(PILL_BG))
                     .border_1()
-                    .border_color(rgb(MENU_BORDER))
-                    .hover(|d| d.bg(rgb(FOCUS.1)))
+                    .border_color(rgb(SURFACE_BORDER))
+                    .text_color(rgb(INK_PRIMARY))
+                    .hover(|d| d.bg(rgb(HOVER_BG)))
+                    .active(|d| d.bg(rgb(PRESSED_BG)))
+                    .cursor_pointer()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -515,7 +559,7 @@ impl PreferenceDialog {
                 .items_center()
                 .justify_between()
                 .gap(px(4.0))
-                .child(div().text_size(px(11.5)).child(label))
+                .child(div().text_size(px(11.5)).text_color(rgb(INK_MUTED)).child(label))
                 .child(
                     div()
                         .flex()
@@ -537,16 +581,20 @@ impl PreferenceDialog {
                 .items_center()
                 .justify_between()
                 .gap(px(4.0))
-                .child(div().text_size(px(11.5)).child(label))
+                .child(div().text_size(px(11.5)).text_color(rgb(INK_MUTED)).child(label))
                 .child(
                     div()
                         .id(id)
                         .w(px(108.0))
                         .h(px(19.0))
-                        .bg(rgb(FIELD))
+                        .rounded(px(5.0))
+                        .bg(rgb(PILL_BG))
                         .border_1()
-                        .border_color(rgb(MENU_BORDER))
-                        .hover(|d| d.bg(rgb(FOCUS.1)))
+                        .border_color(rgb(SURFACE_BORDER))
+                        .text_color(rgb(INK_PRIMARY))
+                        .hover(|d| d.bg(rgb(HOVER_BG)))
+                        .active(|d| d.bg(rgb(PRESSED_BG)))
+                        .cursor_pointer()
                         .px(px(6.0))
                         .flex()
                         .items_center()
@@ -570,7 +618,7 @@ impl PreferenceDialog {
             .flex()
             .flex_col()
             .gap(px(5.0))
-            .child(div().font_weight(gpui::FontWeight::BOLD).child("Gameplay & Timing"))
+            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(INK_PRIMARY)).child("Gameplay & Timing"))
             .child(step_row(
                 "umi-pref-spd",
                 "Note Speed:",
@@ -611,7 +659,7 @@ impl PreferenceDialog {
                 |s| s.jdg_timing_air = (s.jdg_timing_air + 10).min(200),
                 cx,
             ))
-            .child(div().pt(px(4.0)).font_weight(gpui::FontWeight::BOLD).child("Field & Display"))
+            .child(div().pt(px(4.0)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(INK_PRIMARY)).child("Field & Display"))
             .child(step_row(
                 "umi-pref-wall",
                 "Field Wall:",
@@ -636,13 +684,13 @@ impl PreferenceDialog {
             .flex()
             .flex_col()
             .gap(px(5.0))
-            .child(div().font_weight(gpui::FontWeight::BOLD).child("Judge Display"))
+            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(INK_PRIMARY)).child("Judge Display"))
             .child(cycle_row("umi-pref-jpos", "Judge Pos:", u.judge_pos.label(), |s| s.judge_pos = s.judge_pos.next(), cx))
             .child(cycle_row("umi-pref-jc", "JC Detail:", u.judge_jc_details.label(), |s| s.judge_jc_details = s.judge_jc_details.next(), cx))
             .child(cycle_row("umi-pref-j", "J Detail:", u.judge_j_details.label(), |s| s.judge_j_details = s.judge_j_details.next(), cx))
             .child(cycle_row("umi-pref-a", "A Detail:", u.judge_a_details.label(), |s| s.judge_a_details = s.judge_a_details.next(), cx))
             .child(cycle_row("umi-pref-jse", "Judge Alert SE:", u.judge_se_cond.label(), |s| s.judge_se_cond = s.judge_se_cond.next(), cx))
-            .child(div().pt(px(4.0)).font_weight(gpui::FontWeight::BOLD).child("SE Volumes (0..10)"))
+            .child(div().pt(px(4.0)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(INK_PRIMARY)).child("SE Volumes (0..10)"))
             .child(step_row("umi-vol-guide", "Guide SE:", format!("{}", u.vol_guide), |s| s.vol_guide = s.vol_guide.saturating_sub(1), |s| s.vol_guide = (s.vol_guide + 1).min(10), cx))
             .child(step_row("umi-vol-tap", "Tap SE:", format!("{}", u.vol_tap), |s| s.vol_tap = s.vol_tap.saturating_sub(1), |s| s.vol_tap = (s.vol_tap + 1).min(10), cx))
             .child(step_row("umi-vol-extap", "ExTap SE:", format!("{}", u.vol_extap), |s| s.vol_extap = s.vol_extap.saturating_sub(1), |s| s.vol_extap = (s.vol_extap + 1).min(10), cx))
@@ -652,12 +700,16 @@ impl PreferenceDialog {
 
         let reset_km = div()
             .id("umi-pref-km-reset")
-            .h(px(21.0))
-            .px(px(6.0))
-            .bg(rgb(FIELD))
+            .h(px(22.0))
+            .px(px(8.0))
+            .rounded(px(5.0))
+            .bg(rgb(PILL_BG))
             .border_1()
-            .border_color(rgb(MENU_BORDER))
-            .hover(|d| d.bg(rgb(FOCUS.1)))
+            .border_color(rgb(SURFACE_BORDER))
+            .text_color(rgb(INK_PRIMARY))
+            .hover(|d| d.bg(rgb(HOVER_BG)))
+            .active(|d| d.bg(rgb(PRESSED_BG)))
+            .cursor_pointer()
             .flex()
             .items_center()
             .child("Reset")
@@ -677,44 +729,55 @@ impl PreferenceDialog {
             .child(div().flex().flex_row().gap(px(14.0)).child(left_col).child(right_col))
             .child(
                 div()
-                    .pt(px(2.0))
+                    .pt(px(6.0))
                     .border_t_1()
-                    .border_color(rgb(MENU_BORDER))
+                    .border_color(rgb(CHROME_BORDER))
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .child(div().text_size(px(11.0)).child("38-Key Keymap:"))
-                    .child(self.render_edit_box("umi-pref-km", TextField::Keymap, &self.keymap_edit, 310.0, cx))
+                    .child(div().text_size(px(11.0)).text_color(rgb(INK_MUTED)).child("38-Key Keymap:"))
+                    .child(self.render_edit_box("umi-pref-km", TextField::Keymap, &self.keymap_edit, 306.0, cx))
                     .child(reset_km),
             )
     }
 
     fn render_buttons(cx: &mut Context<Self>) -> Div {
-        let bw = dlu_x(BUTTON_SIZE.0);
-        let bh = dlu_y(BUTTON_SIZE.1);
-        let btn = |id: &'static str, label: &'static str, default: bool, confirm: bool| {
+        let btn = |id: &'static str, label: &'static str, confirm: bool| {
             div()
                 .id(id)
-                .w(px(bw))
-                .h(px(bh))
+                .min_w(px(86.0))
+                .h(px(30.0))
+                .px(px(14.0))
+                .rounded(px(6.0))
+                .border_1()
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(rgb(FIELD))
-                .hover(|d| d.bg(rgb(FOCUS.1)))
-                .when(default, |d| d.border(px(THICK)).border_color(rgb(FOCUS.0)))
+                .cursor_pointer()
+                .text_size(px(12.5))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .bg(rgb(PILL_BG))
+                .border_color(rgb(SURFACE_BORDER))
+                .text_color(rgb(INK_PRIMARY))
+                .hover(|h| h.bg(rgb(HOVER_BG)).border_color(rgb(ACCENT_BORDER)))
+                .active(|d| d.bg(rgb(PRESSED_BG)))
                 .child(label)
                 .on_click(cx.listener(move |this, _, window, cx| this.finish(confirm, window, cx)))
         };
         div()
             .h(px(BUTTON_ROW_HEIGHT))
             .w_full()
+            .px(px(16.0))
+            .rounded_b(px(DIALOG_RADIUS))
+            .bg(rgb(CHROME_BG))
+            .border_t_1()
+            .border_color(rgb(CHROME_BORDER))
             .flex()
             .items_center()
             .justify_end()
-            .gap(px(6.0))
-            .child(btn("pref-ok", i18n::string(OK_LABEL), true, true))
-            .child(btn("pref-cancel", i18n::dialog(329, "Cancel"), false, false))
+            .gap(px(8.0))
+            .child(btn("pref-ok", i18n::string(OK_LABEL), true))
+            .child(btn("pref-cancel", i18n::dialog(329, "Cancel"), false))
     }
 }
 
@@ -731,36 +794,53 @@ impl Render for PreferenceDialog {
             Tab::General => self.render_general_tab(cx).into_any_element(),
             Tab::Umiguri => self.render_umiguri_tab(cx).into_any_element(),
         };
-        let page =
-            div().w_full().flex_1().bg(rgb(BAR)).border_1().border_color(rgb(MENU_BORDER)).p(px(PAGE_INSET)).child(content);
+        let page = div()
+            .w_full()
+            .flex_1()
+            .rounded(px(8.0))
+            .bg(rgb(SUBBAR_BG))
+            .border_1()
+            .border_color(rgb(CHROME_BORDER))
+            .p(px(PAGE_INSET))
+            .child(content);
         let title = match i18n::language() {
             i18n::Language::English => "Preference",
             i18n::Language::Japanese => "環境設定",
         };
-        let client = div()
-            .w(px(CLIENT_WIDTH))
-            .h(px(CLIENT_HEIGHT))
-            .bg(rgb(BAR))
+        let body = div()
+            .w_full()
+            .flex_1()
             .px(px(OUTER_PAD))
-            .pt(px(OUTER_PAD))
+            .py(px(OUTER_PAD))
             .flex()
             .flex_col()
             .child(self.render_tabs(cx))
-            .child(page)
+            .child(page);
+        let client = div()
+            .w(px(CLIENT_WIDTH))
+            .h(px(CLIENT_HEIGHT))
+            .rounded_b(px(DIALOG_RADIUS))
+            .bg(rgb(SURFACE))
+            .flex()
+            .flex_col()
+            .child(body)
             .child(Self::render_buttons(cx));
         div()
             .id("preference-dialog")
+            .relative()
             .size_full()
+            .rounded(px(DIALOG_RADIUS))
             .flex()
             .flex_col()
-            .bg(rgb(BAR))
-            .text_color(rgb(TEXT.0))
+            .bg(rgb(SURFACE))
+            .text_color(rgb(INK_PRIMARY))
             .text_size(px(12.0))
             .font_family(crate::fonts::UI_FONT)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
             .child(render_caption(title, |this: &mut Self, window, cx| this.finish(false, window, cx), cx))
             .child(client)
+            .child(dialog_frame())
     }
 }
 

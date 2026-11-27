@@ -46,17 +46,41 @@ impl Texture {
         if width == 0 || height == 0 || rgba.len() != expected {
             return Self::fallback();
         }
-        let mips = build_mip_chain(width, height, &rgba);
+        let mips = build_mip_chain(width, height, &rgba, 6);
         Self { width, height, rgba, mips }
     }
 
-    /// Decodes a `.dds` byte slice into straight RGBA8. Returns a 1×1 transparent fallback if malformed.
+    /// As [`Self::from_rgba`] without a mipmap chain, for 2D sprites such as the HUD jacket.
+    #[must_use]
+    pub fn from_rgba_2d(width: u32, height: u32, rgba: Vec<u8>) -> Self {
+        let Some(expected) = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4)) else {
+            return Self::fallback();
+        };
+        if width == 0 || height == 0 || rgba.len() != expected {
+            return Self::fallback();
+        }
+        Self { width, height, rgba, mips: Vec::new() }
+    }
+
+    /// Decodes a `.dds` byte slice into straight RGBA8 with up to 6 mip levels.
+    /// Returns a 1×1 transparent fallback if malformed.
     #[must_use]
     pub fn from_dds(bytes: &[u8]) -> Self {
+        Self::from_dds_mips(bytes, 6)
+    }
+
+    /// Decodes a `.dds` byte slice into straight RGBA8 with at most `max_mips` mip levels.
+    /// Returns a 1×1 transparent fallback if malformed.
+    #[must_use]
+    pub fn from_dds_mips(bytes: &[u8], max_mips: usize) -> Self {
         let Some((width, height, rgba)) = Self::decode_dds(bytes) else {
             return Self::fallback();
         };
-        let mips = build_mip_chain(width, height, &rgba);
+        let mips = if max_mips == 0 {
+            Vec::new()
+        } else {
+            build_mip_chain(width, height, &rgba, max_mips)
+        };
         Self { width, height, rgba, mips }
     }
 
@@ -64,10 +88,18 @@ impl Texture {
     /// which never sample mip levels (saves a third of the decoded size).
     #[must_use]
     pub fn from_dds_2d(bytes: &[u8]) -> Self {
-        let Some((width, height, rgba)) = Self::decode_dds(bytes) else {
-            return Self::fallback();
-        };
-        Self { width, height, rgba, mips: Vec::new() }
+        Self::from_dds_mips(bytes, 0)
+    }
+
+    /// Reads `(width, height)` directly from a `.dds` header without decoding pixel data.
+    #[must_use]
+    pub fn dds_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+        if bytes.len() < 128 || &bytes[0..4] != b"DDS " {
+            return None;
+        }
+        let height = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        let width = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        (width > 0 && height > 0).then_some((width, height))
     }
 
     /// Decodes a `.dds` byte slice into `(width, height, rgba)`, or `None` if malformed.
@@ -187,6 +219,38 @@ impl Texture {
     }
 }
 
+/// Number of levels [`build_mip_chain`] produces for a `width × height` base and `max_mips` cap.
+pub(crate) fn mip_chain_len(width: u32, height: u32, max_mips: usize) -> usize {
+    let (mut w, mut h) = (width.max(1), height.max(1));
+    if w <= 1 && h <= 1 {
+        return 0;
+    }
+    let mut n = 0;
+    while n < max_mips {
+        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+        if nw == w && nh == h {
+            break;
+        }
+        n += 1;
+        (w, h) = (nw, nh);
+        if w <= 2 && h <= 2 {
+            break;
+        }
+    }
+    n
+}
+
+impl Texture {
+    /// The base level followed by the mip chain, as GPU upload levels.
+    #[must_use]
+    pub fn into_mesh_mips(self) -> Vec<gpui::MeshMip> {
+        let mut out = Vec::with_capacity(1 + self.mips.len());
+        out.push(gpui::MeshMip { width: self.width, height: self.height, rgba: self.rgba });
+        out.extend(self.mips.into_iter().map(|m| gpui::MeshMip { width: m.width, height: m.height, rgba: m.rgba }));
+        out
+    }
+}
+
 #[inline]
 fn apply_wrap(t: f32, mode: WrapMode) -> f32 {
     match mode {
@@ -199,17 +263,16 @@ fn apply_wrap(t: f32, mode: WrapMode) -> f32 {
     }
 }
 
-/// Builds a 2×2 box-filtered mipmap chain (levels `1..`) down to `min(w, h) == 1`.
-fn build_mip_chain(width: u32, height: u32, base_rgba: &[u8]) -> Vec<MipLevel> {
-    let mut mips = Vec::new();
+/// Builds a 2×2 box-filtered mipmap chain (levels `1..=max_mips`) down to `min(w, h) == 1`.
+fn build_mip_chain(width: u32, height: u32, base_rgba: &[u8], max_mips: usize) -> Vec<MipLevel> {
+    let mut mips = Vec::with_capacity(max_mips);
     let mut cur_w = width as usize;
     let mut cur_h = height as usize;
     if cur_w <= 1 && cur_h <= 1 {
         return mips;
     }
     let mut prev: &[u8] = base_rgba;
-    // Cap at 6 mip levels (up to 64× minification) — covers distant playfield notes cleanly with minimal RAM.
-    for _ in 0..6 {
+    for _ in 0..max_mips {
         let next_w = (cur_w / 2).max(1);
         let next_h = (cur_h / 2).max(1);
         if next_w == cur_w && next_h == cur_h {

@@ -151,13 +151,18 @@ impl Engine {
             output
         });
         let data = program_dir.join(DATA_FOLDER);
-        let attach = |voice: Voice| {
-            if let Some(output) = output.as_ref() {
-                output.mixer().add(voice.source());
-                Some(voice)
-            } else {
-                None
-            }
+        let bank_starts = Arc::new(AtomicU64::new(0));
+        let mut bank_voices: Vec<BankVoice> = Vec::new();
+        let mut attach = |mut voice: Voice| {
+            output.is_some().then(|| {
+                voice.state = Arc::new(VoiceState {
+                    starts: AtomicU64::new(0),
+                    volume: AtomicU32::new(voice.state.volume.load(Ordering::Relaxed)),
+                    bank_starts: Some(Arc::clone(&bank_starts)),
+                });
+                bank_voices.push(BankVoice::from_voice(&voice));
+                voice
+            })
         };
         let tap = output.as_ref().and_then(|_| {
             let loaded = Voice::load(&data.join(TAP_SAMPLE), volumes.tap)
@@ -177,10 +182,17 @@ impl Engine {
         };
         let tap_path = data.join(TAP_SAMPLE);
         let umiguri_se = if output.is_some() {
-            UmiguriSe::ALL.map(|kind| attach(load_umiguri_se_voice(kind, &tap_path, 0.0)))
+            UmiguriSe::ALL.map(|kind| {
+                attach(load_umiguri_se_voice_shared(kind, tap.as_ref(), &tap_path, 0.0))
+            })
         } else {
             [const { None }; UmiguriSe::COUNT]
         };
+        if let Some(output) = output.as_ref()
+            && !bank_voices.is_empty()
+        {
+            output.mixer().add(VoiceBankSource::new(bank_voices, bank_starts));
+        }
         Self { output, tap, metronome, metronome_accent, umiguri_se, music: None, music_volume: volumes.music }
     }
 
@@ -317,6 +329,8 @@ struct VoiceState {
     starts: AtomicU64,
     /// The volume, as the bits of an `f32`.
     volume: AtomicU32,
+    /// Optional shared bank counter incremented on restart so [`VoiceBankSource`] can sleep when idle.
+    bank_starts: Option<Arc<AtomicU64>>,
 }
 
 /// A sound that plays from its start each time it is started, cutting itself off.
@@ -334,8 +348,26 @@ impl Voice {
         let decoder = open(path)?;
         let (channels, rate) = (decoder.channels(), decoder.sample_rate());
         let samples: Arc<[f32]> = decoder.collect();
-        let state = Arc::new(VoiceState { starts: AtomicU64::new(0), volume: AtomicU32::new(volume.to_bits()) });
+        let state = Arc::new(VoiceState {
+            starts: AtomicU64::new(0),
+            volume: AtomicU32::new(volume.to_bits()),
+            bank_starts: None,
+        });
         Some(Self { samples, channels, rate, state })
+    }
+
+    /// Shares decoded PCM buffers with an existing voice under a fresh trigger/volume state.
+    fn clone_shared(&self, volume: f32) -> Self {
+        Self {
+            samples: Arc::clone(&self.samples),
+            channels: self.channels,
+            rate: self.rate,
+            state: Arc::new(VoiceState {
+                starts: AtomicU64::new(0),
+                volume: AtomicU32::new(volume.to_bits()),
+                bank_starts: None,
+            }),
+        }
     }
 
     /// Decodes an in-memory WAV byte slice (such as an embedded UMIGURI hitsound).
@@ -348,13 +380,21 @@ impl Voice {
         if peak <= 0.01 {
             return None;
         }
-        let state = Arc::new(VoiceState { starts: AtomicU64::new(0), volume: AtomicU32::new(volume.to_bits()) });
+        let state = Arc::new(VoiceState {
+            starts: AtomicU64::new(0),
+            volume: AtomicU32::new(volume.to_bits()),
+            bank_starts: None,
+        });
         Some(Self { samples, channels, rate, state })
     }
 
     /// A mono voice built from in-memory PCM samples.
     fn from_mono(samples: Vec<f32>, rate: u32, volume: f32) -> Self {
-        let state = Arc::new(VoiceState { starts: AtomicU64::new(0), volume: AtomicU32::new(volume.to_bits()) });
+        let state = Arc::new(VoiceState {
+            starts: AtomicU64::new(0),
+            volume: AtomicU32::new(volume.to_bits()),
+            bank_starts: None,
+        });
         Self {
             samples: samples.into(),
             channels: NonZero::new(1).expect("1 channel"),
@@ -364,6 +404,7 @@ impl Voice {
     }
 
     /// The endless source to add to the mixer: silence until the sound is started.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests; Engine mixes via VoiceBankSource"))]
     fn source(&self) -> VoiceSource {
         let starts = self.state.starts.load(Ordering::Relaxed);
         VoiceSource {
@@ -378,10 +419,168 @@ impl Voice {
 
     fn restart(&self) {
         self.state.starts.fetch_add(1, Ordering::Relaxed);
+        if let Some(bank) = &self.state.bank_starts {
+            bank.fetch_add(1, Ordering::Release);
+        }
     }
 
     fn set_volume(&self, volume: f32) {
         self.state.volume.store(volume.to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// One voice pre-converted to interleaved stereo at [`SYNTH_RATE`] inside [`VoiceBankSource`].
+struct BankVoice {
+    /// Interleaved stereo samples at [`SYNTH_RATE`].
+    stereo: Box<[f32]>,
+    state: Arc<VoiceState>,
+    starts: u64,
+    at: usize,
+    vol: f32,
+}
+
+impl BankVoice {
+    fn from_voice(voice: &Voice) -> Self {
+        let src_ch = usize::from(voice.channels.get()).max(1);
+        let src_rate = voice.rate.get();
+        let src_frames = voice.samples.len() / src_ch;
+        let stereo: Box<[f32]> = if src_frames == 0 {
+            Box::new([])
+        } else if src_rate == SYNTH_RATE {
+            let mut out = Vec::with_capacity(src_frames * 2);
+            if src_ch == 1 {
+                for &s in &*voice.samples {
+                    out.push(s);
+                    out.push(s);
+                }
+            } else {
+                for frame in voice.samples.chunks_exact(src_ch) {
+                    out.push(frame[0]);
+                    out.push(frame[1]);
+                }
+            }
+            out.into_boxed_slice()
+        } else {
+            let dst_frames = ((src_frames as u64 * u64::from(SYNTH_RATE)) / u64::from(src_rate)).max(1) as usize;
+            let step = f64::from(src_rate) / f64::from(SYNTH_RATE);
+            let mut out = Vec::with_capacity(dst_frames * 2);
+            for i in 0..dst_frames {
+                #[expect(clippy::cast_precision_loss, reason = "voice samples are short sound effects well under 2^52")]
+                let pos = i as f64 * step;
+                #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "bounded by src_frames")]
+                let i0 = (pos as usize).min(src_frames - 1);
+                let i1 = (i0 + 1).min(src_frames - 1);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_precision_loss,
+                    reason = "fractional interpolation weight in 0..1 for short sound effects"
+                )]
+                let frac = (pos - i0 as f64) as f32;
+                let l0 = voice.samples[i0 * src_ch];
+                let l1 = voice.samples[i1 * src_ch];
+                let r0 = voice.samples[i0 * src_ch + usize::from(src_ch > 1)];
+                let r1 = voice.samples[i1 * src_ch + usize::from(src_ch > 1)];
+                out.push(l0 + (l1 - l0) * frac);
+                out.push(r0 + (r1 - r0) * frac);
+            }
+            out.into_boxed_slice()
+        };
+        let len = stereo.len();
+        Self {
+            stereo,
+            state: Arc::clone(&voice.state),
+            starts: voice.state.starts.load(Ordering::Relaxed),
+            at: len,
+            vol: f32::from_bits(voice.state.volume.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+/// Mixes all SE voices into a single stereo [`Source`], skipping idle voices in $O(1)$ so the
+/// audio callback thread does not poll and resample 15 silent streams every sample.
+struct VoiceBankSource {
+    voices: Vec<BankVoice>,
+    bank_starts: Arc<AtomicU64>,
+    last_bank_starts: u64,
+    /// Bitmask of voices currently producing audio (up to 32 voices).
+    active_mask: u32,
+    /// Pending right-channel sample for the current stereo frame.
+    pending_r: Option<f32>,
+}
+
+impl VoiceBankSource {
+    fn new(voices: Vec<BankVoice>, bank_starts: Arc<AtomicU64>) -> Self {
+        let last_bank_starts = bank_starts.load(Ordering::Acquire);
+        Self { voices, bank_starts, last_bank_starts, active_mask: 0, pending_r: None }
+    }
+}
+
+impl Iterator for VoiceBankSource {
+    type Item = f32;
+
+    #[inline]
+    fn next(&mut self) -> Option<f32> {
+        if let Some(r) = self.pending_r.take() {
+            return Some(r);
+        }
+        let bank_now = self.bank_starts.load(Ordering::Acquire);
+        if bank_now != self.last_bank_starts {
+            self.last_bank_starts = bank_now;
+            for (i, v) in self.voices.iter_mut().enumerate() {
+                let s = v.state.starts.load(Ordering::Relaxed);
+                if s != v.starts {
+                    v.starts = s;
+                    v.at = 0;
+                    v.vol = f32::from_bits(v.state.volume.load(Ordering::Relaxed));
+                    if v.stereo.len() >= 2 && i < 32 {
+                        self.active_mask |= 1u32 << i;
+                    }
+                }
+            }
+        }
+        if self.active_mask == 0 {
+            self.pending_r = Some(0.0);
+            return Some(0.0);
+        }
+        let mut l = 0.0_f32;
+        let mut r = 0.0_f32;
+        let mut mask = self.active_mask;
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let v = &mut self.voices[i];
+            if v.at + 1 < v.stereo.len() {
+                let vol = v.vol;
+                l += v.stereo[v.at] * vol;
+                r += v.stereo[v.at + 1] * vol;
+                v.at += 2;
+                if v.at + 1 >= v.stereo.len() {
+                    self.active_mask &= !(1u32 << i);
+                }
+            } else {
+                self.active_mask &= !(1u32 << i);
+            }
+        }
+        self.pending_r = Some(r);
+        Some(l)
+    }
+}
+
+impl Source for VoiceBankSource {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> ChannelCount {
+        NonZero::new(2).expect("stereo")
+    }
+
+    fn sample_rate(&self) -> SampleRate {
+        NonZero::new(SYNTH_RATE).expect("non-zero sample rate")
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        None
     }
 }
 
@@ -517,20 +716,28 @@ fn synthesize_metronome(accent: bool) -> Vec<f32> {
     samples
 }
 
-/// Loads a UMIGURI gameplay SE voice from its embedded WAV, falling back to the Margrete editor's
-/// `data/tap.wav` for AIR sound effects (matching the editor's current hitsound) or synthesis
+/// Loads a UMIGURI gameplay SE voice from its embedded WAV, falling back to a shared copy of the
+/// editor's `tap` voice for AIR sound effects (avoiding redundant `tap.wav` decodes) or synthesis
 /// when the shipped WAV is a silent placeholder stub (e.g. `ExTap.wav` in UMIGURI NEXT).
-fn load_umiguri_se_voice(kind: UmiguriSe, editor_tap_path: &Path, volume: f32) -> Voice {
+fn load_umiguri_se_voice_shared(kind: UmiguriSe, shared_tap: Option<&Voice>, editor_tap_path: &Path, volume: f32) -> Voice {
     if let Some(voice) = Voice::from_wav_bytes(kind.embedded_wav(), volume) {
         return voice;
     }
     if matches!(kind, UmiguriSe::Air | UmiguriSe::AirDown | UmiguriSe::AirAction | UmiguriSe::AirCrush) {
+        if let Some(tap) = shared_tap {
+            return tap.clone_shared(volume);
+        }
         if let Some(voice) = Voice::load(editor_tap_path, volume) {
             return voice;
         }
         return Voice::from_mono(synthesize_tap(), SYNTH_RATE, volume);
     }
     Voice::from_mono(synthesize_umiguri_se(kind), SYNTH_RATE, volume)
+}
+
+#[cfg(test)]
+fn load_umiguri_se_voice(kind: UmiguriSe, editor_tap_path: &Path, volume: f32) -> Voice {
+    load_umiguri_se_voice_shared(kind, None, editor_tap_path, volume)
 }
 
 /// Synthesizes a distinct, crisp UMIGURI gameplay SE waveform at [`SYNTH_RATE`].
@@ -614,7 +821,11 @@ mod tests {
             samples: samples.into(),
             channels: NonZero::new(channels).expect("not zero"),
             rate: NonZero::new(44_100).expect("not zero"),
-            state: Arc::new(VoiceState { starts: AtomicU64::new(0), volume: AtomicU32::new(1.0_f32.to_bits()) }),
+            state: Arc::new(VoiceState {
+                starts: AtomicU64::new(0),
+                volume: AtomicU32::new(1.0_f32.to_bits()),
+                bank_starts: None,
+            }),
         }
     }
 

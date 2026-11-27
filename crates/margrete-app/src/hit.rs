@@ -5,19 +5,21 @@
 
 // Rust guideline compliant 2026-10-09
 
+use std::rc::Rc;
+
 use margrete_edit::{NotePath, Object, Selection};
 use margrete_model::{Chart, LongAttr, MAX_AIR_HEIGHT, Note, NoteKind, PathPoint, slide_path};
 
 use crate::curved_slide::{CurvedSlide, Handle};
 use crate::layout::Layout;
-use crate::timeline::{Drag, center_fraction, inner_width, selection_frame};
+use crate::timeline::{Drag, FrameHandle, NoteIndex, center_fraction, frame_handles, inner_width, selection_frame};
 
 /// Pixels around the row of a note or node that still reach it (`4`).
 const NODE_REACH: i32 = 4;
 /// Pixels to either side of the center line of an AIR body that still reach it (`10`).
 const BODY_REACH: i32 = 10;
-/// Half the size of the handles on the selection frame (`4`).
-const HANDLE_REACH: i32 = 4;
+/// Half the hit box around each handle on the selection frame (`6` px around the 8×8 visual square).
+const HANDLE_REACH: i32 = 6;
 /// Top and bottom of an AIR arrow above the row of its note (`0x2a` and `DAT_14039875c`).
 const AIR_ARROW: (i32, i32) = (42, 6);
 /// What the body of an AIR-HOLD and of an AIR-SLIDE end above the row of their begin by.
@@ -71,6 +73,18 @@ pub enum Hit {
     FrameTop,
     /// The handle on the bottom edge of the selection frame (kind 8).
     FrameBottom,
+    /// The handle on the left edge of the selection frame.
+    FrameLeft,
+    /// The handle on the right edge of the selection frame.
+    FrameRight,
+    /// The handle on the top-left corner of the selection frame.
+    FrameTopLeft,
+    /// The handle on the top-right corner of the selection frame.
+    FrameTopRight,
+    /// The handle on the bottom-left corner of the selection frame.
+    FrameBottomLeft,
+    /// The handle on the bottom-right corner of the selection frame.
+    FrameBottomRight,
     /// A note or a node of a long note (kind 1).
     Note(NotePath),
     /// The body of the long note that begins at the path (kind 2).
@@ -104,6 +118,22 @@ impl Hit {
         match self {
             Self::Note(path) => Some(Object::Note(path.clone())),
             Self::Event(object) => Some(object.clone()),
+            _ => None,
+        }
+    }
+
+    /// The selection-frame resize handle named by this hit, if any.
+    #[must_use]
+    pub const fn frame_handle(&self) -> Option<FrameHandle> {
+        match self {
+            Self::FrameTop => Some(FrameHandle::Top),
+            Self::FrameBottom => Some(FrameHandle::Bottom),
+            Self::FrameLeft => Some(FrameHandle::Left),
+            Self::FrameRight => Some(FrameHandle::Right),
+            Self::FrameTopLeft => Some(FrameHandle::TopLeft),
+            Self::FrameTopRight => Some(FrameHandle::TopRight),
+            Self::FrameBottomLeft => Some(FrameHandle::BottomLeft),
+            Self::FrameBottomRight => Some(FrameHandle::BottomRight),
             _ => None,
         }
     }
@@ -153,7 +183,7 @@ pub fn hit_indexed(
         Some(index) => index.query(scene.layout.bottom_tick.saturating_sub(pad), scene.layout.top_tick().saturating_add(pad)),
         None => (0..scene.chart.notes.len()).collect(),
     };
-    let probe = Probe { chart: scene.chart, layout: scene.layout, visible, x, y, lane: scene.layout.lane_at(x) };
+    let probe = Probe { chart: scene.chart, note_index, layout: scene.layout, visible, x, y, lane: scene.layout.lane_at(x) };
     if !scene.skip_frame
         && let Some(found) = probe.frame(scene.selection)
     {
@@ -218,45 +248,6 @@ pub fn hit_indexed(
         .or_else(|| probe.events(scene.timeline))
 }
 
-/// Event labels whose pixel rectangle lies inside `rect` `(left, top, right, bottom)`
-/// (`FUN_14000e680`, `FUN_14000f570`).
-///
-/// Only scroll-speed changes on `timeline` are tested; BPM, note-speed and time-signature labels
-/// are global. Used by Select2 and EraseNotes2 when the Visible Notes filter shows events.
-#[must_use]
-pub fn events_in_rect(chart: &Chart, layout: &Layout, timeline: i32, rect: (i32, i32, i32, i32)) -> Vec<Object> {
-    let (left, top, right, bottom) = rect;
-    let inside = |l: i32, t: i32, r: i32, b: i32| l >= left && t >= top && r <= right && b <= bottom;
-    let label_inside = |tick: i32, l: i32, r: i32| {
-        let row = layout.y(tick);
-        inside(l, row - LABEL_HEIGHT, r, row)
-    };
-    let events = &chart.events;
-    let (lanes_left, lanes_right) = layout.lanes;
-    let mut found = Vec::new();
-    for (index, event) in events.scroll_speeds.iter().enumerate() {
-        if event.timeline == timeline && label_inside(event.tick.0, lanes_right + EVENT_REACH.0, lanes_right + EVENT_REACH.1) {
-            found.push(Object::ScrollSpeed(index));
-        }
-    }
-    for (index, event) in events.time_signatures.iter().enumerate() {
-        if label_inside(events.bar_tick(event.bar).0, lanes_left - SIGNATURE_REACH.0, lanes_left - SIGNATURE_REACH.1) {
-            found.push(Object::TimeSignature(index));
-        }
-    }
-    for (index, event) in events.bpm_changes.iter().enumerate() {
-        if label_inside(event.tick.0, lanes_right, lanes_right + EVENT_REACH.0) {
-            found.push(Object::Bpm(index));
-        }
-    }
-    for (index, event) in events.note_speeds.iter().enumerate() {
-        if label_inside(event.tick.0, lanes_right + EVENT_REACH.1, lanes_right + EVENT_REACH.2) {
-            found.push(Object::NoteSpeed(index));
-        }
-    }
-    found
-}
-
 /// One of the note tests whose order depends on the [`Group`].
 #[derive(Clone, Copy)]
 enum Test {
@@ -283,6 +274,7 @@ enum Test {
 /// The pointer and what it is tested against.
 struct Probe<'a> {
     chart: &'a Chart,
+    note_index: Option<&'a NoteIndex>,
     layout: &'a Layout,
     /// Root note indices intersecting the visible tick range, ascending.
     visible: Vec<usize>,
@@ -374,22 +366,28 @@ impl<'a> Probe<'a> {
         (f64::from(self.layout.height) * (1.0 - f64::from(t))) as i32
     }
 
-    /// The selection frame and its two handles (`FUN_14001fc10`).
+    /// The selection frame and its resize handles (`FUN_14001fc10`, extended to 8-way resize).
     fn frame(&self, selection: &Selection) -> Option<Hit> {
-        let (left, top, right, bottom) = selection_frame(self.chart, self.layout, selection, Drag::default())?;
-        let (left, top, right, bottom) = (left as i32, top as i32, right as i32, bottom as i32);
-        let center = i32::midpoint(left, right);
-        let on_handle = |edge: i32| {
-            (center - HANDLE_REACH..center + HANDLE_REACH).contains(&self.x)
-                && (edge - HANDLE_REACH..edge + HANDLE_REACH).contains(&self.y)
-        };
-        if on_handle(top) {
-            Some(Hit::FrameTop)
-        } else if on_handle(bottom) {
-            Some(Hit::FrameBottom)
-        } else {
-            ((left..right).contains(&self.x) && (top..bottom).contains(&self.y)).then_some(Hit::Frame)
+        let rect = selection_frame(self.chart, self.layout, selection, Drag::default())?;
+        for (handle, hx, hy) in frame_handles(rect) {
+            let (hx, hy) = (hx as i32, hy as i32);
+            if (hx - HANDLE_REACH..=hx + HANDLE_REACH).contains(&self.x)
+                && (hy - HANDLE_REACH..=hy + HANDLE_REACH).contains(&self.y)
+            {
+                return Some(match handle {
+                    FrameHandle::Top => Hit::FrameTop,
+                    FrameHandle::Bottom => Hit::FrameBottom,
+                    FrameHandle::Left => Hit::FrameLeft,
+                    FrameHandle::Right => Hit::FrameRight,
+                    FrameHandle::TopLeft => Hit::FrameTopLeft,
+                    FrameHandle::TopRight => Hit::FrameTopRight,
+                    FrameHandle::BottomLeft => Hit::FrameBottomLeft,
+                    FrameHandle::BottomRight => Hit::FrameBottomRight,
+                });
+            }
         }
+        let (left, top, right, bottom) = (rect.0 as i32, rect.1 as i32, rect.2 as i32, rect.3 as i32);
+        ((left..right).contains(&self.x) && (top..bottom).contains(&self.y)).then_some(Hit::Frame)
     }
 
     /// Short notes, narrowest first, then CLICK markers (`FUN_14001bcf0`).
@@ -546,6 +544,13 @@ impl<'a> Probe<'a> {
         self.layout.side_x(fraction).is_some_and(|x| (x - BODY_REACH..=x + BODY_REACH).contains(&self.x))
     }
 
+    fn cached_slide_path(&self, note: &Note) -> Rc<[PathPoint]> {
+        match self.note_index {
+            Some(index) => index.slide_path(note, self.chart.meta.extended_field),
+            None => Rc::from(slide_path(note, self.chart.meta.extended_field)),
+        }
+    }
+
     /// The center lines and side-view lines of AIR-CRUSH notes (`FUN_14001ddd0`).
     fn crush_bodies(&self) -> Option<Hit> {
         self.visible.iter().rev().map(|&index| (index, &self.chart.notes[index])).find_map(|(index, note)| {
@@ -553,7 +558,7 @@ impl<'a> Probe<'a> {
                 return None;
             }
             self.last_in_view(note)?;
-            slide_path(note, self.chart.meta.extended_field).windows(2).find_map(|pair| {
+            self.cached_slide_path(note).windows(2).find_map(|pair| {
                 let (left, right, height) = self.on_segment(&pair[0], &pair[1], None)?;
                 let center = (right - left) / 2 + left;
                 if (center - BODY_REACH..=center + BODY_REACH).contains(&self.x) {
@@ -570,7 +575,7 @@ impl<'a> Probe<'a> {
         find_attached_visible(&self.chart.notes, &self.visible, &|note| begins(note, NoteKind::AirSlide), &|note, path| {
             self.last_in_view(note)?;
             let floor = self.layout.y(note.tick.0) - AIR_BODY_GAP;
-            slide_path(note, self.chart.meta.extended_field).windows(2).find_map(|pair| {
+            self.cached_slide_path(note).windows(2).find_map(|pair| {
                 let (left, right, height) = self.on_segment(&pair[0], &pair[1], Some(floor))?;
                 if (left..=right).contains(&self.x) {
                     Some(Hit::Body(path.clone()))
@@ -591,7 +596,7 @@ impl<'a> Probe<'a> {
                 .filter(move |(_, note)| note.kind == kind && self.last_in_view(note).is_some())
         };
         let slide = roots(NoteKind::Slide).filter(|_| shown(NoteKind::Slide)).find(|(_, note)| {
-            slide_path(note, self.chart.meta.extended_field).windows(2).any(|pair| {
+            self.cached_slide_path(note).windows(2).any(|pair| {
                 self.on_segment(&pair[0], &pair[1], None).is_some_and(|(left, right, _)| (left..=right).contains(&self.x))
             })
         });
@@ -724,6 +729,29 @@ mod tests {
     }
 
     #[test]
+    fn selection_frame_exposes_side_and_corner_handles_when_large_enough() {
+        let chart = chart(vec![
+            note(NoteKind::Tap, LongAttr::None, 480, 2, 2),
+            note(NoteKind::Tap, LongAttr::None, 1440, 10, 2),
+        ]);
+        let selection: Selection =
+            [Object::Note(NotePath::root(0)), Object::Note(NotePath::root(1))].into_iter().collect();
+        let layout = layout();
+        let (left, top, right, bottom) = selection_frame(&chart, &layout, &selection, Drag::default()).unwrap();
+        let (l, t, r, b) = (left as i32, top as i32, right as i32, bottom as i32);
+        let (cx, cy) = (f32::midpoint(left, right).floor() as i32, f32::midpoint(top, bottom).floor() as i32);
+        assert_eq!(probe(&chart, &selection, false, 0, (cx, t)), Some(Hit::FrameTop));
+        assert_eq!(probe(&chart, &selection, false, 0, (cx, b)), Some(Hit::FrameBottom));
+        assert_eq!(probe(&chart, &selection, false, 0, (l, cy)), Some(Hit::FrameLeft));
+        assert_eq!(probe(&chart, &selection, false, 0, (r, cy)), Some(Hit::FrameRight));
+        assert_eq!(probe(&chart, &selection, false, 0, (l, t)), Some(Hit::FrameTopLeft));
+        assert_eq!(probe(&chart, &selection, false, 0, (r, t)), Some(Hit::FrameTopRight));
+        assert_eq!(probe(&chart, &selection, false, 0, (l, b)), Some(Hit::FrameBottomLeft));
+        assert_eq!(probe(&chart, &selection, false, 0, (r, b)), Some(Hit::FrameBottomRight));
+        assert_eq!(probe(&chart, &selection, false, 0, (cx, cy)), Some(Hit::Frame));
+    }
+
+    #[test]
     fn slide_is_reached_at_its_nodes_and_on_its_body() {
         let mut slide = note(NoteKind::Slide, LongAttr::Begin, 0, 0, 4);
         slide.children.push(note(NoteKind::Slide, LongAttr::End, 2000, 8, 4));
@@ -822,27 +850,5 @@ mod tests {
         assert_eq!(at(&chart, 778, 452), None);
         assert_eq!(probe(&chart, &none, false, 0, (830, 340)), None);
         assert_eq!(probe(&chart, &none, false, 1, (830, 340)), Some(Hit::Event(Object::ScrollSpeed(0))));
-    }
-
-    #[test]
-    fn marquee_pixel_rect_selects_enclosed_events() {
-        use margrete_model::{NoteSpeedChange, TimeSignature};
-        let mut chart = chart(Vec::new());
-        chart.events.time_signatures.push(TimeSignature { id: ObjectId::new(), bar: 0, numerator: 4, denominator: 4 });
-        chart.events.bpm_changes.push(BpmChange { id: ObjectId::new(), tick: Tick(1000), bpm: 120.0 });
-        chart.events.scroll_speeds.push(ScrollSpeedChange { id: ObjectId::new(), timeline: 0, tick: Tick(1000), speed: 1.0 });
-        chart.events.scroll_speeds.push(ScrollSpeedChange { id: ObjectId::new(), timeline: 1, tick: Tick(1000), speed: 2.0 });
-        chart.events.note_speeds.push(NoteSpeedChange { id: ObjectId::new(), tick: Tick(1000), speed: 1.5 });
-        let layout = layout();
-        // Whole view covering left and right event columns from tick 0..2000.
-        let all = events_in_rect(&chart, &layout, 0, (0, layout.y(2000), 1000, layout.y(0)));
-        assert_eq!(all, vec![Object::ScrollSpeed(0), Object::TimeSignature(0), Object::Bpm(0), Object::NoteSpeed(0)]);
-        // Active timeline 1 picks only scroll speed 1.
-        let tl1 = events_in_rect(&chart, &layout, 1, (layout.lanes.1 + 50, layout.y(1500), layout.lanes.1 + 100, layout.y(500)));
-        assert_eq!(tl1, vec![Object::ScrollSpeed(1)]);
-        // Partial overlap of a BPM label (width 50) does not select it.
-        let partial =
-            events_in_rect(&chart, &layout, 0, (layout.lanes.1 + 10, layout.y(1500), layout.lanes.1 + 60, layout.y(500)));
-        assert_eq!(partial, Vec::new());
     }
 }

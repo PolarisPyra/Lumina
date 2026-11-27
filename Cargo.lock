@@ -6275,10 +6275,8 @@ name = "umiguri"
 version = "0.1.0"
 dependencies = [
  "gpui",
- "image",
  "margrete-edit",
  "margrete-model",
- "rayon",
 ]
 
 [[package]]

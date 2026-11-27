@@ -10,9 +10,9 @@
 // Rust guideline compliant 2026-10-09
 
 use gpui::{
-    Bounds, Context, CursorStyle, Div, InteractiveElement as _, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _,
-    Pixels, Point, ScrollHandle, ScrollWheelEvent, StatefulInteractiveElement as _, Styled as _, Window, canvas, div, fill,
-    point, prelude::FluentBuilder as _, px, rgb, size,
+    Bounds, Context, CursorStyle, Div, FontWeight, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ParentElement as _, Pixels, Point, ScrollHandle, ScrollWheelEvent, StatefulInteractiveElement as _,
+    Styled as _, Window, canvas, div, prelude::FluentBuilder as _, px, rgb,
 };
 
 use std::cell::{Cell, RefCell};
@@ -34,92 +34,27 @@ use crate::note_filter::{self, NoteFilter};
 use crate::overview::{self, Overview};
 use crate::waveform;
 
-/// Height of a pane's caption, measured on the original.
-const CAPTION: f32 = 20.0;
-/// Width of the divider between a pane and what it is docked beside, measured on the original.
-const DIVIDER: f32 = 4.0;
-/// Text of a caption (the dark visual manager's inactive caption text).
-const CAPTION_TEXT: u32 = 0xb2_b2b2;
-/// Color of the caption buttons.
-const CAPTION_BUTTON: u32 = 0xff_ffff;
-/// Left margin of a caption's text.
-const CAPTION_INDENT: f32 = 5.0;
-/// A caption button's glyph, measured on the original.
-struct Glyph {
-    /// How far the glyph's box sits left of the pane's right edge and below the caption's top.
-    at: (u8, u8),
-    /// The glyph's one-pixel-high runs as left, top and width in its box.
-    runs: &'static [(u8, u8, u8)],
-}
+/// Outer padding around floating workspace cards on the obsidian backdrop.
+pub(super) const DOCK_PAD: f32 = 6.0;
+/// Height of a modern docking pane header.
+const CAPTION: f32 = 32.0;
+/// Width/height of the breathable resize gutter between floating panels.
+const DIVIDER: f32 = 8.0;
 
-/// Glyph of the pane menu button.
-const MENU_ARROW: Glyph = Glyph { at: (53, 8), runs: &[(0, 0, 9), (1, 1, 7), (2, 2, 5), (3, 3, 3), (4, 4, 1)] };
-/// Glyph of the auto-hide button.
-const PIN: Glyph = Glyph {
-    at: (33, 6),
-    runs: &[
-        (1, 0, 5),
-        (1, 1, 1),
-        (4, 1, 2),
-        (1, 2, 1),
-        (4, 2, 2),
-        (1, 3, 1),
-        (4, 3, 2),
-        (1, 4, 1),
-        (4, 4, 2),
-        (0, 5, 7),
-        (3, 6, 1),
-        (3, 7, 1),
-    ],
-};
-/// Glyph of the close button.
-const CLOSE: Glyph = Glyph {
-    at: (15, 6),
-    runs: &[
-        (0, 0, 2),
-        (6, 0, 2),
-        (1, 1, 2),
-        (5, 1, 2),
-        (2, 2, 4),
-        (3, 3, 2),
-        (2, 4, 4),
-        (1, 5, 2),
-        (5, 5, 2),
-        (0, 6, 2),
-        (6, 6, 2),
-    ],
-};
-/// Width and height of the close glyph.
-const CLOSE_GLYPH: (f32, f32) = (8.0, 7.0);
-/// Side of the square a click on the close glyph lands in, centered on the glyph. The port's
-/// choice; the visual manager's button size is not recovered.
-const CLOSE_BOX: f32 = 14.0;
-
-/// Height of a row of the Visible Notes list, measured on the original.
-const ROW_HEIGHT: f32 = 21.0;
-/// Inset of the Visible Notes list from the pane's left edge, measured on the original.
-const LIST_INSET: f32 = 2.0;
-/// Side of the square left of a row's text that its image is centered in: the size of a
-/// toolbar button (`+0x5dc`, `FUN_14010b334`).
-const IMAGE_SQUARE: f32 = 23.0;
-/// Space between the image square and the text, and right of the text (`FUN_1400b1840`).
-const TEXT_MARGIN: f32 = 5.0;
-/// Fill of a checked row and of an unchecked one (`FUN_1400b1840`).
-const ROW_FILL: (u32, u32) = (0x3d_3d3d, 0x1f_1f1f);
-/// Line under the ALL row while it is checked and while it is not.
-const ALL_LINE: (u32, u32) = (0x1f_1f1f, 0x42_4242);
-/// Text of a row.
-const ROW_TEXT: u32 = 0xd6_d6d6;
+/// Height of a row in the Visible Notes pane.
+const ROW_HEIGHT: f32 = 26.0;
+/// Side of the icon box left of a Visible Notes row label.
+const IMAGE_SQUARE: f32 = 22.0;
+/// Space between the image box and the text.
+const TEXT_MARGIN: f32 = 6.0;
 
 /// The columns of the Proofread list (`FUN_1400b1dd0`): their titles (strings 388 to 392) and
 /// widths, measured on the original at 96 DPI.
 const PROOFREAD_COLUMNS: [(u16, f32); 5] = [(388, 60.0), (389, 80.0), (390, 40.0), (391, 40.0), (392, 500.0)];
-/// Height of the Proofread list's header above its bottom line, measured on the original.
-const HEADER_HEIGHT: f32 = 16.0;
-/// Left margin of a header title in its column, measured on the original.
-const HEADER_INDENT: f32 = 2.0;
-/// Color of the header's column separators and bottom line, measured on the original.
-const HEADER_LINE: u32 = 0x42_4242;
+/// Height of the Proofread list's header row.
+const HEADER_HEIGHT: f32 = 26.0;
+/// Left margin of a header title in its column.
+const HEADER_INDENT: f32 = 8.0;
 
 /// One of the docking panes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -344,8 +279,14 @@ impl UmiguriPane {
         self.jacket_key = key;
         let decoded = resolved.as_deref().filter(|_| key != 0).and_then(|path| {
             image::open(path).ok().map(|img| {
-                let rgba = img.into_rgba8();
-                Arc::new(umiguri::Texture::from_rgba(rgba.width(), rgba.height(), rgba.into_raw()))
+                // HUD displays the jacket at <= 116x116 virtual px; cap to 256x256 with no mip chain.
+                let thumb = if img.width() > 256 || img.height() > 256 {
+                    img.thumbnail(256, 256)
+                } else {
+                    img
+                };
+                let rgba = thumb.into_rgba8();
+                Arc::new(umiguri::Texture::from_rgba_2d(rgba.width(), rgba.height(), rgba.into_raw()))
             })
         });
         if let Some(tex) = decoded {
@@ -401,6 +342,10 @@ pub(super) struct Panes {
     umiguri_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// The music file the Waveform pane shows, and its samples once decoded.
     wave: Option<(PathBuf, Option<Waveform>)>,
+    /// Monotonic generation bumped whenever a new waveform finishes decoding.
+    wave_gen: u64,
+    /// Cached waveform polygon trace across hover/cursor/playhead repaints.
+    wave_cache: Rc<RefCell<waveform::TraceCache>>,
     /// Last painted bounds of the Waveform pane.
     wave_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Active drag of the BGM offset in the Waveform pane: `(press_tick, start_offset_secs)`.
@@ -428,6 +373,8 @@ impl Default for Panes {
             umiguri_controls_shown: false,
             umiguri_bounds: Rc::default(),
             wave: None,
+            wave_gen: 0,
+            wave_cache: Rc::default(),
             wave_bounds: Rc::default(),
             wave_drag: None,
             hover: None,
@@ -443,6 +390,10 @@ impl Panes {
     /// Shows the pane if it is hidden, else hides it (`CFrameWndEx::OnPaneCheck`).
     pub(super) fn toggle(&mut self, pane: PaneKind) {
         self.shown[pane.index()] ^= true;
+        if pane == PaneKind::Waveform && !self.is_shown(PaneKind::Waveform) {
+            self.wave = None;
+            self.wave_cache.borrow_mut().clear();
+        }
     }
 
     /// Width the right panes and their dividers take from the chart view.
@@ -489,28 +440,38 @@ impl Panes {
 }
 
 impl Shell {
-    /// The chart view with the shown panes docked around it.
+    /// The chart view with the shown panes docked around it as breathable rounded panels.
     pub(super) fn render_dock(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let shown = |side| PaneKind::ALL.into_iter().rev().filter(move |pane| pane.side() == side && self.panes.is_shown(*pane));
         let mut top = div().flex_1().min_h_0().flex().flex_row().child(self.render_timeline(window, cx).min_w_0());
         for pane in shown(Side::Right) {
-            top = top.child(Self::render_divider(pane, cx)).child(self.render_pane(pane, cx));
+            top = top.child(self.render_divider(pane, cx)).child(self.render_pane(pane, cx));
         }
-        let mut dock = div().flex_1().min_h_0().flex().flex_col().child(top);
+        let mut dock = div().flex_1().min_h_0().p(px(DOCK_PAD)).flex().flex_col().child(top);
         for pane in shown(Side::Bottom) {
-            dock = dock.child(Self::render_divider(pane, cx)).child(self.render_pane(pane, cx));
+            dock = dock.child(self.render_divider(pane, cx)).child(self.render_pane(pane, cx));
         }
         dock
     }
 
-    /// The divider on the chart view's side of `pane`, which resizes the pane when dragged.
-    fn render_divider(pane: PaneKind, cx: &mut Context<Self>) -> Div {
+    /// Breathable resize gutter with a slim interactive pill handle that lights up on hover/drag.
+    fn render_divider(&self, pane: PaneKind, cx: &mut Context<Self>) -> impl IntoElement {
         let bottom = pane.side() == Side::Bottom;
+        let dragging = self.panes.resize.is_some_and(|(p, _, _)| p == pane);
+        let handle = div()
+            .rounded_full()
+            .bg(rgb(if dragging { menubar::ACCENT_BORDER } else { menubar::CHROME_BORDER }))
+            .map(|h| if bottom { h.w(px(36.0)).h(px(3.0)) } else { h.w(px(3.0)).h(px(36.0)) });
         div()
+            .id(("pane-divider", pane.index()))
             .flex_none()
-            .bg(rgb(menubar::BAR))
+            .flex()
+            .items_center()
+            .justify_center()
             .map(|bar| if bottom { bar.h(px(DIVIDER)).w_full() } else { bar.w(px(DIVIDER)).h_full() })
             .cursor(if bottom { CursorStyle::ResizeRow } else { CursorStyle::ResizeColumn })
+            .hover(|bar| bar.bg(rgb(menubar::SUBBAR_BG)).rounded(px(4.0)))
+            .child(handle)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, _| {
@@ -527,11 +488,10 @@ impl Shell {
             )
     }
 
-    /// A pane: its caption over its content (except UMIGURI, which aligns edge-to-edge with the chart view).
+    /// A floating rounded docking pane card.
     fn render_pane(&self, pane: PaneKind, cx: &mut Context<Self>) -> Div {
         let extent = px(self.panes.sizes[pane.index()]);
         if pane == PaneKind::Umiguri {
-            // Match `render_view`'s outer border and full height so top/bottom boundaries align pixel-for-pixel.
             // Default to a 1:1.6 split (~38% chart editor, ~62% UMIGURI playfield) until the user drags
             // the divider.
             return div()
@@ -547,12 +507,19 @@ impl Shell {
                 .min_w_0()
                 .min_h_0()
                 .h_full()
-                .border_2()
-                .border_color(rgb(menubar::MENU_BORDER))
-                .overflow_hidden()
+                .rounded(px(10.0))
+                .bg(rgb(0x00_0000))
+                .border_1()
+                .border_color(rgb(menubar::CHROME_BORDER))
                 .child(self.render_umiguri(cx));
         }
-        let frame = div().flex().flex_col().overflow_hidden().bg(rgb(menubar::BAR));
+        let frame = div()
+            .flex()
+            .flex_col()
+            .rounded(px(10.0))
+            .bg(rgb(menubar::PANEL_BG))
+            .border_1()
+            .border_color(rgb(menubar::CHROME_BORDER));
         let frame = match pane.side() {
             Side::Bottom => frame.flex_shrink().min_h_0().h(extent).w_full(),
             Side::Right => frame.flex_shrink().min_w_0().w(extent).h_full(),
@@ -560,38 +527,35 @@ impl Shell {
         let content = match pane {
             PaneKind::VisibleNotes => self.render_note_filter(cx),
             PaneKind::Proofread => render_proofread(),
-            PaneKind::FrontView => self.render_front_view(cx),
-            PaneKind::Waveform => self.render_waveform(cx),
-            PaneKind::Overview => self.render_overview(cx),
+            PaneKind::FrontView => self.render_front_view(cx).p(px(3.0)),
+            PaneKind::Waveform => self.render_waveform(cx).p(px(3.0)),
+            PaneKind::Overview => self.render_overview(cx).p(px(3.0)),
             PaneKind::Umiguri => unreachable!(),
         };
         let caption = Self::render_caption(pane, cx);
         frame.child(caption).child(content.flex_1().min_h_0())
     }
 
-    /// The caption of `pane`: its title, and the menu, auto-hide and close buttons.
+    /// Modern Antigravity-style pane header with crisp typography and a rounded close button.
     fn render_caption(pane: PaneKind, cx: &mut Context<Self>) -> Div {
-        let (left, top) = (f32::from(CLOSE.at.0), f32::from(CLOSE.at.1));
-        let glyphs = canvas(
-            |_, _, _| (),
-            |bounds, (), window, _| {
-                for glyph in [&MENU_ARROW, &PIN, &CLOSE] {
-                    paint_glyph(bounds, glyph, window);
-                }
-            },
-        )
-        .absolute()
-        .size_full();
         let close = div()
-            .id("pane-close")
-            .absolute()
-            .right(px(left - f32::midpoint(CLOSE_GLYPH.0, CLOSE_BOX)))
-            .top(px(top + (CLOSE_GLYPH.1 - CLOSE_BOX) / 2.0))
-            .size(px(CLOSE_BOX))
+            .id(("pane-close", pane.index()))
+            .size(px(22.0))
+            .rounded(px(6.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_size(px(14.0))
+            .text_color(rgb(menubar::INK_MUTED))
+            .hover(|b| b.bg(rgb(menubar::HOVER_BG)).text_color(rgb(menubar::INK_PRIMARY)))
+            .active(|b| b.bg(rgb(menubar::PRESSED_BG)))
+            .child("×")
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _: &MouseDownEvent, _, cx| {
                     this.panes.toggle(pane);
+                    cx.stop_propagation();
                     cx.notify();
                 }),
             );
@@ -599,44 +563,69 @@ impl Shell {
             .relative()
             .flex_none()
             .h(px(CAPTION))
+            .px(px(12.0))
+            .rounded_t(px(9.0))
+            .bg(rgb(menubar::PANEL_HEADER_BG))
+            .border_b_1()
+            .border_color(rgb(menubar::CHROME_BORDER))
             .flex()
             .items_center()
-            .pl(px(CAPTION_INDENT))
-            .text_color(rgb(CAPTION_TEXT))
-            .child(pane.title())
-            .child(glyphs)
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(menubar::INK_PRIMARY))
+                    .child(pane.title()),
+            )
             .child(close)
     }
 
-    /// The Visible Notes list (`CPaneNoteFilter`): a row per entry of [`note_filter::ROWS`]
-    /// with its image and label, filled by whether it is checked (`FUN_1400b1840`). A click
-    /// or double click on a row goes to [`NoteFilter::click`].
+    /// Modernized Visible Notes list with rounded pill rows, hover feedback, and clean active dots.
     fn render_note_filter(&self, cx: &mut Context<Self>) -> Div {
         let filter: NoteFilter = self.note_filter;
-        // Centered in whole pixels, as `FUN_1400b1840` divides by two in integers.
         let image_left = ((IMAGE_SQUARE - ICON.0) / 2.0).floor();
         let rows = note_filter::ROWS.iter().enumerate().map(|(index, row)| {
             let checked = filter.is_checked(index);
             let icon = row.image.and_then(|id| self.menu_icon(id));
             div()
+                .id(("note-filter-row", index))
                 .relative()
                 .flex_none()
                 .h(px(ROW_HEIGHT))
+                .px(px(6.0))
+                .rounded(px(6.0))
                 .flex()
                 .items_center()
-                .bg(rgb(if checked { ROW_FILL.0 } else { ROW_FILL.1 }))
+                .cursor_pointer()
+                .when(checked, |r| r.bg(rgb(menubar::PILL_BG)))
+                .hover(|r| r.bg(rgb(menubar::HOVER_BG)))
                 .child(
                     div()
                         .flex_none()
                         .w(px(IMAGE_SQUARE))
                         .pl(px(image_left))
-                        .children(icon.map(|icon| icon.render(false, rgb(ROW_TEXT)))),
+                        .children(icon.map(|icon| icon.render(!checked, rgb(menubar::INK_PRIMARY)))),
                 )
-                .child(div().flex_1().min_w_0().ml(px(TEXT_MARGIN)).mr(px(TEXT_MARGIN)).truncate().child(row.label))
-                .when(index == 0, |all| {
-                    let line = if checked { ALL_LINE.0 } else { ALL_LINE.1 };
-                    all.child(div().absolute().left_0().right_0().bottom_0().h(px(1.0)).bg(rgb(line)))
-                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .ml(px(TEXT_MARGIN))
+                        .mr(px(TEXT_MARGIN))
+                        .truncate()
+                        .text_size(px(12.0))
+                        .font_weight(if index == 0 { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                        .text_color(rgb(if checked { menubar::INK_PRIMARY } else { menubar::INK_MUTED }))
+                        .child(row.label),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(6.0))
+                        .rounded_full()
+                        .bg(rgb(if checked { menubar::ACCENT_INK } else { menubar::TRAY_BORDER })),
+                )
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _: &MouseDownEvent, _, cx| {
@@ -645,15 +634,16 @@ impl Shell {
                     }),
                 )
         });
-        div().pl(px(LIST_INSET)).child(
+        div().p(px(6.0)).child(
             div()
                 .id("visible-notes")
                 .size_full()
                 .overflow_y_scroll()
                 .track_scroll(&self.panes.list_scroll)
-                .text_color(rgb(ROW_TEXT))
+                .text_color(rgb(menubar::INK_PRIMARY))
                 .flex()
                 .flex_col()
+                .gap(px(2.0))
                 .children(rows),
         )
     }
@@ -706,7 +696,7 @@ impl Shell {
                         highlight: &[],
                     };
                     if let Some(hit) = this.panes.front_view.hit(bounds, &scene, event.position) {
-                        this.pressed = Some(Rc::clone(&this.chart));
+                        this.press_from(Rc::clone(&this.chart));
                         this.panes.front_drag = Some(hit);
                         cx.stop_propagation();
                         cx.notify();
@@ -751,13 +741,14 @@ impl Shell {
     /// wheel scrolls the columns.
     fn render_overview(&self, cx: &mut Context<Self>) -> Div {
         let (view, chart, cursor) = (self.panes.overview, Rc::clone(&self.chart), self.cursor);
+        let note_index = self.note_index();
         let layout = self.layout();
         let range = (layout.bottom_tick, layout.top_tick());
         let bounds = Rc::clone(&self.panes.overview_bounds);
         let content = canvas(
             move |painted, _, _| bounds.set(painted),
             move |painted, (), window, cx| {
-                view.paint(painted, &overview::Scene { chart: &chart, view: range, cursor }, window, cx);
+                view.paint(painted, &overview::Scene { chart: &chart, view: range, cursor }, Some(&note_index), window, cx);
             },
         )
         .size_full();
@@ -894,38 +885,130 @@ impl Shell {
         )
         .size_full();
 
-        let btn = |id: &'static str, label: String, active: bool| {
+        let pill_btn = |id: &'static str, label: String, active: bool| {
             div()
                 .id(id)
-                .h(px(20.0))
-                .px(px(6.0))
+                .h(px(24.0))
+                .px(px(9.0))
+                .rounded(px(6.0))
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(rgb(if active { 0x2d_5c9e } else { 0x28_2c38 }))
-                .hover(|d| d.bg(rgb(0x3a_4254)))
+                .cursor_pointer()
+                .bg(rgb(if active { menubar::ACCENT_BG } else { menubar::PILL_BG }))
+                .hover(|d| d.bg(rgb(menubar::HOVER_BG)).border_color(rgb(menubar::ACCENT_BORDER)))
+                .active(|d| d.bg(rgb(menubar::PRESSED_BG)))
                 .border_1()
-                .border_color(rgb(if active { 0x60_a4ff } else { 0x42_4858 }))
-                .text_size(px(10.5))
-                .text_color(rgb(0xe8_eef8))
+                .border_color(rgb(if active { menubar::ACCENT_BORDER } else { menubar::SURFACE_BORDER }))
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(if active { menubar::ACCENT_INK } else { menubar::INK_PRIMARY }))
+                .child(label)
+        };
+        let step_btn = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .w(px(22.0))
+                .h(px(20.0))
+                .rounded(px(5.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(menubar::INK_PRIMARY))
+                .hover(|d| d.bg(rgb(menubar::HOVER_BG)))
+                .active(|d| d.bg(rgb(menubar::PRESSED_BG)))
                 .child(label)
         };
 
         let u = &self.settings.umiguri;
+        let spd_capsule = div()
+            .h(px(24.0))
+            .px(px(2.0))
+            .rounded(px(6.0))
+            .bg(rgb(menubar::TRAY_BG))
+            .border_1()
+            .border_color(rgb(menubar::TRAY_BORDER))
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .child(step_btn("umi-spd-dec", "−").on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.settings.umiguri.step_scroll_speed(-1);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            ))
+            .child(
+                div()
+                    .px(px(5.0))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(menubar::INK_PRIMARY))
+                    .child(format!("SPD {}", u.scroll_speed_label())),
+            )
+            .child(step_btn("umi-spd-inc", "+").on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.settings.umiguri.step_scroll_speed(1);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            ));
+
+        let wall_capsule = div()
+            .h(px(24.0))
+            .px(px(2.0))
+            .rounded(px(6.0))
+            .bg(rgb(menubar::TRAY_BG))
+            .border_1()
+            .border_color(rgb(menubar::TRAY_BORDER))
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .child(step_btn("umi-wall-dec", "−").on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.settings.umiguri.field_wall = this.settings.umiguri.field_wall.saturating_sub(1);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            ))
+            .child(
+                div()
+                    .px(px(5.0))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(menubar::INK_MUTED))
+                    .child(format!("Wall {}", u.field_wall)),
+            )
+            .child(step_btn("umi-wall-inc", "+").on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.settings.umiguri.field_wall = (this.settings.umiguri.field_wall + 1).min(16);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            ));
+
         let controls = div()
             .flex_none()
             .w_full()
-            .h(px(30.0))
-            .px(px(8.0))
-            .bg(rgb(0x18_1b24))
-            .border_b_1()
-            .border_color(rgb(menubar::MENU_BORDER))
+            .h(px(36.0))
+            .px(px(10.0))
+            .rounded_b(px(9.0))
+            .bg(rgb(menubar::PANEL_HEADER_BG))
+            .border_t_1()
+            .border_color(rgb(menubar::CHROME_BORDER))
             .flex()
             .items_center()
             .justify_center()
-            .gap(px(5.0))
+            .gap(px(6.0))
             .child(
-                btn("umi-auto", if u.auto_play { "AUTO".into() } else { "PLAY".into() }, u.auto_play).on_mouse_down(
+                pill_btn("umi-auto", if u.auto_play { "AUTO".into() } else { "PLAY".into() }, u.auto_play).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
                         this.settings.umiguri.auto_play = !this.settings.umiguri.auto_play;
@@ -937,30 +1020,8 @@ impl Shell {
                     }),
                 ),
             )
-            .child(btn("umi-spd-dec", "-".into(), false).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.settings.umiguri.step_scroll_speed(-1);
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            ))
-            .child(
-                div()
-                    .px(px(3.0))
-                    .text_size(px(10.5))
-                    .text_color(rgb(0xc8_d8f0))
-                    .child(format!("SPD {}", u.scroll_speed_label())),
-            )
-            .child(btn("umi-spd-inc", "+".into(), false).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.settings.umiguri.step_scroll_speed(1);
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            ))
-            .child(btn("umi-mir", "MIR".into(), u.mirror).on_mouse_down(
+            .child(spd_capsule)
+            .child(pill_btn("umi-mir", "Mirror".into(), u.mirror).on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.settings.umiguri.mirror = !this.settings.umiguri.mirror;
@@ -970,30 +1031,8 @@ impl Shell {
                     cx.notify();
                 }),
             ))
-            .child(btn("umi-wall-dec", "W-".into(), false).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.settings.umiguri.field_wall = this.settings.umiguri.field_wall.saturating_sub(1);
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            ))
-            .child(
-                div()
-                    .px(px(2.0))
-                    .text_size(px(10.5))
-                    .text_color(rgb(0xa8_b8d0))
-                    .child(format!("W{}", u.field_wall)),
-            )
-            .child(btn("umi-wall-inc", "W+".into(), false).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.settings.umiguri.field_wall = (this.settings.umiguri.field_wall + 1).min(16);
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            ))
-            .child(btn("umi-reset", "Reset".into(), false).on_mouse_down(
+            .child(wall_capsule)
+            .child(pill_btn("umi-reset", "Reset".into(), false).on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     let secs = this.playback_seconds();
@@ -1002,23 +1041,38 @@ impl Shell {
                     cx.notify();
                 }),
             ))
-            .child(btn("umi-settings", "Settings...".into(), false).on_mouse_down(
+            .child(pill_btn("umi-settings", "Settings".into(), false).on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     cx.stop_propagation();
                     this.open_umiguri_preferences(window, cx);
                 }),
             ))
-            .child(btn("umi-close", "×".into(), false).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.panes.toggle(PaneKind::Umiguri);
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            ));
+            .child(
+                div()
+                    .id("umi-close")
+                    .size(px(24.0))
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_size(px(14.0))
+                    .text_color(rgb(menubar::INK_MUTED))
+                    .hover(|d| d.bg(rgb(menubar::HOVER_BG)).text_color(rgb(menubar::INK_PRIMARY)))
+                    .active(|d| d.bg(rgb(menubar::PRESSED_BG)))
+                    .child("×")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.panes.toggle(PaneKind::Umiguri);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    ),
+            );
 
-        let game = div().size_full().child(
+        let game = div().size_full().p(px(3.0)).child(
             div()
                 .id("umiguri-canvas")
                 .relative()
@@ -1059,7 +1113,7 @@ impl Shell {
         self.bump_chart();
         let (lane, height) = view.lane_height_at(bounds, self.chart.meta.extended_field, position);
         let grab = path.get(&self.chart.notes).map_or((0, 0), |note| (lane - note.x, height - note.height));
-        self.pressed = Some(before);
+        self.press_from(before);
         self.selection.clear();
         self.panes.front_drag = Some((path, grab.0, grab.1));
     }
@@ -1113,6 +1167,8 @@ impl Shell {
         }
         let Some(path) = self.music_path() else {
             self.panes.wave = None;
+            self.panes.wave_gen = self.panes.wave_gen.wrapping_add(1);
+            self.panes.wave_cache.borrow_mut().clear();
             return;
         };
         if self.panes.wave.as_ref().is_some_and(|(loaded, _)| *loaded == path) {
@@ -1128,6 +1184,8 @@ impl Shell {
                     && *loaded == path
                 {
                     *slot = wave;
+                    this.panes.wave_gen = this.panes.wave_gen.wrapping_add(1);
+                    this.panes.wave_cache.borrow_mut().clear();
                     cx.notify();
                 }
             })
@@ -1141,7 +1199,10 @@ impl Shell {
     /// (`FUN_1400b7390`), and leaves with it (`FUN_1400b7a00`). Dragging adjusts `bgm_offset`.
     fn render_waveform(&self, cx: &mut Context<Self>) -> Div {
         let chart = Rc::clone(&self.chart);
+        let chart_version = self.chart_version();
         let wave = self.panes.wave.as_ref().and_then(|(_, wave)| wave.clone());
+        let wave_gen = self.panes.wave_gen;
+        let wave_cache = Rc::clone(&self.panes.wave_cache);
         let (zoom, scroll, line_tick, hover) = (self.zoom, self.scroll, self.line_tick(), self.panes.hover);
         let dragging = self.panes.wave_drag.is_some();
         let wave_bounds = Rc::clone(&self.panes.wave_bounds);
@@ -1163,14 +1224,16 @@ impl Shell {
                 });
                 let scene = waveform::Scene {
                     chart: &chart,
+                    chart_version,
                     wave: wave.as_ref(),
+                    wave_gen,
                     zoom,
                     scroll,
                     line_tick,
                     hover: hover_local,
                     tooltip: tooltip.as_deref(),
                 };
-                waveform::paint(bounds, &scene, window, cx);
+                waveform::paint(bounds, &scene, &mut wave_cache.borrow_mut(), window, cx);
             },
         )
         .size_full();
@@ -1212,9 +1275,7 @@ impl Shell {
     }
 }
 
-/// The Proofread list (`CPaneProofread`): the header of its columns over the problems the last
-/// proofread found (`FUN_1400b23c0`). The port has no proofread yet (P1), so the list stays
-/// empty, as it is in Margrete before the first one.
+/// The Proofread list (`CPaneProofread`): modern column header bar over the problems list.
 fn render_proofread() -> Div {
     let columns = PROOFREAD_COLUMNS.iter().map(|&(title, width)| {
         div()
@@ -1225,31 +1286,24 @@ fn render_proofread() -> Div {
             .pl(px(HEADER_INDENT))
             .flex()
             .items_center()
+            .text_size(px(11.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(menubar::INK_MUTED))
             .child(i18n::string(title))
-            // The separator is the column's last pixel, one pixel short of the header's ends.
-            .child(div().absolute().right_0().top(px(1.0)).bottom(px(1.0)).w(px(1.0)).bg(rgb(HEADER_LINE)))
+            .child(div().absolute().right_0().top(px(4.0)).bottom(px(4.0)).w(px(1.0)).bg(rgb(menubar::DIVIDER)))
     });
     let width: f32 = PROOFREAD_COLUMNS.iter().map(|column| column.1).sum();
-    div().overflow_hidden().text_color(rgb(ROW_TEXT)).child(
+    div().overflow_hidden().text_color(rgb(menubar::INK_PRIMARY)).child(
         div()
             .flex_none()
-            .w(px(width))
-            .h(px(HEADER_HEIGHT + 1.0))
+            .min_w(px(width))
+            .h(px(HEADER_HEIGHT))
+            .bg(rgb(menubar::SUBBAR_BG))
             .border_b_1()
-            .border_color(rgb(HEADER_LINE))
+            .border_color(rgb(menubar::CHROME_BORDER))
             .flex()
             .children(columns),
     )
-}
-
-/// Paints a caption button's glyph at its place left of the right edge of `bounds`.
-fn paint_glyph(bounds: Bounds<Pixels>, glyph: &Glyph, window: &mut Window) {
-    let (left, top) = glyph.at;
-    let origin = point(bounds.right() - px(f32::from(left)), bounds.top() + px(f32::from(top)));
-    for &(x, y, width) in glyph.runs {
-        let at = origin + point(px(f32::from(x)), px(f32::from(y)));
-        window.paint_quad(fill(Bounds::new(at, size(px(f32::from(width)), px(1.0))), rgb(CAPTION_BUTTON)));
-    }
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 
 // Rust guideline compliant 2026-10-09
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use margrete_model::{BpmChange, Chart, Note, NoteSpeedChange, ObjectId, ScrollSpeedChange, TimeSignature};
 
@@ -122,34 +122,45 @@ impl Detached {
 ///
 /// Besides the objects in the chart it may hold [`Detached`] ones, which are only drawn: the
 /// commands, like [`Selection::is_empty`] and [`Selection::iter`], leave them out.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub struct Selection {
     objects: Vec<Object>,
+    /// Shadow set for $O(1)$ membership checks during `insert`, `contains`, and `follow`.
+    set: HashSet<Object>,
     detached: Vec<Detached>,
+}
+
+impl PartialEq for Selection {
+    fn eq(&self, other: &Self) -> bool {
+        self.objects == other.objects && self.detached == other.detached
+    }
 }
 
 impl Selection {
     /// Adds `object` unless it is already selected.
     pub fn insert(&mut self, object: Object) {
-        if !self.objects.contains(&object) {
+        if self.set.insert(object.clone()) {
             self.objects.push(object);
         }
     }
 
     /// Deselects `object`; the others keep their order.
     pub fn remove(&mut self, object: &Object) {
-        self.objects.retain(|o| o != object);
+        if self.set.remove(object) {
+            self.objects.retain(|o| o != object);
+        }
     }
 
     /// Whether `object` is selected.
     #[must_use]
     pub fn contains(&self, object: &Object) -> bool {
-        self.objects.contains(object)
+        self.set.contains(object)
     }
 
     /// Deselects everything (Edit > Unselect).
     pub fn clear(&mut self) {
         self.objects.clear();
+        self.set.clear();
         self.detached.clear();
     }
 
@@ -182,6 +193,10 @@ impl Selection {
     /// `inserted` lists events in the order they went in, each with the index it took then,
     /// as [`ops::paste`](crate::ops::paste) returns them. Notes are unaffected.
     pub fn shift_for_inserted(&mut self, inserted: &[Object]) {
+        if inserted.is_empty() {
+            return;
+        }
+        let mut changed = false;
         for new in inserted {
             for object in &mut self.objects {
                 match (object, new) {
@@ -192,10 +207,15 @@ impl Selection {
                         if *i >= *at =>
                     {
                         *i += 1;
+                        changed = true;
                     }
                     _ => {}
                 }
             }
+        }
+        if changed {
+            self.set.clear();
+            self.set.extend(self.objects.iter().cloned());
         }
     }
 
@@ -214,18 +234,39 @@ impl Selection {
         if self.objects.is_empty() && self.detached.is_empty() {
             return;
         }
-        let now = index(after);
-        let mut kept = Self::default();
+        // Only index IDs that are actually selected or detached — avoids allocating NotePaths for
+        // the entire chart when only a few notes are selected.
+        let mut wanted = HashSet::with_capacity(self.objects.len() + self.detached.len());
+        let mut active_ids = Vec::with_capacity(self.objects.len());
         for object in &self.objects {
-            let Some(was) = Detached::of(before, object) else { continue };
-            match now.get(&was.id()) {
-                Some(object) => kept.insert(object.clone()),
-                None => kept.detached.push(was),
+            if let Some(id) = object_id_in(before, object) {
+                wanted.insert(id);
+                active_ids.push(Some(id));
+            } else {
+                active_ids.push(None);
+            }
+        }
+        for was in &self.detached {
+            wanted.insert(was.id());
+        }
+        let now = index_wanted(after, &wanted);
+        let mut kept = Self::default();
+        kept.objects.reserve(self.objects.len());
+        kept.set.reserve(self.objects.len());
+        for (object, id_opt) in self.objects.iter().zip(active_ids) {
+            let Some(id) = id_opt else { continue };
+            match now.get(&id) {
+                Some(new_obj) => kept.insert(new_obj.clone()),
+                None => {
+                    if let Some(was) = Detached::of(before, object) {
+                        kept.detached.push(was);
+                    }
+                }
             }
         }
         for was in self.detached.drain(..) {
             match now.get(&was.id()) {
-                Some(object) => kept.insert(object.clone()),
+                Some(new_obj) => kept.insert(new_obj.clone()),
                 None => kept.detached.push(was),
             }
         }
@@ -259,26 +300,56 @@ impl Selection {
     }
 }
 
-/// Where each object of `chart` is.
-fn index(chart: &Chart) -> HashMap<ObjectId, Object> {
-    fn notes(notes: &[Note], path: &[usize], found: &mut HashMap<ObjectId, Object>) {
+/// Returns the `ObjectId` of `object` in `chart`, or `None` if it is no longer present.
+fn object_id_in(chart: &Chart, object: &Object) -> Option<ObjectId> {
+    let ev = &chart.events;
+    Some(match object {
+        Object::Note(path) => path.get(&chart.notes)?.id,
+        Object::Bpm(i) => ev.bpm_changes.get(*i)?.id,
+        Object::ScrollSpeed(i) => ev.scroll_speeds.get(*i)?.id,
+        Object::NoteSpeed(i) => ev.note_speeds.get(*i)?.id,
+        Object::TimeSignature(i) => ev.time_signatures.get(*i)?.id,
+    })
+}
+
+/// Where each object of `chart` is, restricted to `wanted` IDs when non-empty.
+fn index_wanted(chart: &Chart, wanted: &HashSet<ObjectId>) -> HashMap<ObjectId, Object> {
+    fn walk(notes: &[Note], path: &mut Vec<usize>, wanted: &HashSet<ObjectId>, found: &mut HashMap<ObjectId, Object>) {
         for (i, note) in notes.iter().enumerate() {
-            let mut here = path.to_vec();
-            here.push(i);
-            notes_children(note, &here, found);
+            path.push(i);
+            if wanted.contains(&note.id) {
+                found.insert(note.id, Object::Note(NotePath(path.clone())));
+            }
+            if !note.children.is_empty() {
+                walk(&note.children, path, wanted, found);
+            }
+            path.pop();
         }
     }
-    fn notes_children(note: &Note, path: &[usize], found: &mut HashMap<ObjectId, Object>) {
-        found.insert(note.id, Object::Note(NotePath(path.to_vec())));
-        notes(&note.children, path, found);
-    }
-    let mut found = HashMap::new();
-    notes(&chart.notes, &[], &mut found);
+    let mut found = HashMap::with_capacity(wanted.len());
+    let mut path = Vec::with_capacity(4);
+    walk(&chart.notes, &mut path, wanted, &mut found);
     let ev = &chart.events;
-    found.extend(ev.bpm_changes.iter().enumerate().map(|(i, e)| (e.id, Object::Bpm(i))));
-    found.extend(ev.scroll_speeds.iter().enumerate().map(|(i, e)| (e.id, Object::ScrollSpeed(i))));
-    found.extend(ev.note_speeds.iter().enumerate().map(|(i, e)| (e.id, Object::NoteSpeed(i))));
-    found.extend(ev.time_signatures.iter().enumerate().map(|(i, e)| (e.id, Object::TimeSignature(i))));
+    for (i, e) in ev.bpm_changes.iter().enumerate() {
+        if wanted.contains(&e.id) {
+            found.insert(e.id, Object::Bpm(i));
+        }
+    }
+    for (i, e) in ev.scroll_speeds.iter().enumerate() {
+        if wanted.contains(&e.id) {
+            found.insert(e.id, Object::ScrollSpeed(i));
+        }
+    }
+    for (i, e) in ev.note_speeds.iter().enumerate() {
+        if wanted.contains(&e.id) {
+            found.insert(e.id, Object::NoteSpeed(i));
+        }
+    }
+    for (i, e) in ev.time_signatures.iter().enumerate() {
+        if wanted.contains(&e.id) {
+            found.insert(e.id, Object::TimeSignature(i));
+        }
+    }
     found
 }
 

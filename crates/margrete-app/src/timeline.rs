@@ -7,6 +7,9 @@
 
 #![expect(clippy::cast_precision_loss, reason = "pixel coordinates are far below the 2^24 limit of f32")]
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
@@ -121,11 +124,6 @@ const SIDE_EMPHASIS: i32 = 80;
 
 /// Half the width of an AIR-HOLD bar, an AIR-SLIDE center and an AIR long-note node (`DAT_140398690`).
 const AIR_HALF_WIDTH: f32 = 2.0;
-/// Heights whose label is drawn in the AIR colour: the default AIR height and the highest
-/// (port only).
-const MARKED_HEIGHTS: [i32; 2] = [80, MAX_AIR_HEIGHT];
-/// Opacity of an unmarked height label (port only).
-const HEIGHT_LABEL_OPACITY: f32 = 0.7;
 /// What the band of an AIR-SLIDE is narrower by on each side (`DAT_140398640`).
 const AIR_SLIDE_INSET: f32 = 1.5;
 /// Width of the AIR-CRUSH line along the y axis and of the side-view lines (`DAT_140398690`).
@@ -143,8 +141,6 @@ const ARROW_HALF_WIDTH: f32 = 5.0;
 const THUMB_RADIUS: f32 = 2.0;
 /// Shortest track the thumb is drawn in while the bar is wide.
 const THUMB_MIN_TRACK: i32 = 20;
-/// Left and right edge of the thin thumb, from the middle of the bar.
-const THIN_THUMB: (i32, i32) = (2, 4);
 /// What the cursor mark is shorter by on the left next to the thin thumb.
 const THIN_MARK_INSET: i32 = 5;
 /// What a Curved SLIDE's outline is inside its lane edges by (`FUN_1400a1130`).
@@ -182,10 +178,10 @@ pub struct PresetPreview {
     pub anchor_lane: f32,
     /// Snapped anchor tick.
     pub anchor_tick: i32,
-    /// `true` for AIR-CRUSH shapes (magenta tint), `false` for SLIDE presets (cyan tint).
+    /// `true` for AIR-CRUSH shapes (magenta/colored trace lines), `false` for SLIDE presets (cyan).
     pub is_air: bool,
-    /// Preview paths of sampled points.
-    pub paths: Vec<Vec<crate::curved_slide::SampledPoint>>,
+    /// Preview paths of sampled points with their AIR-CRUSH color variation.
+    pub paths: Vec<crate::air_shapes::ColoredCrush>,
 }
 
 /// What the view shows besides the chart itself.
@@ -227,13 +223,19 @@ struct NoteSpan {
     index: usize,
 }
 
+/// Cached Bézier trajectory map keyed by `(note_id, extended_field)`.
+type SlidePathCache = HashMap<(ObjectId, bool), Rc<[PathPoint]>>;
+
 /// Spatial tick-interval index over `Chart::notes`, rebuilt only when the chart mutates.
 ///
 /// Queries `[bottom_tick, top_tick]` in $O(\log N + K)$ instead of $O(N)$ using binary search on
-/// `min_tick` plus a prefix-maximum `max_tick` early exit.
+/// `min_tick` plus a prefix-maximum `max_tick` early exit. Also caches computed [`slide_path`]
+/// trajectories per note so rendering and hit-testing do not re-evaluate Bézier curves every frame.
 #[derive(Debug, Clone, Default)]
 pub struct NoteIndex {
     entries: Vec<NoteSpan>,
+    max_tick: i32,
+    slide_paths: RefCell<SlidePathCache>,
 }
 
 impl NoteIndex {
@@ -264,7 +266,26 @@ impl NoteIndex {
             running_max = running_max.max(entry.max_tick);
             entry.prefix_max_end = running_max;
         }
-        Self { entries }
+        let max_tick = if entries.is_empty() { 0 } else { running_max.max(0) };
+        Self { entries, max_tick, slide_paths: RefCell::new(HashMap::new()) }
+    }
+
+    /// Maximum tick across all indexed notes (or `0` when empty).
+    #[must_use]
+    pub const fn max_tick(&self) -> i32 {
+        self.max_tick
+    }
+
+    /// Returns the cached [`slide_path`] for `note`, computing and storing it on first access.
+    #[must_use]
+    pub fn slide_path(&self, note: &Note, extended_field: bool) -> Rc<[PathPoint]> {
+        let key = (note.id, extended_field);
+        if let Some(cached) = self.slide_paths.borrow().get(&key) {
+            return Rc::clone(cached);
+        }
+        let path: Rc<[PathPoint]> = Rc::from(slide_path(note, extended_field));
+        self.slide_paths.borrow_mut().insert(key, Rc::clone(&path));
+        path
     }
 
     /// Returns the original root indices of all notes whose `[min_tick, max_tick]` overlaps
@@ -283,6 +304,68 @@ impl NoteIndex {
         }
         out.sort_unstable();
         out
+    }
+}
+
+/// Pre-bucketed visible notes sorted by width (1..=16) so the two note passes avoid 64× full scans.
+struct VisibleBuckets {
+    long_by_width: [Vec<usize>; 17],
+    short_by_width: [Vec<usize>; 17],
+    clicks: Vec<usize>,
+}
+
+impl VisibleBuckets {
+    fn build(chart: &Chart, visible: &[usize], hidden: &[ObjectId], layout: &Layout) -> Self {
+        let mut long_by_width: [Vec<usize>; 17] = Default::default();
+        let mut short_by_width: [Vec<usize>; 17] = Default::default();
+        let mut clicks = Vec::new();
+        let (bottom, top) = (layout.bottom_tick, layout.top_tick());
+        for &idx in visible {
+            let note = &chart.notes[idx];
+            if !hidden.is_empty() && hidden.contains(&note.id) {
+                continue;
+            }
+            match note.kind {
+                NoteKind::Hold | NoteKind::Slide => {
+                    if (1..=16).contains(&note.width)
+                        && note.tick.0 <= top
+                        && last_unhidden(&note.children, hidden).is_some_and(|last| last.tick.0 >= bottom)
+                    {
+                        long_by_width[note.width as usize].push(idx);
+                    }
+                }
+                NoteKind::Tap | NoteKind::ExTap | NoteKind::Flick | NoteKind::Damage => {
+                    if (1..=16).contains(&note.width) && layout.shows(note.tick.0) {
+                        short_by_width[note.width as usize].push(idx);
+                    }
+                }
+                NoteKind::Click if layout.shows(note.tick.0) => {
+                    clicks.push(idx);
+                }
+                _ => {}
+            }
+        }
+        Self { long_by_width, short_by_width, clicks }
+    }
+}
+
+/// Visits `note` and its descendants in pre-order, skipping any subtree whose root id is in `hidden`.
+fn walk_unhidden(note: &Note, hidden: &[ObjectId], visit: &mut impl FnMut(&Note)) {
+    if !hidden.is_empty() && hidden.contains(&note.id) {
+        return;
+    }
+    visit(note);
+    for child in &note.children {
+        walk_unhidden(child, hidden, visit);
+    }
+}
+
+/// Returns the last child of a note not in `hidden`.
+fn last_unhidden<'a>(children: &'a [Note], hidden: &[ObjectId]) -> Option<&'a Note> {
+    if hidden.is_empty() {
+        children.last()
+    } else {
+        children.iter().rev().find(|c| !hidden.contains(&c.id))
     }
 }
 
@@ -309,40 +392,28 @@ pub fn paint(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let stripped;
-    let shown = if hidden.is_empty() {
-        chart
-    } else {
-        let mut copy = chart.clone();
-        strip(&mut copy.notes, hidden);
-        stripped = copy;
-        &stripped
+    let visible: Vec<usize> = match note_index {
+        Some(index) => index.query(layout.bottom_tick, layout.top_tick()),
+        None => (0..chart.notes.len()).collect(),
     };
-    let visible: Vec<usize> = if hidden.is_empty()
-        && let Some(index) = note_index
-    {
-        index.query(layout.bottom_tick, layout.top_tick())
-    } else {
-        (0..shown.notes.len()).collect()
-    };
+    let buckets = VisibleBuckets::build(chart, &visible, hidden, layout);
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
         let size = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-        let mut painter = Painter { origin: bounds.origin, size, layout, options, window, cx, labels: Vec::new() };
+        let mut painter = Painter { origin: bounds.origin, size, layout, options, note_index, hidden, window, cx };
         painter.rect(0.0, 0.0, size.0, size.1, color(palette::BACKGROUND));
-        painter.reference_images(shown, images);
-        painter.grid(shown);
-        painter.bookmarks(shown);
-        painter.event_labels(shown);
-        painter.image_handles(shown);
-        painter.bodies(shown, &visible);
+        painter.reference_images(chart, images);
+        painter.grid(chart);
+        painter.bookmarks(chart);
+        painter.event_labels(chart);
+        painter.image_handles(chart);
+        painter.bodies(chart, &visible);
         for editing in [false, true] {
-            painter.notes(shown, &visible, editing);
+            painter.notes(chart, &visible, &buckets, editing);
         }
         for slide in curved_slides {
             painter.curved_slide(slide);
         }
-        painter.height_labels();
-        painter.direction_labels(shown, &visible);
+        painter.direction_labels(chart, &visible);
         if let Some(ghost) = options.ghost_note {
             painter.ghost(ghost);
         }
@@ -361,14 +432,6 @@ pub fn paint(
         painter.marquee();
         painter.scroll_bar();
     });
-}
-
-/// Removes the notes `hidden`, with the notes attached to them, from `notes` and their children.
-fn strip(notes: &mut Vec<Note>, hidden: &[ObjectId]) {
-    notes.retain(|n| !hidden.contains(&n.id));
-    for note in notes {
-        strip(&mut note.children, hidden);
-    }
 }
 
 /// Left, top, right and bottom of a rectangle in the view.
@@ -487,6 +550,80 @@ pub fn selection_frame(chart: &Chart, layout: &Layout, selection: &Selection, dr
         .reduce(|(l, t, r, b), (left, top, right, bottom)| (l.min(left), t.min(top), r.max(right), b.max(bottom)))
 }
 
+/// One of the eight resize grabbers on the selection frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameHandle {
+    /// Top-center handle (scales time upward from the first tick).
+    Top,
+    /// Bottom-center handle (scales time downward from the last tick).
+    Bottom,
+    /// Left-center handle (scales lanes leftward from the right edge).
+    Left,
+    /// Right-center handle (scales lanes rightward from the left edge).
+    Right,
+    /// Top-left corner handle (scales lanes and time together).
+    TopLeft,
+    /// Top-right corner handle (scales lanes and time together).
+    TopRight,
+    /// Bottom-left corner handle (scales lanes and time together).
+    BottomLeft,
+    /// Bottom-right corner handle (scales lanes and time together).
+    BottomRight,
+}
+
+impl FrameHandle {
+    /// Whether dragging this handle changes the horizontal lane span.
+    #[must_use]
+    pub const fn has_x(self) -> bool {
+        !matches!(self, Self::Top | Self::Bottom)
+    }
+
+    /// Whether dragging this handle changes the vertical tick span.
+    #[must_use]
+    pub const fn has_y(self) -> bool {
+        !matches!(self, Self::Left | Self::Right)
+    }
+
+    /// Whether this handle lies on the left edge (anchoring the right edge).
+    #[must_use]
+    pub const fn left(self) -> bool {
+        matches!(self, Self::Left | Self::TopLeft | Self::BottomLeft)
+    }
+
+    /// Whether this handle lies on the bottom edge (anchoring the top/last tick).
+    #[must_use]
+    pub const fn bottom(self) -> bool {
+        matches!(self, Self::Bottom | Self::BottomLeft | Self::BottomRight)
+    }
+}
+
+/// Resize grabber positions `(handle, x, y)` for a selection frame `(left, top, right, bottom)`.
+///
+/// Shared between painting and hit-testing so visual squares and pointer hit zones stay aligned.
+/// Side handles appear once the frame is at least 40px wide or 18px tall (with at least 16px
+/// width); corner handles appear once it is at least 28×24px so handles never overlap on tiny
+/// single-note selections.
+#[must_use]
+pub fn frame_handles((left, top, right, bottom): Rect) -> Vec<(FrameHandle, f32, f32)> {
+    let cx = f32::midpoint(left, right).floor();
+    let cy = f32::midpoint(top, bottom).floor();
+    let (w, h) = (right - left, bottom - top);
+    let mut handles = Vec::with_capacity(8);
+    handles.push((FrameHandle::Top, cx, top));
+    handles.push((FrameHandle::Bottom, cx, bottom));
+    if w >= 40.0 || (w >= 16.0 && h >= 18.0) {
+        handles.push((FrameHandle::Left, left, cy));
+        handles.push((FrameHandle::Right, right, cy));
+    }
+    if w >= 28.0 && h >= 24.0 {
+        handles.push((FrameHandle::TopLeft, left, top));
+        handles.push((FrameHandle::TopRight, right, top));
+        handles.push((FrameHandle::BottomLeft, left, bottom));
+        handles.push((FrameHandle::BottomRight, right, bottom));
+    }
+    handles
+}
+
 fn color(bgr: u32) -> Hsla {
     colorref(bgr, 1.0)
 }
@@ -530,13 +667,24 @@ struct Painter<'a> {
     size: (f32, f32),
     layout: &'a Layout,
     options: Options,
+    note_index: Option<&'a NoteIndex>,
+    hidden: &'a [ObjectId],
     window: &'a mut Window,
     cx: &'a mut App,
-    /// Height labels, painted over every note by [`Self::height_labels`].
-    labels: Vec<(ShapedLine, Point<Pixels>)>,
 }
 
 impl Painter<'_> {
+    fn is_hidden(&self, note: &Note) -> bool {
+        !self.hidden.is_empty() && self.hidden.contains(&note.id)
+    }
+
+    fn cached_slide_path(&self, note: &Note, extended_field: bool) -> Rc<[PathPoint]> {
+        match self.note_index {
+            Some(index) => index.slide_path(note, extended_field),
+            None => Rc::from(slide_path(note, extended_field)),
+        }
+    }
+
     fn at(&self, x: f32, y: f32) -> Point<Pixels> {
         point(self.origin.x + px(x), self.origin.y + px(y))
     }
@@ -716,40 +864,6 @@ impl Painter<'_> {
         self.framed((left - m, top - m, right + m, bottom + m), SELECTION_FRAME, None, color(palette::SELECTION));
     }
 
-    /// Label `h<height>` right of the AIR-SLIDE or AIR-CRUSH node `note`, when its height
-    /// differs from `previous`'s; the marked heights in the AIR colour (port only).
-    fn height_label(&mut self, note: &Note, previous: Option<&Note>) {
-        let control = matches!(note.long_attr, LongAttr::Control | LongAttr::CurveControl);
-        if previous.is_some_and(|p| p.height == note.height) || (control && !self.options.control_notes) {
-            return;
-        }
-        let marked = MARKED_HEIGHTS.contains(&note.height);
-        let opacity = self.opacity(note) * if marked { 1.0 } else { HEIGHT_LABEL_OPACITY };
-        let ink = colorref(if marked { palette::AIR_UP } else { palette::FOREGROUND }, opacity);
-        let line = self.shape(format!("h{}", note.height), font(LABEL_FONT), ink);
-        let x = self.layout.x(f64::from(note.x + note.width) / 16.0).round() as f32 + 2.0;
-        let origin = self.at(x, self.layout.y(note.tick.0) as f32 - LABEL_SIZE * 0.5);
-        self.labels.push((line, origin));
-    }
-
-    /// Paints the labels [`Self::height_label`] queued, each on the background colour, over the
-    /// notes of the next lanes, skipping any that would overlap an earlier one.
-    fn height_labels(&mut self) {
-        let mut placed: Vec<Bounds<Pixels>> = Vec::new();
-        for (line, origin) in std::mem::take(&mut self.labels) {
-            let back = Bounds::new(point(origin.x - px(1.0), origin.y), size(line.width + px(2.0), px(LABEL_SIZE)));
-            // A label that would cover one already painted is left out (port only): nodes close
-            // in time otherwise run together as `h60h43`. The node itself still shows its height.
-            if placed.iter().any(|other| other.intersects(&back)) {
-                continue;
-            }
-            placed.push(back);
-            self.window.paint_quad(fill(back, color(palette::BACKGROUND)));
-            // A label that cannot be rasterized is left out; the node itself is still drawn.
-            line.paint(origin, px(LABEL_SIZE), self.window, self.cx).ok();
-        }
-    }
-
     /// Rows of the bottom and top edge of each reference image in view, by index.
     fn image_rows<'c>(&self, chart: &'c Chart) -> impl Iterator<Item = (usize, i32, i32)> + 'c {
         let (bottom_tick, top_tick) = (self.layout.bottom_tick, self.layout.top_tick());
@@ -862,7 +976,7 @@ impl Painter<'_> {
     fn direction_labels(&mut self, chart: &Chart, visible: &[usize]) {
         for &idx in visible {
             let note = &chart.notes[idx];
-            if !self.layout.shows(note.tick.0) {
+            if self.is_hidden(note) || !self.layout.shows(note.tick.0) {
                 continue;
             }
             let text = match (note.kind, note.direction) {
@@ -905,16 +1019,15 @@ impl Painter<'_> {
         let corners = [(left, top), (right, top), (right, bottom), (left, bottom)];
         self.polyline(&corners, true, SELECTION_FRAME, dark);
         self.polyline(&corners, true, 1.0, light);
-        let center = f32::midpoint(left, right).floor();
         let h = SELECTION_HANDLE;
-        for y in [top, bottom] {
+        for (_, x, y) in frame_handles((left, top, right, bottom)) {
             self.polyline(
-                &[(center - h, y - h), (center + h, y - h), (center + h, y + h), (center - h, y + h)],
+                &[(x - h, y - h), (x + h, y - h), (x + h, y + h), (x - h, y + h)],
                 true,
                 SELECTION_FRAME,
                 dark,
             );
-            self.rect(center - h, y - h, center + h, y + h, light);
+            self.rect(x - h, y - h, x + h, y + h, light);
         }
     }
 
@@ -932,7 +1045,10 @@ impl Painter<'_> {
     fn bodies(&mut self, chart: &Chart, visible: &[usize]) {
         for &idx in visible {
             let note = &chart.notes[idx];
-            let Some(last) = note.children.last() else { continue };
+            if self.is_hidden(note) {
+                continue;
+            }
+            let Some(last) = last_unhidden(&note.children, self.hidden) else { continue };
             if note.tick.0 > self.layout.top_tick() || last.tick.0 < self.layout.bottom_tick {
                 continue;
             }
@@ -946,7 +1062,7 @@ impl Painter<'_> {
                     self.body(&rows, palette::HOLD_BODY, opacity);
                 }
                 NoteKind::Slide => {
-                    let samples = slide_path(note, chart.meta.extended_field);
+                    let samples = self.cached_slide_path(note, chart.meta.extended_field);
                     if self.options.slide_judging_area {
                         let expand = 1.0_f32 / 16.0;
                         let judge_rows: Vec<_> = samples
@@ -1019,10 +1135,14 @@ impl Painter<'_> {
     /// Bodies of the AIR long notes, wherever they hang in the note tree.
     fn air_bodies(&mut self, chart: &Chart, visible: &[usize]) {
         let extended = chart.meta.extended_field;
+        let hidden = self.hidden;
         for &idx in visible {
             let note = &chart.notes[idx];
-            note.walk(&mut |n| {
-                let Some(last) = n.children.last() else { return };
+            if self.is_hidden(note) {
+                continue;
+            }
+            walk_unhidden(note, hidden, &mut |n| {
+                let Some(last) = last_unhidden(&n.children, hidden) else { return };
                 if n.long_attr != LongAttr::Begin || n.tick.0 > self.layout.top_tick() || last.tick.0 < self.layout.bottom_tick {
                     return;
                 }
@@ -1033,7 +1153,7 @@ impl Painter<'_> {
                 }
             });
             // Margrete only draws an AIR-CRUSH that is not attached to another note.
-            let in_view = note.children.last().is_some_and(|last| last.tick.0 >= self.layout.bottom_tick);
+            let in_view = last_unhidden(&note.children, hidden).is_some_and(|last| last.tick.0 >= self.layout.bottom_tick);
             if note.kind == NoteKind::AirCrush
                 && note.long_attr == LongAttr::Begin
                 && note.tick.0 <= self.layout.top_tick()
@@ -1055,7 +1175,7 @@ impl Painter<'_> {
 
     /// The band, the center and the side-view line of an AIR-SLIDE (`FUN_140015d10`).
     fn air_slide_body(&mut self, note: &Note, extended_field: bool) {
-        let path = slide_path(note, extended_field);
+        let path = self.cached_slide_path(note, extended_field);
         if path.len() < 2 {
             return;
         }
@@ -1095,7 +1215,7 @@ impl Painter<'_> {
         // The colorless brush is set to its own opacity for the note and put back after.
         let opacity = if colorless { palette::AIR_CRUSH_COLORLESS } else { self.kind_opacity(NoteKind::AirCrush) };
         let brush = colorref(bgr, opacity);
-        let path = slide_path(note, extended_field);
+        let path = self.cached_slide_path(note, extended_field);
         for pair in path.windows(2) {
             let point = |p: &PathPoint| {
                 let center = self.layout.x(f64::from(p.left + p.right) * 0.5) as i32 as f32;
@@ -1136,9 +1256,8 @@ impl Painter<'_> {
         }
     }
 
-    /// The scroll bar (`FUN_1400182a0`): wide under the pointer, a thin thumb otherwise.
-    ///
-    /// Margrete also marks what its chart check found; the port has no chart check.
+    /// Modern slim chart scrollbar: unobtrusive rounded pill thumb at rest, softly expanding into
+    /// a translucent matte rail with subtle arrows under the pointer.
     fn scroll_bar(&mut self) {
         let (scroll, range) = self.options.scroll;
         let bar = ScrollBar::new(self.size.0 as i32, self.layout, scroll, range);
@@ -1146,33 +1265,55 @@ impl Painter<'_> {
         let (mut mark_left, _, mark_right, _) = bar.track;
         if let Some(part) = self.options.bar_part {
             let (left, top, right, bottom) = edges(bar.bar);
-            self.rect(left, top, right, bottom, color(palette::SCROLL_TRACK));
+            let rail_bounds = Bounds::from_corners(self.at(left + 1.0, top + 2.0), self.at(right - 1.0, bottom - 2.0));
+            let rail_bg: Hsla = gpui::Rgba { r: 0.086, g: 0.094, b: 0.118, a: 0.88 }.into();
+            self.window.paint_quad(quad(rail_bounds, px(6.0), rail_bg, px(0.0), rail_bg, BorderStyle::default()));
+
             for (button, own, up) in [(bar.up, Part::Up, 1.0), (bar.down, Part::Down, -1.0)] {
                 let lit = part == own;
                 let (left, top, right, bottom) = edges(button);
-                self.rect(left, top, right, bottom, color(if lit { palette::SCROLL_THUMB } else { palette::SCROLL_TRACK }));
+                if lit {
+                    let pill = Bounds::from_corners(self.at(left + 2.0, top + 2.0), self.at(right - 2.0, bottom - 2.0));
+                    let hover_bg: Hsla = gpui::Rgba { r: 0.22, g: 0.24, b: 0.30, a: 0.9 }.into();
+                    self.window.paint_quad(quad(pill, px(4.0), hover_bg, px(0.0), hover_bg, BorderStyle::default()));
+                }
                 let (x, y) = (f32::midpoint(left, right), f32::midpoint(top, bottom));
                 let base = y + ARROW_HALF_HEIGHT * up;
+                let arrow_color: Hsla = if lit {
+                    gpui::Rgba { r: 0.92, g: 0.93, b: 0.96, a: 0.95 }.into()
+                } else {
+                    gpui::Rgba { r: 0.56, g: 0.59, b: 0.67, a: 0.8 }.into()
+                };
                 self.polygon(
                     &[(x, y - ARROW_HALF_HEIGHT * up), (x - ARROW_HALF_WIDTH, base), (x + ARROW_HALF_WIDTH, base)],
-                    color(if lit { palette::SCROLL_ARROW_LIT } else { palette::SCROLL_THUMB }),
+                    arrow_color,
                 );
             }
             if bar.track.3 - bar.track.1 > THUMB_MIN_TRACK {
                 let (left, top, right, bottom) = edges(bar.thumb);
-                let thumb = Bounds::from_corners(self.at(left, top), self.at(right, bottom));
-                let fill = color(palette::SCROLL_THUMB);
-                self.window.paint_quad(quad(thumb, px(THUMB_RADIUS), fill, px(0.0), fill, BorderStyle::default()));
+                let cx = f32::midpoint(left, right);
+                let half_w = 4.0;
+                let thumb = Bounds::from_corners(self.at(cx - half_w, top), self.at(cx + half_w, bottom));
+                let fill: Hsla = if part == Part::Thumb {
+                    gpui::Rgba { r: 0.86, g: 0.88, b: 0.94, a: 0.92 }.into()
+                } else {
+                    gpui::Rgba { r: 0.66, g: 0.69, b: 0.78, a: 0.72 }.into()
+                };
+                self.window.paint_quad(quad(thumb, px(half_w), fill, px(0.0), fill, BorderStyle::default()));
             }
         } else {
-            let center = i32::midpoint(bar.track.0, bar.track.2);
-            let (left, top, right, bottom) = edges((center + THIN_THUMB.0, bar.thumb.1, center + THIN_THUMB.1, bar.thumb.3));
-            self.rect(left, top, right, bottom, color(palette::SCROLL_THUMB));
+            let center = i32::midpoint(bar.track.0, bar.track.2) as f32;
+            let top = bar.thumb.1 as f32;
+            let bottom = bar.thumb.3 as f32;
+            let thumb = Bounds::from_corners(self.at(center + 1.0, top), self.at(center + 5.0, bottom));
+            let fill: Hsla = gpui::Rgba { r: 0.62, g: 0.65, b: 0.74, a: 0.45 }.into();
+            self.window.paint_quad(quad(thumb, px(THUMB_RADIUS), fill, px(0.0), fill, BorderStyle::default()));
             mark_left += THIN_MARK_INSET;
         }
-        let y = bar.tick_y(self.options.cursor);
-        let (left, top, right, bottom) = edges((mark_left, y - 1, mark_right, y + 1));
-        self.rect(left, top, right, bottom, color(palette::FOREGROUND));
+        let y = bar.tick_y(self.options.cursor) as f32;
+        let mark = Bounds::from_corners(self.at(mark_left as f32 + 1.0, y - 1.0), self.at(mark_right as f32 - 1.0, y + 1.0));
+        let mark_color: Hsla = gpui::Rgba { r: 0.96, g: 0.32, b: 0.44, a: 0.85 }.into();
+        self.window.paint_quad(quad(mark, px(1.0), mark_color, px(0.0), mark_color, BorderStyle::default()));
     }
 
     /// A rectangle with a one pixel outline on its edge, as Direct2D strokes it ([`Self::outline`]).
@@ -1368,11 +1509,12 @@ impl Painter<'_> {
     fn air_nodes(&mut self, chart: &Chart, visible: &[usize], editing: bool) {
         let (timeline, filter) = (self.options.timeline, self.options.filter);
         let in_pass = |note: &Note| edited(note, timeline, filter) == editing;
+        let hidden = self.hidden;
         for kind in [NoteKind::AirHold, NoteKind::AirSlide] {
             for &idx in visible {
                 let note = &chart.notes[idx];
-                note.walk(&mut |head| {
-                    let Some(last) = head.children.last() else { return };
+                walk_unhidden(note, hidden, &mut |head| {
+                    let Some(last) = last_unhidden(&head.children, hidden) else { return };
                     if head.kind != kind
                         || head.long_attr != LongAttr::Begin
                         || head.tick.0 > self.layout.top_tick()
@@ -1383,27 +1525,24 @@ impl Painter<'_> {
                     let slide = kind == NoteKind::AirSlide;
                     if slide && in_pass(head) {
                         self.side_marker(head);
-                        if self.layout.shows(head.tick.0) {
-                            self.height_label(head, None);
-                        }
                     }
-                    let mut previous = head;
                     for node in &head.children {
-                        if self.layout.shows(node.tick.0) && in_pass(node) {
+                        if !self.is_hidden(node) && self.layout.shows(node.tick.0) && in_pass(node) {
                             self.air_node(node);
                             if slide {
                                 self.side_marker(node);
-                                self.height_label(node, Some(previous));
                             }
                         }
-                        previous = node;
                     }
                 });
             }
         }
         for &idx in visible {
             let head = &chart.notes[idx];
-            let Some(last) = head.children.last() else { continue };
+            if self.is_hidden(head) {
+                continue;
+            }
+            let Some(last) = last_unhidden(&head.children, hidden) else { continue };
             if head.kind != NoteKind::AirCrush
                 || head.long_attr != LongAttr::Begin
                 || head.tick.0 > self.layout.top_tick()
@@ -1414,9 +1553,6 @@ impl Painter<'_> {
             if in_pass(head) {
                 self.air_crush_node(head, None);
                 self.side_marker(head);
-                if self.layout.shows(head.tick.0) {
-                    self.height_label(head, None);
-                }
             }
             // Margrete judges the crush every `crush_interval` ticks. A negative interval never
             // ends its loop there, so only positive intervals are stepped through.
@@ -1425,6 +1561,9 @@ impl Painter<'_> {
             let mut judged = head.tick.0.saturating_add(interval);
             let mut previous = head;
             for node in &head.children {
+                if self.is_hidden(node) {
+                    continue;
+                }
                 while stepped && judged <= node.tick.0 {
                     if in_pass(previous) {
                         let t = f64::from(judged - previous.tick.0) / f64::from(node.tick.0 - previous.tick.0);
@@ -1435,9 +1574,6 @@ impl Painter<'_> {
                 if in_pass(node) {
                     self.air_crush_node(node, None);
                     self.side_marker(node);
-                    if self.layout.shows(node.tick.0) {
-                        self.height_label(node, Some(previous));
-                    }
                 }
                 previous = node;
             }
@@ -1445,13 +1581,14 @@ impl Painter<'_> {
     }
 
     /// One pass over the notes: those of the edited timeline when `editing`, else the others.
-    fn notes(&mut self, chart: &Chart, visible: &[usize], editing: bool) {
+    fn notes(&mut self, chart: &Chart, visible: &[usize], buckets: &VisibleBuckets, editing: bool) {
         let (timeline, filter) = (self.options.timeline, self.options.filter);
         let in_pass = |note: &Note| edited(note, timeline, filter) == editing;
+        let hidden = self.hidden;
         // AIR arrows (`FUN_140015130`).
         for &idx in visible {
             let note = &chart.notes[idx];
-            note.walk(&mut |n| {
+            walk_unhidden(note, hidden, &mut |n| {
                 if n.kind == NoteKind::Air && self.layout.shows(n.tick.0) && in_pass(n) {
                     self.air(n);
                 }
@@ -1459,18 +1596,13 @@ impl Painter<'_> {
         }
         // Nodes of HOLD and SLIDE, widest first (`FUN_140014f90`).
         for width in (1..=16).rev() {
-            for &idx in visible {
+            for &idx in &buckets.long_by_width[width] {
                 let note = &chart.notes[idx];
-                let Some(last) = note.children.last() else { continue };
-                if note.width != width
-                    || !matches!(note.kind, NoteKind::Hold | NoteKind::Slide)
-                    || note.tick.0 > self.layout.top_tick()
-                    || last.tick.0 < self.layout.bottom_tick
-                {
-                    continue;
+                if self.layout.shows(note.tick.0) && in_pass(note) {
+                    self.note(note);
                 }
-                for node in std::iter::once(note).chain(&note.children) {
-                    if self.layout.shows(node.tick.0) && in_pass(node) {
+                for node in &note.children {
+                    if !self.is_hidden(node) && self.layout.shows(node.tick.0) && in_pass(node) {
                         self.note(node);
                     }
                 }
@@ -1478,21 +1610,18 @@ impl Painter<'_> {
         }
         // Short notes, widest first, then the CLICK lines (`FUN_1400135e0`).
         for width in (1..=16).rev() {
-            for &idx in visible {
+            for &idx in &buckets.short_by_width[width] {
                 let note = &chart.notes[idx];
-                let short = matches!(note.kind, NoteKind::Tap | NoteKind::ExTap | NoteKind::Flick | NoteKind::Damage);
-                if note.width == width && short && self.layout.shows(note.tick.0) && in_pass(note) {
+                if in_pass(note) {
                     self.note(note);
                 }
             }
         }
         if editing {
-            for &idx in visible {
+            for &idx in &buckets.clicks {
                 let note = &chart.notes[idx];
-                if note.kind == NoteKind::Click && self.layout.shows(note.tick.0) {
-                    let y = self.layout.y(note.tick.0) as f32;
-                    self.hline(self.layout.lanes.0 as f32, self.layout.lanes.1 as f32, y, color(palette::SIGNATURE));
-                }
+                let y = self.layout.y(note.tick.0) as f32;
+                self.hline(self.layout.lanes.0 as f32, self.layout.lanes.1 as f32, y, color(palette::SIGNATURE));
             }
         }
         self.air_nodes(chart, visible, editing);
@@ -1503,28 +1632,52 @@ impl Painter<'_> {
         inner_width(self.layout, note)
     }
 
-    /// Draws a live translucent preset preview (paths + crosshair target at the snapped anchor).
+    /// Draws a live translucent preset preview (connecting trace lines + vertex markers + crosshair).
     fn preset_preview(&mut self, preview: &PresetPreview) {
         let accent = if preview.is_air { palette::AIR_CRUSH } else { palette::SLIDE };
-        let fill_color = colorref(accent, 0.35);
-        let edge_color = colorref(accent, 0.85);
-        for path in &preview.paths {
-            for p in path {
-                if !self.layout.shows(p.tick) {
-                    continue;
+        let total_points: usize = preview.paths.iter().map(|c| c.points.len()).sum();
+        let draw_boxes = !preview.is_air || total_points <= 48;
+        for crush in &preview.paths {
+            let bgr = if preview.is_air {
+                match crush.variation {
+                    1..=15 => palette::AIR_CRUSH_COLORS[usize::from(crush.variation) - 1],
+                    _ => palette::AIR_CRUSH,
                 }
-                let y = self.layout.y(p.tick) as f32;
-                let left = self.layout.x(f64::from(p.x) / 16.0).round() as f32 + 1.0;
-                let right = self.layout.x(f64::from(p.x + p.width) / 16.0).round() as f32 - 1.0;
-                let frame = self.outline(left, y - NOTE_HALF_HEIGHT, right, y + NOTE_HALF_HEIGHT);
-                self.window.paint_quad(quad(
-                    frame,
-                    px(NOTE_RADIUS),
-                    fill_color,
-                    px(1.0),
-                    edge_color,
-                    BorderStyle::default(),
-                ));
+            } else {
+                palette::SLIDE
+            };
+            let fill_color = colorref(bgr, 0.35);
+            let edge_color = colorref(bgr, 0.9);
+            if preview.is_air && crush.points.len() >= 2 {
+                let line: Vec<(f32, f32)> = crush
+                    .points
+                    .iter()
+                    .map(|p| {
+                        let center = self.layout.x((f64::from(p.x) + f64::from(p.width) * 0.5) / 16.0) as f32;
+                        let y = self.layout.y_exact(f64::from(p.tick)) as f32;
+                        (center, y)
+                    })
+                    .collect();
+                self.polyline(&line, false, AIR_LINE_WIDTH, edge_color);
+            }
+            if draw_boxes {
+                for p in &crush.points {
+                    if !self.layout.shows(p.tick) {
+                        continue;
+                    }
+                    let y = self.layout.y(p.tick) as f32;
+                    let left = self.layout.x(f64::from(p.x) / 16.0).round() as f32 + 1.0;
+                    let right = self.layout.x(f64::from(p.x + p.width) / 16.0).round() as f32 - 1.0;
+                    let frame = self.outline(left, y - NOTE_HALF_HEIGHT, right, y + NOTE_HALF_HEIGHT);
+                    self.window.paint_quad(quad(
+                        frame,
+                        px(NOTE_RADIUS),
+                        fill_color,
+                        px(1.0),
+                        edge_color,
+                        BorderStyle::default(),
+                    ));
+                }
             }
         }
         // Crisp crosshair + anchor box at `(anchor_lane, anchor_tick)` aligned identically with `grid()`.

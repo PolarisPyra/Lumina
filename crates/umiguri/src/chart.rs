@@ -152,6 +152,8 @@ pub struct BarLine {
 #[derive(Debug, Clone)]
 pub struct CompiledChart {
     pub notes: Vec<CompiledNote>,
+    /// Monotonic prefix maximum of `notes[0..=i].end_time` for O(log N) visibility/active-window culling.
+    pub prefix_max_end_time: Vec<f64>,
     pub bar_lines: Vec<BarLine>,
     /// Total judged combo count (`Zu.kr`).
     pub total_notes: usize,
@@ -166,6 +168,10 @@ pub struct CompiledChart {
     pub has_damage: bool,
     /// Whether any AIR-CRUSH note exists (as `has_damage`, for the AIR-CRUSH textures).
     pub has_air_crush: bool,
+    /// Whether any downward AIR arrow exists.
+    pub has_air_down: bool,
+    /// Whether any inverted-colour AIR / AIR-HOLD / AIR-SLIDE exists.
+    pub has_inverted_air: bool,
     tracks: Vec<TimelineTrack>,
     default_timeline: i32,
 }
@@ -245,11 +251,32 @@ impl CompiledChart {
 
         let has_scroll_mods = !chart.events.scroll_speeds.is_empty() || !chart.events.note_speeds.is_empty();
         let default_timeline = chart.meta.main_timeline;
-        let has_damage = notes.iter().any(|n| n.kind == PlayNoteKind::Damage);
-        let has_air_crush = notes.iter().any(|n| matches!(n.kind, PlayNoteKind::AirCrush { .. }));
+        let mut has_damage = false;
+        let mut has_air_crush = false;
+        let mut has_air_down = false;
+        let mut has_inverted_air = false;
+        let mut prefix_max_end_time = Vec::with_capacity(notes.len());
+        let mut running_max = f64::NEG_INFINITY;
+        for n in &notes {
+            running_max = running_max.max(n.end_time);
+            prefix_max_end_time.push(running_max);
+            match n.kind {
+                PlayNoteKind::Damage => has_damage = true,
+                PlayNoteKind::AirCrush { .. } => has_air_crush = true,
+                PlayNoteKind::Air { down, inverted, .. } => {
+                    has_air_down |= down;
+                    has_inverted_air |= inverted;
+                }
+                PlayNoteKind::AirHold { inverted } | PlayNoteKind::AirSlide { inverted } => {
+                    has_inverted_air |= inverted;
+                }
+                _ => {}
+            }
+        }
 
         Self {
             notes,
+            prefix_max_end_time,
             bar_lines,
             total_notes,
             easy_tap,
@@ -257,14 +284,30 @@ impl CompiledChart {
             has_scroll_mods,
             has_damage,
             has_air_crush,
+            has_air_down,
+            has_inverted_air,
             tracks,
             default_timeline,
         }
     }
 
+    /// Returns the minimal contiguous index range `lo..hi` containing every note with
+    /// `note.end_time >= min_end_time` and `note.time <= max_start_time` in `O(log N)`.
+    #[inline]
+    #[must_use]
+    pub fn active_note_range(&self, min_end_time: f64, max_start_time: f64) -> std::ops::Range<usize> {
+        let lo = self.prefix_max_end_time.partition_point(|&m| m < min_end_time);
+        let hi = self.notes.partition_point(|n| n.time <= max_start_time);
+        lo..hi.max(lo)
+    }
+
     /// Evaluates the integrated scroll-speed timeline at `time` on `timeline`.
+    #[inline]
     #[must_use]
     pub fn integrated_time(&self, time: f64, timeline: i32) -> f64 {
+        if self.tracks.is_empty() {
+            return time;
+        }
         if let Some(track) = self.tracks.iter().find(|t| t.timeline == timeline) {
             track.eval(time)
         } else {
@@ -274,12 +317,17 @@ impl CompiledChart {
 
     /// Computes normalized scroll progress `Pg` (for future notes `note_time >= visual_time`)
     /// or `Og` (for past notes `note_time < visual_time`), matching `game_pretty.js` lines 8623–8627, 9453, 9465.
+    #[inline]
     #[must_use]
     pub fn progress(&self, note_time: f64, timeline: i32, note_speed: f64, visual_time: f64, hi_speed_div: f64) -> f64 {
         if note_time >= visual_time {
-            let t_note = self.integrated_time(note_time, timeline);
-            let t_now = self.integrated_time(visual_time, timeline);
-            ((t_note - t_now) * note_speed) / hi_speed_div
+            if self.tracks.is_empty() {
+                ((note_time - visual_time) * note_speed) / hi_speed_div
+            } else {
+                let t_note = self.integrated_time(note_time, timeline);
+                let t_now = self.integrated_time(visual_time, timeline);
+                ((t_note - t_now) * note_speed) / hi_speed_div
+            }
         } else {
             (note_time - visual_time) / hi_speed_div
         }
@@ -323,19 +371,16 @@ impl CompiledChart {
         if time >= last.time {
             return Some((last.lane, last.width, f64::from(last.height)));
         }
-        for pair in path.windows(2) {
-            let (a, b) = (pair[0], pair[1]);
-            if time >= a.time && time <= b.time {
-                let dt = (b.time - a.time).max(1e-9);
-                let t = ((time - a.time) / dt).clamp(0.0, 1.0);
-                return Some((
-                    a.lane + (b.lane - a.lane) * t,
-                    a.width + (b.width - a.width) * t,
-                    f64::from(a.height) + f64::from(b.height - a.height) * t,
-                ));
-            }
-        }
-        Some((last.lane, last.width, f64::from(last.height)))
+        let idx = path.partition_point(|p| p.time <= time).saturating_sub(1);
+        let a = path[idx];
+        let b = path[idx + 1];
+        let dt = (b.time - a.time).max(1e-9);
+        let t = ((time - a.time) / dt).clamp(0.0, 1.0);
+        Some((
+            a.lane + (b.lane - a.lane) * t,
+            a.width + (b.width - a.width) * t,
+            f64::from(a.height) + f64::from(b.height - a.height) * t,
+        ))
     }
 }
 

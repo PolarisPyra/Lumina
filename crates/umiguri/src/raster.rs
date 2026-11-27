@@ -1,18 +1,31 @@
-//! Fast perspective-correct 3D textured triangle rasterizer for UMIGURI's playfield.
+//! Records UMIGURI's playfield as a GPU triangle mesh.
 //!
-//! Renders directly into a BGRA8 framebuffer and produces a [`gpui::RenderImage`] so GPUI can
-//! composite the authentic textured 3D WebGL playfield at 60 FPS on Linux without external GPU
-//! context plumbing.
+//! [`Framebuffer`] keeps the drawing API of the former software rasterizer, but every call appends
+//! clip-space vertices to a [`gpui::MeshData`] that GPUI's renderer draws directly (see
+//! `vendor/README.md`, mesh patch). The shader reproduces the rasterizer's sampling rules: one mip
+//! level chosen from the larger texel footprint, nearest or bilinear inside it, clamped vertex-color
+//! modulation, and analytic anti-aliasing for field lines and measure lines. Nothing is rasterized
+//! on the CPU, and decoded textures live only on the GPU.
 
 #![expect(clippy::cast_precision_loss, reason = "viewport dimensions are small")]
-#![expect(clippy::many_single_char_names, reason = "standard 3D rasterizer vertex/barycentric math")]
+#![expect(clippy::many_single_char_names, reason = "standard 3D vertex math")]
 
-use std::sync::{Arc, OnceLock};
+use std::fmt;
+use std::sync::Arc;
 
-use gpui::RenderImage;
-use image::{Frame, RgbaImage};
+use gpui::{MeshBlend, MeshData, MeshDraw, MeshMip, MeshShade, MeshTexture, MeshVertex, MeshWrap, ShapedLine};
 
 use crate::dds::{Texture, WrapMode};
+
+/// Reusable 3D ribbon segment for Air-Crush trace miter computation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TraceSeg {
+    pub p0: [f32; 3],
+    pub p1: [f32; 3],
+    pub perp: [f32; 3],
+    pub off0: [f32; 3],
+    pub off1: [f32; 3],
+}
 
 /// Blend mode matching UMIGURI's WebGL states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +34,23 @@ pub enum BlendMode {
     Alpha,
     /// `gl.blendFunc(SRC_ALPHA, ONE)` (additive glow/FX/long-note body).
     Additive,
+}
+
+impl BlendMode {
+    const fn mesh(self) -> MeshBlend {
+        match self {
+            Self::Alpha => MeshBlend::Alpha,
+            Self::Additive => MeshBlend::Additive,
+        }
+    }
+}
+
+const fn mesh_wrap(w: WrapMode) -> MeshWrap {
+    match w {
+        WrapMode::Clamp => MeshWrap::Clamp,
+        WrapMode::Repeat => MeshWrap::Repeat,
+        WrapMode::MirroredRepeat => MeshWrap::Mirror,
+    }
 }
 
 /// 3D vertex with world position, texture coordinates, and RGBA vertex color.
@@ -45,7 +75,56 @@ impl Vertex {
     }
 }
 
-/// Internal clip-space vertex before perspective divide.
+/// A texture the GPU uploads on first use. Holds no pixels itself: the loader decodes them when
+/// the renderer needs them, and the renderer frees the upload once meshes stop drawing it.
+#[derive(Clone)]
+pub struct GpuTexture {
+    /// Base width in texels.
+    pub width: u32,
+    /// Base height in texels.
+    pub height: u32,
+    /// Number of mip levels below the base.
+    mips: u32,
+    mesh: Arc<MeshTexture>,
+}
+
+impl GpuTexture {
+    /// A texture decoded from embedded DDS bytes with at most `max_mips` mip levels below the base.
+    #[must_use]
+    pub fn from_static_dds(bytes: &'static [u8], max_mips: usize) -> Self {
+        let (width, height) = Texture::dds_dimensions(bytes).unwrap_or((1, 1));
+        let mips = if max_mips == 0 { 0 } else { crate::dds::mip_chain_len(width, height, max_mips) };
+        let loader = move || {
+            let tex = Texture::from_dds_mips(bytes, max_mips);
+            if tex.width == width && tex.height == height {
+                tex.into_mesh_mips()
+            } else {
+                vec![MeshMip { width, height, rgba: vec![0; (width as usize) * (height as usize) * 4] }]
+            }
+        };
+        Self { width, height, mips: mips as u32, mesh: Arc::new(MeshTexture::new(width, height, Box::new(loader))) }
+    }
+
+    /// A texture uploaded from already decoded pixels (kept alive by the loader).
+    #[must_use]
+    pub fn from_texture(tex: Arc<Texture>) -> Self {
+        let (width, height, mips) = (tex.width, tex.height, tex.mips.len() as u32);
+        let loader = move || Texture::clone(&tex).into_mesh_mips();
+        Self { width, height, mips, mesh: Arc::new(MeshTexture::new(width, height, Box::new(loader))) }
+    }
+}
+
+impl fmt::Debug for GpuTexture {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GpuTexture")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("mips", &self.mips)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Internal clip-space vertex.
 #[derive(Clone, Copy)]
 struct ClipVert {
     clip: [f32; 4],
@@ -73,102 +152,86 @@ impl ClipVert {
             ],
         }
     }
+
+    #[inline]
+    fn mesh(self) -> MeshVertex {
+        MeshVertex { pos: self.clip, uv: [self.uv[0], self.uv[1], 0.0, 0.0], color: self.color, ..MeshVertex::default() }
+    }
 }
 
-/// Reusable BGRA8 software framebuffer + UMIGURI 3D view-projection matrix.
+/// Appends `seg` to `dst`, optionally as cover draws (opaque black wherever a draw is visible).
+fn append_mesh(dst: &mut MeshData, seg: &MeshData, cover: bool) {
+    let offset = dst.vertices.len() as u32;
+    dst.vertices.extend_from_slice(&seg.vertices);
+    for d in &seg.draws {
+        let mut d = d.clone();
+        d.first += offset;
+        d.cover = cover;
+        push_draw(dst, d);
+    }
+}
+
+fn push_draw(dst: &mut MeshData, d: MeshDraw) {
+    if let Some(last) = dst.draws.last_mut()
+        && last.merges_with(&d)
+    {
+        last.count += d.count;
+    } else {
+        dst.draws.push(d);
+    }
+}
+
+/// UMIGURI view recorder + 3D view-projection matrices. The pixel grid is `width × height`; the
+/// recorded mesh is drawn stretched over whatever bounds it is painted into.
 #[derive(Debug)]
 pub struct Framebuffer {
     pub width: u32,
     pub height: u32,
-    /// BGRA8 pixel buffer (`width * height * 4` bytes, ready for `gpui::RenderImage`).
-    pub bgra: Vec<u8>,
+    /// Height of the whole view (`height` shrinks to the HUD band while the HUD records).
+    view_height: u32,
     /// Combined `Projection * View * Model(translate(0,0,-6))` matrix (row-major).
     mvp: [[f32; 4]; 4],
     /// Background 3D tile grid camera (`perspective(75°, aspect, 0.1, 5120) * lookAt((0,200,700),(0,0,470),(0,1,0))`).
     bg_mvp: [[f32; 4]; 4],
     /// When `true`, `to_clip` uses `bg_mvp` instead of `mvp`.
     use_bg_camera: bool,
-    /// Cached static sky gradient (`width * height * 4` bytes).
-    static_sky: Vec<u8>,
-    /// Cached static field layer (field base + darkness + guide lines + judgment line).
-    static_field: Vec<u8>,
-    /// Per-row `[x_start_byte, x_end_byte]` non-transparent span of `static_field`.
-    field_spans: Vec<(usize, usize)>,
-    /// Cache key for `static_sky` and `static_field`.
+    /// Mesh of the frame being recorded (or of the segment being captured).
+    mesh: MeshData,
+    /// The frame mesh, parked while a static segment records into `mesh`.
+    outer: Option<MeshData>,
+    /// Cached static sky segment.
+    sky: MeshData,
+    /// Cached static field segment (field base + darkness + guide lines + wall).
+    field: MeshData,
+    /// Cache key for `sky` and `field`.
     static_base_key: u64,
-    /// Cached static top-header HUD layer (`width * hud_h * 4` bytes).
-    hud_static: Vec<u8>,
+    /// Cached top-header HUD segments: the static layer and the dynamic digits/gauge over it.
+    hud_static: MeshData,
     hud_static_key: u64,
-    /// Cached full top-header HUD layer (static + dynamic digits/gauge).
-    hud_cache: Vec<u8>,
+    hud_dynamic: MeshData,
     hud_cache_key: u64,
     hud_height: u32,
+    /// Vertex and draw counts of the last finished frame, to presize the next one.
+    last_len: (usize, usize),
     /// Reusable scratch buffer for sorted ground note caps `(layer, width, sub_order, lane, w_f, pg, sprite_id)`.
     pub(crate) caps_scratch: Vec<(u8, i32, u8, f64, f64, f64, u8)>,
     /// Reusable scratch buffer for visible note indices in the current frame (zero per-frame allocation).
     pub(crate) visible_scratch: Vec<usize>,
     /// Reusable scratch buffer for back-to-front sorting of 3D elevated notes (zero per-frame allocation).
     pub(crate) sort_scratch: Vec<(f64, usize)>,
-    /// Whether 3D draw calls are queued into `tri_queue` for parallel horizontal-band rasterization.
-    batching: bool,
-    /// Prepared screen-space triangles queued for parallel rasterization.
-    tri_queue: Vec<PreparedTri>,
+    /// Reusable scratch buffers for Air-Crush trace ribbon miter computation.
+    pub(crate) trace_segs_scratch: Vec<TraceSeg>,
+    pub(crate) trace_bevels_scratch: Vec<([f32; 3], [f32; 3], [f32; 3])>,
     /// Optional decoded custom song jacket image (falls back to `dummy_jacket` when `None`).
-    pub(crate) custom_jacket: Option<Arc<Texture>>,
+    pub(crate) custom_jacket: Option<GpuTexture>,
     /// Content/mtime fingerprint for `custom_jacket` (`0` when `None`).
     pub(crate) jacket_key: u64,
     /// Displayed track number in the play-mode HUD (`1..=99`, default `1`).
     pub(crate) track_number: u8,
 }
 
-/// Prepared screen-space triangle ready for band-parallel rasterization.
-#[derive(Clone, Copy)]
-struct PreparedTri {
-    v0: ScreenVert,
-    v1: ScreenVert,
-    v2: ScreenVert,
-    min_y: i32,
-    max_y: i32,
-    inv_det: f32,
-    blend: BlendMode,
-    kind: TriKind,
-}
-
-#[derive(Clone, Copy)]
-enum TriKind {
-    Solid,
-    Textured { tex: &'static Texture, wrap: (WrapMode, WrapMode), tint: [f32; 4], bilinear: bool },
-}
-
-impl std::fmt::Debug for PreparedTri {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PreparedTri")
-            .field("min_y", &self.min_y)
-            .field("max_y", &self.max_y)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Persistent band-rasterization workers (2–4), created on first use.
-///
-/// Returns `None` when the pool can't be built; callers then rasterize serially.
-fn raster_pool() -> Option<&'static rayon::ThreadPool> {
-    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
-    POOL.get_or_init(|| {
-        // Measured on 16 cores at 960x540: 8 workers saved 0.2 ms of scene time over 4 but spent
-        // 0.9 ms more CPU per frame waking and idling. Two still cut the serial scene time by a third.
-        let threads = std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).clamp(2, 4));
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|i| format!("umiguri-raster-{i}"))
-            .build()
-            .ok()
-    })
-    .as_ref()
-}
-
 impl Framebuffer {
-    /// Creates a new framebuffer sized to `(width, height)`.
+    /// Creates a new recorder for a `(width, height)` view.
     #[must_use]
     pub fn new(width: u32, height: u32) -> Self {
         let w = width.max(1);
@@ -176,24 +239,26 @@ impl Framebuffer {
         let mut fb = Self {
             width: w,
             height: h,
-            bgra: vec![0u8; (w as usize) * (h as usize) * 4],
+            view_height: h,
             mvp: [[0.0; 4]; 4],
             bg_mvp: [[0.0; 4]; 4],
             use_bg_camera: false,
-            static_sky: Vec::new(),
-            static_field: Vec::new(),
-            field_spans: Vec::new(),
+            mesh: MeshData::default(),
+            outer: None,
+            sky: MeshData::default(),
+            field: MeshData::default(),
             static_base_key: 0,
-            hud_static: Vec::new(),
+            hud_static: MeshData::default(),
             hud_static_key: 0,
-            hud_cache: Vec::new(),
+            hud_dynamic: MeshData::default(),
             hud_cache_key: 0,
             hud_height: 0,
+            last_len: (0, 0),
             caps_scratch: Vec::with_capacity(128),
             visible_scratch: Vec::with_capacity(128),
             sort_scratch: Vec::with_capacity(64),
-            batching: false,
-            tri_queue: Vec::with_capacity(2048),
+            trace_segs_scratch: Vec::with_capacity(32),
+            trace_bevels_scratch: Vec::with_capacity(16),
             custom_jacket: None,
             jacket_key: 0,
             track_number: 1,
@@ -206,7 +271,7 @@ impl Framebuffer {
     pub fn set_jacket(&mut self, jacket: Option<Arc<Texture>>, key: u64) {
         let effective_key = if jacket.is_some() { key.max(1) } else { 0 };
         if self.jacket_key != effective_key {
-            self.custom_jacket = jacket;
+            self.custom_jacket = jacket.map(GpuTexture::from_texture);
             self.jacket_key = effective_key;
             self.hud_static_key = 0;
             self.hud_cache_key = 0;
@@ -229,64 +294,35 @@ impl Framebuffer {
         self.use_bg_camera = enabled;
     }
 
-    /// Begins queueing 3D triangles for parallel horizontal-band rasterization.
-    pub(crate) fn begin_batch(&mut self) {
-        self.tri_queue.clear();
-        self.batching = true;
+    /// Starts recording a new frame.
+    pub fn begin_frame(&mut self) {
+        let (v, d) = self.last_len;
+        self.mesh = MeshData { vertices: Vec::with_capacity(v), draws: Vec::with_capacity(d) };
+        self.outer = None;
+        self.height = self.view_height;
     }
 
-    /// Rasterizes all queued 3D triangles in parallel across horizontal framebuffer bands.
-    pub(crate) fn flush_batch(&mut self) {
-        self.batching = false;
-        if self.tri_queue.is_empty() {
-            return;
-        }
-        let width = self.width;
-        let height = self.height;
-        let tris = &self.tri_queue;
-        let pool = if height < 64 || tris.len() < 16 {
-            None
-        } else {
-            raster_pool()
-        };
-        let Some(pool) = pool else {
-            let band_y1 = height as i32;
-            for tri in tris {
-                raster_prepared(&mut self.bgra, width, 0, band_y1, *tri);
-            }
-            return;
-        };
-
-        // Four bands per worker so idle workers steal the busy lane-field rows.
-        let num_bands = pool.current_num_threads() * 4;
-        let rows_per_band = (height as usize).div_ceil(num_bands);
-        let row_bytes = (width as usize) * 4;
-        let bgra = &mut self.bgra;
-        pool.scope(|s| {
-            for (band_idx, band_bgra) in bgra.chunks_mut(rows_per_band * row_bytes).enumerate() {
-                let band_y0 = (band_idx * rows_per_band) as i32;
-                let band_rows = band_bgra.len() / row_bytes;
-                let band_y1 = band_y0 + band_rows as i32;
-                s.spawn(move |_| {
-                    for tri in tris {
-                        if tri.max_y < band_y0 || tri.min_y >= band_y1 {
-                            continue;
-                        }
-                        raster_prepared(band_bgra, width, band_y0, band_y1, *tri);
-                    }
-                });
-            }
-        });
+    /// Finishes the frame and returns its mesh, ready for `window.paint_mesh`.
+    pub fn finish_frame(&mut self) -> Arc<MeshData> {
+        let mesh = std::mem::take(&mut self.mesh);
+        self.last_len = (mesh.vertices.len(), mesh.draws.len());
+        Arc::new(mesh)
     }
 
-    /// Resizes the framebuffer if needed and refreshes the 3D camera matrix.
+    /// The mesh recorded so far in the current frame.
+    #[must_use]
+    pub fn mesh(&self) -> &MeshData {
+        &self.mesh
+    }
+
+    /// Resizes the view if needed and refreshes the 3D camera matrix.
     pub fn resize(&mut self, width: u32, height: u32) {
         let w = width.max(1);
         let h = height.max(1);
-        if self.width != w || self.height != h {
+        if self.width != w || self.view_height != h {
             self.width = w;
             self.height = h;
-            self.bgra.resize((w as usize) * (h as usize) * 4, 0);
+            self.view_height = h;
             self.static_base_key = 0;
             self.hud_static_key = 0;
             self.hud_cache_key = 0;
@@ -300,7 +336,19 @@ impl Framebuffer {
         ((200.0 * self.width as f32 / 1920.0).ceil() as u32).clamp(1, self.height)
     }
 
-    /// Renders (or reuses cached) top-header HUD sprites and composites them onto `bgra`.
+    /// Records `paint` into a separate mesh (with `height` limited to `height`) and returns it.
+    fn record_segment(&mut self, height: u32, paint: impl FnOnce(&mut Self)) -> MeshData {
+        let outer = std::mem::take(&mut self.mesh);
+        let orig_h = self.height;
+        self.height = height;
+        paint(self);
+        self.height = orig_h;
+        std::mem::replace(&mut self.mesh, outer)
+    }
+
+    /// Records (or reuses cached) top-header HUD sprites and draws them over the frame. Like the
+    /// cached layer of the software rasterizer, the sprites composite over black wherever any of
+    /// them is visible.
     pub(crate) fn render_and_composite_hud<Fs, Fd>(
         &mut self,
         static_key: u64,
@@ -312,116 +360,56 @@ impl Framebuffer {
         Fd: FnOnce(&mut Self),
     {
         let hud_h = self.hud_band_height();
-        let hud_bytes = (self.width as usize) * (hud_h as usize) * 4;
-        if self.hud_cache_key != full_key || self.hud_height != hud_h || self.hud_cache.len() != hud_bytes {
-            let orig_h = self.height;
-            let orig_bgra = std::mem::take(&mut self.bgra);
-            self.height = hud_h;
-
-            if self.hud_static_key != static_key || self.hud_height != hud_h || self.hud_static.len() != hud_bytes {
-                self.hud_static.resize(hud_bytes, 0);
-                self.hud_static.fill(0);
-                self.bgra = std::mem::take(&mut self.hud_static);
-                paint_static(self);
-                self.hud_static = std::mem::take(&mut self.bgra);
-                self.hud_static_key = static_key;
-            }
-
-            self.hud_cache.resize(hud_bytes, 0);
-            self.hud_cache.copy_from_slice(&self.hud_static);
-            self.bgra = std::mem::take(&mut self.hud_cache);
-            paint_dynamic(self);
-            self.hud_cache = std::mem::take(&mut self.bgra);
+        let static_rebuilt = self.hud_static_key != static_key || self.hud_height != hud_h;
+        if static_rebuilt {
+            self.hud_static = self.record_segment(hud_h, paint_static);
+            self.hud_static_key = static_key;
+        }
+        if static_rebuilt || self.hud_cache_key != full_key {
+            self.hud_dynamic = self.record_segment(hud_h, paint_dynamic);
             self.hud_cache_key = full_key;
-            self.hud_height = hud_h;
-
-            self.bgra = orig_bgra;
-            self.height = orig_h;
         }
-
-        // Composite cached HUD layer over top `hud_h` rows of `bgra` with opaque fast-path.
-        let dst_slice = &mut self.bgra[..hud_bytes];
-        for (dst, src) in dst_slice.as_chunks_mut::<4>().0.iter_mut().zip(self.hud_cache.as_chunks::<4>().0) {
-            let sa = src[3];
-            if sa == 0 {
-                continue;
-            }
-            if sa == 255 {
-                *dst = *src;
-            } else {
-                let a = u32::from(sa);
-                let inv_a = 255 - a;
-                dst[0] = div255(u32::from(src[0]) * a + u32::from(dst[0]) * inv_a);
-                dst[1] = div255(u32::from(src[1]) * a + u32::from(dst[1]) * inv_a);
-                dst[2] = div255(u32::from(src[2]) * a + u32::from(dst[2]) * inv_a);
-                dst[3] = 255;
-            }
-        }
+        self.hud_height = hud_h;
+        append_mesh(&mut self.mesh, &self.hud_static, true);
+        append_mesh(&mut self.mesh, &self.hud_dynamic, true);
+        append_mesh(&mut self.mesh, &self.hud_static, false);
+        append_mesh(&mut self.mesh, &self.hud_dynamic, false);
     }
 
     /// Returns `true` if the static sky + field cache already matches `key`.
     #[inline]
     pub(crate) fn has_static_base(&self, key: u64) -> bool {
-        key != 0 && self.static_base_key == key && self.static_sky.len() == self.bgra.len()
+        key != 0 && self.static_base_key == key
     }
 
-    /// Saves the current `bgra` contents as the cached static sky gradient.
+    /// Moves everything recorded so far this frame (the sky) into the static sky cache.
     pub(crate) fn capture_static_sky(&mut self) {
-        self.static_sky.resize(self.bgra.len(), 0);
-        self.static_sky.copy_from_slice(&self.bgra);
+        self.sky = std::mem::take(&mut self.mesh);
     }
 
-    /// Clears `bgra` to transparent black (`alpha = 0`) prior to rendering the static field layer.
+    /// Starts recording the static field layer.
     pub(crate) fn clear_transparent(&mut self) {
-        self.bgra.fill(0);
+        self.outer = Some(std::mem::take(&mut self.mesh));
     }
 
-    /// Saves the current `bgra` contents as the cached static field layer and computes per-row spans.
+    /// Ends the static field layer started by [`Self::clear_transparent`] and caches it under `key`.
     pub(crate) fn capture_static_field(&mut self, key: u64) {
-        let w = self.width as usize;
-        let h = self.height as usize;
-        let row_bytes = w * 4;
-        self.static_field.resize(self.bgra.len(), 0);
-        self.static_field.copy_from_slice(&self.bgra);
-        self.field_spans.clear();
-        self.field_spans.reserve(h);
-        for y in 0..h {
-            let row = &self.static_field[y * row_bytes..(y + 1) * row_bytes];
-            let mut first = None;
-            let mut last = 0usize;
-            for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
-                if px[3] != 0 {
-                    if first.is_none() {
-                        first = Some(x);
-                    }
-                    last = x + 1;
-                }
-            }
-            if let Some(x0) = first {
-                self.field_spans.push((x0 * 4, last * 4));
-            } else {
-                self.field_spans.push((0, 0));
-            }
-        }
+        let outer = self.outer.take().unwrap_or_default();
+        self.field = std::mem::replace(&mut self.mesh, outer);
         self.static_base_key = key;
     }
 
-    /// Restores the cached static sky gradient into `bgra` via a single `memcpy`.
+    /// Draws the cached static sky.
     #[inline]
     pub(crate) fn blit_static_sky(&mut self) {
-        self.bgra.copy_from_slice(&self.static_sky);
+        append_mesh(&mut self.mesh, &self.sky, false);
     }
 
-    /// Copies only the pre-rendered static field spans onto `bgra` (preserving animated sky outside the field).
+    /// Draws the cached static field over black, hiding whatever lies behind it.
     #[inline]
     pub(crate) fn blit_static_field(&mut self) {
-        let row_bytes = (self.width as usize) * 4;
-        for (y, &(b0, b1)) in self.field_spans.iter().enumerate() {
-            if b0 < b1 {
-                let off = y * row_bytes;
-                self.bgra[off + b0..off + b1].copy_from_slice(&self.static_field[off + b0..off + b1]);
-            }
-        }
+        append_mesh(&mut self.mesh, &self.field, true);
+        append_mesh(&mut self.mesh, &self.field, false);
     }
 
     /// Computes UMIGURI's exact 3D camera matrix:
@@ -487,184 +475,155 @@ impl Framebuffer {
         self.bg_mvp = mat4_mul(bg_proj, bg_view);
     }
 
-    /// Fills the framebuffer with a bilinear 4-corner diagonal gradient (`_default_umiguri_new` sky).
+    /// Framebuffer pixel `(x, y)` as a clip-space position of the whole view.
+    #[inline]
+    fn px_clip(&self, x: f32, y: f32) -> [f32; 4] {
+        [2.0 * x / self.width as f32 - 1.0, 1.0 - 2.0 * y / self.view_height as f32, 0.0, 1.0]
+    }
+
+    /// The draw state shared by a run of triangles.
+    fn state(tex: Option<&GpuTexture>, blend: MeshBlend, shade: MeshShade, wrap: [MeshWrap; 2], max_lod: u32) -> MeshDraw {
+        MeshDraw {
+            first: 0,
+            count: 0,
+            texture: tex.map(|t| Arc::clone(&t.mesh)),
+            blend,
+            shade,
+            cover: false,
+            wrap,
+            max_lod,
+        }
+    }
+
+    /// Appends triangles (`verts.len()` a multiple of 3) with state `d`.
+    fn push(&mut self, verts: &[MeshVertex], mut d: MeshDraw) {
+        if verts.is_empty() {
+            return;
+        }
+        d.first = self.mesh.vertices.len() as u32;
+        d.count = verts.len() as u32;
+        self.mesh.vertices.extend_from_slice(verts);
+        push_draw(&mut self.mesh, d);
+    }
+
+    /// Appends a 2D quad `[tl, tr, br, bl]` as two triangles.
+    fn push_quad(&mut self, q: &[MeshVertex; 4], d: MeshDraw) {
+        self.push(&[q[0], q[1], q[2], q[0], q[2], q[3]], d);
+    }
+
+    /// Clips `rect` (pixels) to the current target rows `0..height` and columns `0..width`.
+    fn clip_rect(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> Option<(f32, f32, f32, f32)> {
+        let x0 = x0.max(0.0);
+        let y0 = y0.max(0.0);
+        let x1 = x1.min(self.width as f32);
+        let y1 = y1.min(self.height as f32);
+        (x0 < x1 && y0 < y1).then_some((x0, y0, x1, y1))
+    }
+
+    /// A 2D quad over `(x0, y0)..(x1, y1)` with per-corner colors `[tl, tr, br, bl]`.
+    fn quad_2d(&self, x0: f32, y0: f32, x1: f32, y1: f32, colors: [[f32; 4]; 4]) -> [MeshVertex; 4] {
+        let v = |x: f32, y: f32, c: [f32; 4]| MeshVertex { pos: self.px_clip(x, y), color: c, ..MeshVertex::default() };
+        [v(x0, y0, colors[0]), v(x1, y0, colors[1]), v(x1, y1, colors[2]), v(x0, y1, colors[3])]
+    }
+
+    fn solid_2d(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, colors: [[f32; 4]; 4], blend: BlendMode) {
+        let q = self.quad_2d(x0, y0, x1, y1, colors);
+        self.push_quad(&q, Self::state(None, blend.mesh(), MeshShade::Solid, [MeshWrap::Clamp; 2], 0));
+    }
+
+    /// Fills the view with a bilinear 4-corner diagonal gradient (`_default_umiguri_new` sky).
     pub fn clear_corner_gradient(&mut self, tl: [u8; 3], tr: [u8; 3], bl: [u8; 3], br: [u8; 3]) {
-        let w = self.width as usize;
-        let h = self.height as usize;
-        let inv_w = 1.0 / w.saturating_sub(1).max(1) as f32;
-        let inv_h = 1.0 / h.saturating_sub(1).max(1) as f32;
-        let row_bytes = w * 4;
-        for (y, row) in self.bgra.chunks_exact_mut(row_bytes).enumerate() {
-            let ty = y as f32 * inv_h;
-            let s_y = 1.0 - ty;
-            let lr = f32::from(tl[0]) * s_y + f32::from(bl[0]) * ty;
-            let lg = f32::from(tl[1]) * s_y + f32::from(bl[1]) * ty;
-            let lb = f32::from(tl[2]) * s_y + f32::from(bl[2]) * ty;
-            let rr = f32::from(tr[0]) * s_y + f32::from(br[0]) * ty;
-            let rg = f32::from(tr[1]) * s_y + f32::from(br[1]) * ty;
-            let rb = f32::from(tr[2]) * s_y + f32::from(br[2]) * ty;
-            for (x, dst) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let tx = x as f32 * inv_w;
-                let s_x = 1.0 - tx;
-                dst[0] = (lb * s_x + rb * tx) as u8;
-                dst[1] = (lg * s_x + rg * tx) as u8;
-                dst[2] = (lr * s_x + rr * tx) as u8;
-                dst[3] = 255;
+        // Pixel `(x, y)` takes `tx = x / (w - 1)`, `ty = y / (h - 1)`; a grid of quads keeps the
+        // bilinear blend close to exact (each triangle interpolates linearly).
+        const CELLS: usize = 8;
+        let w = self.width as f32;
+        let h = self.height as f32;
+        let inv_w = 1.0 / (w - 1.0).max(1.0);
+        let inv_h = 1.0 / (h - 1.0).max(1.0);
+        let color = |x: f32, y: f32| -> [f32; 4] {
+            let tx = (x - 0.5) * inv_w;
+            let ty = (y - 0.5) * inv_h;
+            let mut c = [1.0; 4];
+            for (ch, slot) in c.iter_mut().take(3).enumerate() {
+                let l = f32::from(tl[ch]) * (1.0 - ty) + f32::from(bl[ch]) * ty;
+                let r = f32::from(tr[ch]) * (1.0 - ty) + f32::from(br[ch]) * ty;
+                *slot = (l * (1.0 - tx) + r * tx) / 255.0;
+            }
+            c
+        };
+        for j in 0..CELLS {
+            let y0 = h * j as f32 / CELLS as f32;
+            let y1 = h * (j + 1) as f32 / CELLS as f32;
+            for i in 0..CELLS {
+                let x0 = w * i as f32 / CELLS as f32;
+                let x1 = w * (i + 1) as f32 / CELLS as f32;
+                let colors = [color(x0, y0), color(x1, y0), color(x1, y1), color(x0, y1)];
+                self.solid_2d(x0, y0, x1, y1, colors, BlendMode::Alpha);
             }
         }
     }
 
-    /// Draws one of UMIGURI's 8 pulsing `bg_plates` with a vertical alpha gradient, skipping static field pixels.
+    /// Draws one of UMIGURI's 8 pulsing `bg_plates` with a vertical alpha gradient.
     pub fn fill_2d_plate_sky(&mut self, y0: i32, y1: i32, rgb: [u8; 3], top_alpha: f32, bot_alpha: f32) {
-        let min_y = y0.clamp(0, self.height as i32) as usize;
-        let max_y = y1.clamp(0, self.height as i32) as usize;
+        let min_y = y0.clamp(0, self.height as i32);
+        let max_y = y1.clamp(0, self.height as i32);
         if min_y >= max_y || (top_alpha <= 0.002 && bot_alpha <= 0.002) {
             return;
         }
-        let row_bytes = (self.width as usize) * 4;
         let span_y = (y1 - y0).max(1) as f32;
-        for y in min_y..max_y {
-            let t = ((y as i32 - y0) as f32 / span_y).clamp(0.0, 1.0);
-            let a = ((top_alpha + (bot_alpha - top_alpha) * t).clamp(0.0, 1.0) * 255.0) as u32;
-            if a == 0 {
-                continue;
-            }
-            let src_a =
-                bgr_lanes(u32::from(rgb[2]), u32::from(rgb[1]), u32::from(rgb[0])) * u64::from(a);
-            let inv_a = u64::from(255 - a);
-            let off = y * row_bytes;
-            let (b0, b1) = self.field_spans.get(y).copied().unwrap_or((0, 0));
-            if b0 < b1 {
-                tint_row(&mut self.bgra[off..off + b0], src_a, inv_a);
-                tint_row(&mut self.bgra[off + b1..off + row_bytes], src_a, inv_a);
-            } else {
-                tint_row(&mut self.bgra[off..off + row_bytes], src_a, inv_a);
-            }
-        }
+        let c = |y: f32| -> [f32; 4] {
+            let t = (y - 0.5 - y0 as f32) / span_y;
+            let a = top_alpha + (bot_alpha - top_alpha) * t;
+            [f32::from(rgb[0]) / 255.0, f32::from(rgb[1]) / 255.0, f32::from(rgb[2]) / 255.0, a]
+        };
+        let (top, bot) = (c(min_y as f32), c(max_y as f32));
+        self.solid_2d(0.0, min_y as f32, self.width as f32, max_y as f32, [top, top, bot, bot], BlendMode::Alpha);
     }
 
-    /// Fills the framebuffer with a vertical 2D RGBA gradient (used for UMIGURI's `_default_umiguri_new` sky).
+    /// Fills the view with a vertical gradient `top -> mid -> bottom`, `mid` at `mid_y` (`0..1`).
     pub fn clear_vertical_gradient(&mut self, top: [u8; 3], mid: [u8; 3], bottom: [u8; 3], mid_y: f32) {
-        let w = self.width as usize;
-        let h = self.height as usize;
-        let inv_h = 1.0 / h.max(1) as f32;
-        let row_bytes = w * 4;
-        for (y, row) in self.bgra.chunks_exact_mut(row_bytes).enumerate() {
-            let t = y as f32 * inv_h;
-            let (a, b, u) = if t < mid_y {
-                (top, mid, (t / mid_y.max(1e-4)).clamp(0.0, 1.0))
-            } else {
-                (mid, bottom, ((t - mid_y) / (1.0 - mid_y).max(1e-4)).clamp(0.0, 1.0))
-            };
-            let r = (f32::from(a[0]) * (1.0 - u) + f32::from(b[0]) * u) as u8;
-            let g = (f32::from(a[1]) * (1.0 - u) + f32::from(b[1]) * u) as u8;
-            let bl = (f32::from(a[2]) * (1.0 - u) + f32::from(b[2]) * u) as u8;
-            let px = [bl, g, r, 255];
-            for dst in row.as_chunks_mut::<4>().0 {
-                dst.copy_from_slice(&px);
-            }
+        let w = self.width as f32;
+        let h = self.height as f32;
+        let rgb = |c: [u8; 3]| [f32::from(c[0]) / 255.0, f32::from(c[1]) / 255.0, f32::from(c[2]) / 255.0, 1.0];
+        let lerp = |a: [f32; 4], b: [f32; 4], u: f32| -> [f32; 4] {
+            [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u, a[2] + (b[2] - a[2]) * u, 1.0]
+        };
+        // Row `y` takes `t = y / h`.
+        let t_at = |y: f32| (y - 0.5) / h;
+        let y_mid = (mid_y * h + 0.5).clamp(0.0, h);
+        let (top_c, mid_c, bot_c) = (rgb(top), rgb(mid), rgb(bottom));
+        let upper = |y: f32| lerp(top_c, mid_c, t_at(y) / mid_y.max(1e-4));
+        let lower = |y: f32| lerp(mid_c, bot_c, (t_at(y) - mid_y) / (1.0 - mid_y).max(1e-4));
+        if y_mid > 0.0 {
+            let (a, b) = (upper(0.0), upper(y_mid));
+            self.solid_2d(0.0, 0.0, w, y_mid, [a, a, b, b], BlendMode::Alpha);
+        }
+        if y_mid < h {
+            let (a, b) = (lower(y_mid), lower(h));
+            self.solid_2d(0.0, y_mid, w, h, [a, a, b, b], BlendMode::Alpha);
         }
     }
 
-    /// Draws a 2D translucent horizontal band (used for `_default_umiguri_new` animated purple bands),
-    /// skipping pixels that will be overwritten by the opaque static field.
+    /// Draws a 2D translucent full-width band (`_default_umiguri_new` animated purple bands).
     pub fn fill_2d_rect_sky(&mut self, y0: i32, y1: i32, rgba: [u8; 4]) {
-        let min_y = y0.clamp(0, self.height as i32) as usize;
-        let max_y = y1.clamp(0, self.height as i32) as usize;
-        if min_y >= max_y || rgba[3] == 0 {
-            return;
-        }
-        let row_bytes = (self.width as usize) * 4;
-        let a = u32::from(rgba[3]);
-        let inv_a = 255 - a;
-        let blue_a = u32::from(rgba[2]) * a;
-        let green_a = u32::from(rgba[1]) * a;
-        let red_a = u32::from(rgba[0]) * a;
-        for y in min_y..max_y {
-            let off = y * row_bytes;
-            let (b0, b1) = self.field_spans.get(y).copied().unwrap_or((0, 0));
-            if b0 < b1 {
-                for dst in self.bgra[off..off + b0].as_chunks_mut::<4>().0 {
-                    dst[0] = div255(blue_a + u32::from(dst[0]) * inv_a);
-                    dst[1] = div255(green_a + u32::from(dst[1]) * inv_a);
-                    dst[2] = div255(red_a + u32::from(dst[2]) * inv_a);
-                }
-                for dst in self.bgra[off + b1..off + row_bytes].as_chunks_mut::<4>().0 {
-                    dst[0] = div255(blue_a + u32::from(dst[0]) * inv_a);
-                    dst[1] = div255(green_a + u32::from(dst[1]) * inv_a);
-                    dst[2] = div255(red_a + u32::from(dst[2]) * inv_a);
-                }
-            } else {
-                for dst in self.bgra[off..off + row_bytes].as_chunks_mut::<4>().0 {
-                    dst[0] = div255(blue_a + u32::from(dst[0]) * inv_a);
-                    dst[1] = div255(green_a + u32::from(dst[1]) * inv_a);
-                    dst[2] = div255(red_a + u32::from(dst[2]) * inv_a);
-                }
-            }
-        }
+        self.fill_2d_rect(0, y0, self.width as i32, y1, rgba, BlendMode::Alpha);
     }
 
     /// Draws a 2D translucent rectangle.
     pub fn fill_2d_rect(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, rgba: [u8; 4], blend: BlendMode) {
-        let min_x = x0.clamp(0, self.width as i32) as usize;
-        let max_x = x1.clamp(0, self.width as i32) as usize;
-        let min_y = y0.clamp(0, self.height as i32) as usize;
-        let max_y = y1.clamp(0, self.height as i32) as usize;
-        if min_x >= max_x || min_y >= max_y || rgba[3] == 0 {
+        if rgba[3] == 0 {
             return;
         }
-        let w = self.width as usize;
-        let a = u32::from(rgba[3]);
-        let inv_a = 255 - a;
-        let blue_a = u32::from(rgba[2]) * a;
-        let green_a = u32::from(rgba[1]) * a;
-        let red_a = u32::from(rgba[0]) * a;
-        match blend {
-            BlendMode::Alpha if a == 255 => {
-                let px = [rgba[2], rgba[1], rgba[0], 255];
-                for y in min_y..max_y {
-                    let start = (y * w + min_x) * 4;
-                    let end = (y * w + max_x) * 4;
-                    for dst in self.bgra[start..end].as_chunks_mut::<4>().0 {
-                        *dst = px;
-                    }
-                }
-            }
-            BlendMode::Alpha => {
-                for y in min_y..max_y {
-                    let start = (y * w + min_x) * 4;
-                    let end = (y * w + max_x) * 4;
-                    for dst in self.bgra[start..end].as_chunks_mut::<4>().0 {
-                        dst[0] = div255(blue_a + u32::from(dst[0]) * inv_a);
-                        dst[1] = div255(green_a + u32::from(dst[1]) * inv_a);
-                        dst[2] = div255(red_a + u32::from(dst[2]) * inv_a);
-                        dst[3] = 255;
-                    }
-                }
-            }
-            BlendMode::Additive => {
-                let ba = div255_u32(blue_a);
-                let ga = div255_u32(green_a);
-                let ra = div255_u32(red_a);
-                for y in min_y..max_y {
-                    let start = (y * w + min_x) * 4;
-                    let end = (y * w + max_x) * 4;
-                    for dst in self.bgra[start..end].as_chunks_mut::<4>().0 {
-                        dst[0] = (u32::from(dst[0]) + ba).min(255) as u8;
-                        dst[1] = (u32::from(dst[1]) + ga).min(255) as u8;
-                        dst[2] = (u32::from(dst[2]) + ra).min(255) as u8;
-                        dst[3] = 255;
-                    }
-                }
-            }
-        }
+        let Some((x0, y0, x1, y1)) = self.clip_rect(x0 as f32, y0 as f32, x1 as f32, y1 as f32) else { return };
+        let c = rgba.map(|v| f32::from(v) / 255.0);
+        self.solid_2d(x0, y0, x1, y1, [c; 4], blend);
     }
 
     /// Blits a 2D texture sub-rectangle `src = (sx, sy, sw, sh)` (in texels) into destination
-    /// rectangle `dst = (dx, dy, dw, dh)` (in framebuffer pixels) using fast fixed-point sampling.
+    /// rectangle `dst = (dx, dy, dw, dh)` (in view pixels), nearest-sampled within `src`.
     pub fn blit_2d_sprite(
         &mut self,
-        tex: &Texture,
+        tex: &GpuTexture,
         src: (f32, f32, f32, f32),
         dst: (f32, f32, f32, f32),
         tint: [f32; 4],
@@ -675,96 +634,36 @@ impl Framebuffer {
         if sw <= 0.0 || sh <= 0.0 || dw <= 0.5 || dh <= 0.5 || tint[3] <= 0.001 {
             return;
         }
-        let fb_w = self.width as i32;
-        let fb_h = self.height as i32;
-        let min_x = (dx.floor() as i32).clamp(0, fb_w);
-        let max_x = ((dx + dw).ceil() as i32).clamp(0, fb_w);
-        let min_y = (dy.floor() as i32).clamp(0, fb_h);
-        let max_y = ((dy + dh).ceil() as i32).clamp(0, fb_h);
-        if min_x >= max_x || min_y >= max_y {
+        // Every pixel the destination touches is drawn; its texel comes from the pixel center
+        // and is clamped to the source rectangle.
+        let Some((x0, y0, x1, y1)) = self.clip_rect(dx.floor(), dy.floor(), (dx + dw).ceil(), (dy + dh).ceil()) else {
             return;
-        }
-
-        let tex_w = tex.width as usize;
-        let tex_pixels = tex.rgba.as_chunks::<4>().0;
-        let x_min_i = (sx.floor() as i32).clamp(0, tex.width as i32 - 1);
-        let x_max_i = ((sx + sw - 1.0).ceil() as i32).clamp(x_min_i, tex.width as i32 - 1);
-        let y_min_i = (sy.floor() as i32).clamp(0, tex.height as i32 - 1);
-        let y_max_i = ((sy + sh - 1.0).ceil() as i32).clamp(y_min_i, tex.height as i32 - 1);
-
-        let step_col_fp = ((sw / dw) * 65536.0) as i32;
-        let step_row_fp = ((sh / dh) * 65536.0) as i32;
-        let start_col_fp = ((sx + (min_x as f32 + 0.5 - dx) * (sw / dw)) * 65536.0) as i32;
-        let mut cur_row_fp = ((sy + (min_y as f32 + 0.5 - dy) * (sh / dh)) * 65536.0) as i32;
-
-        let tr = (tint[0].clamp(0.0, 1.0) * 255.0).round() as u32;
-        let tg = (tint[1].clamp(0.0, 1.0) * 255.0).round() as u32;
-        let tb = (tint[2].clamp(0.0, 1.0) * 255.0).round() as u32;
-        let ta = (tint[3].clamp(0.0, 1.0) * 255.0).round() as u32;
-        let untinted = tr == 255 && tg == 255 && tb == 255 && ta == 255;
-
-        let stride = self.width as usize;
-        let dst_pixels = self.bgra.as_chunks_mut::<4>().0;
-        for y in min_y..max_y {
-            let ty = (cur_row_fp >> 16).clamp(y_min_i, y_max_i) as usize;
-            cur_row_fp = cur_row_fp.wrapping_add(step_row_fp);
-            let tex_row = &tex_pixels[ty * tex_w..];
-            let dst_row = &mut dst_pixels[(y as usize) * stride + min_x as usize..(y as usize) * stride + max_x as usize];
-            let mut cur_col_fp = start_col_fp;
-            if untinted && blend == BlendMode::Alpha {
-                for dst in dst_row {
-                    let tx = (cur_col_fp >> 16).clamp(x_min_i, x_max_i) as usize;
-                    cur_col_fp = cur_col_fp.wrapping_add(step_col_fp);
-                    let px = tex_row[tx];
-                    let sa = px[3];
-                    if sa == 0 {
-                        continue;
-                    }
-                    if sa == 255 {
-                        *dst = [px[2], px[1], px[0], 255];
-                    } else {
-                        let a = u32::from(sa);
-                        let inv_a = 255 - a;
-                        dst[0] = div255(u32::from(px[2]) * a + u32::from(dst[0]) * inv_a);
-                        dst[1] = div255(u32::from(px[1]) * a + u32::from(dst[1]) * inv_a);
-                        dst[2] = div255(u32::from(px[0]) * a + u32::from(dst[2]) * inv_a);
-                        dst[3] = 255;
-                    }
-                }
-            } else {
-                for dst in dst_row {
-                    let tx = (cur_col_fp >> 16).clamp(x_min_i, x_max_i) as usize;
-                    cur_col_fp = cur_col_fp.wrapping_add(step_col_fp);
-                    let px = tex_row[tx];
-                    let sa = if untinted {
-                        u32::from(px[3])
-                    } else {
-                        div255_u32(u32::from(px[3]) * ta)
-                    };
-                    if sa == 0 {
-                        continue;
-                    }
-                    let (sr, sg, sb) = if untinted {
-                        (u32::from(px[0]), u32::from(px[1]), u32::from(px[2]))
-                    } else {
-                        (
-                            div255_u32(u32::from(px[0]) * tr),
-                            div255_u32(u32::from(px[1]) * tg),
-                            div255_u32(u32::from(px[2]) * tb),
-                        )
-                    };
-                    blend_fast(dst, sr, sg, sb, sa, blend);
-                }
-            }
-        }
+        };
+        let tw = tex.width as f32;
+        let th = tex.height as f32;
+        let u = |x: f32| (sx + (x - dx) * (sw / dw)) / tw;
+        let v = |y: f32| (sy + (y - dy) * (sh / dh)) / th;
+        let x_min = sx.floor().clamp(0.0, tw - 1.0);
+        let x_max = (sx + sw - 1.0).ceil().clamp(x_min, tw - 1.0);
+        let y_min = sy.floor().clamp(0.0, th - 1.0);
+        let y_max = (sy + sh - 1.0).ceil().clamp(y_min, th - 1.0);
+        let color = tint.map(|c| c.clamp(0.0, 1.0));
+        let vert = |x: f32, y: f32| MeshVertex {
+            pos: self.px_clip(x, y),
+            uv: [u(x), v(y), 0.0, 0.0],
+            color,
+            aa: [x_min, y_min, x_max, y_max],
+            extra: [1.0, 0.0, 0.0, 0.0],
+        };
+        let q = [vert(x0, y0), vert(x1, y0), vert(x1, y1), vert(x0, y1)];
+        self.push_quad(&q, Self::state(Some(tex), blend.mesh(), MeshShade::Textured, [MeshWrap::Clamp; 2], 0));
     }
 
-    /// Draws a 3D textured quad (`[v0, v1, v2, v3]` in winding order `0-1-2`, `0-2-3`),
-    /// transforming the 4 shared vertices once and skipping clipping when all 4 are in front of `NEAR_W`.
+    /// Draws a 3D textured quad (`[v0, v1, v2, v3]` in winding order `0-1-2`, `0-2-3`).
     pub fn draw_quad_textured(
         &mut self,
         quad: [Vertex; 4],
-        tex: &'static Texture,
+        tex: &GpuTexture,
         wrap: (WrapMode, WrapMode),
         blend: BlendMode,
         tint: [f32; 4],
@@ -772,11 +671,11 @@ impl Framebuffer {
         self.draw_quad_textured_inner(quad, tex, wrap, blend, tint, false);
     }
 
-    /// Draws a 3D textured quad with mip-selected bilinear filtering (used for cached static field/wall passes).
+    /// Draws a 3D textured quad with mip-selected bilinear filtering (static field/wall passes).
     pub fn draw_quad_textured_bilinear(
         &mut self,
         quad: [Vertex; 4],
-        tex: &'static Texture,
+        tex: &GpuTexture,
         wrap: (WrapMode, WrapMode),
         blend: BlendMode,
         tint: [f32; 4],
@@ -784,10 +683,26 @@ impl Framebuffer {
         self.draw_quad_textured_inner(quad, tex, wrap, blend, tint, true);
     }
 
+    /// Draw state of a 3D textured draw, with the rasterizer's mip caps: 4 for bilinear, 2 for
+    /// clamped atlases (keeps packed cells from bleeding), 3 for tiled textures.
+    fn textured_state(tex: &GpuTexture, wrap: (WrapMode, WrapMode), blend: BlendMode, bilinear: bool) -> MeshDraw {
+        let clamp_both = wrap.0 == WrapMode::Clamp && wrap.1 == WrapMode::Clamp;
+        let max_lod = if bilinear {
+            tex.mips.min(4)
+        } else if clamp_both {
+            tex.mips.min(2)
+        } else {
+            tex.mips.min(3)
+        };
+        // The rasterizer filtered bilinearly only when both axes clamp.
+        let shade = if bilinear && clamp_both { MeshShade::TexturedLinear } else { MeshShade::Textured };
+        Self::state(Some(tex), blend.mesh(), shade, [mesh_wrap(wrap.0), mesh_wrap(wrap.1)], max_lod)
+    }
+
     fn draw_quad_textured_inner(
         &mut self,
         quad: [Vertex; 4],
-        tex: &'static Texture,
+        tex: &GpuTexture,
         wrap: (WrapMode, WrapMode),
         blend: BlendMode,
         tint: [f32; 4],
@@ -796,54 +711,21 @@ impl Framebuffer {
         if tint[3] <= 0.001 {
             return;
         }
-        let c0 = self.to_clip(quad[0]);
-        let c1 = self.to_clip(quad[1]);
-        let c2 = self.to_clip(quad[2]);
-        let c3 = self.to_clip(quad[3]);
-        let kind = TriKind::Textured { tex, wrap, tint, bilinear };
-        if c0.clip[3] >= 1.0 && c1.clip[3] >= 1.0 && c2.clip[3] >= 1.0 && c3.clip[3] >= 1.0 {
-            self.submit_tri(c0, c1, c2, blend, kind);
-            self.submit_tri(c0, c2, c3, blend, kind);
-        } else {
-            let mut clipped = [c0; 6];
-            let n0 = clip_near_plane(&[c0, c1, c2], &mut clipped);
-            for i in 1..n0.saturating_sub(1) {
-                self.submit_tri(clipped[0], clipped[i], clipped[i + 1], blend, kind);
-            }
-            let n1 = clip_near_plane(&[c0, c2, c3], &mut clipped);
-            for i in 1..n1.saturating_sub(1) {
-                self.submit_tri(clipped[0], clipped[i], clipped[i + 1], blend, kind);
-            }
-        }
+        let tinted = quad.map(|v| Vertex { color: std::array::from_fn(|i| v.color[i] * tint[i]), ..v });
+        let d = Self::textured_state(tex, wrap, blend, bilinear);
+        self.quad_3d(tinted, d);
     }
 
     /// Draws a 3D untextured solid/vertex-colored quad (`[v0, v1, v2, v3]`).
     pub fn draw_quad_solid(&mut self, quad: [Vertex; 4], blend: BlendMode) {
-        let c0 = self.to_clip(quad[0]);
-        let c1 = self.to_clip(quad[1]);
-        let c2 = self.to_clip(quad[2]);
-        let c3 = self.to_clip(quad[3]);
-        if c0.clip[3] >= 1.0 && c1.clip[3] >= 1.0 && c2.clip[3] >= 1.0 && c3.clip[3] >= 1.0 {
-            self.submit_tri(c0, c1, c2, blend, TriKind::Solid);
-            self.submit_tri(c0, c2, c3, blend, TriKind::Solid);
-        } else {
-            let mut clipped = [c0; 6];
-            let n0 = clip_near_plane(&[c0, c1, c2], &mut clipped);
-            for i in 1..n0.saturating_sub(1) {
-                self.submit_tri(clipped[0], clipped[i], clipped[i + 1], blend, TriKind::Solid);
-            }
-            let n1 = clip_near_plane(&[c0, c2, c3], &mut clipped);
-            for i in 1..n1.saturating_sub(1) {
-                self.submit_tri(clipped[0], clipped[i], clipped[i + 1], blend, TriKind::Solid);
-            }
-        }
+        self.quad_3d(quad, Self::state(None, blend.mesh(), MeshShade::Solid, [MeshWrap::Clamp; 2], 0));
     }
 
     /// Draws a single 3D textured triangle with near-plane clipping and perspective-correct UVs.
     pub fn draw_tri_textured(
         &mut self,
         tri: [Vertex; 3],
-        tex: &'static Texture,
+        tex: &GpuTexture,
         wrap: (WrapMode, WrapMode),
         blend: BlendMode,
         tint: [f32; 4],
@@ -851,96 +733,52 @@ impl Framebuffer {
         if tint[3] <= 0.001 {
             return;
         }
-        let cv = [
-            self.to_clip(tri[0]),
-            self.to_clip(tri[1]),
-            self.to_clip(tri[2]),
-        ];
-        let mut clipped = [cv[0]; 6];
-        let count = clip_near_plane(&cv, &mut clipped);
-        for i in 1..count.saturating_sub(1) {
-            self.submit_tri(
-                clipped[0],
-                clipped[i],
-                clipped[i + 1],
-                blend,
-                TriKind::Textured { tex, wrap, tint, bilinear: false },
-            );
-        }
+        let tinted = tri.map(|v| Vertex { color: std::array::from_fn(|i| v.color[i] * tint[i]), ..v });
+        let d = Self::textured_state(tex, wrap, blend, false);
+        self.tri_3d(tinted, d);
     }
 
     /// Draws a single 3D untextured triangle with near-plane clipping and vertex color interpolation.
     pub fn draw_tri_solid(&mut self, tri: [Vertex; 3], blend: BlendMode) {
-        let cv = [
-            self.to_clip(tri[0]),
-            self.to_clip(tri[1]),
-            self.to_clip(tri[2]),
-        ];
-        let mut clipped = [cv[0]; 6];
-        let count = clip_near_plane(&cv, &mut clipped);
-        for i in 1..count.saturating_sub(1) {
-            self.submit_tri(clipped[0], clipped[i], clipped[i + 1], blend, TriKind::Solid);
+        self.tri_3d(tri, Self::state(None, blend.mesh(), MeshShade::Solid, [MeshWrap::Clamp; 2], 0));
+    }
+
+    fn quad_3d(&mut self, quad: [Vertex; 4], d: MeshDraw) {
+        let c = quad.map(|v| self.to_clip(v));
+        if c.iter().all(|v| v.clip[3] >= 1.0) {
+            let v = c.map(ClipVert::mesh);
+            self.push(&[v[0], v[1], v[2], v[0], v[2], v[3]], d);
+        } else {
+            self.clipped_tri([c[0], c[1], c[2]], d.clone());
+            self.clipped_tri([c[0], c[2], c[3]], d);
         }
     }
 
-    #[inline]
-    fn submit_tri(&mut self, a: ClipVert, b: ClipVert, c: ClipVert, blend: BlendMode, kind: TriKind) {
-        let wf = self.width as f32;
-        let hf = self.height as f32;
-        let mut verts = [
-            project_vert(a, wf, hf),
-            project_vert(b, wf, hf),
-            project_vert(c, wf, hf),
-        ];
-        if verts[0].y > verts[1].y {
-            verts.swap(0, 1);
+    fn tri_3d(&mut self, tri: [Vertex; 3], d: MeshDraw) {
+        let c = tri.map(|v| self.to_clip(v));
+        self.clipped_tri(c, d);
+    }
+
+    /// Clips against the near plane `w >= 1` and appends the resulting fan.
+    fn clipped_tri(&mut self, tri: [ClipVert; 3], d: MeshDraw) {
+        let mut clipped = [tri[0]; 6];
+        let n = clip_near_plane(&tri, &mut clipped);
+        let mut verts = [MeshVertex::default(); 12];
+        let mut len = 0;
+        for i in 1..n.saturating_sub(1) {
+            verts[len] = clipped[0].mesh();
+            verts[len + 1] = clipped[i].mesh();
+            verts[len + 2] = clipped[i + 1].mesh();
+            len += 3;
         }
-        if verts[1].y > verts[2].y {
-            verts.swap(1, 2);
-        }
-        if verts[0].y > verts[1].y {
-            verts.swap(0, 1);
-        }
-        let [v0, v1, v2] = verts;
-        if v2.y < 0.0 || v0.y >= hf {
-            return;
-        }
-        let tri_min_x = v0.x.min(v1.x).min(v2.x);
-        let tri_max_x = v0.x.max(v1.x).max(v2.x);
-        if tri_max_x < 0.0 || tri_min_x >= wf {
-            return;
-        }
-        let det = (v1.x - v0.x) * (v2.y - v0.y) - (v2.x - v0.x) * (v1.y - v0.y);
-        if det.abs() < 1e-4 {
-            return;
-        }
-        let min_y = (v0.y - 0.5).ceil().max(0.0) as i32;
-        let max_y = (v2.y - 0.5).floor().min(hf - 1.0) as i32;
-        if min_y > max_y {
-            return;
-        }
-        let tri = PreparedTri { v0, v1, v2, min_y, max_y, inv_det: 1.0 / det, blend, kind };
-        if self.batching {
-            self.tri_queue.push(tri);
-        } else {
-            raster_prepared(&mut self.bgra, self.width, 0, self.height as i32, tri);
-        }
+        self.push(&verts[..len], d);
     }
 
     /// Draws an analytically anti-aliased perspective field divider line ribbon (`J.Uo`) from
     /// `z_far` (`v = 0.0`) to `z_near` (`v = 1.0`) along `x_world ± hw_world`, preventing sub-pixel
     /// dropout when the projected line width narrows below 1 px near the horizon.
     #[expect(clippy::similar_names, reason = "far/near left/right corner coordinates")]
-    pub fn draw_field_line_aa(
-        &mut self,
-        x_world: f32,
-        hw_world: f32,
-        z_far: f32,
-        z_near: f32,
-        tex: &Texture,
-    ) {
-        let wf = self.width as f32;
-        let hf = self.height as f32;
+    pub fn draw_field_line_aa(&mut self, x_world: f32, hw_world: f32, z_far: f32, z_near: f32, tex: &GpuTexture) {
         let c_fl = self.mul_mvp([x_world - hw_world, 0.0, z_far]);
         let c_fr = self.mul_mvp([x_world + hw_world, 0.0, z_far]);
         let c_nl = self.mul_mvp([x_world - hw_world, 0.0, z_near]);
@@ -948,144 +786,88 @@ impl Framebuffer {
         if c_fl[3] <= 0.1 || c_fr[3] <= 0.1 || c_nl[3] <= 0.1 || c_nr[3] <= 0.1 {
             return;
         }
+        // Store normalized `[0, 1]` view coordinates so the shader evaluates against live bounds
+        // even when a cached mesh is stretched during a pane splitter drag.
         let proj = |c: [f32; 4]| -> (f32, f32, f32) {
             let iw = 1.0 / c[3];
-            ((c[0] * iw * 0.5 + 0.5) * wf, (0.5 - c[1] * iw * 0.5) * hf, iw)
+            (c[0] * iw * 0.5 + 0.5, 0.5 - c[1] * iw * 0.5, iw)
         };
         let (x_fl, y_far, iw_far) = proj(c_fl);
         let (x_fr, _, _) = proj(c_fr);
         let (x_nl, y_near, iw_near) = proj(c_nl);
         let (x_nr, _, _) = proj(c_nr);
-
-        let y_lo = y_far.min(y_near);
-        let y_hi = y_far.max(y_near);
         let dy = y_near - y_far;
-        if dy.abs() < 1e-4 {
+        if dy.abs() < 1e-6 {
             return;
         }
-        let inv_dy = 1.0 / dy;
-        let min_y = (y_lo.floor() as i32).clamp(0, self.height as i32 - 1);
-        let max_y = (y_hi.ceil() as i32).clamp(0, self.height as i32 - 1);
-        let max_x_i = self.width as i32 - 1;
-        let stride = self.width as usize;
-
-        for py in min_y..=max_y {
-            let fy = py as f32 + 0.5;
-            let t = ((fy - y_far) * inv_dy).clamp(0.0, 1.0);
-            let xl = x_fl + (x_nl - x_fl) * t;
-            let xr = x_fr + (x_nr - x_fr) * t;
-            let (left, right) = if xl <= xr { (xl, xr) } else { (xr, xl) };
-            let w_px = (right - left).max(0.0);
-            let xc = f32::midpoint(left, right);
-            let iw = iw_far + (iw_near - iw_far) * t;
-            // Perspective-correct `v` (`v = 0` at `z_far`, `v = 1` at `z_near`).
-            let v = if iw > 1e-7 { ((iw_near * t) / iw).clamp(0.0, 1.0) } else { t };
-
-            let row_off = (py as usize) * stride;
-            if w_px >= 1.5 {
-                let x0 = (left.floor() as i32).clamp(0, max_x_i);
-                let x1 = (right.ceil() as i32).clamp(0, max_x_i);
-                for px in x0..=x1 {
-                    let pxf = px as f32;
-                    let cov = ((pxf + 1.0).min(right) - pxf.max(left)).clamp(0.0, 1.0);
-                    if cov <= 0.001 {
-                        continue;
-                    }
-                    let u = ((pxf + 0.5 - left) / w_px).clamp(0.0, 1.0);
-                    let sample = tex.sample_bilinear(u, v, WrapMode::Clamp, WrapMode::Clamp);
-                    let alpha = (f32::from(sample[3]) * cov).round() as u32;
-                    if alpha == 0 {
-                        continue;
-                    }
-                    let off = (row_off + px as usize) * 4;
-                    blend_fast(
-                        pixel_mut(&mut self.bgra, off),
-                        u32::from(sample[0]),
-                        u32::from(sample[1]),
-                        u32::from(sample[2]),
-                        alpha,
-                        BlendMode::Alpha,
-                    );
-                }
-            } else {
-                // Sub-pixel AA footprint: preserves continuous symmetric coverage even when `xc` falls
-                // on an exact integer pixel boundary (e.g., `xc = 480.0` at 960x540).
-                let r = (0.5 * w_px).max(0.65);
-                let scale = (w_px / (2.0 * r)).clamp(0.22, 1.0);
-                let sample = tex.sample_bilinear(0.5, v, WrapMode::Clamp, WrapMode::Clamp);
-                if sample[3] == 0 {
-                    continue;
-                }
-                let x0 = ((xc - r).floor() as i32).clamp(0, max_x_i);
-                let x1 = ((xc + r).ceil() as i32).clamp(0, max_x_i);
-                for px in x0..=x1 {
-                    let pxf = px as f32;
-                    let cov = ((pxf + 1.0).min(xc + r) - pxf.max(xc - r)).clamp(0.0, 1.0) * scale;
-                    let alpha = (f32::from(sample[3]) * cov).round() as u32;
-                    if alpha == 0 {
-                        continue;
-                    }
-                    let off = (row_off + px as usize) * 4;
-                    blend_fast(
-                        pixel_mut(&mut self.bgra, off),
-                        u32::from(sample[0]),
-                        u32::from(sample[1]),
-                        u32::from(sample[2]),
-                        alpha,
-                        BlendMode::Alpha,
-                    );
-                }
-            }
+        let x_lo = x_fl.min(x_fr).min(x_nl).min(x_nr);
+        let x_hi = x_fl.max(x_fr).max(x_nl).max(x_nr);
+        let y_lo = y_far.min(y_near);
+        let y_hi = y_far.max(y_near);
+        if x_hi < 0.0 || x_lo > 1.0 || y_hi < 0.0 || y_lo > 1.0 {
+            return;
         }
+        let x0 = x_lo.clamp(0.0, 1.0);
+        let x1 = x_hi.clamp(0.0, 1.0);
+        let y0 = y_lo.clamp(0.0, 1.0);
+        let y1 = y_hi.clamp(0.0, 1.0);
+        let aa = [y_far, dy, x_fl, x_fr];
+        let extra = [x_nl, x_nr, iw_far, iw_near];
+        let vert = |nx: f32, ny: f32, px_pad: f32, py_pad: f32| MeshVertex {
+            pos: [2.0 * nx - 1.0, 1.0 - 2.0 * ny, 0.0, 1.0],
+            uv: [px_pad, py_pad, 0.0, 0.0],
+            aa,
+            extra,
+            ..MeshVertex::default()
+        };
+        let q = [
+            vert(x0, y0, -2.0, -2.0),
+            vert(x1, y0, 2.0, -2.0),
+            vert(x1, y1, 2.0, 2.0),
+            vert(x0, y1, -2.0, 2.0),
+        ];
+        self.push_quad(&q, Self::state(Some(tex), MeshBlend::Alpha, MeshShade::FieldLine, [MeshWrap::Clamp; 2], 0));
     }
 
     /// Draws a crisp 1 px vertically anti-aliased 3D horizontal line across `[-half_x, +half_x]`
     /// at `(y = 0, z = z_world)` with symmetric `edge_c -> mid_c -> edge_c` color gradient (UMIGURI `k.Dl`).
     pub fn draw_3d_hline_aa(&mut self, half_x: f32, z_world: f32, edge_c: [f32; 4], mid_c: [f32; 4]) {
-        let Some([x_left, sy]) = self.project_point([-half_x, 0.0, z_world]) else { return };
-        let Some([x_right, _]) = self.project_point([half_x, 0.0, z_world]) else { return };
-        let y_f = sy - 0.5;
-        let y0 = y_f.floor() as i32;
-        let frac = (y_f - y0 as f32).clamp(0.0, 1.0);
-        let h_i = self.height as i32;
-        let w_i = self.width as i32;
-        let min_x = (x_left.floor() as i32).clamp(0, w_i - 1);
-        let max_x = (x_right.ceil() as i32).clamp(0, w_i - 1);
-        if min_x > max_x {
+        let c_left = self.mul_mvp([-half_x, 0.0, z_world]);
+        let c_right = self.mul_mvp([half_x, 0.0, z_world]);
+        if c_left[3] <= 0.1 || c_right[3] <= 0.1 {
             return;
         }
-        let span = (x_right - x_left).max(1.0);
-        let center_x = f32::midpoint(x_left, x_right);
-        let inv_half = 2.0 / span;
-        let stride = self.width as usize;
-
-        for (py, wy) in [(y0, 1.0 - frac), (y0 + 1, frac)] {
-            if py < 0 || py >= h_i || wy <= 0.004 {
-                continue;
-            }
-            let row_off = (py as usize) * stride;
-            for px in min_x..=max_x {
-                let pxf = px as f32;
-                let wx = ((pxf + 1.0).min(x_right) - pxf.max(x_left)).clamp(0.0, 1.0);
-                let cov = wx * wy;
-                if cov <= 0.004 {
-                    continue;
-                }
-                let t = (1.0 - (pxf + 0.5 - center_x).abs() * inv_half).clamp(0.0, 1.0);
-                let r = ((edge_c[0] + (mid_c[0] - edge_c[0]) * t) * 255.0).clamp(0.0, 255.0) as u32;
-                let g = ((edge_c[1] + (mid_c[1] - edge_c[1]) * t) * 255.0).clamp(0.0, 255.0) as u32;
-                let b = ((edge_c[2] + (mid_c[2] - edge_c[2]) * t) * 255.0).clamp(0.0, 255.0) as u32;
-                let a = ((edge_c[3] + (mid_c[3] - edge_c[3]) * t) * cov * 255.0).clamp(0.0, 255.0) as u32;
-                if a == 0 {
-                    continue;
-                }
-                let off = (row_off + px as usize) * 4;
-                blend_fast(pixel_mut(&mut self.bgra, off), r, g, b, a, BlendMode::Alpha);
-            }
+        let iw_l = 1.0 / c_left[3];
+        let iw_r = 1.0 / c_right[3];
+        let x_left = c_left[0] * iw_l * 0.5 + 0.5;
+        let sy = 0.5 - c_left[1] * iw_l * 0.5;
+        let x_right = c_right[0] * iw_r * 0.5 + 0.5;
+        let x_lo = x_left.min(x_right);
+        let x_hi = x_left.max(x_right);
+        if x_hi < 0.0 || x_lo > 1.0 || !(-0.02..=1.02).contains(&sy) {
+            return;
         }
+        let x0 = x_lo.clamp(0.0, 1.0);
+        let x1 = x_hi.clamp(0.0, 1.0);
+        let y = sy.clamp(0.0, 1.0);
+        let aa = [sy, x_left, x_right, 0.0];
+        let vert = |nx: f32, ny: f32, px_pad: f32, py_pad: f32| MeshVertex {
+            pos: [2.0 * nx - 1.0, 1.0 - 2.0 * ny, 0.0, 1.0],
+            uv: [px_pad, py_pad, 0.0, 0.0],
+            color: edge_c,
+            aa,
+            extra: mid_c,
+        };
+        let q = [
+            vert(x0, y, -2.0, -2.0),
+            vert(x1, y, 2.0, -2.0),
+            vert(x1, y, 2.0, 2.0),
+            vert(x0, y, -2.0, 2.0),
+        ];
+        self.push_quad(&q, Self::state(None, MeshBlend::Alpha, MeshShade::HLine, [MeshWrap::Clamp; 2], 0));
     }
 
-    /// Projects a world-space point into framebuffer pixel coordinates `(x, y)` if in front of camera.
+    /// Projects a world-space point into view pixel coordinates `(x, y)` if in front of camera.
     #[must_use]
     pub fn project_point(&self, pos: [f32; 3]) -> Option<[f32; 2]> {
         let c = self.mul_mvp(pos);
@@ -1094,20 +876,8 @@ impl Framebuffer {
         }
         let inv_w = 1.0 / c[3];
         let sx = (c[0] * inv_w * 0.5 + 0.5) * self.width as f32;
-        let sy = (0.5 - c[1] * inv_w * 0.5) * self.height as f32;
+        let sy = (0.5 - c[1] * inv_w * 0.5) * self.view_height as f32;
         Some([sx, sy])
-    }
-
-    /// Converts the current BGRA8 framebuffer into a [`gpui::RenderImage`] ready for `window.paint_image`.
-    ///
-    /// # Panics
-    ///
-    /// Never panics in practice because `self.bgra` is always sized to `width * height * 4`.
-    #[must_use]
-    pub fn to_render_image(&self) -> Arc<RenderImage> {
-        let img = RgbaImage::from_raw(self.width, self.height, self.bgra.clone())
-            .expect("framebuffer byte length matches width * height * 4");
-        Arc::new(RenderImage::new(vec![Frame::new(img)]))
     }
 
     #[inline]
@@ -1125,696 +895,6 @@ impl Framebuffer {
     fn to_clip(&self, v: Vertex) -> ClipVert {
         ClipVert { clip: self.mul_mvp(v.pos), uv: v.uv, color: v.color }
     }
-}
-
-#[inline]
-fn raster_prepared(band_bgra: &mut [u8], width: u32, band_y0: i32, band_y1: i32, tri: PreparedTri) {
-    match tri.kind {
-        TriKind::Textured { tex, wrap, tint, bilinear } => {
-            raster_prepared_textured(band_bgra, width, band_y0, band_y1, tri, tex, wrap, tint, bilinear);
-        }
-        TriKind::Solid => {
-            raster_prepared_solid(band_bgra, width, band_y0, band_y1, tri);
-        }
-    }
-}
-
-/// Fast IEEE-754 `floor(log2(rho))` for mipmap LOD selection (`rho >= 1.0`).
-#[inline]
-fn fast_mip_lod(rho: f32, max_lod: usize) -> usize {
-    if rho <= 1.5 || max_lod == 0 {
-        0
-    } else {
-        let exp = (rho.to_bits() >> 23) & 0xff;
-        (exp.saturating_sub(127) as usize).min(max_lod)
-    }
-}
-
-#[expect(clippy::too_many_arguments, reason = "internal scanline triangle rasterizer")]
-#[expect(clippy::too_many_lines, clippy::similar_names, reason = "specialized fast paths for scanline textured rasterization")]
-fn raster_prepared_textured(
-    band_bgra: &mut [u8],
-    width: u32,
-    band_y0: i32,
-    band_y1: i32,
-    tri: PreparedTri,
-    tex: &Texture,
-    wrap: (WrapMode, WrapMode),
-    tint: [f32; 4],
-    bilinear: bool,
-) {
-    let PreparedTri { v0, v1, v2, min_y, max_y, inv_det, blend, .. } = tri;
-    let y_lo = min_y.max(band_y0);
-    let y_hi = max_y.min(band_y1 - 1);
-    if y_lo > y_hi {
-        return;
-    }
-
-    // Plane gradients for perspective-correct attributes: iw, u*iw, v*iw.
-    let (diw_dx, diw_dy) = plane_grads(v0, v1, v2, v0.iw, v1.iw, v2.iw, inv_det);
-    let (duw_dx, duw_dy) = plane_grads(v0, v1, v2, v0.uw, v1.uw, v2.uw, inv_det);
-    let (dvw_dx, dvw_dy) = plane_grads(v0, v1, v2, v0.vw, v1.vw, v2.vw, inv_det);
-
-    let uniform_color = color_eq(v0.color, v1.color) && color_eq(v0.color, v2.color);
-    let (dr_dx, dr_dy, dg_dx, dg_dy, db_dx, db_dy, da_dx, da_dy) = if uniform_color {
-        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-    } else {
-        let (drx, dry) = plane_grads(v0, v1, v2, v0.color[0] * tint[0] * v0.iw, v1.color[0] * tint[0] * v1.iw, v2.color[0] * tint[0] * v2.iw, inv_det);
-        let (dgx, dgy) = plane_grads(v0, v1, v2, v0.color[1] * tint[1] * v0.iw, v1.color[1] * tint[1] * v1.iw, v2.color[1] * tint[1] * v2.iw, inv_det);
-        let (dbx, dby) = plane_grads(v0, v1, v2, v0.color[2] * tint[2] * v0.iw, v1.color[2] * tint[2] * v1.iw, v2.color[2] * tint[2] * v2.iw, inv_det);
-        let (dax, day) = plane_grads(v0, v1, v2, v0.color[3] * tint[3] * v0.iw, v1.color[3] * tint[3] * v1.iw, v2.color[3] * tint[3] * v2.iw, inv_det);
-        (drx, dry, dgx, dgy, dbx, dby, dax, day)
-    };
-
-    // Precompute fixed-point uniform color modulation (scale 256 = 1.0).
-    let ur = ((v0.color[0] * tint[0]).clamp(0.0, 2.5) * 256.0) as u32;
-    let ug = ((v0.color[1] * tint[1]).clamp(0.0, 2.5) * 256.0) as u32;
-    let ub = ((v0.color[2] * tint[2]).clamp(0.0, 2.5) * 256.0) as u32;
-    let ua = ((v0.color[3] * tint[3]).clamp(0.0, 2.0) * 256.0) as u32;
-    if uniform_color && ua == 0 {
-        return;
-    }
-    let unit_rgb = uniform_color && ur == 256 && ug == 256 && ub == 256;
-    let unit_alpha = uniform_color && ua == 256;
-
-    let stride = width as usize;
-    let max_x_bound = width as i32 - 1;
-    let base_wf = tex.width as f32;
-    let base_hf = tex.height as f32;
-    // Cap mip LOD at 2 for clamped atlas textures (prevents gutter bleed across packed cells) and 4 for tiled/field textures.
-    let clamp_both = wrap.0 == WrapMode::Clamp && wrap.1 == WrapMode::Clamp;
-    let max_lod = if bilinear {
-        tex.mips.len().min(4)
-    } else if clamp_both {
-        tex.mips.len().min(2)
-    } else {
-        tex.mips.len().min(3)
-    };
-    let const_w = diw_dx.abs() < 1e-8;
-
-    let inv_dy02 = if (v2.y - v0.y).abs() > 1e-6 { 1.0 / (v2.y - v0.y) } else { 0.0 };
-    let inv_dy01 = if (v1.y - v0.y).abs() > 1e-6 { 1.0 / (v1.y - v0.y) } else { 0.0 };
-    let inv_dy12 = if (v2.y - v1.y).abs() > 1e-6 { 1.0 / (v2.y - v1.y) } else { 0.0 };
-
-    for py in y_lo..=y_hi {
-        let fy = py as f32 + 0.5;
-        let xa = v0.x + (v2.x - v0.x) * ((fy - v0.y) * inv_dy02);
-        let xb = if fy < v1.y {
-            v0.x + (v1.x - v0.x) * ((fy - v0.y) * inv_dy01)
-        } else {
-            v1.x + (v2.x - v1.x) * ((fy - v1.y) * inv_dy12)
-        };
-        let (xl, xr) = if xa < xb { (xa, xb) } else { (xb, xa) };
-        let x_start = (xl - 0.5).ceil().max(0.0) as i32;
-        let x_end = (xr - 0.5).floor().min(max_x_bound as f32) as i32;
-        if x_start > x_end {
-            continue;
-        }
-
-        let dx0 = (x_start as f32 + 0.5) - v0.x;
-        let dy0 = fy - v0.y;
-        let mut iw = v0.iw + diw_dx * dx0 + diw_dy * dy0;
-        let mut uw = v0.uw + duw_dx * dx0 + duw_dy * dy0;
-        let mut vw = v0.vw + dvw_dx * dx0 + dvw_dy * dy0;
-
-        let local_y = (py - band_y0) as usize;
-        let row_start = (local_y * stride + x_start as usize) * 4;
-        let row_end = (local_y * stride + x_end as usize + 1) * 4;
-        let span = &mut band_bgra[row_start..row_end];
-
-            // Fast path A: horizontal constant-W scanline + uniform vertex color (95%+ of UMIGURI pixels).
-            if const_w && uniform_color {
-                if iw <= 1e-7 {
-                    continue;
-                }
-                let w = 1.0 / iw;
-                let mut u = uw * w;
-                let mut v = vw * w;
-                let du = duw_dx * w;
-                let dv = dvw_dx * w;
-                // Select precomputed mipmap level once per scanline from horizontal/vertical texel footprint.
-                let rho_x = (du * base_wf).abs();
-                let rho_y = ((dvw_dy - v * diw_dy) * w * base_hf).abs();
-                let lod = fast_mip_lod(rho_x.max(rho_y), max_lod);
-                let (mip_w_u32, mip_h_u32, mip_rgba) = tex.mip_level(lod);
-                let tex_w = mip_w_u32 as usize;
-                let tex_h = mip_h_u32 as usize;
-                let tex_wf = mip_w_u32 as f32;
-                let tex_hf = mip_h_u32 as f32;
-                let tex_w_max = (tex_w - 1) as i32;
-                let tex_h_max = (tex_h - 1) as i32;
-                let tex_pixels = mip_rgba.as_chunks::<4>().0;
-                let repeat_pot = wrap.0 == WrapMode::Repeat
-                    && wrap.1 == WrapMode::Repeat
-                    && tex_w.is_power_of_two()
-                    && tex_h.is_power_of_two();
-
-                if bilinear && clamp_both {
-                    // Bilinear sampling on the selected mipmap level (used for cached static playfield/wall).
-                    let w_f_max = (tex_w - 1) as f32;
-                    let h_f_max = (tex_h - 1) as f32;
-                    for dst in span.as_chunks_mut::<4>().0 {
-                        let fx = (u.clamp(0.0, 1.0) * tex_wf - 0.5).clamp(0.0, w_f_max);
-                        let fy = (v.clamp(0.0, 1.0) * tex_hf - 0.5).clamp(0.0, h_f_max);
-                        let x0 = fx as usize;
-                        let y0 = fy as usize;
-                        let x1 = (x0 + 1).min(tex_w - 1);
-                        let y1 = (y0 + 1).min(tex_h - 1);
-                        let tx = ((fx - x0 as f32) * 256.0) as u32;
-                        let ty = ((fy - y0 as f32) * 256.0) as u32;
-                        let itx = 256 - tx;
-                        let ity = 256 - ty;
-                        let p00 = tex_pixels[y0 * tex_w + x0];
-                        let p10 = tex_pixels[y0 * tex_w + x1];
-                        let p01 = tex_pixels[y1 * tex_w + x0];
-                        let p11 = tex_pixels[y1 * tex_w + x1];
-                        let lerp_ch = |ch: usize| -> u32 {
-                            let top = u32::from(p00[ch]) * itx + u32::from(p10[ch]) * tx;
-                            let bot = u32::from(p01[ch]) * itx + u32::from(p11[ch]) * tx;
-                            (top * ity + bot * ty + 32768) >> 16
-                        };
-                        let sa_raw = lerp_ch(3);
-                        u += du;
-                        v += dv;
-                        if sa_raw == 0 {
-                            continue;
-                        }
-                        let alpha = if unit_alpha { sa_raw } else { ((sa_raw * ua) >> 8).min(255) };
-                        if alpha == 0 {
-                            continue;
-                        }
-                        let (sr, sg, sb) = if unit_rgb {
-                            (lerp_ch(0), lerp_ch(1), lerp_ch(2))
-                        } else {
-                            (
-                                ((lerp_ch(0) * ur) >> 8).min(255),
-                                ((lerp_ch(1) * ug) >> 8).min(255),
-                                ((lerp_ch(2) * ub) >> 8).min(255),
-                            )
-                        };
-                        blend_fast(dst, sr, sg, sb, alpha, blend);
-                    }
-                } else if clamp_both {
-                    // 16.16 fixed-point texel stepping — zero float-to-int conversions inside pixel loop.
-                    let mut u_fp = (u * tex_wf * 65536.0) as i32;
-                    let mut v_fp = (v * tex_hf * 65536.0) as i32;
-                    let du_fp = (du * tex_wf * 65536.0) as i32;
-                    let dv_fp = (dv * tex_hf * 65536.0) as i32;
-                    match (blend, unit_rgb, unit_alpha) {
-                        (BlendMode::Alpha, true, true) => {
-                            for dst in span.as_chunks_mut::<4>().0 {
-                                let tx = (u_fp >> 16).clamp(0, tex_w_max) as usize;
-                                let ty = (v_fp >> 16).clamp(0, tex_h_max) as usize;
-                                u_fp = u_fp.wrapping_add(du_fp);
-                                v_fp = v_fp.wrapping_add(dv_fp);
-                                let px = tex_pixels[ty * tex_w + tx];
-                                let sa = px[3];
-                                if sa == 0 {
-                                    continue;
-                                }
-                                if sa == 255 {
-                                    *dst = [px[2], px[1], px[0], 255];
-                                } else {
-                                    let a = u32::from(sa);
-                                blend_over(dst, bgr_lanes(u32::from(px[2]), u32::from(px[1]), u32::from(px[0])), a);
-                                }
-                            }
-                        }
-                        (BlendMode::Alpha, true, false) => {
-                            for dst in span.as_chunks_mut::<4>().0 {
-                                let tx = (u_fp >> 16).clamp(0, tex_w_max) as usize;
-                                let ty = (v_fp >> 16).clamp(0, tex_h_max) as usize;
-                                u_fp = u_fp.wrapping_add(du_fp);
-                                v_fp = v_fp.wrapping_add(dv_fp);
-                                let px = tex_pixels[ty * tex_w + tx];
-                                let sa_raw = px[3];
-                                if sa_raw == 0 {
-                                    continue;
-                                }
-                                let alpha = ((u32::from(sa_raw) * ua) >> 8).min(255);
-                                if alpha == 0 {
-                                    continue;
-                                }
-                            blend_over(dst, bgr_lanes(u32::from(px[2]), u32::from(px[1]), u32::from(px[0])), alpha);
-                            }
-                        }
-                        (BlendMode::Alpha, false, _) => {
-                            for dst in span.as_chunks_mut::<4>().0 {
-                                let tx = (u_fp >> 16).clamp(0, tex_w_max) as usize;
-                                let ty = (v_fp >> 16).clamp(0, tex_h_max) as usize;
-                                u_fp = u_fp.wrapping_add(du_fp);
-                                v_fp = v_fp.wrapping_add(dv_fp);
-                                let px = tex_pixels[ty * tex_w + tx];
-                                let sa_raw = px[3];
-                                if sa_raw == 0 {
-                                    continue;
-                                }
-                                let alpha = if unit_alpha { u32::from(sa_raw) } else { ((u32::from(sa_raw) * ua) >> 8).min(255) };
-                                if alpha == 0 {
-                                    continue;
-                                }
-                                let sr = ((u32::from(px[0]) * ur) >> 8).min(255);
-                                let sg = ((u32::from(px[1]) * ug) >> 8).min(255);
-                                let sb = ((u32::from(px[2]) * ub) >> 8).min(255);
-                            blend_over(dst, bgr_lanes(sb, sg, sr), alpha);
-                            }
-                        }
-                        (BlendMode::Additive, true, true) => {
-                            for dst in span.as_chunks_mut::<4>().0 {
-                                let tx = (u_fp >> 16).clamp(0, tex_w_max) as usize;
-                                let ty = (v_fp >> 16).clamp(0, tex_h_max) as usize;
-                                u_fp = u_fp.wrapping_add(du_fp);
-                                v_fp = v_fp.wrapping_add(dv_fp);
-                                let px = tex_pixels[ty * tex_w + tx];
-                                let a = u32::from(px[3]);
-                                if a == 0 {
-                                    continue;
-                                }
-                            blend_add(dst, bgr_lanes(u32::from(px[2]), u32::from(px[1]), u32::from(px[0])), a);
-                            }
-                        }
-                        (BlendMode::Additive, true, false) => {
-                            for dst in span.as_chunks_mut::<4>().0 {
-                                let tx = (u_fp >> 16).clamp(0, tex_w_max) as usize;
-                                let ty = (v_fp >> 16).clamp(0, tex_h_max) as usize;
-                                u_fp = u_fp.wrapping_add(du_fp);
-                                v_fp = v_fp.wrapping_add(dv_fp);
-                                let px = tex_pixels[ty * tex_w + tx];
-                                let sa_raw = px[3];
-                                if sa_raw == 0 {
-                                    continue;
-                                }
-                                let alpha = ((u32::from(sa_raw) * ua) >> 8).min(255);
-                                if alpha == 0 {
-                                    continue;
-                                }
-                            blend_add(dst, bgr_lanes(u32::from(px[2]), u32::from(px[1]), u32::from(px[0])), alpha);
-                            }
-                        }
-                        (BlendMode::Additive, false, _) => {
-                            for dst in span.as_chunks_mut::<4>().0 {
-                                let tx = (u_fp >> 16).clamp(0, tex_w_max) as usize;
-                                let ty = (v_fp >> 16).clamp(0, tex_h_max) as usize;
-                                u_fp = u_fp.wrapping_add(du_fp);
-                                v_fp = v_fp.wrapping_add(dv_fp);
-                                let px = tex_pixels[ty * tex_w + tx];
-                                let sa_raw = px[3];
-                                if sa_raw == 0 {
-                                    continue;
-                                }
-                                let alpha = if unit_alpha { u32::from(sa_raw) } else { ((u32::from(sa_raw) * ua) >> 8).min(255) };
-                                if alpha == 0 {
-                                    continue;
-                                }
-                                let sr = ((u32::from(px[0]) * ur) >> 8).min(255);
-                                let sg = ((u32::from(px[1]) * ug) >> 8).min(255);
-                                let sb = ((u32::from(px[2]) * ub) >> 8).min(255);
-                            blend_add(dst, bgr_lanes(sb, sg, sr), alpha);
-                            }
-                        }
-                    }
-                } else if repeat_pot {
-                    // Power-of-two Repeat fast path: bitmask wrap + hoisted BlendMode/tint.
-                    let w_mask = tex_w - 1;
-                    let h_mask = tex_h - 1;
-                    let mut u_fp = ((u - u.floor()) * tex_wf * 65536.0) as i32;
-                    let mut v_fp = ((v - v.floor()) * tex_hf * 65536.0) as i32;
-                    let du_fp = (du * tex_wf * 65536.0) as i32;
-                    let dv_fp = (dv * tex_hf * 65536.0) as i32;
-                    match (blend, unit_rgb) {
-                        (BlendMode::Alpha, true) => {
-                            for dst in span.as_chunks_mut::<4>().0 {
-                                let tx = ((u_fp >> 16) as usize) & w_mask;
-                                let ty = ((v_fp >> 16) as usize) & h_mask;
-                                u_fp = u_fp.wrapping_add(du_fp);
-                                v_fp = v_fp.wrapping_add(dv_fp);
-                                let px = tex_pixels[ty * tex_w + tx];
-                                let sa_raw = px[3];
-                                if sa_raw == 0 {
-                                    continue;
-                                }
-                                let alpha = if unit_alpha { u32::from(sa_raw) } else { ((u32::from(sa_raw) * ua) >> 8).min(255) };
-                                if alpha == 0 {
-                                    continue;
-                                }
-                            blend_over(dst, bgr_lanes(u32::from(px[2]), u32::from(px[1]), u32::from(px[0])), alpha);
-                            }
-                        }
-                        (BlendMode::Alpha, false) => {
-                            for dst in span.as_chunks_mut::<4>().0 {
-                                let tx = ((u_fp >> 16) as usize) & w_mask;
-                                let ty = ((v_fp >> 16) as usize) & h_mask;
-                                u_fp = u_fp.wrapping_add(du_fp);
-                                v_fp = v_fp.wrapping_add(dv_fp);
-                                let px = tex_pixels[ty * tex_w + tx];
-                                let sa_raw = px[3];
-                                if sa_raw == 0 {
-                                    continue;
-                                }
-                                let alpha = if unit_alpha { u32::from(sa_raw) } else { ((u32::from(sa_raw) * ua) >> 8).min(255) };
-                                if alpha == 0 {
-                                    continue;
-                                }
-                                let sr = ((u32::from(px[0]) * ur) >> 8).min(255);
-                                let sg = ((u32::from(px[1]) * ug) >> 8).min(255);
-                                let sb = ((u32::from(px[2]) * ub) >> 8).min(255);
-                            blend_over(dst, bgr_lanes(sb, sg, sr), alpha);
-                            }
-                        }
-                        (BlendMode::Additive, _) => {
-                            for dst in span.as_chunks_mut::<4>().0 {
-                                let tx = ((u_fp >> 16) as usize) & w_mask;
-                                let ty = ((v_fp >> 16) as usize) & h_mask;
-                                u_fp = u_fp.wrapping_add(du_fp);
-                                v_fp = v_fp.wrapping_add(dv_fp);
-                                let px = tex_pixels[ty * tex_w + tx];
-                                let sa_raw = px[3];
-                                if sa_raw == 0 {
-                                    continue;
-                                }
-                                let alpha = if unit_alpha { u32::from(sa_raw) } else { ((u32::from(sa_raw) * ua) >> 8).min(255) };
-                                if alpha == 0 {
-                                    continue;
-                                }
-                                let (sr, sg, sb) = if unit_rgb {
-                                    (u32::from(px[0]), u32::from(px[1]), u32::from(px[2]))
-                                } else {
-                                    (
-                                        ((u32::from(px[0]) * ur) >> 8).min(255),
-                                        ((u32::from(px[1]) * ug) >> 8).min(255),
-                                        ((u32::from(px[2]) * ub) >> 8).min(255),
-                                    )
-                                };
-                            blend_add(dst, bgr_lanes(sb, sg, sr), alpha);
-                            }
-                        }
-                    }
-                } else {
-                    for dst in span.as_chunks_mut::<4>().0 {
-                        let sample = tex.sample(u, v, wrap.0, wrap.1);
-                        u += du;
-                        v += dv;
-                        if sample[3] == 0 {
-                            continue;
-                        }
-                        let alpha = if unit_alpha { u32::from(sample[3]) } else { ((u32::from(sample[3]) * ua) >> 8).min(255) };
-                        if alpha == 0 {
-                            continue;
-                        }
-                        let (sr, sg, sb) = if unit_rgb {
-                            (u32::from(sample[0]), u32::from(sample[1]), u32::from(sample[2]))
-                        } else {
-                            (
-                                ((u32::from(sample[0]) * ur) >> 8).min(255),
-                                ((u32::from(sample[1]) * ug) >> 8).min(255),
-                                ((u32::from(sample[2]) * ub) >> 8).min(255),
-                            )
-                        };
-                        blend_fast(dst, sr, sg, sb, alpha, blend);
-                    }
-                }
-                continue;
-            }
-
-            // Fast path B: horizontal constant-W scanline + varying vertex color (Air Arrows, Air Action beams, ExTap aura).
-            if const_w {
-                if iw <= 1e-7 {
-                    continue;
-                }
-                let w = 1.0 / iw;
-                let mut u = uw * w;
-                let mut v = vw * w;
-                let du = duw_dx * w;
-                let dv = dvw_dx * w;
-                let mut r = (v0.color[0] * tint[0] * v0.iw + dr_dx * dx0 + dr_dy * dy0) * w;
-                let mut g = (v0.color[1] * tint[1] * v0.iw + dg_dx * dx0 + dg_dy * dy0) * w;
-                let mut b_ch = (v0.color[2] * tint[2] * v0.iw + db_dx * dx0 + db_dy * dy0) * w;
-                let mut a_ch = (v0.color[3] * tint[3] * v0.iw + da_dx * dx0 + da_dy * dy0) * w;
-                let dr = dr_dx * w;
-                let dg = dg_dx * w;
-                let db = db_dx * w;
-                let da = da_dx * w;
-                for dst in span.as_chunks_mut::<4>().0 {
-                    let sample = tex.sample(u, v, wrap.0, wrap.1);
-                    if sample[3] != 0 {
-                        let ca = a_ch.clamp(0.0, 2.0);
-                        let alpha = (f32::from(sample[3]) * ca).clamp(0.0, 255.0) as u32;
-                        if alpha != 0 {
-                            let sr = (f32::from(sample[0]) * r.clamp(0.0, 2.5)).clamp(0.0, 255.0) as u32;
-                            let sg = (f32::from(sample[1]) * g.clamp(0.0, 2.5)).clamp(0.0, 255.0) as u32;
-                            let sb = (f32::from(sample[2]) * b_ch.clamp(0.0, 2.5)).clamp(0.0, 255.0) as u32;
-                            blend_fast(dst, sr, sg, sb, alpha, blend);
-                        }
-                    }
-                    u += du;
-                    v += dv;
-                    r += dr;
-                    g += dg;
-                    b_ch += db;
-                    a_ch += da;
-                }
-                continue;
-            }
-
-            // General perspective-correct path (varying W).
-            let mut rw = if uniform_color { 0.0 } else { v0.color[0] * tint[0] * v0.iw + dr_dx * dx0 + dr_dy * dy0 };
-            let mut gw = if uniform_color { 0.0 } else { v0.color[1] * tint[1] * v0.iw + dg_dx * dx0 + dg_dy * dy0 };
-            let mut bw = if uniform_color { 0.0 } else { v0.color[2] * tint[2] * v0.iw + db_dx * dx0 + db_dy * dy0 };
-            let mut aw = if uniform_color { 0.0 } else { v0.color[3] * tint[3] * v0.iw + da_dx * dx0 + da_dy * dy0 };
-
-            for dst in span.as_chunks_mut::<4>().0 {
-                if iw > 1e-7 {
-                    let w = 1.0 / iw;
-                    let u = uw * w;
-                    let v = vw * w;
-                    let sample = tex.sample(u, v, wrap.0, wrap.1);
-                    if sample[3] != 0 {
-                        if uniform_color {
-                            let alpha = ((u32::from(sample[3]) * ua) >> 8).min(255);
-                            if alpha != 0 {
-                                let sr = ((u32::from(sample[0]) * ur) >> 8).min(255);
-                                let sg = ((u32::from(sample[1]) * ug) >> 8).min(255);
-                                let sb = ((u32::from(sample[2]) * ub) >> 8).min(255);
-                                blend_fast(dst, sr, sg, sb, alpha, blend);
-                            }
-                        } else {
-                            let ca = (aw * w).clamp(0.0, 2.0);
-                            let alpha = (f32::from(sample[3]) * ca).clamp(0.0, 255.0) as u32;
-                            if alpha != 0 {
-                                let sr = (f32::from(sample[0]) * (rw * w).clamp(0.0, 2.5)).clamp(0.0, 255.0) as u32;
-                                let sg = (f32::from(sample[1]) * (gw * w).clamp(0.0, 2.5)).clamp(0.0, 255.0) as u32;
-                                let sb = (f32::from(sample[2]) * (bw * w).clamp(0.0, 2.5)).clamp(0.0, 255.0) as u32;
-                                blend_fast(dst, sr, sg, sb, alpha, blend);
-                            }
-                        }
-                    }
-                }
-                iw += diw_dx;
-                uw += duw_dx;
-                vw += dvw_dx;
-                if !uniform_color {
-                    rw += dr_dx;
-                    gw += dg_dx;
-                    bw += db_dx;
-                    aw += da_dx;
-                }
-            }
-        }
-    }
-
-    #[expect(clippy::similar_names, reason = "rasterizer plane gradients (x/y, r/g/b/a)")]
-    fn raster_prepared_solid(band_bgra: &mut [u8], width: u32, band_y0: i32, band_y1: i32, tri: PreparedTri) {
-        let PreparedTri { v0, v1, v2, min_y, max_y, inv_det, blend, .. } = tri;
-        let y_lo = min_y.max(band_y0);
-        let y_hi = max_y.min(band_y1 - 1);
-        if y_lo > y_hi {
-            return;
-        }
-
-        let uniform_color = color_eq(v0.color, v1.color) && color_eq(v0.color, v2.color);
-        let (dr_dx, dr_dy) = plane_grads(v0, v1, v2, v0.color[0] * 255.0, v1.color[0] * 255.0, v2.color[0] * 255.0, inv_det);
-        let (dg_dx, dg_dy) = plane_grads(v0, v1, v2, v0.color[1] * 255.0, v1.color[1] * 255.0, v2.color[1] * 255.0, inv_det);
-        let (db_dx, db_dy) = plane_grads(v0, v1, v2, v0.color[2] * 255.0, v1.color[2] * 255.0, v2.color[2] * 255.0, inv_det);
-        let (da_dx, da_dy) = plane_grads(v0, v1, v2, v0.color[3] * 255.0, v1.color[3] * 255.0, v2.color[3] * 255.0, inv_det);
-
-        let ur = (v0.color[0] * 255.0).clamp(0.0, 255.0) as u32;
-        let ug = (v0.color[1] * 255.0).clamp(0.0, 255.0) as u32;
-        let ub = (v0.color[2] * 255.0).clamp(0.0, 255.0) as u32;
-        let ua = (v0.color[3] * 255.0).clamp(0.0, 255.0) as u32;
-        if uniform_color && ua == 0 {
-            return;
-        }
-
-        let stride = width as usize;
-        let max_x_bound = width as i32 - 1;
-        let inv_dy02 = if (v2.y - v0.y).abs() > 1e-6 { 1.0 / (v2.y - v0.y) } else { 0.0 };
-        let inv_dy01 = if (v1.y - v0.y).abs() > 1e-6 { 1.0 / (v1.y - v0.y) } else { 0.0 };
-        let inv_dy12 = if (v2.y - v1.y).abs() > 1e-6 { 1.0 / (v2.y - v1.y) } else { 0.0 };
-
-        for py in y_lo..=y_hi {
-            let fy = py as f32 + 0.5;
-            let xa = v0.x + (v2.x - v0.x) * ((fy - v0.y) * inv_dy02);
-            let xb = if fy < v1.y {
-                v0.x + (v1.x - v0.x) * ((fy - v0.y) * inv_dy01)
-            } else {
-                v1.x + (v2.x - v1.x) * ((fy - v1.y) * inv_dy12)
-            };
-            let (xl, xr) = if xa < xb { (xa, xb) } else { (xb, xa) };
-            let x_start = (xl - 0.5).ceil().max(0.0) as i32;
-            let x_end = (xr - 0.5).floor().min(max_x_bound as f32) as i32;
-            if x_start > x_end {
-                continue;
-            }
-
-            let local_y = (py - band_y0) as usize;
-            let row_start = (local_y * stride + x_start as usize) * 4;
-            let row_end = (local_y * stride + x_end as usize + 1) * 4;
-            let span = &mut band_bgra[row_start..row_end];
-
-            if uniform_color {
-                for dst in span.as_chunks_mut::<4>().0 {
-                    blend_fast(dst, ur, ug, ub, ua, blend);
-                }
-            } else {
-                let dx0 = (x_start as f32 + 0.5) - v0.x;
-                let dy0 = fy - v0.y;
-                let mut r = v0.color[0] * 255.0 + dr_dx * dx0 + dr_dy * dy0;
-                let mut g = v0.color[1] * 255.0 + dg_dx * dx0 + dg_dy * dy0;
-                let mut b_ch = v0.color[2] * 255.0 + db_dx * dx0 + db_dy * dy0;
-                let mut a_ch = v0.color[3] * 255.0 + da_dx * dx0 + da_dy * dy0;
-                for dst in span.as_chunks_mut::<4>().0 {
-                    let sa = a_ch.clamp(0.0, 255.0) as u32;
-                    if sa != 0 {
-                        blend_fast(dst, r.clamp(0.0, 255.0) as u32, g.clamp(0.0, 255.0) as u32, b_ch.clamp(0.0, 255.0) as u32, sa, blend);
-                    }
-                    r += dr_dx;
-                    g += dg_dx;
-                    b_ch += db_dx;
-                    a_ch += da_dx;
-                }
-            }
-        }
-    }
-
-#[derive(Clone, Copy)]
-struct ScreenVert {
-    x: f32,
-    y: f32,
-    iw: f32,
-    uw: f32,
-    vw: f32,
-    color: [f32; 4],
-}
-
-#[inline]
-fn project_vert(v: ClipVert, wf: f32, hf: f32) -> ScreenVert {
-    let iw = 1.0 / v.clip[3];
-    ScreenVert {
-        x: (v.clip[0] * iw * 0.5 + 0.5) * wf,
-        y: (0.5 - v.clip[1] * iw * 0.5) * hf,
-        iw,
-        uw: v.uv[0] * iw,
-        vw: v.uv[1] * iw,
-        color: v.color,
-    }
-}
-
-#[inline]
-fn plane_grads(v0: ScreenVert, v1: ScreenVert, v2: ScreenVert, f0: f32, f1: f32, f2: f32, inv_det: f32) -> (f32, f32) {
-    let df1 = f1 - f0;
-    let df2 = f2 - f0;
-    let dx = (df1 * (v2.y - v0.y) - df2 * (v1.y - v0.y)) * inv_det;
-    let dy = (df2 * (v1.x - v0.x) - df1 * (v2.x - v0.x)) * inv_det;
-    (dx, dy)
-}
-
-#[inline]
-fn color_eq(a: [f32; 4], b: [f32; 4]) -> bool {
-    (a[0] - b[0]).abs() < 1e-5
-        && (a[1] - b[1]).abs() < 1e-5
-        && (a[2] - b[2]).abs() < 1e-5
-        && (a[3] - b[3]).abs() < 1e-5
-}
-
-/// Exact division by 255 for all `x` in `0..=65025` without hardware integer divide.
-#[inline]
-const fn div255_u32(x: u32) -> u32 {
-    let t = x + 128;
-    (t + (t >> 8)) >> 8
-}
-
-#[inline]
-const fn div255(x: u32) -> u8 {
-    div255_u32(x) as u8
-}
-
-#[inline]
-fn blend_fast(dst: &mut [u8; 4], sr: u32, sg: u32, sb: u32, a: u32, blend: BlendMode) {
-    match blend {
-        BlendMode::Alpha if a == 255 => *dst = [sb as u8, sg as u8, sr as u8, 255],
-        BlendMode::Alpha => blend_over(dst, bgr_lanes(sb, sg, sr), a),
-        BlendMode::Additive => blend_add(dst, bgr_lanes(sb, sg, sr), a),
-    }
-}
-
-/// Blends a premultiplied constant colour (`src_a`, lanes from [`bgr_lanes`] times alpha) over
-/// every pixel of `row`, keeping each pixel's alpha byte.
-#[inline]
-fn tint_row(row: &mut [u8], src_a: u64, inv_a: u64) {
-    for dst in row.as_chunks_mut::<4>().0 {
-        let d = bgr_lanes(u32::from(dst[0]), u32::from(dst[1]), u32::from(dst[2]));
-        let x = div255_lanes(src_a + d * inv_a);
-        *dst = [x as u8, (x >> 16) as u8, (x >> 32) as u8, dst[3]];
-    }
-}
-
-/// The BGRA pixel at byte offset `off`.
-#[inline]
-fn pixel_mut(bgra: &mut [u8], off: usize) -> &mut [u8; 4] {
-    bgra[off..off + 4]
-        .as_mut_array()
-        .expect("a 4-byte range is a pixel")
-}
-
-/// Mask of the three 16-bit colour lanes used by [`bgr_lanes`].
-const LANES: u64 = 0x00FF_00FF_00FF;
-
-/// Packs B, G, R (each `<= 255`) into separate 16-bit lanes so one multiply scales all three
-/// channels; products up to `255 * 255` stay inside their lane.
-#[inline]
-const fn bgr_lanes(b: u32, g: u32, r: u32) -> u64 {
-    b as u64 | (g as u64) << 16 | (r as u64) << 32
-}
-
-/// [`div255_u32`] applied to every lane at once (each lane `<= 65025`); bit-identical per channel.
-#[inline]
-const fn div255_lanes(x: u64) -> u64 {
-    let t = x + 0x0080_0080_0080;
-    ((t + ((t >> 8) & LANES)) >> 8) & LANES
-}
-
-/// Writes the low byte of each lane back as B, G, R with an opaque alpha.
-#[inline]
-const fn store_lanes(dst: &mut [u8; 4], x: u64) {
-    *dst = [x as u8, (x >> 16) as u8, (x >> 32) as u8, 255];
-}
-
-/// `dst = (src * a + dst * (255 - a)) / 255` per channel, rounded as [`div255`].
-#[inline]
-fn blend_over(dst: &mut [u8; 4], src: u64, a: u32) {
-    let a = u64::from(a);
-    let d = bgr_lanes(u32::from(dst[0]), u32::from(dst[1]), u32::from(dst[2]));
-    store_lanes(dst, div255_lanes(src * a + d * (255 - a)));
-}
-
-/// `dst = min(255, dst + src * a / 255)` per channel, rounded as [`div255_u32`].
-#[inline]
-fn blend_add(dst: &mut [u8; 4], src: u64, a: u32) {
-    let d = bgr_lanes(u32::from(dst[0]), u32::from(dst[1]), u32::from(dst[2]));
-    let sum = d + div255_lanes(src * u64::from(a));
-    // A lane above 255 has bit 8 set; spreading it over the low byte saturates that channel.
-    let over = (sum >> 8) & 0x0001_0001_0001;
-    store_lanes(dst, sum | (over * 0xFF));
 }
 
 /// Clips a triangle against the near plane `clip.w >= 1.0` (prevents behind-camera inversion).
@@ -1870,34 +950,61 @@ fn mat4_mul(a: [[f32; 4]; 4], b: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
     out
 }
 
-/// Persistent GPU image slot holder for `umiguri` so previous frames are cleanly dropped from GPUI's atlas.
+/// Cached shaped text lines for the play-mode top HUD so unchanged strings skip GPUI text shaping.
+#[derive(Debug, Default)]
+pub(crate) struct HudTextCache {
+    pub(crate) entries: Vec<(u64, ShapedLine)>,
+}
+
+impl HudTextCache {
+    pub(crate) fn get_or_shape(
+        &mut self,
+        key: u64,
+        shape: impl FnOnce() -> ShapedLine,
+    ) -> &ShapedLine {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            return &self.entries[pos].1;
+        }
+        if self.entries.len() >= 16 {
+            self.entries.clear();
+        }
+        let line = shape();
+        self.entries.push((key, line));
+        &self.entries.last().expect("just pushed").1
+    }
+}
+
+/// Per-pane UMIGURI view state: the recorder plus the last recorded frame mesh.
 #[derive(Debug)]
 pub struct RendererCache {
     pub fb: Option<Framebuffer>,
-    pub last_image: Option<Arc<RenderImage>>,
-    /// Fingerprint of the last rendered scene so unchanged/idle frames skip rasterization and GPU upload.
+    pub last_mesh: Option<Arc<MeshData>>,
+    /// Fingerprint of the last recorded scene so unchanged/idle frames reuse `last_mesh`.
     pub last_frame_key: u64,
     pub(crate) custom_jacket: Option<Arc<Texture>>,
     pub(crate) jacket_key: u64,
     pub(crate) track_number: u8,
-    /// While `true` (a pane drag in progress), the next frames keep the framebuffer size of the
-    /// last rendered one and are only scaled to their bounds, so resizing never re-rasterizes.
+    /// While `true` (a pane drag in progress), the next frames keep the view size of the last
+    /// recorded one and are only scaled to their bounds, so resizing never re-records.
     pub freeze_size: bool,
     /// Framebuffer size of the last rendered frame.
     last_fb: (u32, u32),
+    /// Cached shaped HUD text lines (title, artist, rank, badge, nameplate).
+    pub(crate) hud_text_cache: HudTextCache,
 }
 
 impl Default for RendererCache {
     fn default() -> Self {
         Self {
             fb: None,
-            last_image: None,
+            last_mesh: None,
             last_frame_key: 0,
             custom_jacket: None,
             jacket_key: 0,
             track_number: 1,
             freeze_size: false,
             last_fb: (0, 0),
+            hud_text_cache: HudTextCache::default(),
         }
     }
 }
@@ -1936,5 +1043,43 @@ impl RendererCache {
                 fb.set_track_number(clamped);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn field_line_and_hline_vertices_are_resolution_independent() {
+        let tex = GpuTexture::from_texture(Arc::new(Texture::from_rgba_2d(1, 1, vec![255; 4])));
+
+        let mut small = Framebuffer::new(640, 360);
+        small.begin_frame();
+        small.draw_field_line_aa(-256.0, 4.0, -3840.0, 100.0, &tex);
+        small.draw_3d_hline_aa(512.0, -1000.0, [0.5, 0.5, 0.8, 0.6], [1.0; 4]);
+        let small_mesh = small.finish_frame();
+
+        let mut large = Framebuffer::new(1920, 1080);
+        large.begin_frame();
+        large.draw_field_line_aa(-256.0, 4.0, -3840.0, 100.0, &tex);
+        large.draw_3d_hline_aa(512.0, -1000.0, [0.5, 0.5, 0.8, 0.6], [1.0; 4]);
+        let large_mesh = large.finish_frame();
+
+        assert_eq!(small_mesh.vertices.len(), 12);
+        assert_eq!(small_mesh.vertices.len(), large_mesh.vertices.len());
+        for (a, b) in small_mesh.vertices.iter().zip(&large_mesh.vertices) {
+            for i in 0..4 {
+                assert!((a.pos[i] - b.pos[i]).abs() < 1e-5, "pos[{i}] mismatch: {} vs {}", a.pos[i], b.pos[i]);
+                assert!((a.aa[i] - b.aa[i]).abs() < 1e-5, "aa[{i}] mismatch: {} vs {}", a.aa[i], b.aa[i]);
+                assert!((a.extra[i] - b.extra[i]).abs() < 1e-5, "extra[{i}] mismatch: {} vs {}", a.extra[i], b.extra[i]);
+            }
+        }
+        // Normalized AA endpoints lie in [0, 1.5] rather than raw framebuffer pixel coordinates.
+        let fl_v = small_mesh.vertices[0];
+        assert!(fl_v.aa[0] > 0.0 && fl_v.aa[0] < 1.0, "y_far should be normalized: {}", fl_v.aa[0]);
+        assert!(fl_v.aa[2] > 0.0 && fl_v.aa[2] < 1.0, "x_fl should be normalized: {}", fl_v.aa[2]);
+        let hl_v = small_mesh.vertices[6];
+        assert!(hl_v.aa[0] > 0.0 && hl_v.aa[0] < 1.0, "sy should be normalized: {}", hl_v.aa[0]);
     }
 }

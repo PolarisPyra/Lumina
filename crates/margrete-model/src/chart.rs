@@ -9,7 +9,7 @@ use crate::note::Note;
 use crate::time::Tick;
 
 /// A chart: properties, events and the note forest.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Chart {
     /// Chart properties.
     pub meta: ChartMeta,
@@ -17,6 +17,18 @@ pub struct Chart {
     pub events: Events,
     /// Top-level notes; attached notes are in `Note::children`.
     pub notes: Vec<Note>,
+}
+
+impl Clone for Chart {
+    fn clone(&self) -> Self {
+        Self { meta: self.meta.clone(), events: self.events.clone(), notes: self.notes.clone() }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.meta.clone_from(&source.meta);
+        self.events.clone_from(&source.events);
+        self.notes.clone_from(&source.notes);
+    }
 }
 
 impl Chart {
