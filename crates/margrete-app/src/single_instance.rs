@@ -260,10 +260,7 @@ mod tests {
         use super::super::{Listener, try_forward_open_at};
 
         fn test_socket_path(name: &str) -> PathBuf {
-            let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .and_then(Path::parent)
-                .expect("workspace root");
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(Path::parent).expect("workspace root");
             let dir = root.join("target");
             let _ = fs::create_dir_all(&dir);
             let path = dir.join(format!("ipc-{name}-{}.sock", std::process::id()));

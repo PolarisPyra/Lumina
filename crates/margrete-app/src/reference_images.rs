@@ -29,7 +29,10 @@ impl Cache {
     pub fn images(&mut self, chart: &Chart) -> Vec<Option<Arc<RenderImage>>> {
         let images = &chart.events.reference_images;
         self.bitmaps.retain(|path, _| images.iter().any(|image| &image.path == path));
-        images.iter().map(|image| self.bitmaps.entry(image.path.clone()).or_insert_with(|| load(&image.path)).clone()).collect()
+        images
+            .iter()
+            .map(|image| self.bitmaps.entry(image.path.clone()).or_insert_with(|| load(&image.path)).clone())
+            .collect()
     }
 }
 

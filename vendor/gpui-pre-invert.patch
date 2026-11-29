@@ -1,0 +1,182 @@
+diff --git a/gpui-pre-0.3.14/src/color.rs b/gpui-pre-0.3.14/src/color.rs
+index 3bd893f..8298028 100644
+--- a/gpui-pre-0.3.14/src/color.rs
++++ b/gpui-pre-0.3.14/src/color.rs
+@@ -747,6 +747,7 @@ pub(crate) enum BackgroundTag {
+     LinearGradient = 1,
+     PatternSlash = 2,
+     Checkerboard = 3,
++    Invert = 4,
+ }
+ 
+ /// A color space for color interpolation.
+@@ -805,6 +806,7 @@ impl std::fmt::Debug for Background {
+                 "Checkerboard({:?}, {})",
+                 self.solid, self.gradient_angle_or_pattern_height
+             ),
++            BackgroundTag::Invert => write!(f, "Invert"),
+         }
+     }
+ }
+@@ -847,6 +849,20 @@ pub fn checkerboard(color: impl Into<Hsla>, size: f32) -> Background {
+     }
+ }
+ 
++/// Creates a background that inverts every color channel of what is under it
++/// (`255 - value`), like GDI's `PATINVERT` with a white brush (margrete patch,
++/// see `vendor/README.md`).
++///
++/// Only the wgpu renderer (Linux, web) inverts; Metal and DirectX paint it as
++/// solid white. Borders and rounded corners are ignored.
++pub fn invert_background() -> Background {
++    Background {
++        tag: BackgroundTag::Invert,
++        solid: white(),
++        ..Default::default()
++    }
++}
++
+ /// Creates a solid background color.
+ pub fn solid_background(color: impl Into<Hsla>) -> Background {
+     Background {
+@@ -943,8 +959,14 @@ impl Background {
+             BackgroundTag::LinearGradient => self.colors.iter().all(|c| c.color.is_transparent()),
+             BackgroundTag::PatternSlash => self.solid.is_transparent(),
+             BackgroundTag::Checkerboard => self.solid.is_transparent(),
++            BackgroundTag::Invert => false,
+         }
+     }
++
++    /// Returns whether this background comes from [`invert_background`].
++    pub fn is_invert(&self) -> bool {
++        self.tag == BackgroundTag::Invert
++    }
+ }
+ 
+ impl From<Hsla> for Background {
+diff --git a/gpui-pre-0.3.14/src/style.rs b/gpui-pre-0.3.14/src/style.rs
+index 323c79e..6af46ce 100644
+--- a/gpui-pre-0.3.14/src/style.rs
++++ b/gpui-pre-0.3.14/src/style.rs
+@@ -716,7 +716,8 @@ impl Style {
+                 Some(color) => match color.tag {
+                     BackgroundTag::Solid
+                     | BackgroundTag::PatternSlash
+-                    | BackgroundTag::Checkerboard => color.solid,
++                    | BackgroundTag::Checkerboard
++                    | BackgroundTag::Invert => color.solid,
+ 
+                     BackgroundTag::LinearGradient => color
+                         .colors
+diff --git a/gpui-pre-wgpu-0.3.14/src/shaders.wgsl b/gpui-pre-wgpu-0.3.14/src/shaders.wgsl
+index 8dd2d02..3d7ceac 100644
+--- a/gpui-pre-wgpu-0.3.14/src/shaders.wgsl
++++ b/gpui-pre-wgpu-0.3.14/src/shaders.wgsl
+@@ -585,10 +585,14 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
+     out.position.z = quad_depth(instance_id);
+ 
+     out.border_color = hsla_to_rgba(quad.border_color);
+-    let simple = !is_shaped(quad) && quad.background.tag == 0u;
++    // Tag 4 is `invert_background()` (margrete patch): an unshaped opaque white quad that
++    // the `invert_quads` pipeline blends as `src * (1 - dst)`, ignoring borders, corners,
++    // and opacity.
++    let invert = quad.background.tag == 4u;
++    let simple = (!is_shaped(quad) && quad.background.tag == 0u) || invert;
+     out.quad_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple);
+     let background = prepare_background(quad.background);
+-    out.background_color0 = background.color0;
++    out.background_color0 = select(background.color0, vec4<f32>(1.0), invert);
+     out.background_color1 = background.color1;
+     out.background_tag = background.tag;
+     return out;
+diff --git a/gpui-pre-wgpu-0.3.14/src/wgpu_renderer.rs b/gpui-pre-wgpu-0.3.14/src/wgpu_renderer.rs
+index 470fdd7..c09c269 100644
+--- a/gpui-pre-wgpu-0.3.14/src/wgpu_renderer.rs
++++ b/gpui-pre-wgpu-0.3.14/src/wgpu_renderer.rs
+@@ -300,6 +300,8 @@ pub struct WgpuSurfaceConfig {
+ 
+ struct WgpuPipelines {
+     quads: wgpu::RenderPipeline,
++    /// Quads with `invert_background()`: `src * (1 - dst)` (margrete invert patch).
++    invert_quads: wgpu::RenderPipeline,
+     /// Retained meshes with `MeshBlend::Alpha`, also used for cover draws (margrete mesh patch).
+     mesh_alpha: wgpu::RenderPipeline,
+     /// Retained meshes with `MeshBlend::Additive`.
+@@ -1052,6 +1054,36 @@ impl WgpuRendererCore {
+             &shader_module,
+         );
+ 
++        // Inverts the channels under the quad: `vs_quad` outputs opaque white for tag 4, so
++        // `src * (1 - dst)` is exactly `255 - dst` on 8-bit unorm targets. Alpha is kept.
++        let invert_quads = create_pipeline(
++            "invert_quads",
++            "vs_quad",
++            "fs_quad",
++            &layouts.globals,
++            &layouts.instances,
++            None,
++            wgpu::PrimitiveTopology::TriangleStrip,
++            &[Some(wgpu::ColorTargetState {
++                format: surface_format,
++                blend: Some(wgpu::BlendState {
++                    color: wgpu::BlendComponent {
++                        src_factor: wgpu::BlendFactor::OneMinusDst,
++                        dst_factor: wgpu::BlendFactor::Zero,
++                        operation: wgpu::BlendOperation::Add,
++                    },
++                    alpha: wgpu::BlendComponent {
++                        src_factor: wgpu::BlendFactor::Zero,
++                        dst_factor: wgpu::BlendFactor::One,
++                        operation: wgpu::BlendOperation::Add,
++                    },
++                }),
++                write_mask: wgpu::ColorWrites::ALL,
++            })],
++            false,
++            &shader_module,
++        );
++
+         let opaque_quads = create_pipeline(
+             "opaque_quads",
+             "vs_opaque_quad",
+@@ -1261,6 +1293,7 @@ impl WgpuRendererCore {
+ 
+         WgpuPipelines {
+             quads,
++            invert_quads,
+             mesh_alpha,
+             mesh_additive,
+             opaque_quads,
+@@ -1759,12 +1792,26 @@ impl WgpuRendererCore {
+                 match batch {
+                     PrimitiveBatch::Quads(range) => {
+                         quad_cursor += range.len() as u32;
+-                        self.draw_instances(
+-                            &instance_bindings.quads,
+-                            &self.resources().pipelines.quads,
+-                            instance_range(range),
+-                            &mut pass,
+-                        )
++                        // Runs of inverting quads use their own blend state, in paint order.
++                        let pipelines = &self.resources().pipelines;
++                        let mut start = range.start;
++                        for run in scene.quads[range].chunk_by(|a, b| {
++                            a.background.is_invert() == b.background.is_invert()
++                        }) {
++                            let end = start + run.len();
++                            let pipeline = if run[0].background.is_invert() {
++                                &pipelines.invert_quads
++                            } else {
++                                &pipelines.quads
++                            };
++                            self.draw_instances(
++                                &instance_bindings.quads,
++                                pipeline,
++                                instance_range(start..end),
++                                &mut pass,
++                            );
++                            start = end;
++                        }
+                     }
+                     PrimitiveBatch::Shadows(range) => self.draw_instances(
+                         &instance_bindings.shadows,

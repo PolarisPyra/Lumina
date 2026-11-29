@@ -7,64 +7,58 @@
 //! soon as it changes (`FUN_14003c6a0`). Insert sets the changes on the view's timeline from the
 //! cursor on and selects them, as one undo step (`margrete_edit::curve`).
 //!
-//! The layout is the template's, in dialog units, with the controls the other dialogs measured
-//! under Wine (`docs/rendering.md` §8); the canvas follows the decompiled GDI+ calls.
+//! The dialog is a large kit modal in the main window; the controls are gpui-kit's, and the
+//! canvas follows the decompiled GDI+ calls.
 
-// Rust guideline compliant 2026-10-09
+// Rust guideline compliant 2026-11-28
 
+use std::cell::Cell;
+use std::fmt;
+use std::rc::Rc;
+
+use gpui::component::button::{Button, ButtonVariants as _};
+use gpui::component::dialog::DialogFooter;
+use gpui::component::input::{Input, InputEvent, InputState, NumberInput, NumberInputEvent, StepAction};
+use gpui::component::select::{SearchableVec, Select, SelectEvent, SelectState};
+use gpui::component::{IndexPath, Sizable as _, h_flex, v_flex};
 use gpui::{
-    App, Bounds, ContentMask, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    PathBuilder, Pixels, Point, Size, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
-    WindowKind, WindowOptions, canvas, div, fill, point, prelude::*, px, quad, rgb, rgba, size,
+    AnyElement, App, Bounds, ContentMask, DispatchPhase, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, Subscription, WeakEntity, Window, canvas,
+    div, fill, point, prelude::*, px, quad, relative, rgba, size,
 };
 use margrete_edit::curve::{CurvePoint, DIVISION_RANGE, SpeedCurve, TEMPLATES};
 
 use super::Shell;
-use super::bookmark_dialog::mnemonic;
-use super::menubar::{
-    ACCENT_BORDER, HOVER_BG, INK_MUTED, INK_PRIMARY, PILL_BG, PRESSED_BG, SURFACE, SURFACE_BORDER, TRAY_BG, TRAY_BORDER,
-    popup_shadow, runs,
-};
-use super::snap_dialog::{
-    ARROW, BUTTON_SIZE, CAPTION, COMBO_ARROW, COMBO_HEIGHT, COMBO_TEXT, COMBO_WIDTH, DIALOG_RADIUS, Edit, LINE_SPACING,
-    LIST_COLORS, LIST_ENTRY, LIST_HOT, dialog_frame, dlu_x, dlu_y, edit_line, render_caption, wtoi,
-};
-use super::value_dialog::{
-    DOWN_ARROW, EDIT_FRAME, EDIT_LINE, EDIT_TEXT, UP_ARROW, UPDOWN_LINE, UPDOWN_OVERLAP, UPDOWN_WIDTH, updown_value,
-};
+use super::snap_dialog::wtoi;
+use super::value_dialog::updown_value;
 use crate::i18n;
+use crate::kit::{DialogSpec, TypeScale as _, radius, ui};
 
 /// The dialog's caption, from template 585.
 fn title() -> &'static str {
     i18n::dialog(585, "Insert curved scroll speed change event")
 }
 
-/// Size of the dialog's client area in dialog units.
-const CLIENT: (i32, i32) = (409, 166);
-/// Left, top, width and height in dialog units of the canvas (button 1132).
-const CANVAS_AT: (i32, i32, i32, i32) = (12, 12, 192, 138);
-/// Inset in pixels of the drawn area from the canvas window's edge, under its one-pixel
-/// `MENU_BORDER` frame (measured under Wine, `research/wine/shots/curve-dialog.png`).
-const CANVAS_INSET: f32 = 2.0;
-/// Left, top and width in dialog units of the "> TIME >" text under the canvas, centered.
-const TIME_AT: (i32, i32, i32) = (12, 150, 192);
-/// Left, top and width in dialog units of the Template combo box (1032).
-const COMBO_AT: (i32, i32, i32) = (216, 18, 180);
-/// Left of the static texts, and the texts with their mnemonic marks (template 585) and tops.
-const LABEL_LEFT: i32 = 216;
-const LABELS: [(i18n::Text, i32); 6] = [
-    (|| i18n::dialog(585, "&Template:"), 6),
-    (|| i18n::dialog(585, "&Begin value:"), 36),
-    (|| i18n::dialog(585, "&A(X, Y):"), 54),
-    (|| i18n::dialog(585, "&B(X, Y):"), 72),
-    (|| i18n::dialog(585, "&End value:"), 90),
-    (|| i18n::dialog(585, "&Division:"), 108),
+/// The static texts with their mnemonic marks (template 585), in the order of their rows.
+const LABELS: [i18n::Text; 6] = [
+    || i18n::dialog(585, "&Template:"),
+    || i18n::dialog(585, "&Begin value:"),
+    || i18n::dialog(585, "&A(X, Y):"),
+    || i18n::dialog(585, "&B(X, Y):"),
+    || i18n::dialog(585, "&End value:"),
+    || i18n::dialog(585, "&Division:"),
 ];
-/// Width and height in dialog units of the edit fields.
-const EDIT_SIZE: (i32, i32) = (42, 12);
-/// Left and top in dialog units of the Insert (`IDOK`) and Cancel (`IDCANCEL`) buttons.
-const INSERT_AT: (i32, i32) = (288, 144);
-const CANCEL_AT: (i32, i32) = (348, 144);
+/// The index in [`CurveDialog::edits`] of the Division field.
+const DIVISION: usize = 6;
+/// The control each static text's mnemonic gives the focus to, the one after it, as its place
+/// in tab order: 0 for the Template list, else 1 + the index in [`CurveDialog::edits`].
+const MNEMONICS: [(&str, usize); 6] = [("t", 0), ("b", 1), ("a", 2), ("b", 4), ("e", 6), ("d", 7)];
+/// Width in pixels of the column of the labels and the fields; the canvas gets the rest.
+const FIELDS_WIDTH: f32 = 288.0;
+/// Share of a row's width the label takes.
+const LABEL_SHARE: f32 = 0.4;
+/// Height in pixels of the canvas.
+const CANVAS_HEIGHT: f32 = 240.0;
 
 /// The edit fields' text of a real value (`%.4f`, `FUN_14003bea0`).
 const DECIMALS: usize = 4;
@@ -74,8 +68,6 @@ const MARGIN: f32 = 30.0;
 /// Half the side of a control point's square and of the press area around it
 /// (`DAT_140398758`).
 const HANDLE: f32 = 5.0;
-/// Fill of the recessed curve preview canvas.
-const CANVAS_FILL: u32 = TRAY_BG;
 /// The square's edges, the lines to the control points, the curve, the control points' fill
 /// and outline, as RGBA (GDI+ ARGB `0x20ffffff`, `0x3fffffff`, `0xffffffff`, `0xa0ffffff`).
 const GRID: u32 = 0xffff_ff20;
@@ -87,65 +79,6 @@ const HANDLE_FILL: u32 = 0xffff_ffa0;
 const PEN: f32 = 2.0;
 const HANDLE_PEN: f32 = 1.0;
 
-/// The controls of the dialog that take the focus, in tab order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Field {
-    Template,
-    Begin,
-    AX,
-    AY,
-    BX,
-    BY,
-    End,
-    Division,
-    Insert,
-    Cancel,
-    /// The canvas is a push button with a tab stop; how it shows the focus was not measured.
-    Canvas,
-}
-
-impl Field {
-    const ORDER: [Self; 11] = [
-        Self::Template,
-        Self::Begin,
-        Self::AX,
-        Self::AY,
-        Self::BX,
-        Self::BY,
-        Self::End,
-        Self::Division,
-        Self::Insert,
-        Self::Cancel,
-        Self::Canvas,
-    ];
-    /// The edit fields in the order of [`CurveDialog::edits`], with their left and top in dialog
-    /// units.
-    const EDITS: [(Self, (i32, i32)); 7] = [
-        (Self::Begin, (306, 36)),
-        (Self::AX, (306, 54)),
-        (Self::AY, (354, 54)),
-        (Self::BX, (306, 72)),
-        (Self::BY, (354, 72)),
-        (Self::End, (306, 90)),
-        (Self::Division, (306, 108)),
-    ];
-    /// The control each static text's mnemonic gives the focus to: the one after it.
-    const MNEMONICS: [(&'static str, Self); 6] =
-        [("t", Self::Template), ("b", Self::Begin), ("a", Self::AX), ("b", Self::BX), ("e", Self::End), ("d", Self::Division)];
-
-    /// The next control in tab order, or the previous one if `back`.
-    fn step(self, back: bool) -> Self {
-        let index = Self::ORDER.iter().position(|&field| field == self).unwrap_or(0);
-        let count = Self::ORDER.len();
-        Self::ORDER[if back { (index + count - 1) % count } else { (index + 1) % count }]
-    }
-
-    /// The index of the edit field in [`CurveDialog::edits`].
-    fn edit(self) -> Option<usize> {
-        Self::EDITS.iter().position(|&(field, _)| field == self)
-    }
-}
-
 /// The control point a drag on the canvas moves (`+0xb10`: 1 for A, 2 for B).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Handle {
@@ -153,21 +86,11 @@ enum Handle {
     B,
 }
 
-/// Pixels of a rectangle in dialog units.
-fn dlu_rect((left, top, width, height): (i32, i32, i32, i32)) -> (f32, f32, f32, f32) {
-    (dlu_x(left), dlu_y(top), dlu_x(width), dlu_y(height))
-}
-
-/// Size of the dialog's client area in pixels.
-fn client_size() -> Size<Pixels> {
-    size(px(dlu_x(CLIENT.0)), px(dlu_y(CLIENT.1)))
-}
-
-/// The top left corner in the window and the size in pixels of the canvas's drawn area.
-fn canvas_bounds() -> (Point<f32>, (f32, f32)) {
-    let (left, top, width, height) = dlu_rect(CANVAS_AT);
-    let inset = CANVAS_INSET;
-    (Point { x: left + inset, y: CAPTION.0 + top + inset }, (width - 2.0 * inset, height - 2.0 * inset))
+/// The top left corner in the window and the size in pixels of the canvas's drawn area painted
+/// at `bounds`, as [`paint_canvas`] measures it.
+fn canvas_extent(bounds: Bounds<Pixels>) -> (Point<f32>, (f32, f32)) {
+    let origin = Point { x: f32::from(bounds.origin.x), y: f32::from(bounds.origin.y) };
+    (origin, (f32::from(bounds.size.width).floor(), f32::from(bounds.size.height).floor()))
 }
 
 /// The number at the start of `text` as the C runtime's `_wtof` reads it: after white space, a
@@ -177,7 +100,8 @@ fn wtof(text: &str) -> f64 {
     let text = text.trim_start();
     let bytes = text.as_bytes();
     let sign = usize::from(matches!(bytes.first(), Some(b'-' | b'+')));
-    let digits = |from: usize| bytes.get(from..).map_or(0, |rest| rest.iter().take_while(|b| b.is_ascii_digit()).count());
+    let digits =
+        |from: usize| bytes.get(from..).map_or(0, |rest| rest.iter().take_while(|b| b.is_ascii_digit()).count());
     let whole = digits(sign);
     let mut end = sign + whole;
     let mut fraction = 0;
@@ -263,7 +187,7 @@ fn paint_canvas(bounds: Bounds<Pixels>, curve: &SpeedCurve, window: &mut Window)
             window.paint_path(path, rgba(color));
         }
     };
-    window.paint_quad(fill(bounds, rgb(CANVAS_FILL)));
+    window.paint_quad(fill(bounds, ui().raised));
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
         let (right, bottom) = (width - MARGIN, height - MARGIN);
         stroke(window, &[(MARGIN, 0.0), (MARGIN, height)], PEN, GRID);
@@ -278,69 +202,115 @@ fn paint_canvas(bounds: Bounds<Pixels>, curve: &SpeedCurve, window: &mut Window)
             let outer = HANDLE + HANDLE_PEN / 2.0;
             let origin = at((center.0 - outer, center.1 - outer));
             let circle = Bounds { origin, size: size(px(2.0 * outer), px(2.0 * outer)) };
-            window.paint_quad(quad(circle, px(outer), rgba(HANDLE_FILL), px(HANDLE_PEN), rgba(CURVE), gpui::BorderStyle::Solid));
+            window.paint_quad(quad(
+                circle,
+                px(outer),
+                rgba(HANDLE_FILL),
+                px(HANDLE_PEN),
+                rgba(CURVE),
+                gpui::BorderStyle::Solid,
+            ));
         }
-        let samples: Vec<(f32, f32)> = curve.samples().into_iter().map(|point| to_canvas(point, (width, height))).collect();
+        let samples: Vec<(f32, f32)> =
+            curve.samples().into_iter().map(|point| to_canvas(point, (width, height))).collect();
         stroke(window, &samples, PEN, CURVE);
     });
 }
 
-/// The dialog, in a window of its own that the main window waits on.
-#[derive(Debug)]
+/// The kit's select that holds the Template list.
+type TemplateList = SelectState<SearchableVec<&'static str>>;
+
+/// The dialog, a kit modal over the main window, which waits on it.
+///
+/// The Template list is gpui-kit's [`Select`], the edit fields its [`Input`], and Division a
+/// [`NumberInput`] whose stepper and Up and Down keys step it as the up-down control did. The
+/// kit's [`Root`](gpui::component::Root) moves the focus with Tab and Shift+Tab.
 pub(super) struct CurveDialog {
     shell: WeakEntity<Shell>,
     curve: SpeedCurve,
-    /// The Template list's choice: 0 for its empty first entry, else 1 + the index in
-    /// [`TEMPLATES`].
-    template: usize,
-    /// The open Template list and its entry under the pointer.
-    list: Option<usize>,
-    /// The edit fields in the order of [`Field::EDITS`].
-    edits: [Edit; 7],
+    template: Entity<TemplateList>,
+    /// Begin, A's X and Y, B's X and Y, End and Division.
+    edits: [Entity<InputState>; 7],
     /// Position of the Division up-down control.
     position: i32,
     drag: Option<Handle>,
-    focused: Field,
-    focus: FocusHandle,
+    /// Where the canvas was last painted, which presses and drags on it are measured from.
+    canvas: Rc<Cell<Option<Bounds<Pixels>>>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl fmt::Debug for CurveDialog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CurveDialog")
+            .field("curve", &self.curve)
+            .field("position", &self.position)
+            .field("drag", &self.drag)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CurveDialog {
-    fn new(shell: WeakEntity<Shell>, cx: &mut Context<Self>) -> Self {
-        let mut dialog = Self {
+    fn new(shell: WeakEntity<Shell>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let names: Vec<&'static str> =
+            std::iter::once("").chain(TEMPLATES.iter().map(|template| template.name)).collect();
+        let template = cx.new(|cx| SelectState::new(SearchableVec::new(names), Some(IndexPath::new(0)), window, cx));
+        let edits: [Entity<InputState>; 7] = std::array::from_fn(|index| {
+            cx.new(|cx| {
+                let field = InputState::new(window, cx);
+                // Division is `ES_NUMBER`: it takes only digits.
+                if index == DIVISION {
+                    field.validate(|text, _| text.chars().all(|c| c.is_ascii_digit()))
+                } else {
+                    field
+                }
+            })
+        });
+        let mut subscriptions = vec![
+            cx.subscribe_in(
+                &template,
+                window,
+                |this, _, event: &SelectEvent<SearchableVec<&'static str>>, window, cx| {
+                    let SelectEvent::Confirm(Some(name)) = event else {
+                        return;
+                    };
+                    let names = std::iter::once("").chain(TEMPLATES.iter().map(|template| template.name));
+                    if let Some(index) = names.into_iter().position(|entry| entry == *name) {
+                        this.choose_template(index, window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(&edits[DIVISION], window, |this, _, event: &NumberInputEvent, window, cx| {
+                let NumberInputEvent::Step(action) = event;
+                this.step_division(if *action == StepAction::Increment { 1 } else { -1 }, window, cx);
+            }),
+        ];
+        subscriptions.extend(edits.iter().map(|edit| {
+            cx.subscribe_in(edit, window, |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.read_values(cx);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => this.finish(true, window, cx),
+                _ => {}
+            })
+        }));
+        let dialog = Self {
             shell,
             curve: SpeedCurve::default(),
-            template: 0,
-            list: None,
-            edits: std::array::from_fn(|_| Edit::selected("")),
+            template,
+            edits,
             position: 0,
             drag: None,
-            focused: Field::Template,
-            focus: cx.focus_handle(),
+            canvas: Rc::default(),
+            _subscriptions: subscriptions,
         };
-        dialog.show_values();
+        dialog.show_values(window, cx);
         dialog
     }
 
-    fn window_options(parent: Bounds<Pixels>) -> WindowOptions {
-        let client = client_size();
-        let size = size(client.width, px(CAPTION.0) + client.height);
-        let origin = parent.center() - point(size.width / 2.0, size.height / 2.0);
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds { origin, size })),
-            titlebar: Some(gpui::TitlebarOptions { title: Some(title().into()), ..Default::default() }),
-            kind: WindowKind::Floating,
-            is_resizable: false,
-            is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Transparent,
-            window_decorations: Some(WindowDecorations::Client),
-            app_id: Some("margrete".into()),
-            ..Default::default()
-        }
-    }
-
-    /// Writes the values into the edit fields (`FUN_14003bea0`); `SetWindowText` leaves the caret
-    /// at the start without a selection.
-    fn show_values(&mut self) {
+    /// Writes the values into the edit fields (`FUN_14003bea0`), which does not count as a change
+    /// of them.
+    fn show_values(&self, window: &mut Window, cx: &mut App) {
         let curve = &self.curve;
         let texts = [
             shown(curve.begin),
@@ -351,49 +321,49 @@ impl CurveDialog {
             shown(curve.end),
             curve.division.to_string(),
         ];
-        for (edit, text) in self.edits.iter_mut().zip(texts) {
-            *edit = Edit::selected(&text);
-            edit.move_to(0, false);
+        for (edit, text) in self.edits.iter().zip(texts) {
+            edit.update(cx, |edit, cx| edit.set_value(text, window, cx));
         }
     }
 
     /// Reads every edit field into the values after one of them changed (`FUN_14003c6a0`). The
     /// division is kept within [`DIVISION_RANGE`] but its field keeps its text.
-    fn read_values(&mut self) {
-        let value = |index: usize| wtof(&self.edits[index].text);
-        let curve = SpeedCurve {
+    fn read_values(&mut self, cx: &App) {
+        let text = |index: usize| self.edits[index].read(cx).value();
+        let value = |index: usize| wtof(&text(index));
+        self.curve = SpeedCurve {
             begin: value(0),
             a: CurvePoint::new(value(1), value(2)),
             b: CurvePoint::new(value(3), value(4)),
             end: value(5),
-            division: wtoi(&self.edits[6].text).clamp(DIVISION_RANGE.0, DIVISION_RANGE.1),
+            division: wtoi(&text(DIVISION)).clamp(DIVISION_RANGE.0, DIVISION_RANGE.1),
         };
-        self.curve = curve;
     }
 
     /// Takes the `index`th entry of the Template list (`FUN_14003c870`); the empty first entry
     /// changes nothing.
-    fn choose_template(&mut self, index: usize) {
-        self.template = index;
+    fn choose_template(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(template) = index.checked_sub(1).and_then(|index| TEMPLATES.get(index)) {
             self.curve.a = template.a;
             self.curve.b = template.b;
-            self.show_values();
+            self.show_values(window, cx);
+            cx.notify();
         }
     }
 
     /// Steps the Division up-down control by `by` within its range and writes its position into
     /// the field, which then changes the division. A field the control cannot read steps from
     /// its last position.
-    fn step_division(&mut self, by: i32) {
-        let edit = &mut self.edits[6];
-        if let Some(value) = updown_value(&edit.text, DIVISION_RANGE) {
+    fn step_division(&mut self, by: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let edit = self.edits[DIVISION].clone();
+        if let Some(value) = updown_value(&edit.read(cx).value(), DIVISION_RANGE) {
             self.position = value;
         }
         self.position = (self.position + by).clamp(DIVISION_RANGE.0, DIVISION_RANGE.1);
-        *edit = Edit::selected(&self.position.to_string());
-        edit.move_to(0, false);
-        self.read_values();
+        let text = self.position.to_string();
+        edit.update(cx, |edit, cx| edit.set_value(text, window, cx));
+        self.read_values(cx);
+        cx.notify();
     }
 
     /// Ends the dialog; with `insert`, sets the changes first (`FUN_14003c200`).
@@ -407,107 +377,58 @@ impl CurveDialog {
                 })
                 .ok();
         }
-        window.remove_window();
+        crate::kit::close_dialog(window, cx);
     }
 
-    /// Gives `field` the focus, with all of an edit field's text selected.
-    fn focus_field(&mut self, field: Field) {
-        self.focused = field;
-        if let Some(index) = field.edit() {
-            let edit = &mut self.edits[index];
-            *edit = Edit::selected(&edit.text);
+    /// The place in tab order of the control with the focus, as [`MNEMONICS`] counts them.
+    fn focused(&self, window: &Window, cx: &App) -> Option<usize> {
+        if self.template.focus_handle(cx).contains_focused(window, cx) {
+            return Some(0);
+        }
+        self.edits.iter().position(|edit| edit.focus_handle(cx).is_focused(window)).map(|index| index + 1)
+    }
+
+    /// Gives the control at `place` in tab order the focus, with all of an edit field's text
+    /// selected.
+    fn focus_place(&self, place: usize, window: &mut Window, cx: &mut App) {
+        match place.checked_sub(1).and_then(|index| self.edits.get(index)) {
+            Some(edit) => edit.update(cx, |edit, cx| {
+                edit.focus(window, cx);
+                edit.select_all(window, cx);
+            }),
+            None => window.focus(&self.template.focus_handle(cx), cx),
         }
     }
 
+    /// Escape cancels; Alt and a static text's mnemonic focuses the control after it, and a
+    /// repeated mnemonic the next control with the mark after the focused one.
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
-        let (key, shift, alt) = (keystroke.key.as_str(), keystroke.modifiers.shift, keystroke.modifiers.alt);
-        if let Some(hot) = self.list {
-            match key {
-                "up" => self.list = Some(hot.saturating_sub(1)),
-                "down" => self.list = Some((hot + 1).min(TEMPLATES.len())),
-                "enter" => {
-                    self.list = None;
-                    self.choose_template(hot);
-                }
-                "escape" | "f4" => self.list = None,
-                _ => return,
-            }
-            cx.notify();
+        let key = keystroke.key.as_str();
+        if key == "escape" {
+            cx.stop_propagation();
+            self.finish(false, window, cx);
             return;
         }
-        let edit = self.focused.edit();
-        match key {
-            "tab" => self.focus_field(self.focused.step(shift)),
-            _ if alt && Field::MNEMONICS.iter().any(|&(mark, _)| mark == key) => {
-                // Repeated mnemonics go to the next control with the mark after the focused one.
-                let order = |field: Field| Field::ORDER.iter().position(|&f| f == field).unwrap_or(0);
-                let from = order(self.focused);
-                let marked = Field::MNEMONICS.iter().filter(|&&(mark, _)| mark == key).map(|&(_, field)| field);
-                let next = marked.clone().find(|&field| order(field) > from).or_else(|| marked.clone().next());
-                if let Some(field) = next {
-                    self.focus_field(field);
-                }
-            }
-            "escape" => self.finish(false, window, cx),
-            "enter" => match self.focused {
-                Field::Cancel => self.finish(false, window, cx),
-                // Enter presses the focused button; the canvas's press does nothing.
-                Field::Canvas => {}
-                _ => self.finish(true, window, cx),
-            },
-            "space" if matches!(self.focused, Field::Insert | Field::Cancel) => {
-                self.finish(self.focused == Field::Insert, window, cx);
-            }
-            "f4" if self.focused == Field::Template => self.list = Some(self.template),
-            "down" if alt && self.focused == Field::Template => self.list = Some(self.template),
-            "up" | "down" if self.focused == Field::Template => {
-                let index = if key == "up" { self.template.saturating_sub(1) } else { (self.template + 1).min(TEMPLATES.len()) };
-                if index != self.template {
-                    self.choose_template(index);
-                }
-            }
-            _ if self.focused == Field::Template => {
-                // A typed character selects the next entry that begins with it.
-                let Some(typed) = keystroke.key_char.as_deref().filter(|typed| !typed.is_empty()) else { return };
-                let typed = typed.to_lowercase();
-                let count = TEMPLATES.len() + 1;
-                let name = |index: usize| index.checked_sub(1).map_or("", |index| TEMPLATES[index].name).to_lowercase();
-                if let Some(index) =
-                    (1..=count).map(|step| (self.template + step) % count).find(|&index| name(index).starts_with(&typed))
-                {
-                    self.choose_template(index);
-                }
-            }
-            // `UDS_ARROWKEYS`: the up-down control takes Up and Down from its buddy.
-            "up" if self.focused == Field::Division => self.step_division(1),
-            "down" if self.focused == Field::Division => self.step_division(-1),
-            _ if edit.is_some() && !alt => {
-                let Some(index) = edit else { return };
-                let field = &mut self.edits[index];
-                let before = field.text.clone();
-                if !field.key(key, shift)
-                    && let Some(typed) = keystroke.key_char.as_deref().filter(|_| !keystroke.modifiers.control)
-                {
-                    // Division is `ES_NUMBER`: it takes only digits.
-                    if self.focused != Field::Division || typed.chars().all(|c| c.is_ascii_digit()) {
-                        field.insert(typed);
-                    }
-                }
-                if field.text != before {
-                    self.read_values();
-                }
-            }
-            _ => return,
+        if !keystroke.modifiers.alt || !MNEMONICS.iter().any(|&(mark, _)| mark == key) {
+            return;
         }
-        cx.notify();
+        let from = self.focused(window, cx);
+        let marked = MNEMONICS.iter().filter(|&&(mark, _)| mark == key).map(|&(_, place)| place);
+        let next = marked.clone().find(|&place| from.is_none_or(|from| place > from)).or_else(|| marked.clone().next());
+        if let Some(place) = next {
+            cx.stop_propagation();
+            self.focus_place(place, window, cx);
+        }
     }
 
     /// A press on the canvas: starts dragging the control point under it, A before B
     /// (`FUN_14003c400`, `WM_LBUTTONDOWN`).
     fn press_canvas(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
-        self.list = None;
-        let (origin, extent) = canvas_bounds();
+        let Some(bounds) = self.canvas.get() else {
+            return;
+        };
+        let (origin, extent) = canvas_extent(bounds);
         let at = canvas_pixel(event.position, origin);
         let (a, b) = (to_canvas(self.curve.a, extent), to_canvas(self.curve.b, extent));
         self.drag = if on_handle(at, a) {
@@ -525,7 +446,10 @@ impl CurveDialog {
     /// it once the button is released.
     fn drag_to(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         let Some(handle) = self.drag else { return };
-        let (origin, extent) = canvas_bounds();
+        let Some(bounds) = self.canvas.get() else {
+            return;
+        };
+        let (origin, extent) = canvas_extent(bounds);
         let point = from_canvas(canvas_pixel(event.position, origin), extent);
         match handle {
             Handle::A => self.curve.a = point,
@@ -535,208 +459,95 @@ impl CurveDialog {
     }
 
     /// Ends a drag of a control point and shows the values in the edit fields (`WM_LBUTTONUP`).
-    fn release(&mut self, cx: &mut Context<Self>) {
+    fn release(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.drag.take().is_some() {
-            self.show_values();
+            self.show_values(window, cx);
             cx.notify();
         }
     }
 
-    /// A recessed rounded edit field, highlighted when focused; Division's joins its up-down stepper.
-    fn render_edit(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement {
-        let (field, (left, top)) = Field::EDITS[index];
-        let focused = self.focused == field;
-        let border = if focused { EDIT_FRAME.0 } else { EDIT_FRAME.1 };
-        let division = field == Field::Division;
-        let width = dlu_x(EDIT_SIZE.0) - if division { UPDOWN_WIDTH } else { 0.0 };
-        div()
-            .id(("curve-edit", index))
-            .absolute()
-            .left(px(dlu_x(left)))
-            .top(px(dlu_y(top)))
-            .w(px(width))
-            .h(px(dlu_y(EDIT_SIZE.1)))
-            .when(division, |el| el.rounded_l(px(5.0)))
-            .when(!division, |el| el.rounded(px(5.0)))
-            .border_1()
-            .border_color(rgb(border))
-            .bg(rgb(TRAY_BG))
-            .cursor_text()
-            .overflow_hidden()
-            .child(div().absolute().left(px(EDIT_TEXT)).top(px(EDIT_LINE.0)).child(edit_line(
-                &self.edits[index],
-                focused,
-                EDIT_LINE.1,
-            )))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    this.list = None;
-                    this.focused = field;
-                    let edit = &mut this.edits[index];
-                    let end = edit.text.chars().count();
-                    edit.move_to(end, false);
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-    }
-
-    /// The Division up-down control at the right end of its edit field.
-    fn render_updown(cx: &mut Context<Self>) -> impl IntoElement {
-        let (_, (left, top)) = Field::EDITS[6];
-        let (left, top, height) =
-            (dlu_x(left) + dlu_x(EDIT_SIZE.0) - UPDOWN_WIDTH - UPDOWN_OVERLAP, dlu_y(top), dlu_y(EDIT_SIZE.1));
-        div()
-            .id("curve-updown")
-            .absolute()
-            .left(px(left))
-            .top(px(top))
-            .w(px(UPDOWN_WIDTH))
-            .h(px(height))
-            .rounded_r(px(5.0))
+    /// The curve's canvas in its recessed well, with "> TIME >" centered under it.
+    fn render_canvas(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let curve = self.curve;
+        let painted = Rc::clone(&self.canvas);
+        let this = cx.entity().downgrade();
+        let frame = div()
+            .id("curve-canvas")
+            .relative()
+            .h(px(CANVAS_HEIGHT))
+            .w_full()
+            .rounded(px(radius::CARD))
             .overflow_hidden()
             .border_1()
-            .border_color(rgb(SURFACE_BORDER))
-            .bg(rgb(PILL_BG))
-            .hover(|d| d.bg(rgb(HOVER_BG)))
-            .cursor_pointer()
-            .child(div().absolute().left_0().right_0().top(px(UPDOWN_LINE.0)).h(px(1.0)).bg(rgb(TRAY_BORDER)))
-            .children(runs(&UP_ARROW, rgb(INK_MUTED)))
-            .children(runs(&DOWN_ARROW, rgb(INK_MUTED)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    let up = f32::from(event.position.y) - CAPTION.0 - top < UPDOWN_LINE.0 + 1.0;
-                    this.list = None;
-                    this.step_division(if up { 1 } else { -1 });
-                    this.focused = Field::Division;
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-    }
-
-    /// The Template combo box, styled as a dark recessed control with accent border while focused.
-    fn render_combo(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (left, top, width) = (dlu_x(COMBO_AT.0), dlu_y(COMBO_AT.1), dlu_x(COMBO_AT.2));
-        let focused = self.focused == Field::Template;
-        let name = self.template.checked_sub(1).map_or("", |index| TEMPLATES[index].name);
-        // The arrow keeps its distance from the right end that the snap dialog's combo boxes
-        // were measured with.
-        let arrow_left = width - (dlu_x(COMBO_WIDTH) - COMBO_ARROW.0);
-        div()
-            .id("curve-combo")
-            .absolute()
-            .left(px(left))
-            .top(px(top))
-            .w(px(width))
-            .h(px(COMBO_HEIGHT))
-            .rounded(px(5.0))
-            .border_1()
-            .border_color(rgb(if focused { ACCENT_BORDER } else { SURFACE_BORDER }))
-            .bg(rgb(if focused { HOVER_BG } else { TRAY_BG }))
-            .hover(|d| d.bg(rgb(HOVER_BG)))
-            .cursor_pointer()
-            .child(div().absolute().left(px(COMBO_TEXT.1)).top_0().bottom_0().flex().items_center().child(name))
-            .child(div().absolute().left(px(arrow_left)).top(px(COMBO_ARROW.1)).children(runs(&ARROW, rgb(INK_MUTED))))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.focused = Field::Template;
-                    this.list = if this.list.is_some() { None } else { Some(this.template) };
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-    }
-
-    /// The open Template list under its combo box: the entry under the pointer is
-    /// highlighted, and a click on an entry chooses it.
-    fn render_list(hot: usize, cx: &mut Context<Self>) -> impl IntoElement {
-        let (border, fill, text) = LIST_COLORS;
-        let names = std::iter::once("").chain(TEMPLATES.iter().map(|template| template.name));
-        let entries = names.enumerate().map(|(index, name)| {
-            div()
-                .id(("curve-entry", index))
-                .h(px(LIST_ENTRY.0))
-                .pl(px(LIST_ENTRY.1))
-                .flex()
-                .items_center()
-                .whitespace_nowrap()
-                .cursor_pointer()
-                .when(index == hot, |entry| entry.bg(rgb(LIST_HOT.0)).text_color(rgb(LIST_HOT.1)))
-                .child(name)
-                .on_hover(cx.listener(move |this, &entered, _, cx| {
-                    if let Some(open) = this.list.as_mut().filter(|_| entered) {
-                        *open = index;
-                        cx.notify();
-                    }
-                }))
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.list = None;
-                        this.choose_template(index);
-                        cx.notify();
-                    }),
+            .border_color(ui().border)
+            .bg(ui().raised)
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, (), window, _| {
+                        painted.set(Some(bounds));
+                        paint_canvas(bounds, &curve, window);
+                        track_drag(&this, window);
+                    },
                 )
-        });
-        div()
-            .id("curve-list")
-            .absolute()
-            .left(px(dlu_x(COMBO_AT.0)))
-            .top(px(CAPTION.0 + dlu_y(COMBO_AT.1) + COMBO_HEIGHT + 2.0))
-            .w(px(dlu_x(COMBO_AT.2)))
-            .rounded(px(6.0))
-            .overflow_hidden()
-            .border_1()
-            .border_color(rgb(border))
-            .bg(rgb(fill))
-            .text_color(rgb(text))
-            .shadow(popup_shadow())
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .children(entries)
+                .absolute()
+                .inset_0()
+                .size_auto(),
+            )
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, event, _, cx| this.press_canvas(event, cx)));
+        let time = h_flex().justify_center().type_caption().child(i18n::dialog(585, "> TIME >"));
+        v_flex().flex_1().min_w_0().gap_1().child(frame).child(time)
     }
 
-    /// A push button with the unified modern dialog style.
-    fn render_button(field: Field, cx: &mut Context<Self>) -> impl IntoElement {
-        let ((left, top), label) = if field == Field::Insert {
-            (INSERT_AT, i18n::dialog(585, "Insert"))
-        } else {
-            (CANCEL_AT, i18n::dialog(585, "Cancel"))
-        };
-        div()
-            .id(("curve-button", field as usize))
-            .absolute()
-            .left(px(dlu_x(left)))
-            .top(px(dlu_y(top)))
-            .w(px(dlu_x(BUTTON_SIZE.0)))
-            .h(px(dlu_y(BUTTON_SIZE.1)))
-            .rounded(px(6.0))
-            .border_1()
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .bg(rgb(PILL_BG))
-            .border_color(rgb(SURFACE_BORDER))
-            .text_color(rgb(INK_PRIMARY))
-            .font_weight(FontWeight::MEDIUM)
-            .hover(|b| b.bg(rgb(HOVER_BG)).border_color(rgb(ACCENT_BORDER)))
-            .active(|button| button.bg(rgb(PRESSED_BG)))
-            .child(label)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    this.list = None;
-                    this.focused = field;
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-            .on_click(cx.listener(move |this, _, window, cx| this.finish(field == Field::Insert, window, cx)))
+    /// A row of the fields' column: the static text and the controls after it. Alt and the
+    /// text's mnemonic letter still focus the controls ([`MNEMONICS`]).
+    fn render_row(label: i18n::Text, controls: Vec<AnyElement>) -> impl IntoElement + use<> {
+        h_flex()
+            .w_full()
+            .gap_2()
+            .child(div().w(relative(LABEL_SHARE)).flex_shrink_0().type_meta().child(label().replace('&', "")))
+            .child(h_flex().flex_1().min_w_0().gap_2().children(controls))
     }
+
+    /// The edit field with `index` in [`Self::edits`], or an empty half row for `None`.
+    fn render_edit(&self, index: Option<usize>) -> impl IntoElement + use<> {
+        div().flex_1().min_w_0().children(index.map(|index| match index {
+            DIVISION => NumberInput::new(&self.edits[index]).small().tabular().into_any_element(),
+            index => Input::new(&self.edits[index]).small().tabular().into_any_element(),
+        }))
+    }
+
+    /// The column of the Template list and the edit fields.
+    fn render_fields(&self) -> impl IntoElement + use<> {
+        let edits = [[Some(0), None], [Some(1), Some(2)], [Some(3), Some(4)], [Some(5), None], [Some(DIVISION), None]];
+        let template =
+            Self::render_row(LABELS[0], vec![Select::new(&self.template).small().w_full().into_any_element()]);
+        let rows = LABELS[1..].iter().zip(edits).map(|(&label, [left, right])| {
+            Self::render_row(
+                label,
+                vec![self.render_edit(left).into_any_element(), self.render_edit(right).into_any_element()],
+            )
+            .into_any_element()
+        });
+        v_flex().w(px(FIELDS_WIDTH)).flex_shrink_0().gap_2().child(template).children(rows.collect::<Vec<_>>())
+    }
+}
+
+/// Follows a drag of a control point anywhere in the window, also outside the dialog, until
+/// the button is released there (`SetCapture` in the original).
+fn track_drag(dialog: &WeakEntity<CurveDialog>, window: &mut Window) {
+    let moved = dialog.clone();
+    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+        if phase == DispatchPhase::Bubble {
+            moved.update(cx, |dialog, cx| dialog.drag_to(event, cx)).ok();
+        }
+    });
+    let released = dialog.clone();
+    window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+        if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
+            released.update(cx, |dialog, cx| dialog.release(window, cx)).ok();
+        }
+    });
 }
 
 /// The canvas pixel under the window position `position`, truncated as Margrete's `(int)` casts
@@ -748,116 +559,46 @@ fn canvas_pixel(position: Point<Pixels>, origin: Point<f32>) -> (i32, i32) {
 }
 
 impl Focusable for CurveDialog {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus.clone()
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.template.focus_handle(cx)
     }
 }
 
 impl Render for CurveDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let labels = LABELS.iter().map(|&(text, top)| {
-            div()
-                .absolute()
-                .left(px(dlu_x(LABEL_LEFT)))
-                .top(px(dlu_y(top)))
-                .line_height(px(LINE_SPACING))
-                .text_color(rgb(INK_MUTED))
-                .child(mnemonic(text()))
-        });
-        let (left, top, width, height) = dlu_rect(CANVAS_AT);
-        let curve = self.curve;
-        let canvas_box = div()
-            .id("curve-canvas")
-            .absolute()
-            .left(px(left))
-            .top(px(top))
-            .w(px(width))
-            .h(px(height))
-            .rounded(px(6.0))
-            .overflow_hidden()
-            .border_1()
-            .border_color(rgb(TRAY_BORDER))
-            .bg(rgb(CANVAS_FILL))
+        let footer = DialogFooter::new()
             .child(
-                canvas(|_, _, _| {}, move |bounds, (), window, _| paint_canvas(bounds, &curve, window))
-                    .absolute()
-                    .inset(px(CANVAS_INSET - 1.0))
-                    .size_auto(),
+                Button::new("curve-cancel")
+                    .small()
+                    .label(i18n::dialog(585, "Cancel"))
+                    .on_click(cx.listener(|this, _, window, cx| this.finish(false, window, cx))),
             )
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, event, _, cx| this.press_canvas(event, cx)));
-        let time = div()
-            .absolute()
-            .left(px(dlu_x(TIME_AT.0)))
-            .top(px(dlu_y(TIME_AT.1)))
-            .w(px(dlu_x(TIME_AT.2)))
-            .line_height(px(LINE_SPACING))
-            .text_color(rgb(INK_MUTED))
-            .flex()
-            .justify_center()
-            .child(i18n::dialog(585, "> TIME >"));
-        let client = div()
-            .relative()
-            .w(client_size().width)
-            .h(client_size().height)
-            .rounded_b(px(DIALOG_RADIUS))
-            .bg(rgb(SURFACE))
-            .child(canvas_box)
-            .child(time)
-            .children(labels)
-            .child(self.render_combo(cx))
-            .children((0..Field::EDITS.len()).map(|index| self.render_edit(index, cx).into_any_element()))
-            .child(Self::render_updown(cx))
-            .child(Self::render_button(Field::Insert, cx))
-            .child(Self::render_button(Field::Cancel, cx));
-        div()
+            .child(
+                Button::new("curve-insert")
+                    .primary()
+                    .small()
+                    .label(i18n::dialog(585, "Insert"))
+                    .on_click(cx.listener(|this, _, window, cx| this.finish(true, window, cx))),
+            );
+        let body = h_flex().w_full().items_start().gap_6().child(self.render_canvas(cx)).child(self.render_fields());
+        v_flex()
             .id("curve-dialog")
-            .relative()
-            .size_full()
-            .rounded(px(DIALOG_RADIUS))
-            .flex()
-            .flex_col()
-            .bg(rgb(SURFACE))
-            .text_color(rgb(INK_PRIMARY))
-            .text_size(px(12.0))
-            .font_family(crate::fonts::UI_FONT)
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key_down))
-            // A press anywhere else in the window closes the open list, which takes the mouse.
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.list = None;
-                    cx.notify();
-                }),
-            )
-            .on_mouse_move(cx.listener(|this, event, _, cx| this.drag_to(event, cx)))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.release(cx)))
-            .child(render_caption(title(), |this: &mut Self, window, cx| this.finish(false, window, cx), cx))
-            .child(client)
-            .child(dialog_frame())
-            .children(self.list.map(|hot| Self::render_list(hot, cx)))
+            .gap_6()
+            .type_body()
+            .capture_key_down(cx.listener(Self::on_key_down))
+            .child(body)
+            .child(footer)
     }
 }
 
 impl Shell {
-    /// Insert > Curved Scroll Speed Change Event: opens dialog 585 centered on `window`, which
-    /// then waits on it.
-    pub(super) fn open_curve_dialog(&mut self, window: &Window, cx: &mut Context<Self>) {
+    /// Insert > Curved Scroll Speed Change Event: opens dialog 585 as a modal over `window`,
+    /// which then waits on it.
+    pub(super) fn open_curve_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shell = cx.entity().downgrade();
-        let opened = cx.open_window(CurveDialog::window_options(window.bounds()), |window, cx| {
-            let dialog = cx.new(|cx| CurveDialog::new(shell, cx));
-            window.focus(&dialog.focus_handle(cx));
-            dialog
+        self.open_dialog(DialogSpec::modal(title(), crate::kit::size::DIALOG_LG), window, cx, |window, cx| {
+            cx.new(|cx| CurveDialog::new(shell, window, cx))
         });
-        let Ok(handle) = opened else { return };
-        if let Ok(dialog) = handle.entity(cx) {
-            cx.observe_release(&dialog, |this, _, cx| {
-                this.dialog = None;
-                cx.notify();
-            })
-            .detach();
-        }
-        self.dialog = Some(super::DialogWindow(handle.into()));
     }
 
     /// Sets the changes of `curve` on the view's timeline from the cursor on, as one step of the

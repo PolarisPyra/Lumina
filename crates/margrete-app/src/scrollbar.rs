@@ -20,7 +20,8 @@ const MIN_THUMB: i32 = 15;
 const THUMB_HALF_WIDTH: i32 = 5;
 /// Ticks above the scroll position the bar always covers, in view spans (`DAT_140398688`).
 const SPARE_SPANS: f64 = 1.5;
-/// Ticks the scroll range grows by when the view comes near its end (`0x5a00`).
+/// Ticks the scroll range is rounded up to and reaches past the chart (Margrete grows its range
+/// by this step, `0x5a00`).
 const RANGE_STEP: i32 = 0x5a00;
 /// How far sideways the pointer may leave the press before the thumb jumps back
 /// (`DAT_1403987cc`).
@@ -186,12 +187,21 @@ pub fn edge_part(y: i32, height: i32) -> Option<Part> {
     }
 }
 
-/// The scroll range after the view moved (`FUN_1400dd3a0`).
+/// The scroll range for a chart whose last note or cursor is at `end`.
 ///
-/// It grows by a fixed step once the bottom of the view is within half a view of its end.
+/// Margrete grows its range by a step whenever the view nears its end (`FUN_1400dd3a0`), which
+/// shrinks the thumb and moves the cursor mark mid-scroll. This range depends only on the chart:
+/// a step past `end`, rounded to whole steps so small edits leave it alone.
 #[must_use]
-pub fn grown(range: i32, layout: &Layout) -> i32 {
-    if range - layout.span / 2 <= layout.bottom_tick { range + RANGE_STEP } else { range }
+pub fn range(end: i32) -> i32 {
+    (end.max(0) / RANGE_STEP + 1) * RANGE_STEP
+}
+
+/// The furthest scroll position the bar reaches with the scroll range `range`.
+#[must_use]
+pub fn furthest(range: i32, layout: &Layout) -> i32 {
+    let span = layout.span;
+    (f64::from(span) + f64::from(range).max(f64::from(span) * SPARE_SPANS)) as i32 - span
 }
 
 #[cfg(test)]
@@ -249,10 +259,22 @@ mod tests {
     }
 
     #[test]
-    fn the_range_grows_when_the_view_nears_its_end() {
-        assert_eq!(grown(0, &layout(0)), 23040);
-        assert_eq!(grown(23040, &layout(0)), 23040);
-        assert_eq!(grown(23040, &layout(21020)), 46080);
+    fn the_range_reaches_a_step_past_the_chart_in_whole_steps() {
+        assert_eq!(range(0), 23040);
+        assert_eq!(range(23039), 23040);
+        assert_eq!(range(23040), 46080);
+        assert_eq!(furthest(0, &layout(0)), 7500);
+        assert_eq!(furthest(23040, &layout(0)), 23040);
+    }
+
+    #[test]
+    fn the_thumb_and_cursor_mark_hold_still_while_the_view_scrolls() {
+        let at = |scroll| ScrollBar::new(600, &layout(scroll), scroll, 46080);
+        let (start, end) = (at(0), at(46080));
+        assert_eq!(start.thumb.3 - start.thumb.1, end.thumb.3 - end.thumb.1);
+        for scroll in [0, 9600, 21020, 30000, 46080] {
+            assert_eq!(at(scroll).tick_y(5770), start.tick_y(5770));
+        }
     }
 
     #[test]

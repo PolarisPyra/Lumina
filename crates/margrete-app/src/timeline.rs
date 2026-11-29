@@ -13,12 +13,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    App, Background, BorderStyle, Bounds, ContentMask, Corners, Font, Hsla, PathBuilder, Pixels, Point, RenderImage, Rgba,
-    ShapedLine, TextRun, Window, fill, font, linear_color_stop, linear_gradient, point, px, quad, size,
+    App, Background, BorderStyle, Bounds, ContentMask, Corners, Font, Hsla, PathBuilder, Pixels, Point, RenderImage,
+    Rgba, ShapedLine, TextRun, Window, fill, font, linear_color_stop, linear_gradient, point, px, quad, size,
 };
 use margrete_model::{
-    CRUSH_COLOUR_NONE, CRUSH_HEAD_ONLY, Chart, Direction, ExAttr, FIELD_LANES, LongAttr, MAX_AIR_HEIGHT, Note, NoteKind,
-    ObjectId, PathPoint, TICKS_PER_BAR, Tick, slide_path,
+    CRUSH_COLOUR_NONE, CRUSH_HEAD_ONLY, Chart, Direction, ExAttr, FIELD_LANES, LongAttr, MAX_AIR_HEIGHT, Note,
+    NoteKind, ObjectId, PathPoint, TICKS_PER_BAR, Tick, slide_path,
 };
 
 use margrete_edit::{Detached, Object, Selection, ops};
@@ -362,11 +362,7 @@ fn walk_unhidden(note: &Note, hidden: &[ObjectId], visit: &mut impl FnMut(&Note)
 
 /// Returns the last child of a note not in `hidden`.
 fn last_unhidden<'a>(children: &'a [Note], hidden: &[ObjectId]) -> Option<&'a Note> {
-    if hidden.is_empty() {
-        children.last()
-    } else {
-        children.iter().rev().find(|c| !hidden.contains(&c.id))
-    }
+    if hidden.is_empty() { children.last() } else { children.iter().rev().find(|c| !hidden.contains(&c.id)) }
 }
 
 /// Paints `chart` and the highlights of `selection` into `bounds`.
@@ -514,8 +510,11 @@ fn shape_rect(chart: &Chart, layout: &Layout, shape: Shape<'_>, drag: Drag) -> R
         Shape::Note(note) => {
             let y = layout.y(drag.tick(note.tick.0)) as f32;
             let x = |lane: i32| layout.x(f64::from(lane + drag.lanes) / 16.0).round() as f32;
-            let (left, right) =
-                if note.kind == NoteKind::Click { (lanes_left, lanes_right) } else { (x(note.x), x(note.x + note.width)) };
+            let (left, right) = if note.kind == NoteKind::Click {
+                (lanes_left, lanes_right)
+            } else {
+                (x(note.x), x(note.x + note.width))
+            };
             (left, y - NOTE_HALF_HEIGHT, right, y + NOTE_HALF_HEIGHT)
         }
         Shape::Bpm(tick) => label(column(0.0), column(1.0), drag.tick(tick.0)),
@@ -744,7 +743,8 @@ impl Painter<'_> {
     }
 
     fn shape(&mut self, text: String, font: Font, color: Hsla) -> ShapedLine {
-        let run = TextRun { len: text.len(), font, color, background_color: None, underline: None, strikethrough: None };
+        let run =
+            TextRun { len: text.len(), font, color, background_color: None, underline: None, strikethrough: None };
         self.window.text_system().shape_line(text.into(), px(LABEL_SIZE), &[run], None)
     }
 
@@ -753,7 +753,7 @@ impl Painter<'_> {
         let line = self.shape(text, font(LABEL_FONT), color);
         let origin = self.at(right - f32::from(line.width), y - LABEL_RISE);
         // A label that cannot be rasterized is left out; the grid stays usable without it.
-        line.paint(origin, px(LABEL_SIZE), self.window, self.cx).ok();
+        line.paint(origin, px(LABEL_SIZE), gpui::TextAlign::Left, None, self.window, self.cx).ok();
     }
 
     /// Opacity of `note` in the note layers: full in the pass of the notes being edited.
@@ -859,7 +859,9 @@ impl Painter<'_> {
 
     /// Frame around the note under the pointer in the Front View (port only).
     fn linked(&mut self) {
-        let Some((left, top, right, bottom)) = self.options.linked else { return };
+        let Some((left, top, right, bottom)) = self.options.linked else {
+            return;
+        };
         let m = SELECTED_MARGIN;
         self.framed((left - m, top - m, right + m, bottom + m), SELECTION_FRAME, None, color(palette::SELECTION));
     }
@@ -878,10 +880,12 @@ impl Painter<'_> {
     fn reference_images(&mut self, chart: &Chart, images: &[Option<Arc<RenderImage>>]) {
         let (lanes_left, lanes_right) = (self.layout.lanes.0 as f32, self.layout.lanes.1 as f32);
         for (index, bottom, top) in self.image_rows(chart).collect::<Vec<_>>() {
-            let Some(Some(image)) = images.get(index) else { continue };
+            let Some(Some(image)) = images.get(index) else {
+                continue;
+            };
             let bounds = Bounds::from_corners(self.at(lanes_left, top as f32), self.at(lanes_right, bottom as f32));
             // A bitmap the renderer cannot take is left out, like one that failed to load.
-            self.window.paint_image(bounds, Corners::default(), Arc::clone(image), 0, false).ok();
+            self.window.paint_image(bounds, bounds, Corners::default(), Arc::clone(image), 0, false).ok();
         }
     }
 
@@ -915,7 +919,12 @@ impl Painter<'_> {
         if hot {
             self.rect(left, top, right, bottom, colorref(palette::HOT, palette::HOT_ALPHA));
         }
-        self.polyline(&[(left, top), (right, top), (right, bottom), (left, bottom)], true, 1.0, color(palette::GRID_MAJOR));
+        self.polyline(
+            &[(left, top), (right, top), (right, bottom), (left, bottom)],
+            true,
+            1.0,
+            color(palette::GRID_MAJOR),
+        );
     }
 
     /// Bookmark flags left of the lanes (`FUN_1400120e0`).
@@ -942,7 +951,7 @@ impl Painter<'_> {
             let (window, cx) = (&mut *self.window, &mut *self.cx);
             // A name that cannot be rasterized is left out; the flag still marks the tick.
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                line.paint(origin, px(2.0 * half), window, cx).ok();
+                line.paint(origin, px(2.0 * half), gpui::TextAlign::Left, None, window, cx).ok();
             });
         }
     }
@@ -953,10 +962,18 @@ impl Painter<'_> {
         let timeline = self.options.timeline;
         let layout = *self.layout;
         // Only events in view are formatted.
-        let note_speeds = events.note_speeds.iter().filter(|e| layout.shows(e.tick.0)).map(|e| (e.tick.0, format!("x{:.3}", e.speed)));
-        let scroll_speeds =
-            events.scroll_speeds.iter().filter(|e| e.timeline == timeline && layout.shows(e.tick.0)).map(|e| (e.tick.0, format!("{:.3}", e.speed)));
-        let bpm_changes = events.bpm_changes.iter().filter(|e| layout.shows(e.tick.0)).map(|e| (e.tick.0, format!("{:.2}", e.bpm)));
+        let note_speeds = events
+            .note_speeds
+            .iter()
+            .filter(|e| layout.shows(e.tick.0))
+            .map(|e| (e.tick.0, format!("x{:.3}", e.speed)));
+        let scroll_speeds = events
+            .scroll_speeds
+            .iter()
+            .filter(|e| e.timeline == timeline && layout.shows(e.tick.0))
+            .map(|e| (e.tick.0, format!("{:.3}", e.speed)));
+        let bpm_changes =
+            events.bpm_changes.iter().filter(|e| layout.shows(e.tick.0)).map(|e| (e.tick.0, format!("{:.2}", e.bpm)));
         // In the order the original draws them; the columns are counted from the lanes.
         let labels: Vec<_> = note_speeds
             .map(|l| (2.0, palette::FOREGROUND, l))
@@ -995,7 +1012,7 @@ impl Painter<'_> {
             let x = self.layout.x(f64::from(note.x) / 16.0) as f32 + DIRECTION_LABEL_INSET;
             let origin = self.at(x, self.layout.y(note.tick.0) as f32 - LABEL_RISE);
             // A label that cannot be rasterized is left out; the note itself is still drawn.
-            line.paint(origin, px(LABEL_SIZE), self.window, self.cx).ok();
+            line.paint(origin, px(LABEL_SIZE), gpui::TextAlign::Left, None, self.window, self.cx).ok();
         }
     }
 
@@ -1011,10 +1028,17 @@ impl Painter<'_> {
             // Objects that leave the view are framed but not highlighted.
             if left >= 0.0 && top >= 0.0 && right <= self.size.0 && bottom <= self.size.1 {
                 let m = SELECTED_MARGIN;
-                self.framed((left - m, top - m, right + m, bottom + m), SELECTION_FRAME, Some(fill), color(palette::SELECTION));
+                self.framed(
+                    (left - m, top - m, right + m, bottom + m),
+                    SELECTION_FRAME,
+                    Some(fill),
+                    color(palette::SELECTION),
+                );
             }
         }
-        let Some((left, top, right, bottom)) = frame else { return };
+        let Some((left, top, right, bottom)) = frame else {
+            return;
+        };
         let (dark, light) = (color(palette::BOOKMARK_DARK), color(palette::BOOKMARK_LIGHT));
         let corners = [(left, top), (right, top), (right, bottom), (left, bottom)];
         self.polyline(&corners, true, SELECTION_FRAME, dark);
@@ -1033,7 +1057,9 @@ impl Painter<'_> {
 
     /// Rectangle the Select tool drags out (`FUN_1400176e0`).
     fn marquee(&mut self) {
-        let Some([a, b]) = self.options.marquee else { return };
+        let Some([a, b]) = self.options.marquee else {
+            return;
+        };
         let x = |lane: f32| self.layout.x(f64::from(lane) / 16.0) as f32;
         let y = |tick: i32| self.layout.y_exact(f64::from(tick)) as f32;
         let rect = (x(a.0.min(b.0)), y(a.1.max(b.1)), x(a.0.max(b.0)), y(a.1.min(b.1)));
@@ -1048,7 +1074,9 @@ impl Painter<'_> {
             if self.is_hidden(note) {
                 continue;
             }
-            let Some(last) = last_unhidden(&note.children, self.hidden) else { continue };
+            let Some(last) = last_unhidden(&note.children, self.hidden) else {
+                continue;
+            };
             if note.tick.0 > self.layout.top_tick() || last.tick.0 < self.layout.bottom_tick {
                 continue;
             }
@@ -1057,8 +1085,10 @@ impl Painter<'_> {
                 NoteKind::Hold => {
                     let left = self.layout.x(f64::from(note.x) / 16.0) as i32 as f32 + 1.0;
                     let right = self.layout.x(f64::from(note.x + note.width) / 16.0) as i32 as f32 - 1.0;
-                    let rows =
-                        [(self.layout.y(note.tick.0) as f32, left, right), (self.layout.y(last.tick.0) as f32, left, right)];
+                    let rows = [
+                        (self.layout.y(note.tick.0) as f32, left, right),
+                        (self.layout.y(last.tick.0) as f32, left, right),
+                    ];
                     self.body(&rows, palette::HOLD_BODY, opacity);
                 }
                 NoteKind::Slide => {
@@ -1099,14 +1129,18 @@ impl Painter<'_> {
     /// Margrete fills the outline with a four-stop gradient running from the end of the note
     /// to its begin. GPUI gradients have two stops, so the outline is cut at the middle stops.
     fn body(&mut self, rows: &[(f32, f32, f32)], stops: [u32; 3], opacity: f32) {
-        let (Some(&(begin, ..)), Some(&(end, ..))) = (rows.first(), rows.last()) else { return };
+        let (Some(&(begin, ..)), Some(&(end, ..))) = (rows.first(), rows.last()) else {
+            return;
+        };
         self.body_over(rows, (end, begin), stops, opacity);
     }
 
     /// Fills a body outline like [`Self::body`], with the gradient running from the row
     /// `span.0` to the row `span.1` instead of over the outline.
     fn body_over(&mut self, rows: &[(f32, f32, f32)], (end, begin): (f32, f32), stops: [u32; 3], opacity: f32) {
-        let (Some(&(first, ..)), Some(&(last, ..))) = (rows.first(), rows.last()) else { return };
+        let (Some(&(first, ..)), Some(&(last, ..))) = (rows.first(), rows.last()) else {
+            return;
+        };
         let height = begin - end;
         if height <= 0.0 || first <= last {
             return;
@@ -1125,9 +1159,13 @@ impl Painter<'_> {
             let mut edge = vec![row_at(rows, bottom)];
             edge.extend(rows.iter().copied().filter(|&(y, ..)| y < bottom && y > top));
             edge.push(row_at(rows, top));
-            let outline: Vec<_> =
-                edge.iter().map(|&(y, left, _)| (left, y)).chain(edge.iter().rev().map(|&(y, _, right)| (right, y))).collect();
-            let gradient = linear_gradient(180.0, linear_color_stop(top_color, 0.0), linear_color_stop(bottom_color, 1.0));
+            let outline: Vec<_> = edge
+                .iter()
+                .map(|&(y, left, _)| (left, y))
+                .chain(edge.iter().rev().map(|&(y, _, right)| (right, y)))
+                .collect();
+            let gradient =
+                linear_gradient(180.0, linear_color_stop(top_color, 0.0), linear_color_stop(bottom_color, 1.0));
             self.polygon(&outline, gradient);
         }
     }
@@ -1142,8 +1180,13 @@ impl Painter<'_> {
                 continue;
             }
             walk_unhidden(note, hidden, &mut |n| {
-                let Some(last) = last_unhidden(&n.children, hidden) else { return };
-                if n.long_attr != LongAttr::Begin || n.tick.0 > self.layout.top_tick() || last.tick.0 < self.layout.bottom_tick {
+                let Some(last) = last_unhidden(&n.children, hidden) else {
+                    return;
+                };
+                if n.long_attr != LongAttr::Begin
+                    || n.tick.0 > self.layout.top_tick()
+                    || last.tick.0 < self.layout.bottom_tick
+                {
                     return;
                 }
                 match n.kind {
@@ -1153,7 +1196,8 @@ impl Painter<'_> {
                 }
             });
             // Margrete only draws an AIR-CRUSH that is not attached to another note.
-            let in_view = last_unhidden(&note.children, hidden).is_some_and(|last| last.tick.0 >= self.layout.bottom_tick);
+            let in_view =
+                last_unhidden(&note.children, hidden).is_some_and(|last| last.tick.0 >= self.layout.bottom_tick);
             if note.kind == NoteKind::AirCrush
                 && note.long_attr == LongAttr::Begin
                 && note.tick.0 <= self.layout.top_tick()
@@ -1191,7 +1235,8 @@ impl Painter<'_> {
             forward.chain(rows.iter().rev().map(|&(y, l, r)| (left(l, r), y))).collect()
         };
         let band = outline(&|l, _| l + AIR_SLIDE_INSET, &|_, r| r - AIR_SLIDE_INSET);
-        let center = outline(&|l, r| f32::midpoint(l, r) + AIR_HALF_WIDTH, &|l, r| f32::midpoint(l, r) - AIR_HALF_WIDTH);
+        let center =
+            outline(&|l, r| f32::midpoint(l, r) + AIR_HALF_WIDTH, &|l, r| f32::midpoint(l, r) - AIR_HALF_WIDTH);
         let shown = self.kind_opacity(NoteKind::AirSlide);
         self.polygon(&band, colorref(palette::AIR_SLIDE_BAND, palette::AIR_SLIDE_BAND_ALPHA * shown));
         self.polygon(&center, colorref(palette::AIR_SLIDE_CENTER, shown));
@@ -1261,7 +1306,8 @@ impl Painter<'_> {
     fn scroll_bar(&mut self) {
         let (scroll, range) = self.options.scroll;
         let bar = ScrollBar::new(self.size.0 as i32, self.layout, scroll, range);
-        let edges = |(left, top, right, bottom): (i32, i32, i32, i32)| (left as f32, top as f32, right as f32, bottom as f32);
+        let edges =
+            |(left, top, right, bottom): (i32, i32, i32, i32)| (left as f32, top as f32, right as f32, bottom as f32);
         let (mut mark_left, _, mark_right, _) = bar.track;
         if let Some(part) = self.options.bar_part {
             let (left, top, right, bottom) = edges(bar.bar);
@@ -1311,7 +1357,8 @@ impl Painter<'_> {
             mark_left += THIN_MARK_INSET;
         }
         let y = bar.tick_y(self.options.cursor) as f32;
-        let mark = Bounds::from_corners(self.at(mark_left as f32 + 1.0, y - 1.0), self.at(mark_right as f32 - 1.0, y + 1.0));
+        let mark =
+            Bounds::from_corners(self.at(mark_left as f32 + 1.0, y - 1.0), self.at(mark_right as f32 - 1.0, y + 1.0));
         let mark_color: Hsla = gpui::Rgba { r: 0.96, g: 0.32, b: 0.44, a: 0.85 }.into();
         self.window.paint_quad(quad(mark, px(1.0), mark_color, px(0.0), mark_color, BorderStyle::default()));
     }
@@ -1339,8 +1386,11 @@ impl Painter<'_> {
                 (y, lane(x) + CURVED_INSET, lane(x + width) - CURVED_INSET, lane(width * 0.5 + x), element.step)
             })
             .collect();
-        let outline: Vec<_> =
-            rows.iter().map(|&(y, _, right, ..)| (right, y)).chain(rows.iter().rev().map(|&(y, l, ..)| (l, y))).collect();
+        let outline: Vec<_> = rows
+            .iter()
+            .map(|&(y, _, right, ..)| (right, y))
+            .chain(rows.iter().rev().map(|&(y, l, ..)| (l, y)))
+            .collect();
         let (begin, end) = (self.layout.y(slide.begin_tick()) as f32, self.layout.y(slide.end_tick()) as f32);
         let body: Vec<_> = rows.iter().map(|&(y, l, r, ..)| (y, l, r)).collect();
         let (body_color, body_alpha, outline_color) = if slide.kind == NoteKind::AirSlide {
@@ -1350,7 +1400,11 @@ impl Painter<'_> {
                 palette::AIR_SLIDE,
             )
         } else {
-            (palette::SLIDE_BODY, if twin { palette::BODY_ALPHA * 0.75 } else { palette::BODY_ALPHA }, palette::SELECTION)
+            (
+                palette::SLIDE_BODY,
+                if twin { palette::BODY_ALPHA * 0.75 } else { palette::BODY_ALPHA },
+                palette::SELECTION,
+            )
         };
         self.body_over(&body, (begin.min(end), begin.max(end)), body_color, body_alpha);
         self.polyline(&outline, true, 1.0, color(outline_color));
@@ -1393,8 +1447,10 @@ impl Painter<'_> {
 
         // Draw the tangent arms (or, in edge mode, the arms of each edge).
         for &handle in &handles {
-            if let (Handle::ControlOut(idx) | Handle::ControlIn(idx) | Handle::EdgeOut(idx, _) | Handle::EdgeIn(idx, _), Some((from, to))) =
-                (handle, slide.arm(handle))
+            if let (
+                Handle::ControlOut(idx) | Handle::ControlIn(idx) | Handle::EdgeOut(idx, _) | Handle::EdgeIn(idx, _),
+                Some((from, to)),
+            ) = (handle, slide.arm(handle))
             {
                 let points = [CurvedSlide::point_px(self.layout, from), CurvedSlide::point_px(self.layout, to)];
                 self.polyline(&points, false, 1.5, tangent_color(idx));
@@ -1434,7 +1490,9 @@ impl Painter<'_> {
 
     /// The square that marks the AIR height of a node in the side view (`FUN_140019920`).
     fn side_marker(&mut self, note: &Note) {
-        let Some(x) = self.layout.side_x(f64::from(note.height) / f64::from(MAX_AIR_HEIGHT)) else { return };
+        let Some(x) = self.layout.side_x(f64::from(note.height) / f64::from(MAX_AIR_HEIGHT)) else {
+            return;
+        };
         let (x, y) = (x as f32, self.layout.y(note.tick.0) as f32);
         let border = colorref(palette::FOREGROUND, self.opacity(note));
         self.framed((x - SIDE_MARKER, y - SIDE_MARKER, x + SIDE_MARKER, y + SIDE_MARKER), 0.0, None, border);
@@ -1498,7 +1556,12 @@ impl Painter<'_> {
         if toward.is_some() {
             self.rect(left, top, right, bottom, fill_color);
         } else if judged_begin {
-            self.framed((left, top, right, bottom), 0.0, Some(fill_color), colorref(palette::AIR_CRUSH_OUTLINE, opacity));
+            self.framed(
+                (left, top, right, bottom),
+                0.0,
+                Some(fill_color),
+                colorref(palette::AIR_CRUSH_OUTLINE, opacity),
+            );
             self.framed((left - 1.0, top - 1.0, right + 1.0, bottom + 1.0), 0.0, None, border);
         } else {
             self.framed((left, top, right, bottom), 0.0, None, border);
@@ -1514,7 +1577,9 @@ impl Painter<'_> {
             for &idx in visible {
                 let note = &chart.notes[idx];
                 walk_unhidden(note, hidden, &mut |head| {
-                    let Some(last) = last_unhidden(&head.children, hidden) else { return };
+                    let Some(last) = last_unhidden(&head.children, hidden) else {
+                        return;
+                    };
                     if head.kind != kind
                         || head.long_attr != LongAttr::Begin
                         || head.tick.0 > self.layout.top_tick()
@@ -1542,7 +1607,9 @@ impl Painter<'_> {
             if self.is_hidden(head) {
                 continue;
             }
-            let Some(last) = last_unhidden(&head.children, hidden) else { continue };
+            let Some(last) = last_unhidden(&head.children, hidden) else {
+                continue;
+            };
             if head.kind != NoteKind::AirCrush
                 || head.long_attr != LongAttr::Begin
                 || head.tick.0 > self.layout.top_tick()
@@ -1846,8 +1913,12 @@ impl Painter<'_> {
         let shift = ((inner / 8) as f32).min(note.width as f32 * AIR_TIP_SHIFT);
         let (base, notch, shoulder, tip) = (y - AIR_BASE, y - AIR_NOTCH, y - AIR_SHOULDER, y - AIR_TIP);
         let outline = match note.direction {
-            Direction::Up => [(left, base), (left, shoulder), (center, tip), (right, shoulder), (right, base), (center, notch)],
-            Direction::Down => [(left, tip), (left, notch), (center, base), (right, notch), (right, tip), (center, shoulder)],
+            Direction::Up => {
+                [(left, base), (left, shoulder), (center, tip), (right, shoulder), (right, base), (center, notch)]
+            }
+            Direction::Down => {
+                [(left, tip), (left, notch), (center, base), (right, notch), (right, tip), (center, shoulder)]
+            }
             Direction::UpLeft | Direction::UpRight => {
                 let sign = if note.direction == Direction::UpLeft { -1.0 } else { 1.0 };
                 let lean = sign * AIR_LEAN / AIR_LEAN_HEIGHT;
@@ -1912,7 +1983,8 @@ fn row_at(rows: &[(f32, f32, f32)], y: f32) -> (f32, f32, f32) {
             return (y, l0 + (l1 - l0) * t, r0 + (r1 - r0) * t);
         }
     }
-    let &(_, left, right) = if rows.first().is_some_and(|&(first, ..)| y >= first) { &rows[0] } else { &rows[rows.len() - 1] };
+    let &(_, left, right) =
+        if rows.first().is_some_and(|&(first, ..)| y >= first) { &rows[0] } else { &rows[rows.len() - 1] };
     (y, left, right)
 }
 

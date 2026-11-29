@@ -96,7 +96,11 @@ pub(super) const STRINGS: &[(u16, Option<&str>, Option<&str>)] = &[
         Some("Width of this note must be 1, 2, 3, 4, 6, 8 or 16."),
         Some("ノーツ幅は [1, 2, 3, 4, 6, 8, 16] のいずれかである必要があります。"),
     ),
-    (395, Some("Width of this note must be 1, 2, 4 or 8."), Some("ノーツ幅は [1, 2, 4, 8] のいずれかである必要があります。")),
+    (
+        395,
+        Some("Width of this note must be 1, 2, 4 or 8."),
+        Some("ノーツ幅は [1, 2, 4, 8] のいずれかである必要があります。"),
+    ),
     (396, Some("Be overlapped other notes."), Some("ノーツが重なっています。")),
     (
         398,
@@ -138,7 +142,11 @@ pub(super) const STRINGS: &[(u16, Option<&str>, Option<&str>)] = &[
     ),
     (421, Some("Disallow AIR that direction isn't upwards"), Some("上向き AIR 以外禁止")),
     (422, Some("Disallow AIR inverted color"), Some("色反転 AIR 禁止")),
-    (423, Some("Detect SLIDEs and HOLDs that are insufficient placement of AIR"), Some("AIR 設置不十分な SLIDE / HOLD 終点検出")),
+    (
+        423,
+        Some("Detect SLIDEs and HOLDs that are insufficient placement of AIR"),
+        Some("AIR 設置不十分な SLIDE / HOLD 終点検出"),
+    ),
     (424, Some("Enter a real number."), Some("実数値を入力してください。")),
     (425, Some("Value must be greater than or equal to %1."), Some("%1 以上の値を入力してください。")),
     (426, Some("Enabled"), Some("有効")),
@@ -210,11 +218,15 @@ pub(super) const STRINGS: &[(u16, Option<&str>, Option<&str>)] = &[
         Some(
             "Enter the timeline ID to use calculating a position of bar lines and an rolling speed of AIR texture.\nNormally is 0.",
         ),
-        Some("小節線の位置や AIR ノーツテクスチャの流速の計算に使用されるタイムライン番号を指定します。\n通常は 0 です。"),
+        Some(
+            "小節線の位置や AIR ノーツテクスチャの流速の計算に使用されるタイムライン番号を指定します。\n通常は 0 です。",
+        ),
     ),
     (
         467,
-        Some("If this is tutorial chart, set this field to Enabled.\nSome of the notes judging specifications will change."),
+        Some(
+            "If this is tutorial chart, set this field to Enabled.\nSome of the notes judging specifications will change.",
+        ),
         Some("チュートリアル譜面かどうかを指定します。\n一部のノーツの判定仕様が変わります。"),
     ),
     (
@@ -266,7 +278,9 @@ pub(super) const STRINGS: &[(u16, Option<&str>, Option<&str>)] = &[
         Some(
             "Enter the filename of the background image to display in the playing screen.\nWhen this field is empty, the simulator displays its default background.",
         ),
-        Some("プレイ画面の背景に表示される画像のファイル名を指定します。\n空欄の場合はシミュレーター既定の背景が表示されます。"),
+        Some(
+            "プレイ画面の背景に表示される画像のファイル名を指定します。\n空欄の場合はシミュレーター既定の背景が表示されます。",
+        ),
     ),
     (
         477,
@@ -370,7 +384,9 @@ pub(super) const STRINGS: &[(u16, Option<&str>, Option<&str>)] = &[
         Some(
             "Specify the ID of 3D scene to display in the playing screen.\nBackground 3D scene will be given priority over background image.",
         ),
-        Some("背景に設定する 3D シーン ID を設定します。\nここに指定した場合、背景画像/動画に指定した内容は無視されます。"),
+        Some(
+            "背景に設定する 3D シーン ID を設定します。\nここに指定した場合、背景画像/動画に指定した内容は無視されます。",
+        ),
     ),
     (520, Some("Field background 3D scene ID"), Some("フィールド背景 3D シーン")),
     (
@@ -507,7 +523,11 @@ pub(super) const STRINGS: &[(u16, Option<&str>, Option<&str>)] = &[
         ),
     ),
     (592, Some("Unplayable notes outside the field"), Some("プレイ不可なフィールド外ノーツ")),
-    (593, Some("Notes extend completely beyond the playable area"), Some("ノーツがプレイ可能な領域から完全にはみ出しています")),
+    (
+        593,
+        Some("Notes extend completely beyond the playable area"),
+        Some("ノーツがプレイ可能な領域から完全にはみ出しています"),
+    ),
     (10000, Some("RESOURCE_V1"), Some("RESOURCE_V1")),
     (16001, Some("You should select an image!"), Some("イメージを選択してください。")),
     (16002, Some("You should enter a text!"), Some("テキストを入力してください。")),
@@ -651,8 +671,16 @@ pub(super) const STRINGS: &[(u16, Option<&str>, Option<&str>)] = &[
     (17041, Some("&Auto Hide"), Some("自動的に隠す(&A)")),
     (17042, Some("&Hide"), Some("非表示(&H)")),
     (17043, Some("Active Files"), Some("アクティブなファイル")),
-    (17081, Some("Show Quick Access Toolbar Below the Ribbon"), Some("クイック アクセス ツール バーをリボンの下に表示する")),
-    (17082, Some("Show Quick Access Toolbar Above the Ribbon"), Some("クイック アクセス ツール バーをリボンの上に表示する")),
+    (
+        17081,
+        Some("Show Quick Access Toolbar Below the Ribbon"),
+        Some("クイック アクセス ツール バーをリボンの下に表示する"),
+    ),
+    (
+        17082,
+        Some("Show Quick Access Toolbar Above the Ribbon"),
+        Some("クイック アクセス ツール バーをリボンの上に表示する"),
+    ),
     (17083, Some("Add to Quick Access Toolbar"), Some("クイック アクセス ツール バーに追加")),
     (17084, Some("Remove from Quick Access Toolbar"), Some("クイック アクセス ツール バーから削除")),
     (17085, Some("Customize Quick Access Toolbar..."), Some("クイック アクセス ツール バーのカスタマイズ...")),
@@ -710,7 +738,11 @@ pub(super) const STRINGS: &[(u16, Option<&str>, Option<&str>)] = &[
         Some("FLICK ノーツ。自動演奏時のエフェクトの方向は [属性編集モード] で変更できます。\nFLICK"),
     ),
     (32796, Some("HOLD Note\nHOLD"), Some("HOLD ノーツ\nHOLD")),
-    (32797, Some("SLIDE Begin / Control Note\nSLIDE Begin / Control"), Some("SLIDE 始点 / 制御点ノーツ\nSLIDE 始点 / 制御点")),
+    (
+        32797,
+        Some("SLIDE Begin / Control Note\nSLIDE Begin / Control"),
+        Some("SLIDE 始点 / 制御点ノーツ\nSLIDE 始点 / 制御点"),
+    ),
     (32798, Some("SLIDE Control Note\nSLIDE Control"), Some("SLIDE 中継点ノーツ\nSLIDE 中継点")),
     (32799, Some("AIR-UP Note\nAIR-UP"), Some("AIR-UP ノーツ\nAIR-UP")),
     (32800, Some("AIR-UP LEFT Note\nAIR-UP LEFT"), Some("AIR-UP LEFT ノーツ\nAIR-UP LEFT")),
@@ -734,7 +766,11 @@ pub(super) const STRINGS: &[(u16, Option<&str>, Option<&str>)] = &[
     (32811, Some("DAMAGE Note\nDAMAGE"), Some("DAMAGE ノーツ\nDAMAGE")),
     (32813, Some("Snap grid interval\nSnap Grid Interval"), Some("ノーツ配置間隔\nノーツ配置間隔")),
     (32814, Some("Change timeline\nChange Timeline"), Some("タイムライン表示切替\nタイムライン表示切替")),
-    (32824, Some("Delete selected events\nDelete Selected Events"), Some("選択範囲内のイベントを削除\n選択イベント削除")),
+    (
+        32824,
+        Some("Delete selected events\nDelete Selected Events"),
+        Some("選択範囲内のイベントを削除\n選択イベント削除"),
+    ),
     (
         32826,
         Some("Paste flipped Clipboard contents\nPaste flipped"),
@@ -775,14 +811,26 @@ pub(super) const STRINGS: &[(u16, Option<&str>, Option<&str>)] = &[
         Some("Split control notes or step notes of SLIDEs\nSplit SLIDE"),
         Some("SLIDE の中継点 / 制御点部分で分割\nSLIDE 分割"),
     ),
-    (32850, Some("Scale the time of selected notes\nScale Time"), Some("選択ノーツの時間を拡大 / 縮小\n時間軸拡大 / 縮小")),
-    (32852, Some("Insert an event of changing BPM\nBPM Change Event"), Some("BPM を変更するイベントを挿入\nBPM 変更イベント")),
+    (
+        32850,
+        Some("Scale the time of selected notes\nScale Time"),
+        Some("選択ノーツの時間を拡大 / 縮小\n時間軸拡大 / 縮小"),
+    ),
+    (
+        32852,
+        Some("Insert an event of changing BPM\nBPM Change Event"),
+        Some("BPM を変更するイベントを挿入\nBPM 変更イベント"),
+    ),
     (
         32856,
         Some("Insert scroll speed change event\nScroll Speed Change Event"),
         Some("譜面速度を変更するイベントを挿入\n譜面速度変更イベント"),
     ),
-    (32858, Some("Insert time signature event\nTime Signature Event"), Some("拍子を変更するイベントを挿入\n拍子変更イベント")),
+    (
+        32858,
+        Some("Insert time signature event\nTime Signature Event"),
+        Some("拍子を変更するイベントを挿入\n拍子変更イベント"),
+    ),
     (32860, Some("Insert curved SLIDE\nCurved SLIDE"), Some("曲線 SLIDE を挿入\n曲線 SLIDE")),
     (32899, Some("Enable \nMetronome"), Some("拍ごとに打つメトロノームを有効にする\nメトロノーム")),
     (
@@ -802,7 +850,11 @@ pub(super) const STRINGS: &[(u16, Option<&str>, Option<&str>)] = &[
         Some("Copy the selected events and put it on the Clipboard\nCopy Events"),
         Some("選択範囲内のイベントをコピーしてクリップボードに保存\nイベントをコピー"),
     ),
-    (32933, Some("Split the working window vertically\nSplit View"), Some("作業中の画面を左右を分割して表示\n左右分割表示")),
+    (
+        32933,
+        Some("Split the working window vertically\nSplit View"),
+        Some("作業中の画面を左右を分割して表示\n左右分割表示"),
+    ),
     (
         32938,
         Some("Calculate combo using the original game specifications\nCalculate Combo"),
@@ -845,10 +897,16 @@ pub(super) const STRINGS: &[(u16, Option<&str>, Option<&str>)] = &[
     ),
     (
         32956,
-        Some("Insert a marker for instructing where to break  measures when it's converted to a image.\nBreaking Marker"),
+        Some(
+            "Insert a marker for instructing where to break  measures when it's converted to a image.\nBreaking Marker",
+        ),
         Some("譜面画像化時に小節の改行を指示するためのマーカーを挿入\n改行マーカー"),
     ),
-    (32958, Some("Create course for course mode\nCreate Course"), Some("コースモード用のコースを作成します\nコース作成")),
+    (
+        32958,
+        Some("Create course for course mode\nCreate Course"),
+        Some("コースモード用のコースを作成します\nコース作成"),
+    ),
     (
         32995,
         Some("Delete selected child notes\nDelete Selected Child Notes"),
@@ -881,15 +939,27 @@ pub(super) const STRINGS: &[(u16, Option<&str>, Option<&str>)] = &[
         Some("Display a judging area of SLIDEs\nDisplay SLIDE judging area"),
         Some("SLIDE の判定圏を表示します\nSLIDE 判定圏表示"),
     ),
-    (33052, Some("Split control notes of AIR-CRUSH\nSplit AIR-CRUSH"), Some("AIR-CRUSH 制御点部分で分割\nAIR-CRUSH 線分割")),
-    (33053, Some("Split control notes of AIR-CRUSH\nSplit AIR-CRUSH"), Some("AIR-CRUSH 制御点部分で分割\nAIR-CRUSH 分割")),
+    (
+        33052,
+        Some("Split control notes of AIR-CRUSH\nSplit AIR-CRUSH"),
+        Some("AIR-CRUSH 制御点部分で分割\nAIR-CRUSH 線分割"),
+    ),
+    (
+        33053,
+        Some("Split control notes of AIR-CRUSH\nSplit AIR-CRUSH"),
+        Some("AIR-CRUSH 制御点部分で分割\nAIR-CRUSH 分割"),
+    ),
     (57344, Some("Margrete"), Some("Margrete")),
     (57345, Some("Ready"), Some("準備完了")),
     (57600, Some("Create a new chart\nNew"), Some("新しい譜面を作成\n新規作成")),
     (57601, Some("Open an existing chart\nOpen"), Some("既存の譜面を開く\n開く")),
     (57602, Some("Close the active document\nClose"), Some("作業中のドキュメントを閉じる\n閉じる")),
     (57603, Some("Save the active chart\nSave"), Some("作業中の譜面を上書きして保存\n保存")),
-    (57604, Some("Save the active chart with a new name\nSave As"), Some("作業中の譜面を新しい名前で保存\n名前をつけて保存")),
+    (
+        57604,
+        Some("Save the active chart with a new name\nSave As"),
+        Some("作業中の譜面を新しい名前で保存\n名前をつけて保存"),
+    ),
     (57616, Some("Open this chart"), Some("指定の譜面を開く")),
     (57617, Some("Open this document"), Some("指定のドキュメントを開く")),
     (57618, Some("Open this document"), Some("指定のドキュメントを開く")),
@@ -933,7 +1003,11 @@ pub(super) const STRINGS: &[(u16, Option<&str>, Option<&str>)] = &[
     ),
     (57665, Some("Quit the application\nQuit"), Some("アプリケーションを終了\n終了")),
     (57680, Some("Switch to the next window pane\nNext Pane"), Some("次のウィンドウに切り替える\n次のペイン")),
-    (57681, Some("Switch back to the previous window pane\nPrevious Pane"), Some("前のウィンドウに切り替える\n前のペイン")),
+    (
+        57681,
+        Some("Switch back to the previous window pane\nPrevious Pane"),
+        Some("前のウィンドウに切り替える\n前のペイン"),
+    ),
     (58112, Some("Close Print Preview\n&Close"), Some("印刷プレビューを閉じる\n&閉じる")),
     (
         58113,
@@ -1009,7 +1083,9 @@ pub(super) const STRINGS: &[(u16, Option<&str>, Option<&str>)] = &[
     (
         61707,
         Some("System registry entries have been removed and the INI file (if any) was deleted."),
-        Some("システム レジストリ エントリは削除されています。また、INI ファイルがある場合は、INI ファイルも削除されました。"),
+        Some(
+            "システム レジストリ エントリは削除されています。また、INI ファイルがある場合は、INI ファイルも削除されました。",
+        ),
     ),
     (
         61708,
@@ -1056,8 +1132,16 @@ pub(super) const STRINGS: &[(u16, Option<&str>, Option<&str>)] = &[
         Some("Unable to write to %1, it is read-only or opened by someone else."),
         Some("%1 は使用中または読み取り専用のため、書き込めません。"),
     ),
-    (61733, Some("Encountered an unexpected error while reading %1."), Some("%1 の読み取り中に予期しないエラーが発生しました。")),
-    (61734, Some("Encountered an unexpected error while writing %1."), Some("%1 の書き込み中に予期しないエラーが発生しました。")),
+    (
+        61733,
+        Some("Encountered an unexpected error while reading %1."),
+        Some("%1 の読み取り中に予期しないエラーが発生しました。"),
+    ),
+    (
+        61734,
+        Some("Encountered an unexpected error while writing %1."),
+        Some("%1 の書き込み中に予期しないエラーが発生しました。"),
+    ),
     (61744, Some("%1: %2\nContinue running script?"), Some("%1: %2\nスクリプトの実行を続行しますか?")),
     (61745, Some("Dispatch exception: %1"), Some("ディスパッチの例外: %1")),
     (61836, Some("Unable to read write-only property."), Some("書き込み専用プロパティからは読み取れません。")),
@@ -1066,7 +1150,11 @@ pub(super) const STRINGS: &[(u16, Option<&str>, Option<&str>)] = &[
     (61841, Some("Mail system DLL is invalid."), Some("メール システム DLL が無効です。")),
     (61842, Some("Send Mail failed to send message."), Some("メールの送信に失敗しました。")),
     (61856, Some("No error occurred."), Some("エラーはありませんでした。")),
-    (61857, Some("An unknown error occurred while accessing %1."), Some("%1 へのアクセス中に不明なエラーが発生しました。")),
+    (
+        61857,
+        Some("An unknown error occurred while accessing %1."),
+        Some("%1 へのアクセス中に不明なエラーが発生しました。"),
+    ),
     (61858, Some("%1 was not found."), Some("%1 が見つかりませんでした。")),
     (61859, Some("%1 contains an incorrect path."), Some("%1 に正しくないパスが含まれています。")),
     (
@@ -1096,12 +1184,24 @@ pub(super) const STRINGS: &[(u16, Option<&str>, Option<&str>)] = &[
         Some("Encountered a hardware I/O error while accessing %1."),
         Some("%1 へのアクセス中にハードウェア I/O エラーが報告されました。"),
     ),
-    (61867, Some("Encountered a sharing violation while accessing %1."), Some("%1 へのアクセス中に共有違反が発生しました。")),
-    (61868, Some("Encountered a locking violation while accessing %1."), Some("%1 へのアクセス中にロック違反が発生しました。")),
+    (
+        61867,
+        Some("Encountered a sharing violation while accessing %1."),
+        Some("%1 へのアクセス中に共有違反が発生しました。"),
+    ),
+    (
+        61868,
+        Some("Encountered a locking violation while accessing %1."),
+        Some("%1 へのアクセス中にロック違反が発生しました。"),
+    ),
     (61869, Some("Disk full while accessing %1."), Some("%1 へのアクセス中にディスクがいっぱいになりました。")),
     (61870, Some("Attempted to access %1 past its end."), Some("%1 の末尾以降にアクセスしようとしました。")),
     (61872, Some("No error occurred."), Some("エラーはありませんでした。")),
-    (61873, Some("An unknown error occurred while accessing %1."), Some("%1 へのアクセス中に不明なエラーが発生しました。")),
+    (
+        61873,
+        Some("An unknown error occurred while accessing %1."),
+        Some("%1 へのアクセス中に不明なエラーが発生しました。"),
+    ),
     (61874, Some("Attempted to write to the reading %1."), Some("%1 の読み取り中に書き込もうとしました。")),
     (61875, Some("Attempted to access %1 past its end."), Some("%1 の末尾以降にアクセスしようとしました。")),
     (61876, Some("Attempted to read from the writing %1."), Some("%1 へ書き込み中に読み取ろうとしました。")),
@@ -1112,7 +1212,11 @@ pub(super) const STRINGS: &[(u16, Option<&str>, Option<&str>)] = &[
     (62177, Some("Uncheck"), Some("オフ")),
     (62178, Some("Check"), Some("オン")),
     (62179, Some("Mixed"), Some("混合")),
-    (62180, Some("One or more auto-saved documents were found."), Some("1 つ以上の自動保存されたドキュメントが見つかりました。")),
+    (
+        62180,
+        Some("One or more auto-saved documents were found."),
+        Some("1 つ以上の自動保存されたドキュメントが見つかりました。"),
+    ),
     (
         62181,
         Some(
@@ -1139,7 +1243,9 @@ pub(super) const STRINGS: &[(u16, Option<&str>, Option<&str>)] = &[
     (
         62184,
         Some("Recover the auto-saved documents\nOpen the auto-saved versions instead of the explicitly saved versions"),
-        Some("自動保存されたドキュメントを復元する\n手動で保存したドキュメントではなく、自動保存されたドキュメントを開きます。"),
+        Some(
+            "自動保存されたドキュメントを復元する\n手動で保存したドキュメントではなく、自動保存されたドキュメントを開きます。",
+        ),
     ),
     (
         62185,
@@ -1166,7 +1272,12 @@ pub(super) const DIALOGS: &[(u16, &[(&str, &str)])] = &[
     (106, &[("Basic Info", "基本情報")]),
     (
         316,
-        &[("Insert BPM change event", "BPM 変更イベント挿入"), ("BPM:", "BPM:"), ("Confirm", "確定"), ("Cancel", "キャンセル")],
+        &[
+            ("Insert BPM change event", "BPM 変更イベント挿入"),
+            ("BPM:", "BPM:"),
+            ("Confirm", "確定"),
+            ("Cancel", "キャンセル"),
+        ],
     ),
     (
         317,

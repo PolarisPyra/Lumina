@@ -1,0 +1,384 @@
+diff --git a/gpui-pre-0.3.14/src/platform.rs b/gpui-pre-0.3.14/src/platform.rs
+index 154e5f6..7e75244 100644
+--- a/gpui-pre-0.3.14/src/platform.rs
++++ b/gpui-pre-0.3.14/src/platform.rs
+@@ -3187,6 +3187,78 @@ pub enum CursorStyle {
+     /// A cursor indicating that the operation will result in a context menu
+     /// corresponds to the CSS cursor value `context-menu`
+     ContextualMenu,
++
++    /// An image registered with [`register_cursor_image`] (margrete patch, see
++    /// `vendor/README.md`). Only the Linux platforms show it; the others show the arrow.
++    #[strum(disabled)]
++    Image(CursorImageId),
++}
++
++/// Names an image registered with [`register_cursor_image`].
++#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
++pub struct CursorImageId(u32);
++
++/// The pixels of a cursor.
++#[derive(Clone, Debug)]
++pub struct CursorImage {
++    /// Width in pixels.
++    pub width: u32,
++    /// Height in pixels.
++    pub height: u32,
++    /// The pixel at the pointer, from the top left.
++    pub hotspot: (u32, u32),
++    /// Pixels per logical pixel. The size and the hotspot must be multiples of it, as a
++    /// Wayland buffer scale requires.
++    pub scale: u32,
++    /// Rows of premultiplied pixels, top first, each pixel a little-endian `0xAARRGGBB`
++    /// (bytes B, G, R, A).
++    pub bgra: Vec<u8>,
++}
++
++static CURSOR_IMAGES: std::sync::RwLock<Vec<Arc<CursorImage>>> =
++    std::sync::RwLock::new(Vec::new());
++
++/// Registers `image` for the life of the process and returns the cursor style showing it.
++///
++/// # Panics
++///
++/// If `bgra` does not hold `width * height` pixels, the hotspot is outside the image, or the
++/// size or hotspot is not a multiple of the scale.
++pub fn register_cursor_image(image: CursorImage) -> CursorStyle {
++    assert_eq!(
++        image.bgra.len(),
++        (image.width * image.height * 4) as usize,
++        "cursor image size"
++    );
++    assert!(
++        image.hotspot.0 < image.width && image.hotspot.1 < image.height,
++        "cursor hotspot"
++    );
++    let scale = image.scale.max(1);
++    assert!(
++        [image.width, image.height, image.hotspot.0, image.hotspot.1]
++            .iter()
++            .all(|value| value % scale == 0),
++        "cursor image not aligned to its scale"
++    );
++    let mut images = CURSOR_IMAGES
++        .write()
++        .unwrap_or_else(|error| error.into_inner());
++    images.push(Arc::new(image));
++    CursorStyle::Image(CursorImageId(images.len() as u32 - 1))
++}
++
++/// Returns the image registered under `id`, for the platform crates.
++///
++/// # Panics
++///
++/// If `id` was not returned by [`register_cursor_image`] in this process.
++#[doc(hidden)]
++pub fn cursor_image(id: CursorImageId) -> Arc<CursorImage> {
++    let images = CURSOR_IMAGES
++        .read()
++        .unwrap_or_else(|error| error.into_inner());
++    Arc::clone(&images[id.0 as usize])
+ }
+ 
+ /// A clipboard item that should be copied to the clipboard
+diff --git a/gpui-pre-linux-0.3.14/src/linux/platform.rs b/gpui-pre-linux-0.3.14/src/linux/platform.rs
+index c9bbd2d..6e82027 100644
+--- a/gpui-pre-linux-0.3.14/src/linux/platform.rs
++++ b/gpui-pre-linux-0.3.14/src/linux/platform.rs
+@@ -1387,6 +1387,12 @@ pub(super) fn cursor_style_to_icon_names(style: CursorStyle) -> &'static [&'stat
+         CursorStyle::DragLink => &["alias"],
+         CursorStyle::DragCopy => &["copy"],
+         CursorStyle::ContextualMenu => &["context-menu"],
++        CursorStyle::Image(_) => {
++            #[cfg(debug_assertions)]
++            panic!("CursorStyle::Image should be handled separately in the client");
++            #[cfg(not(debug_assertions))]
++            &[DEFAULT_CURSOR_ICON_NAME]
++        }
+     }
+ }
+ 
+diff --git a/gpui-pre-linux-0.3.14/src/linux/wayland.rs b/gpui-pre-linux-0.3.14/src/linux/wayland.rs
+index cbc962b..c1d5f6e 100644
+--- a/gpui-pre-linux-0.3.14/src/linux/wayland.rs
++++ b/gpui-pre-linux-0.3.14/src/linux/wayland.rs
+@@ -38,5 +38,11 @@ pub(super) fn to_shape(style: CursorStyle) -> Shape {
+         CursorStyle::DragLink => Shape::Alias,
+         CursorStyle::DragCopy => Shape::Copy,
+         CursorStyle::ContextualMenu => Shape::ContextMenu,
++        CursorStyle::Image(_) => {
++            #[cfg(debug_assertions)]
++            panic!("CursorStyle::Image should be handled separately in the client");
++            #[cfg(not(debug_assertions))]
++            Shape::Default
++        }
+     }
+ }
+diff --git a/gpui-pre-linux-0.3.14/src/linux/wayland/client.rs b/gpui-pre-linux-0.3.14/src/linux/wayland/client.rs
+index a483f4a..9f30cb0 100644
+--- a/gpui-pre-linux-0.3.14/src/linux/wayland/client.rs
++++ b/gpui-pre-linux-0.3.14/src/linux/wayland/client.rs
+@@ -850,6 +850,13 @@ impl WaylandClientState {
+             return;
+         };
+         let serial = self.serial_tracker.get(SerialKind::MouseEnter);
++        if let CursorStyle::Image(id) = style {
++            if let Some(wl_pointer) = self.wl_pointer.clone() {
++                self.cursor
++                    .set_image(&wl_pointer, serial.as_raw(), &gpui::cursor_image(id));
++            }
++            return;
++        }
+         if let Some(cursor_shape_device) = &self.cursor_shape_device {
+             cursor_shape_device.set_shape(serial.as_raw(), to_shape(style));
+             return;
+@@ -1373,7 +1380,15 @@ impl WaylandConnection {
+         }
+ 
+         let serial = state.serial_tracker.get(SerialKind::MouseEnter);
+-        if let Some(cursor_shape_device) = &state.cursor_shape_device {
++        if let CursorStyle::Image(id) = style {
++            if state.mouse_focused_window.is_some()
++                && let Some(wl_pointer) = state.wl_pointer.clone()
++            {
++                state
++                    .cursor
++                    .set_image(&wl_pointer, serial.as_raw(), &gpui::cursor_image(id));
++            }
++        } else if let Some(cursor_shape_device) = &state.cursor_shape_device {
+             cursor_shape_device.set_shape(serial.as_raw(), to_shape(style));
+         } else if let Some(focused_window) = &state.mouse_focused_window {
+             // cursor-shape-v1 isn't supported, set the cursor using a surface.
+@@ -2388,7 +2403,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
+                     state.enter_token = None;
+                     state.restore_cursor_after_hide();
+                     if let Some(style) = state.cursor_style {
+-                        if let Some(cursor_shape_device) = &state.cursor_shape_device {
++                        if let CursorStyle::Image(id) = style {
++                            state
++                                .cursor
++                                .set_image(wl_pointer, serial, &gpui::cursor_image(id));
++                        } else if let Some(cursor_shape_device) = &state.cursor_shape_device {
+                             cursor_shape_device.set_shape(serial, to_shape(style));
+                         } else {
+                             let scale = window.primary_output_scale();
+diff --git a/gpui-pre-linux-0.3.14/src/linux/wayland/cursor.rs b/gpui-pre-linux-0.3.14/src/linux/wayland/cursor.rs
+index 2d66fed..aa91cd8 100644
+--- a/gpui-pre-linux-0.3.14/src/linux/wayland/cursor.rs
++++ b/gpui-pre-linux-0.3.14/src/linux/wayland/cursor.rs
+@@ -1,11 +1,15 @@
+-use crate::linux::Globals;
+ use crate::linux::{DEFAULT_CURSOR_ICON_NAME, log_cursor_icon_warning};
++use crate::linux::{Globals, WaylandClientStatePtr};
+ use anyhow::{Context as _, anyhow};
++use gpui::CursorImage;
+ use gpui_util::ResultExt;
++use std::io::Write as _;
++use std::os::fd::{AsFd as _, FromRawFd as _, OwnedFd};
+ 
+-use wayland_client::Connection;
++use wayland_client::protocol::wl_buffer::WlBuffer;
+ use wayland_client::protocol::wl_surface::WlSurface;
+-use wayland_client::protocol::{wl_pointer::WlPointer, wl_shm::WlShm};
++use wayland_client::protocol::{wl_pointer::WlPointer, wl_shm, wl_shm::WlShm};
++use wayland_client::{Connection, QueueHandle};
+ use wayland_cursor::{CursorImageBuffer, CursorTheme};
+ 
+ pub(crate) struct Cursor {
+@@ -15,6 +19,9 @@ pub(crate) struct Cursor {
+     surface: WlSurface,
+     shm: WlShm,
+     connection: Connection,
++    qh: QueueHandle<WaylandClientStatePtr>,
++    /// The buffer of the image last shown by [`Cursor::set_image`].
++    image_buffer: Option<WlBuffer>,
+ }
+ 
+ pub(crate) struct LoadedTheme {
+@@ -27,6 +34,9 @@ impl Drop for Cursor {
+     fn drop(&mut self) {
+         self.loaded_theme.take();
+         self.surface.destroy();
++        if let Some(buffer) = self.image_buffer.take() {
++            buffer.destroy();
++        }
+     }
+ }
+ 
+@@ -39,6 +49,8 @@ impl Cursor {
+             surface: globals.compositor.create_surface(&globals.qh, ()),
+             shm: globals.shm.clone(),
+             connection: connection.clone(),
++            qh: globals.qh.clone(),
++            image_buffer: None,
+         };
+         this.set_theme_internal(None);
+         this
+@@ -149,4 +161,54 @@ impl Cursor {
+         self.surface.damage(0, 0, width as i32, height as i32);
+         self.surface.commit();
+     }
++
++    /// Shows `image` as the cursor, from shared memory of its own.
++    pub fn set_image(&mut self, wl_pointer: &WlPointer, serial_id: u32, image: &CursorImage) {
++        let Some(buffer) = self
++            .image_buffer(image)
++            .context("Wayland: Failed to create a cursor image")
++            .log_err()
++        else {
++            return;
++        };
++        let scale = image.scale as i32;
++        self.surface.set_buffer_scale(scale);
++        wl_pointer.set_cursor(
++            serial_id,
++            Some(&self.surface),
++            image.hotspot.0 as i32 / scale,
++            image.hotspot.1 as i32 / scale,
++        );
++        self.surface.attach(Some(&buffer), 0, 0);
++        self.surface
++            .damage(0, 0, image.width as i32, image.height as i32);
++        self.surface.commit();
++        if let Some(old) = self.image_buffer.replace(buffer) {
++            old.destroy();
++        }
++    }
++
++    fn image_buffer(&self, image: &CursorImage) -> anyhow::Result<WlBuffer> {
++        // SAFETY: the name is a valid C string and the flags are valid.
++        let fd = unsafe { libc::memfd_create(c"gpui-cursor".as_ptr(), libc::MFD_CLOEXEC) };
++        anyhow::ensure!(fd >= 0, std::io::Error::last_os_error());
++        // SAFETY: `fd` was just opened and nothing else owns it.
++        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
++        let mut file = std::fs::File::from(fd);
++        file.write_all(&image.bgra)?;
++        let pool = self
++            .shm
++            .create_pool(file.as_fd(), image.bgra.len() as i32, &self.qh, ());
++        let buffer = pool.create_buffer(
++            0,
++            image.width as i32,
++            image.height as i32,
++            image.width as i32 * 4,
++            wl_shm::Format::Argb8888,
++            &self.qh,
++            (),
++        );
++        pool.destroy();
++        Ok(buffer)
++    }
+ }
+diff --git a/gpui-pre-linux-0.3.14/src/linux/x11/client.rs b/gpui-pre-linux-0.3.14/src/linux/x11/client.rs
+index e21f019..921395f 100644
+--- a/gpui-pre-linux-0.3.14/src/linux/x11/client.rs
++++ b/gpui-pre-linux-0.3.14/src/linux/x11/client.rs
+@@ -2092,6 +2092,14 @@ impl X11ClientState {
+             return *cursor;
+         }
+ 
++        if let CursorStyle::Image(id) = style {
++            let cursor = create_image_cursor(&self.xcb_connection, &gpui::cursor_image(id))
++                .context("X11: error while creating a cursor from an image")
++                .log_err();
++            self.cursor_cache.insert(style, cursor);
++            return cursor;
++        }
++
+         let result = 'outer: {
+             let mut errors = String::new();
+             let cursor_icon_names = cursor_style_to_icon_names(style);
+@@ -2593,6 +2601,67 @@ fn make_scroll_wheel_event(
+     }
+ }
+ 
++/// A cursor of `image`'s pixels (RENDER `CreateCursor` from an ARGB32 picture).
++fn create_image_cursor(
++    connection: &XCBConnection,
++    image: &gpui::CursorImage,
++) -> anyhow::Result<xproto::Cursor> {
++    use x11rb::protocol::render::ConnectionExt as _;
++
++    let formats = connection.render_query_pict_formats()?.reply()?;
++    let format = formats
++        .formats
++        .iter()
++        .find(|format| {
++            let direct = format.direct;
++            format.type_ == render::PictType::DIRECT
++                && format.depth == 32
++                && (direct.alpha_shift, direct.alpha_mask) == (24, 0xff)
++                && (direct.red_shift, direct.red_mask) == (16, 0xff)
++                && (direct.green_shift, direct.green_mask) == (8, 0xff)
++                && (direct.blue_shift, direct.blue_mask) == (0, 0xff)
++        })
++        .context("no ARGB32 picture format")?
++        .id;
++    // The image's pixels are little-endian; a big-endian server takes them the other way round.
++    let mut data = image.bgra.clone();
++    if connection.setup().image_byte_order == xproto::ImageOrder::MSB_FIRST {
++        data.chunks_exact_mut(4).for_each(<[u8]>::reverse);
++    }
++    let (width, height) = (image.width as u16, image.height as u16);
++    let root = connection.setup().roots[0].root;
++    let pixmap = connection.generate_id()?;
++    connection.create_pixmap(32, pixmap, root, width, height)?;
++    let gc = connection.generate_id()?;
++    connection.create_gc(gc, pixmap, &xproto::CreateGCAux::new())?;
++    connection.put_image(
++        xproto::ImageFormat::Z_PIXMAP,
++        pixmap,
++        gc,
++        width,
++        height,
++        0,
++        0,
++        0,
++        32,
++        &data,
++    )?;
++    connection.free_gc(gc)?;
++    let picture = connection.generate_id()?;
++    connection.render_create_picture(picture, pixmap, format, &render::CreatePictureAux::new())?;
++    let cursor = connection.generate_id()?;
++    connection.render_create_cursor(
++        cursor,
++        picture,
++        image.hotspot.0 as u16,
++        image.hotspot.1 as u16,
++    )?;
++    connection.render_free_picture(picture)?;
++    connection.free_pixmap(pixmap)?;
++    xcb_flush(connection);
++    Ok(cursor)
++}
++
+ fn create_invisible_cursor(
+     connection: &XCBConnection,
+ ) -> anyhow::Result<crate::linux::x11::client::xproto::Cursor> {
+diff --git a/gpui-pre-macos-0.3.14/src/window.rs b/gpui-pre-macos-0.3.14/src/window.rs
+index 2601fc5..3dfb05c 100644
+--- a/gpui-pre-macos-0.3.14/src/window.rs
++++ b/gpui-pre-macos-0.3.14/src/window.rs
+@@ -2785,6 +2785,8 @@ pub(crate) unsafe fn native_cursor(style: CursorStyle) -> *mut AnyObject {
+             CursorStyle::DragLink => msg_send![class!(NSCursor), dragLinkCursor],
+             CursorStyle::DragCopy => msg_send![class!(NSCursor), dragCopyCursor],
+             CursorStyle::ContextualMenu => msg_send![class!(NSCursor), contextualMenuCursor],
++            // Custom cursor images are only implemented on Linux.
++            CursorStyle::Image(_) => msg_send![class!(NSCursor), arrowCursor],
+         }
+     }
+ }
+diff --git a/gpui-pre-web-0.3.14/src/platform.rs b/gpui-pre-web-0.3.14/src/platform.rs
+index b496aa4..f8b9b89 100644
+--- a/gpui-pre-web-0.3.14/src/platform.rs
++++ b/gpui-pre-web-0.3.14/src/platform.rs
+@@ -590,6 +590,8 @@ impl Platform for WebPlatform {
+             CursorStyle::DragLink => "alias",
+             CursorStyle::DragCopy => "copy",
+             CursorStyle::ContextualMenu => "context-menu",
++            // Custom cursor images are only implemented on Linux.
++            CursorStyle::Image(_) => "default",
+         };
+ 
+         self.last_cursor_css.set(css_cursor);

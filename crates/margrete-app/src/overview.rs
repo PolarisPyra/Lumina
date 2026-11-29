@@ -114,7 +114,7 @@ impl Grid {
 }
 
 /// The last tick of any note in `notes`.
-fn last_tick(notes: &[Note]) -> i32 {
+pub(crate) fn last_tick(notes: &[Note]) -> i32 {
     notes.iter().map(|note| note.tick.0.max(last_tick(&note.children))).max().unwrap_or(0)
 }
 
@@ -247,13 +247,15 @@ impl Painter<'_> {
         let line = self.window.text_system().shape_line(text.into(), px(NUMBER_HEIGHT), &[run], None);
         let origin = self.at(right - f32::from(line.width), y - NUMBER_HEIGHT - 1.0);
         // A number that cannot be rasterized is left out.
-        line.paint(origin, px(NUMBER_HEIGHT), self.window, self.cx).ok();
+        line.paint(origin, px(NUMBER_HEIGHT), gpui::TextAlign::Left, None, self.window, self.cx).ok();
     }
 
     /// One note and its children: a mark for each ground note and each head of a long note,
     /// and a band for each visible part of a long note's body.
     fn note_tree(&mut self, chart: &Chart, grid: &Grid, visible_end_col: i32, note: &Note) {
-        let Some(bgr) = kind_color(note.kind) else { return };
+        let Some(bgr) = kind_color(note.kind) else {
+            return;
+        };
         let long = matches!(
             note.kind,
             NoteKind::Hold | NoteKind::Slide | NoteKind::AirHold | NoteKind::AirSlide | NoteKind::AirCrush
@@ -356,7 +358,14 @@ impl Painter<'_> {
             let (left, right) = (grid.left(column) - 1.0, grid.left(column) + grid.column_width() + 1.0);
             let frame = Bounds::from_corners(self.at(left, high), self.at(right, low));
             let fill = colorref(palette::HOT, palette::HOT_ALPHA / 2.0);
-            self.window.paint_quad(quad(frame, px(0.0), fill, px(1.0), colorref(palette::HOT, 1.0), BorderStyle::default()));
+            self.window.paint_quad(quad(
+                frame,
+                px(0.0),
+                fill,
+                px(1.0),
+                colorref(palette::HOT, 1.0),
+                BorderStyle::default(),
+            ));
         }
     }
 }

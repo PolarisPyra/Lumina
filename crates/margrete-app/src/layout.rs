@@ -163,7 +163,8 @@ impl Layout {
         #[expect(clippy::cast_precision_loss, reason = "pixels are far below the 2^24 limit of f32")]
         let share = (x - right) as f32 / (left - right) as f32;
         #[expect(clippy::cast_possible_truncation, reason = "the share is clamped to the height range")]
-        let height = (f64::from(share) * f64::from(MAX_AIR_HEIGHT)).clamp(0.0, f64::from(MAX_AIR_HEIGHT)).floor() as i32;
+        let height =
+            (f64::from(share) * f64::from(MAX_AIR_HEIGHT)).clamp(0.0, f64::from(MAX_AIR_HEIGHT)).floor() as i32;
         Some(height / HEIGHT_STEP * HEIGHT_STEP)
     }
 

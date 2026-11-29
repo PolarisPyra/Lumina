@@ -4439,7 +4439,7 @@ fn paint_marquee_text(
     });
     let text_w = f32::from(shaped.width);
     if text_w <= max_w || speed_px_per_sec <= 0.1 {
-        let _ = shaped.paint(pos, px(font_size * 1.2), window, cx);
+        let _ = shaped.paint(pos, px(font_size * 1.2), gpui::TextAlign::Left, None, window, cx);
         return;
     }
     let gap = font_size * 2.5;
@@ -4448,8 +4448,8 @@ fn paint_marquee_text(
     let scroll_dur = cycle_dist / speed_px_per_sec;
     let t = anim_time.rem_euclid(pause + scroll_dur);
     let offset = if t < pause { 0.0 } else { (t - pause) * speed_px_per_sec };
-    let _ = shaped.paint(point(pos.x - px(offset), pos.y), px(font_size * 1.2), window, cx);
-    let _ = shaped.paint(point(pos.x - px(offset - cycle_dist), pos.y), px(font_size * 1.2), window, cx);
+    let _ = shaped.paint(point(pos.x - px(offset), pos.y), px(font_size * 1.2), gpui::TextAlign::Left, None, window, cx);
+    let _ = shaped.paint(point(pos.x - px(offset - cycle_dist), pos.y), px(font_size * 1.2), gpui::TextAlign::Left, None, window, cx);
 }
 
 /// Formats a score with comma separators and no leading zeros (`976,480` or `0`) into a stack buffer.
@@ -4498,7 +4498,7 @@ fn paint_left_text(
         let run = TextRun { len: text.len(), font: ui_font(weight), color, background_color: None, underline: None, strikethrough: None };
         window.text_system().shape_line(SharedString::from(text.to_owned()), px(font_size), &[run], None)
     });
-    let _ = shaped.paint(pos, px(font_size * 1.2), window, cx);
+    let _ = shaped.paint(pos, px(font_size * 1.2), gpui::TextAlign::Left, None, window, cx);
 }
 
 fn paint_centered_text(
@@ -4517,7 +4517,7 @@ fn paint_centered_text(
         window.text_system().shape_line(SharedString::from(text.to_owned()), px(font_size), &[run], None)
     });
     let origin = point(center.x - shaped.width * 0.5, center.y - px(font_size * 0.5));
-    let _ = shaped.paint(origin, px(font_size * 1.2), window, cx);
+    let _ = shaped.paint(origin, px(font_size * 1.2), gpui::TextAlign::Left, None, window, cx);
 }
 
 #[cfg(test)]

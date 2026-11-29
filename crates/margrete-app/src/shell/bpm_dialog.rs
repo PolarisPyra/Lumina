@@ -4,32 +4,44 @@
 //! Rendered inside the main window as an occluded modal overlay (matching [`super::prompt`]) so
 //! it opens instantaneously without creating a second GPU swapchain or stuttering under Wayland.
 //! Decodes the chart's BGM once on a background thread and caches the mono PCM so changing the
-//! Min/Max BPM range or picking a preset re-analyzes without re-decoding.
+//! Min/Max BPM range or picking a preset re-analyzes without re-decoding. The panel is an overlay
+//! surface of the design system holding gpui-kit's inputs, buttons, spinner and check box.
 
-// Rust guideline compliant 2026-10-09
+// Rust guideline compliant 2026-11-28
 
+use std::fmt;
 use std::path::PathBuf;
 
+use gpui::assets::IconName;
+use gpui::component::button::{Button, ButtonVariants as _};
+use gpui::component::checkbox::Checkbox;
+use gpui::component::dialog::DialogFooter;
+use gpui::component::input::{Input, InputEvent, InputState};
+use gpui::component::spinner::Spinner;
+use gpui::component::{Disableable as _, Selectable as _, Sizable as _, ThemeStyled as _, h_flex, v_flex};
 use gpui::{
-    App, BoxShadow, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, MouseMoveEvent, PromptLevel, ScrollWheelEvent,
-    WeakEntity, Window, div, hsla, point, prelude::*, px, rgb, rgba,
+    App, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseMoveEvent, ScrollEvent, SharedString,
+    Subscription, WeakEntity, Window, div, prelude::*, px,
 };
 use margrete_audio::bpm::{self, BpmAnalysis, BpmOptions, DecodedAudio};
 use margrete_edit::events;
 use margrete_model::Tick;
 
 use super::Shell;
-use super::menubar::{
-    ACCENT_BG, ACCENT_BORDER, ACCENT_INK, CHROME_BG, CHROME_BORDER, HOVER_BG, INK_MUTED, INK_PRIMARY, PILL_BG, PRESSED_BG,
-    SURFACE, SURFACE_BORDER, TRAY_BG, TRAY_BORDER, runs,
-};
 use super::playback::resolve_music_path;
-use super::snap_dialog::{CLOSE_ACTIVE, CLOSE_HOVER, DIALOG_INNER_RADIUS, DIALOG_RADIUS, Edit, edit_line};
+use crate::i18n;
+use crate::kit::{Tone, TypeScale as _, radius, size, ui};
 
-/// Modal panel width in pixels.
-const PANEL_WIDTH: f32 = 424.0;
-/// Dimmed backdrop color behind the modal panel.
-const BACKDROP: u32 = 0x0000_00a8;
+/// Width of a Min/Max BPM input in pixels.
+const RANGE_INPUT_WIDTH: f32 = 64.0;
+/// Width of the row labels ("Range", "Presets") in pixels.
+const ROW_LABEL_WIDTH: f32 = 64.0;
+/// Height in pixels of the line kept for a range error.
+const ERROR_HEIGHT: f32 = 16.0;
+/// Height in pixels of the result card.
+const RESULT_HEIGHT: f32 = 56.0;
+/// Height in pixels of the area the result or the status takes.
+const CONTENT_HEIGHT: f32 = 128.0;
 /// Allowed bounds for user-entered Min/Max BPM search range.
 const RANGE_BOUNDS: (f64, f64) = (20.0, 600.0);
 /// Default BPM search range: `120–239` satisfies `max < 2 * min`, preventing half-time octave
@@ -39,29 +51,6 @@ const DEFAULT_RANGE: BpmOptions = BpmOptions { min_bpm: 120.0, max_bpm: 239.0 };
 /// The first three satisfy `max < 2 * min` (octave-free); the fourth is a wide fallback.
 const RANGE_PRESETS: [(&str, f64, f64); 4] =
     [("80–159", 80.0, 159.0), ("120–239", 120.0, 239.0), ("160–319", 160.0, 319.0), ("60–240", 60.0, 240.0)];
-/// Inline validation error color.
-const ERROR_TEXT: u32 = 0xfc_a5a5;
-/// Runs of the 10x10 close cross.
-const CLOSE_CROSS: [(u8, u8, u8); 16] = [
-    (0, 0, 2),
-    (8, 0, 2),
-    (0, 1, 3),
-    (7, 1, 3),
-    (1, 2, 3),
-    (6, 2, 3),
-    (2, 3, 6),
-    (3, 4, 4),
-    (3, 5, 4),
-    (2, 6, 6),
-    (1, 7, 3),
-    (6, 7, 3),
-    (0, 8, 3),
-    (7, 8, 3),
-    (0, 9, 2),
-    (8, 9, 2),
-];
-/// Runs of the check mark.
-const CHECK_MARK: [(u8, u8, u8); 8] = [(9, 4, 1), (8, 5, 2), (3, 6, 1), (7, 6, 2), (3, 7, 2), (6, 7, 2), (4, 8, 3), (5, 9, 1)];
 
 #[derive(Debug)]
 enum State {
@@ -70,30 +59,114 @@ enum State {
     Ready { analysis: BpmAnalysis, bpm: f64 },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActiveField {
-    None,
-    MinBpm,
-    MaxBpm,
-}
-
 /// In-window modal dialog for `Tools > BPM Analyze`.
-#[derive(Debug)]
+///
+/// The Min/Max BPM fields are gpui-kit [`Input`]s that accept digits and `.`; Enter in either
+/// analyzes the range again, Enter elsewhere in the dialog applies the result, and Escape closes
+/// it.
 pub(super) struct BpmDialog {
     shell: WeakEntity<Shell>,
     file_name: String,
     audio: Option<DecodedAudio>,
     state: State,
-    min_edit: Edit,
-    max_edit: Edit,
-    active_field: ActiveField,
+    min_input: Entity<InputState>,
+    max_input: Entity<InputState>,
     range_error: Option<&'static str>,
     generation: u64,
     apply_offset: bool,
-    focus: FocusHandle,
+    /// The panel's own focus, which the main window gives it when it opens.
+    pub(super) focus: FocusHandle,
+    _subscriptions: [Subscription; 2],
+}
+
+impl fmt::Debug for BpmDialog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BpmDialog")
+            .field("file_name", &self.file_name)
+            .field("state", &self.state)
+            .field("range_error", &self.range_error)
+            .field("generation", &self.generation)
+            .field("apply_offset", &self.apply_offset)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whether `text` holds only what a Min/Max BPM field accepts: digits and `.`.
+fn accepts_range_text(text: &str) -> bool {
+    text.chars().all(|c| c.is_ascii_digit() || c == '.')
+}
+
+/// The message for Min/Max fields that do not hold numbers.
+fn invalid_range() -> &'static str {
+    i18n::ui("Enter valid Min and Max BPM.", "最小と最大の BPM を正しく入力してください。")
+}
+
+/// The search range in the Min/Max fields, or the message to show under them.
+fn parse_range(min: &str, max: &str) -> Result<BpmOptions, &'static str> {
+    let min_bpm: f64 = min.trim().parse().ok().ok_or_else(invalid_range)?;
+    let max_bpm: f64 = max.trim().parse().ok().ok_or_else(invalid_range)?;
+    if !min_bpm.is_finite()
+        || !max_bpm.is_finite()
+        || min_bpm < RANGE_BOUNDS.0
+        || max_bpm > RANGE_BOUNDS.1
+        || min_bpm >= max_bpm
+    {
+        return Err(i18n::ui(
+            "Range must satisfy 20 ≤ Min < Max ≤ 600.",
+            "範囲は 20 ≤ 最小 < 最大 ≤ 600 にしてください。",
+        ));
+    }
+    Ok(BpmOptions { min_bpm, max_bpm })
 }
 
 impl BpmDialog {
+    fn new(
+        shell: WeakEntity<Shell>,
+        file_name: String,
+        music_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let options = DEFAULT_RANGE;
+        let range_input = |value: f64, window: &mut Window, cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                let mut input = InputState::new(window, cx).validate(|text, _| accepts_range_text(text));
+                input.set_value(format!("{value:.0}"), window, cx);
+                input
+            })
+        };
+        let min_input = range_input(options.min_bpm, window, cx);
+        let max_input = range_input(options.max_bpm, window, cx);
+        let on_input =
+            |this: &mut Self, _: &Entity<InputState>, event: &InputEvent, _: &mut Window, cx: &mut Context<Self>| {
+                match event {
+                    InputEvent::Change => {
+                        if this.range_error.take().is_some() {
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::PressEnter { .. } => this.reanalyze(cx),
+                    _ => {}
+                }
+            };
+        let subscriptions =
+            [cx.subscribe_in(&min_input, window, on_input), cx.subscribe_in(&max_input, window, on_input)];
+        Self::start_initial_analysis(music_path, options, cx);
+        Self {
+            shell,
+            file_name,
+            audio: None,
+            state: State::Analyzing,
+            min_input,
+            max_input,
+            range_error: None,
+            generation: 0,
+            apply_offset: false,
+            focus: cx.focus_handle(),
+            _subscriptions: subscriptions,
+        }
+    }
+
     fn start_initial_analysis(path: PathBuf, options: BpmOptions, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let decoded = cx
@@ -126,22 +199,12 @@ impl BpmDialog {
         .detach();
     }
 
-    fn parse_range(&self) -> Result<BpmOptions, &'static str> {
-        let min_bpm: f64 = self.min_edit.text.trim().parse().ok().ok_or("Enter valid Min and Max BPM.")?;
-        let max_bpm: f64 = self.max_edit.text.trim().parse().ok().ok_or("Enter valid Min and Max BPM.")?;
-        if !min_bpm.is_finite()
-            || !max_bpm.is_finite()
-            || min_bpm < RANGE_BOUNDS.0
-            || max_bpm > RANGE_BOUNDS.1
-            || min_bpm >= max_bpm
-        {
-            return Err("Range must satisfy 20 ≤ Min < Max ≤ 600.");
-        }
-        Ok(BpmOptions { min_bpm, max_bpm })
+    fn range(&self, cx: &App) -> Result<BpmOptions, &'static str> {
+        parse_range(&self.min_input.read(cx).value(), &self.max_input.read(cx).value())
     }
 
     fn reanalyze(&mut self, cx: &mut Context<Self>) {
-        let options = match self.parse_range() {
+        let options = match self.range(cx) {
             Ok(options) => {
                 self.range_error = None;
                 options
@@ -152,7 +215,9 @@ impl BpmDialog {
                 return;
             }
         };
-        let Some(audio) = self.audio.clone() else { return };
+        let Some(audio) = self.audio.clone() else {
+            return;
+        };
         self.generation += 1;
         let generation = self.generation;
         self.state = State::Analyzing;
@@ -175,16 +240,17 @@ impl BpmDialog {
         .detach();
     }
 
-    fn apply_preset(&mut self, min_bpm: f64, max_bpm: f64, cx: &mut Context<Self>) {
-        self.min_edit = Edit::selected(&format!("{min_bpm:.0}"));
-        self.max_edit = Edit::selected(&format!("{max_bpm:.0}"));
-        self.active_field = ActiveField::None;
+    fn apply_preset(&mut self, min_bpm: f64, max_bpm: f64, window: &mut Window, cx: &mut Context<Self>) {
+        self.min_input.update(cx, |input, cx| input.set_value(format!("{min_bpm:.0}"), window, cx));
+        self.max_input.update(cx, |input, cx| input.set_value(format!("{max_bpm:.0}"), window, cx));
         self.range_error = None;
         self.reanalyze(cx);
     }
 
     fn apply(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let State::Ready { analysis, bpm } = self.state else { return };
+        let State::Ready { analysis, bpm } = self.state else {
+            return;
+        };
         let apply_offset = self.apply_offset;
         let offset = -analysis.grid_offset;
         self.shell
@@ -197,7 +263,7 @@ impl BpmDialog {
                     }
                 });
                 shell.bpm_dialog = None;
-                window.focus(&shell.focus);
+                window.focus(&shell.focus, cx);
                 cx.notify();
             })
             .ok();
@@ -207,63 +273,28 @@ impl BpmDialog {
         self.shell
             .update(cx, |shell, cx| {
                 shell.bpm_dialog = None;
-                window.focus(&shell.focus);
+                window.focus(&shell.focus, cx);
                 cx.notify();
             })
             .ok();
     }
 
-    fn active_edit_mut(&mut self) -> Option<&mut Edit> {
-        match self.active_field {
-            ActiveField::None => None,
-            ActiveField::MinBpm => Some(&mut self.min_edit),
-            ActiveField::MaxBpm => Some(&mut self.max_edit),
-        }
-    }
-
+    /// Enter outside the Min/Max fields applies the result (Enter in them analyzes again,
+    /// through their [`InputEvent::PressEnter`]); Escape is taken before the fields see it.
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let keystroke = &event.keystroke;
-        let (key, shift) = (keystroke.key.as_str(), keystroke.modifiers.shift);
-        cx.stop_propagation();
-        match key {
-            "escape" => self.close(window, cx),
-            "tab" => {
-                self.active_field = match (self.active_field, shift) {
-                    (ActiveField::None, false) | (ActiveField::MaxBpm, true) => ActiveField::MinBpm,
-                    (ActiveField::MinBpm, false) | (ActiveField::None, true) => ActiveField::MaxBpm,
-                    (ActiveField::MaxBpm, false) | (ActiveField::MinBpm, true) => ActiveField::None,
-                };
-                if let Some(edit) = self.active_edit_mut() {
-                    *edit = Edit::selected(&edit.text);
-                }
-                cx.notify();
-            }
+        match event.keystroke.key.as_str() {
             "enter" => {
-                if self.active_field == ActiveField::None {
-                    self.apply(window, cx);
-                } else {
-                    self.active_field = ActiveField::None;
-                    self.reanalyze(cx);
+                let in_field = [&self.min_input, &self.max_input]
+                    .into_iter()
+                    .any(|input| input.read(cx).focus_handle(cx).is_focused(window));
+                if in_field {
+                    return;
                 }
+                self.apply(window, cx);
             }
-            _ => {
-                if let Some(edit) = self.active_edit_mut() {
-                    if edit.key(key, shift) {
-                        self.range_error = None;
-                        cx.notify();
-                    } else if let Some(typed) =
-                        keystroke.key_char.as_deref().filter(|_| !keystroke.modifiers.control && !keystroke.modifiers.alt)
-                    {
-                        let filtered: String = typed.chars().filter(|c| c.is_ascii_digit() || *c == '.').collect();
-                        if !filtered.is_empty() {
-                            edit.insert(&filtered);
-                            self.range_error = None;
-                            cx.notify();
-                        }
-                    }
-                }
-            }
+            _ => return,
         }
+        cx.stop_propagation();
     }
 
     fn adjust_bpm(&mut self, f: impl FnOnce(f64, &BpmAnalysis) -> f64, cx: &mut Context<Self>) {
@@ -276,349 +307,127 @@ impl BpmDialog {
         }
     }
 
-    fn small_btn(id: &'static str, label: &'static str, selected: bool) -> gpui::Stateful<gpui::Div> {
-        div()
-            .id(id)
-            .h(px(24.0))
-            .px(px(8.0))
-            .rounded(px(5.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgb(if selected { ACCENT_BG } else { PILL_BG }))
-            .border_1()
-            .border_color(rgb(if selected { ACCENT_BORDER } else { SURFACE_BORDER }))
-            .text_size(px(11.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(INK_PRIMARY))
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(HOVER_BG)).border_color(rgb(ACCENT_BORDER)))
-            .active(|s| s.bg(rgb(PRESSED_BG)))
-            .child(label)
-    }
-
-    fn render_range_input(&self, id: &'static str, field: ActiveField, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let edit = match field {
-            ActiveField::MinBpm => &self.min_edit,
-            _ => &self.max_edit,
-        };
-        let focused = self.active_field == field;
-        div()
-            .id(id)
-            .w(px(56.0))
-            .h(px(24.0))
-            .px(px(6.0))
-            .rounded(px(5.0))
-            .flex()
-            .items_center()
-            .bg(rgb(TRAY_BG))
-            .border_1()
-            .border_color(rgb(if focused { ACCENT_BORDER } else { SURFACE_BORDER }))
-            .text_size(px(12.0))
-            .text_color(rgb(INK_PRIMARY))
-            .cursor_text()
-            .child(edit_line(edit, focused, 14.0))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    this.active_field = field;
-                    if let Some(edit) = this.active_edit_mut() {
-                        *edit = Edit::selected(&edit.text);
-                    }
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-    }
-
-    fn render_range_controls(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let can_reanalyze = self.audio.is_some();
-        let current_range = self.parse_range().ok();
-        let presets: Vec<_> = RANGE_PRESETS
-            .into_iter()
-            .enumerate()
-            .map(|(i, (label, min_bpm, max_bpm))| {
-                let id = match i {
-                    0 => "bpm-preset-0",
-                    1 => "bpm-preset-1",
-                    2 => "bpm-preset-2",
-                    _ => "bpm-preset-3",
-                };
-                let selected =
-                    current_range.is_some_and(|r| (r.min_bpm - min_bpm).abs() < 0.01 && (r.max_bpm - max_bpm).abs() < 0.01);
-                Self::small_btn(id, label, selected).flex_1().on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.apply_preset(min_bpm, max_bpm, cx);
-                    }),
-                )
-            })
-            .collect();
-
-        div()
+    fn render_range_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current_range = self.range(cx).ok();
+        let presets = RANGE_PRESETS.into_iter().enumerate().map(|(ix, (label, min_bpm, max_bpm))| {
+            let selected =
+                current_range.is_some_and(|r| (r.min_bpm - min_bpm).abs() < 0.01 && (r.max_bpm - max_bpm).abs() < 0.01);
+            Button::new(("bpm-preset", ix))
+                .small()
+                .flex_1()
+                .child(div().tabular().child(label))
+                .selected(selected)
+                .on_click(cx.listener(move |this, _, window, cx| this.apply_preset(min_bpm, max_bpm, window, cx)))
+        });
+        let row_label = |text: &'static str| div().w(px(ROW_LABEL_WIDTH)).flex_shrink_0().type_meta().child(text);
+        v_flex()
             .w_full()
-            .px(px(18.0))
-            .pt(px(12.0))
-            .pb(px(12.0))
-            .border_b_1()
-            .border_color(rgb(CHROME_BORDER))
-            .flex()
-            .flex_col()
-            .gap(px(9.0))
-            .child(div().text_size(px(12.0)).text_color(rgb(INK_MUTED)).child(self.file_name.clone()))
+            .gap_2()
+            .child(div().type_meta().truncate().child(self.file_name.clone()))
             .child(
-                div()
+                h_flex()
                     .w_full()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
+                    .gap_2()
+                    .child(row_label(i18n::ui("Range", "範囲")))
+                    .child(Input::new(&self.min_input).small().tabular().w(px(RANGE_INPUT_WIDTH)))
+                    .child(div().type_meta().child("–"))
+                    .child(Input::new(&self.max_input).small().tabular().w(px(RANGE_INPUT_WIDTH)))
+                    .child(div().flex_1().type_caption().child("BPM"))
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(div().w(px(50.0)).text_size(px(11.5)).text_color(rgb(INK_MUTED)).child("Range:"))
-                            .child(self.render_range_input("bpm-min-input", ActiveField::MinBpm, cx))
-                            .child(div().text_size(px(11.5)).text_color(rgb(INK_MUTED)).child("–"))
-                            .child(self.render_range_input("bpm-max-input", ActiveField::MaxBpm, cx))
-                            .child(div().text_size(px(11.5)).text_color(rgb(INK_MUTED)).child("BPM")),
-                    )
-                    .children(can_reanalyze.then(|| {
-                        Self::small_btn("bpm-reanalyze", "Analyze", false).px(px(12.0)).on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.active_field = ActiveField::None;
-                                this.reanalyze(cx);
-                            }),
-                        )
-                    })),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(div().w(px(50.0)).text_size(px(11.5)).text_color(rgb(INK_MUTED)).child("Presets:"))
-                    .child(div().flex_1().flex().flex_row().gap(px(6.0)).children(presets)),
-            )
-            .children(self.range_error.map(|msg| div().text_size(px(11.5)).text_color(rgb(ERROR_TEXT)).child(msg)))
-    }
-
-    fn render_ready(&self, analysis: BpmAnalysis, bpm: f64, cx: &mut Context<Self>) -> gpui::Div {
-        let mark = self.apply_offset.then(|| runs(&CHECK_MARK, rgb(ACCENT_INK)));
-        let offset_check = div()
-            .id("bpm-offset-check")
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .cursor_pointer()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.active_field = ActiveField::None;
-                    this.apply_offset = !this.apply_offset;
-                    cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .relative()
-                    .size(px(14.0))
-                    .rounded(px(4.0))
-                    .bg(rgb(if self.apply_offset { ACCENT_BG } else { TRAY_BG }))
-                    .border_1()
-                    .border_color(rgb(if self.apply_offset { ACCENT_BORDER } else { SURFACE_BORDER }))
-                    .children(mark.into_iter().flatten()),
-            )
-            .child(
-                div()
-                    .text_size(px(12.0))
-                    .text_color(rgb(INK_PRIMARY))
-                    .child(format!("Also set Music Offset ({:.3} s)", -analysis.grid_offset)),
-            );
-
-        let adjust_btn = |id: &'static str, label: &'static str, wide: bool, f: fn(f64, &BpmAnalysis) -> f64, cx: &mut Context<Self>| {
-            let btn = Self::small_btn(id, label, false);
-            let btn = if wide { btn.px(px(10.0)) } else { btn.min_w(px(38.0)) };
-            btn.on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.adjust_bpm(f, cx);
-                }),
-            )
-        };
-
-        div()
-            .w_full()
-            .px(px(18.0))
-            .py(px(14.0))
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .w_full()
-                    .px(px(14.0))
-                    .py(px(11.0))
-                    .rounded(px(8.0))
-                    .bg(rgb(TRAY_BG))
-                    .border_1()
-                    .border_color(rgb(TRAY_BORDER))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(23.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(ACCENT_INK))
-                            .child(format!("{bpm:.2} BPM")),
-                    )
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(5.0))
-                            .bg(rgb(PILL_BG))
-                            .border_1()
-                            .border_color(rgb(CHROME_BORDER))
-                            .text_size(px(11.5))
-                            .text_color(rgb(INK_MUTED))
-                            .child(format!("Confidence: {:.0}%", analysis.confidence * 100.0)),
+                        Button::new("bpm-reanalyze")
+                            .small()
+                            .label(i18n::ui("Analyze", "解析"))
+                            .disabled(self.audio.is_none())
+                            .on_click(cx.listener(|this, _, _, cx| this.reanalyze(cx))),
                     ),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(6.0))
-                    .child(adjust_btn("bpm-half", "÷2", false, |b, _| b * 0.5, cx))
-                    .child(adjust_btn("bpm-double", "×2", false, |b, _| b * 2.0, cx))
-                    .child(adjust_btn("bpm-round", "Round", true, |b, _| b.round(), cx))
-                    .child(adjust_btn("bpm-reset", "Reset", true, |_, a| a.bpm, cx)),
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(row_label(i18n::ui("Presets", "プリセット")))
+                    .child(h_flex().flex_1().gap_2().children(presets)),
+            )
+            // The error's line is kept, so the panel does not move when one shows.
+            .child(div().min_h(px(ERROR_HEIGHT)).children(self.range_error.map(crate::kit::field_error)))
+    }
+
+    fn render_ready(&self, analysis: BpmAnalysis, bpm: f64, cx: &mut Context<Self>) -> impl IntoElement {
+        let offset_check = Checkbox::new("bpm-offset-check")
+            .small()
+            .label(SharedString::from(
+                i18n::ui("Also set Music Offset ({} s)", "楽曲オフセットも設定 ({} 秒)")
+                    .replace("{}", &format!("{:.3}", -analysis.grid_offset)),
+            ))
+            .checked(self.apply_offset)
+            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                this.apply_offset = *checked;
+                cx.notify();
+            }));
+        let adjust =
+            |id: &'static str, label: &'static str, f: fn(f64, &BpmAnalysis) -> f64, cx: &mut Context<Self>| {
+                Button::new(id)
+                    .small()
+                    .flex_1()
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, _, cx| this.adjust_bpm(f, cx)))
+            };
+        let result = h_flex()
+            .w_full()
+            .h(px(RESULT_HEIGHT))
+            .px_4()
+            .justify_between()
+            .rounded(px(radius::CARD))
+            .bg(ui().interactive)
+            .border_1()
+            .border_color(ui().border)
+            .child(
+                h_flex()
+                    .items_baseline()
+                    .gap_2()
+                    .child(div().type_title().tabular().child(format!("{bpm:.2}")))
+                    .child(div().type_meta().child("BPM")),
+            )
+            .child(div().type_meta().tabular().child(
+                i18n::ui("Confidence {}%", "信頼度 {}%").replace("{}", &format!("{:.0}", analysis.confidence * 100.0)),
+            ));
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(result)
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(adjust("bpm-half", "÷2", |b, _| b * 0.5, cx))
+                    .child(adjust("bpm-double", "×2", |b, _| b * 2.0, cx))
+                    .child(adjust("bpm-round", i18n::ui("Round", "丸める"), |b, _| b.round(), cx))
+                    .child(adjust("bpm-reset", i18n::ui("Reset", "リセット"), |_, a| a.bpm, cx)),
             )
             .child(offset_check)
     }
 
-    fn render_footer(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let ready = matches!(self.state, State::Ready { .. });
-        div()
-            .w_full()
-            .px(px(16.0))
-            .py(px(12.0))
-            .rounded_b(px(DIALOG_INNER_RADIUS))
-            .bg(rgb(CHROME_BG))
-            .border_t_1()
-            .border_color(rgb(CHROME_BORDER))
-            .flex()
-            .flex_row()
-            .justify_end()
-            .gap(px(8.0))
-            .children(ready.then(|| {
-                div()
-                    .id("bpm-apply")
-                    .min_w(px(86.0))
-                    .h(px(30.0))
-                    .px(px(14.0))
-                    .rounded(px(6.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(rgb(PILL_BG))
-                    .border_1()
-                    .border_color(rgb(SURFACE_BORDER))
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(INK_PRIMARY))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(HOVER_BG)).border_color(rgb(ACCENT_BORDER)))
-                    .active(|s| s.bg(rgb(PRESSED_BG)))
-                    .child("Apply")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.apply(window, cx);
-                        }),
-                    )
-            }))
-            .child(
-                div()
-                    .id("bpm-cancel")
-                    .min_w(px(86.0))
-                    .h(px(30.0))
-                    .px(px(14.0))
-                    .rounded(px(6.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(rgb(PILL_BG))
-                    .border_1()
-                    .border_color(rgb(SURFACE_BORDER))
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(INK_PRIMARY))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(HOVER_BG)).border_color(rgb(ACCENT_BORDER)))
-                    .active(|s| s.bg(rgb(PRESSED_BG)))
-                    .child("Close")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.close(window, cx);
-                        }),
-                    ),
-            )
-    }
-    fn render_header(cx: &mut Context<Self>) -> gpui::Div {
-        div()
-            .w_full()
-            .h(px(34.0))
-            .pl(px(14.0))
-            .rounded_t(px(DIALOG_INNER_RADIUS))
-            .bg(rgb(CHROME_BG))
-            .border_b_1()
-            .border_color(rgb(CHROME_BORDER))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .text_size(px(12.5))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(INK_PRIMARY))
-            .child("BPM Analyze (open-bpm)")
-            .child(
-                div()
-                    .id("bpm-close")
-                    .w(px(36.0))
-                    .h_full()
-                    .rounded_tr(px(DIALOG_INNER_RADIUS))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(CLOSE_HOVER)))
-                    .active(|s| s.bg(rgb(CLOSE_ACTIVE)))
-                    .child(div().relative().size(px(10.0)).children(runs(&CLOSE_CROSS, rgb(INK_PRIMARY))))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.close(window, cx);
-                        }),
-                    ),
-            )
+    /// The status shown while analyzing, with a spinner, or after a failure.
+    fn render_status(&self) -> impl IntoElement {
+        let failed = match self.state {
+            State::Failed if self.audio.is_some() => {
+                Some(i18n::ui("Could not detect BPM in this range.", "この範囲では BPM を検出できませんでした。"))
+            }
+            State::Failed => {
+                Some(i18n::ui("Could not decode the music file.", "楽曲ファイルをデコードできませんでした。"))
+            }
+            _ => None,
+        };
+        let status = match failed {
+            Some(text) => crate::kit::field_error(text).into_any_element(),
+            None => h_flex()
+                .gap_2()
+                .type_meta()
+                .child(Spinner::new().small().color(ui().text_secondary))
+                .child(i18n::ui("Analyzing BPM…", "BPM を解析中…"))
+                .into_any_element(),
+        };
+        v_flex().size_full().items_center().justify_center().child(status)
     }
 }
 
@@ -631,75 +440,80 @@ impl Focusable for BpmDialog {
 impl Render for BpmDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match self.state {
-            State::Analyzing => div()
-                .min_h(px(96.0))
-                .px(px(18.0))
-                .py(px(12.0))
-                .flex()
-                .flex_col()
-                .justify_center()
-                .child(div().text_size(px(13.5)).text_color(rgb(INK_PRIMARY)).child("Analyzing BPM...")),
-            State::Failed => div().min_h(px(96.0)).px(px(18.0)).py(px(12.0)).flex().flex_col().justify_center().child(
-                div().text_size(px(13.0)).text_color(rgb(ERROR_TEXT)).child(if self.audio.is_some() {
-                    "Could not detect BPM in this range."
-                } else {
-                    "Could not decode the music file."
-                }),
-            ),
-            State::Ready { analysis, bpm } => self.render_ready(analysis, bpm, cx),
+            State::Ready { analysis, bpm } => self.render_ready(analysis, bpm, cx).into_any_element(),
+            _ => self.render_status().into_any_element(),
         };
-
-        let panel = div()
-            .w(px(PANEL_WIDTH))
-            .rounded(px(DIALOG_RADIUS))
-            .bg(rgb(SURFACE))
-            .border_1()
-            .border_color(rgb(SURFACE_BORDER))
-            .shadow(vec![
-                BoxShadow {
-                    color: hsla(0.0, 0.0, 0.0, 0.65),
-                    offset: point(px(0.0), px(18.0)),
-                    blur_radius: px(42.0),
-                    spread_radius: px(4.0),
-                },
-                BoxShadow {
-                    color: hsla(0.0, 0.0, 0.0, 0.45),
-                    offset: point(px(0.0), px(4.0)),
-                    blur_radius: px(12.0),
-                    spread_radius: px(0.0),
-                },
-            ])
-            .flex()
-            .flex_col()
-            .cursor_default()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    if this.active_field != ActiveField::None {
-                        this.active_field = ActiveField::None;
-                        cx.notify();
-                    }
-                }),
+        let ready = matches!(self.state, State::Ready { .. });
+        let header = h_flex()
+            .w_full()
+            .justify_between()
+            .child(div().type_title().child(i18n::ui("BPM Analyze (open-bpm)", "BPM 解析 (open-bpm)")))
+            .child(
+                Button::new("bpm-close")
+                    .ghost()
+                    .small()
+                    .icon(IconName::X)
+                    .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
+            );
+        let footer = DialogFooter::new()
+            .child(
+                Button::new("bpm-cancel")
+                    .small()
+                    .label(i18n::ui("Close", "閉じる"))
+                    .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
             )
-            .child(Self::render_header(cx))
-            .child(self.render_range_controls(cx))
-            .child(content)
-            .child(self.render_footer(cx));
+            .child(
+                Button::new("bpm-apply")
+                    .primary()
+                    .small()
+                    .label(i18n::ui("Apply", "適用"))
+                    .disabled(!ready)
+                    .on_click(cx.listener(|this, _, window, cx| this.apply(window, cx))),
+            );
+
+        let panel = v_flex()
+            .w(px(size::DIALOG_MD))
+            .p_6()
+            .gap_6()
+            .popover_style(cx)
+            .bg(ui().overlay)
+            .border_1()
+            .border_color(ui().border_strong)
+            .rounded(px(radius::OVERLAY))
+            .type_body()
+            .cursor_default()
+            // A press inside the panel does not reach the backdrop, which closes the dialog.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(header)
+            .child(
+                v_flex()
+                    .gap_4()
+                    .child(self.render_range_controls(cx))
+                    // The result and the status share one height, so nothing moves when the
+                    // analysis finishes.
+                    .child(div().w_full().h(px(CONTENT_HEIGHT)).child(content)),
+            )
+            .child(footer);
 
         div()
             .id("bpm-modal-backdrop")
             .absolute()
             .inset_0()
             .occlude()
-            .bg(rgba(BACKDROP))
+            .bg(ui().scrim)
             .flex()
             .items_center()
             .justify_center()
             .track_focus(&self.focus)
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.close(window, cx);
+                }
+            }))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_move(|_: &MouseMoveEvent, _, cx| cx.stop_propagation())
-            .on_scroll_wheel(|_: &ScrollWheelEvent, _, cx| cx.stop_propagation())
+            .on_scroll(|_: &ScrollEvent, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -713,41 +527,56 @@ impl Render for BpmDialog {
 
 impl Shell {
     /// Opens the BPM Analyzer modal for the chart's BGM (`Tools > BPM Analyze`, command `33004`).
+    /// Without a music file it only says so, in a toast.
     pub(super) fn open_bpm_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.dialog.is_some() || self.bpm_dialog.is_some() {
             return;
         }
         let Some(music_path) = resolve_music_path(self.path.as_deref(), &self.chart.meta.bgm_file) else {
-            drop(window.prompt(
-                PromptLevel::Info,
-                "No music file is set for this chart.",
-                Some("Use File > Import Music... or Chart Property to choose an audio file first."),
-                &["OK"],
+            crate::kit::toast(
+                window,
                 cx,
-            ));
+                Tone::Info,
+                i18n::ui("No music file is set for this chart.", "この譜面には楽曲ファイルが設定されていません。"),
+                Some(
+                    i18n::ui(
+                        "Use File > Import Music... or Chart Property to choose an audio file first.",
+                        "先に「ファイル > 楽曲を読み込む...」または譜面プロパティで音声ファイルを選んでください。",
+                    )
+                    .into(),
+                ),
+            );
             return;
         };
         let file_name = music_path.file_name().and_then(|name| name.to_str()).unwrap_or("BGM").to_owned();
         let shell = cx.entity().downgrade();
-        let options = DEFAULT_RANGE;
-        let dialog = cx.new(|cx| {
-            BpmDialog::start_initial_analysis(music_path, options, cx);
-            BpmDialog {
-                shell,
-                file_name,
-                audio: None,
-                state: State::Analyzing,
-                min_edit: Edit::selected(&format!("{:.0}", options.min_bpm)),
-                max_edit: Edit::selected(&format!("{:.0}", options.max_bpm)),
-                active_field: ActiveField::None,
-                range_error: None,
-                generation: 0,
-                apply_offset: false,
-                focus: cx.focus_handle(),
-            }
-        });
-        window.focus(&dialog.read(cx).focus);
+        let dialog = cx.new(|cx| BpmDialog::new(shell, file_name, music_path, window, cx));
+        let focus = dialog.read(cx).focus.clone();
+        window.focus(&focus, cx);
         self.bpm_dialog = Some(dialog);
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{accepts_range_text, parse_range};
+
+    #[test]
+    fn the_fields_take_digits_and_points() {
+        assert!(accepts_range_text("120.5"));
+        assert!(accepts_range_text(""));
+        assert!(!accepts_range_text("-1"));
+        assert!(!accepts_range_text("1e3"));
+    }
+
+    #[test]
+    fn the_range_must_be_ordered_and_bounded() {
+        let range = parse_range("120", "239").unwrap();
+        assert_eq!((range.min_bpm, range.max_bpm), (120.0, 239.0));
+        assert_eq!(parse_range("", "239").err(), Some("Enter valid Min and Max BPM."));
+        assert!(parse_range("19", "239").is_err());
+        assert!(parse_range("120", "601").is_err());
+        assert!(parse_range("200", "200").is_err());
     }
 }

@@ -7,11 +7,12 @@
 use std::mem;
 use std::rc::Rc;
 
-use gpui::{Context, PromptLevel, Window};
+use gpui::{Context, Window};
 use margrete_extension::{Extension, ExtensionInfo, enabled_list, enabled_names, scan};
 use margrete_model::Tick;
 
 use super::Shell;
+use crate::kit::Tone;
 use crate::settings;
 
 /// Folder next to the program that holds the extensions, as Margrete's `plugins`.
@@ -65,12 +66,13 @@ impl Shell {
                     record.enabled = false;
                     // Margrete's text has the error code of `LoadLibraryW` after the first
                     // words; a Lua error has none.
-                    let text = format!(
-                        "Failed to load plugin\n{error}\nName: {}\nModule path: {}",
-                        record.info.title,
-                        record.info.script.display()
-                    );
-                    self.alerts.push((PromptLevel::Critical, text, None));
+                    let detail =
+                        format!("{error}\nName: {}\nModule path: {}", record.info.title, record.info.script.display());
+                    self.alerts.push((
+                        Tone::Error,
+                        crate::i18n::ui("Failed to load plugin", "プラグインを読み込めませんでした").to_owned(),
+                        Some(detail),
+                    ));
                 }
             }
         }
@@ -80,14 +82,15 @@ impl Shell {
     /// Writes the enabled extensions to the preferences, which Margrete does from its list
     /// when the main window closes (`FUN_1400be0b0`).
     pub(super) fn store_enabled_extensions(&mut self) {
-        self.settings.plugins =
-            enabled_list(self.extensions.iter().filter(|record| record.enabled).map(|record| record.info.name.as_str()));
+        self.settings.plugins = enabled_list(
+            self.extensions.iter().filter(|record| record.enabled).map(|record| record.info.name.as_str()),
+        );
     }
 
     /// Runs the command of the extension at `index`, then shows the message boxes it asked for
-    /// and the error it raised. The selection is cleared if the chart changed, as it names
+    /// and the error it raised as toasts. The selection is cleared if the chart changed, as it names
     /// objects by position.
-    pub(super) fn invoke_extension(&mut self, index: usize, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn invoke_extension(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(record) = self.extensions.get(index) else { return };
         let Some(command) = record.command.as_ref().filter(|_| record.enabled) else { return };
         let done = command.invoke((*self.chart).clone(), mem::take(&mut self.history), Tick(self.cursor));
@@ -97,30 +100,30 @@ impl Shell {
         }
         self.history = done.history;
         for message in done.messages {
-            self.alerts.push((PromptLevel::Info, message.caption, Some(message.text)));
+            // A message box without a caption shows its text alone.
+            let alert = if message.caption.is_empty() {
+                (Tone::Info, message.text, None)
+            } else {
+                (Tone::Info, message.caption, Some(message.text))
+            };
+            self.alerts.push(alert);
         }
         if let Some(error) = done.error {
-            let text = format!("The extension stopped with an error\n{error}\nName: {}", record.info.title);
-            self.alerts.push((PromptLevel::Critical, text, None));
+            let detail = format!("{error}\nName: {}", record.info.title);
+            self.alerts.push((
+                Tone::Error,
+                crate::i18n::ui("The extension stopped with an error", "拡張機能がエラーで停止しました").to_owned(),
+                Some(detail),
+            ));
         }
         self.show_alerts(window, cx);
     }
 
-    /// Shows the waiting message boxes one after another.
-    pub(super) fn show_alerts(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let alerts = mem::take(&mut self.alerts);
-        if alerts.is_empty() {
-            return;
+    /// Shows the waiting alerts as toasts, oldest first. They only need acknowledging, so they
+    /// replace Margrete's OK-only message boxes.
+    pub(super) fn show_alerts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for (tone, title, detail) in mem::take(&mut self.alerts) {
+            crate::kit::toast(window, cx, tone, title, detail.map(Into::into));
         }
-        cx.spawn_in(window, async move |this, cx| {
-            for (level, text, detail) in alerts {
-                let Ok(answer) = this.update_in(cx, |_, window, cx| window.prompt(level, &text, detail.as_deref(), &["OK"], cx))
-                else {
-                    return;
-                };
-                answer.await.ok();
-            }
-        })
-        .detach();
     }
 }

@@ -180,10 +180,13 @@ pub fn hit_indexed(
 ) -> Option<Hit> {
     let pad = (scene.layout.span / 10).max(240);
     let visible: Vec<usize> = match note_index {
-        Some(index) => index.query(scene.layout.bottom_tick.saturating_sub(pad), scene.layout.top_tick().saturating_add(pad)),
+        Some(index) => {
+            index.query(scene.layout.bottom_tick.saturating_sub(pad), scene.layout.top_tick().saturating_add(pad))
+        }
         None => (0..scene.chart.notes.len()).collect(),
     };
-    let probe = Probe { chart: scene.chart, note_index, layout: scene.layout, visible, x, y, lane: scene.layout.lane_at(x) };
+    let probe =
+        Probe { chart: scene.chart, note_index, layout: scene.layout, visible, x, y, lane: scene.layout.lane_at(x) };
     if !scene.skip_frame
         && let Some(found) = probe.frame(scene.selection)
     {
@@ -412,7 +415,9 @@ impl<'a> Probe<'a> {
             })
             .or_else(|| {
                 // A CLICK spans the 16 lanes and is reached even from outside the view.
-                roots().find(|(_, note)| note.kind == NoteKind::Click && (0.0..=16.0).contains(&self.lane) && self.near(note))
+                roots().find(|(_, note)| {
+                    note.kind == NoteKind::Click && (0.0..=16.0).contains(&self.lane) && self.near(note)
+                })
             })
             .map(|(index, _)| Hit::Note(NotePath::root(index)))
     }
@@ -436,10 +441,9 @@ impl<'a> Probe<'a> {
             .or_else(|| {
                 (1..=MAX_WIDTH).find_map(|width| {
                     roots(width).find_map(|(index, note)| {
-                        let child = note
-                            .children
-                            .iter()
-                            .position(|child| self.layout.shows(child.tick.0) && self.over(child) && self.near(child))?;
+                        let child = note.children.iter().position(|child| {
+                            self.layout.shows(child.tick.0) && self.over(child) && self.near(child)
+                        })?;
                         Some(Hit::Note(NotePath::root(index).child(child)))
                     })
                 })
@@ -461,40 +465,59 @@ impl<'a> Probe<'a> {
 
     /// Nodes of AIR-HOLD notes above their begin (`FUN_14001e2d0`).
     fn air_hold_nodes(&self) -> Option<Hit> {
-        find_attached_visible(&self.chart.notes, &self.visible, &|note| begins(note, NoteKind::AirHold), &|note, path| {
-            self.last_in_view(note)?;
-            let child =
-                note.children.iter().position(|child| self.layout.shows(child.tick.0) && self.over(child) && self.near(child))?;
-            Some(Hit::Note(path.child(child)))
-        })
+        find_attached_visible(
+            &self.chart.notes,
+            &self.visible,
+            &|note| begins(note, NoteKind::AirHold),
+            &|note, path| {
+                self.last_in_view(note)?;
+                let child = note
+                    .children
+                    .iter()
+                    .position(|child| self.layout.shows(child.tick.0) && self.over(child) && self.near(child))?;
+                Some(Hit::Note(path.child(child)))
+            },
+        )
     }
 
     /// The center lines of AIR-HOLD notes (`FUN_14001d400`).
     fn air_hold_bodies(&self) -> Option<Hit> {
-        find_attached_visible(&self.chart.notes, &self.visible, &|note| begins(note, NoteKind::AirHold), &|note, path| {
-            let last = self.last_in_view(note)?;
-            let center = self.layout.x(center_fraction(note)) as i32;
-            ((self.row(last.tick.0)..=self.row(note.tick.0) - AIR_BODY_GAP).contains(&self.y)
-                && (center - BODY_REACH..=center + BODY_REACH).contains(&self.x))
-            .then(|| Hit::Body(path.clone()))
-        })
+        find_attached_visible(
+            &self.chart.notes,
+            &self.visible,
+            &|note| begins(note, NoteKind::AirHold),
+            &|note, path| {
+                let last = self.last_in_view(note)?;
+                let center = self.layout.x(center_fraction(note)) as i32;
+                ((self.row(last.tick.0)..=self.row(note.tick.0) - AIR_BODY_GAP).contains(&self.y)
+                    && (center - BODY_REACH..=center + BODY_REACH).contains(&self.x))
+                .then(|| Hit::Body(path.clone()))
+            },
+        )
     }
 
     /// Side markers and nodes of AIR-SLIDE notes (`FUN_14001e7c0`).
     fn air_slide_nodes(&self) -> Option<Hit> {
-        find_attached_visible(&self.chart.notes, &self.visible, &|note| begins(note, NoteKind::AirSlide), &|note, path| {
-            self.last_in_view(note)?;
-            if self.on_side_marker(note) {
-                return Some(Hit::SideNode(path.clone()));
-            }
-            note.children.iter().enumerate().filter(|(_, child)| self.layout.shows(child.tick.0)).find_map(|(index, child)| {
-                if self.over(child) && self.near(child) {
-                    Some(Hit::Note(path.child(index)))
-                } else {
-                    self.on_side_marker(child).then(|| Hit::SideNode(path.child(index)))
+        find_attached_visible(
+            &self.chart.notes,
+            &self.visible,
+            &|note| begins(note, NoteKind::AirSlide),
+            &|note, path| {
+                self.last_in_view(note)?;
+                if self.on_side_marker(note) {
+                    return Some(Hit::SideNode(path.clone()));
                 }
-            })
-        })
+                note.children.iter().enumerate().filter(|(_, child)| self.layout.shows(child.tick.0)).find_map(
+                    |(index, child)| {
+                        if self.over(child) && self.near(child) {
+                            Some(Hit::Note(path.child(index)))
+                        } else {
+                            self.on_side_marker(child).then(|| Hit::SideNode(path.child(index)))
+                        }
+                    },
+                )
+            },
+        )
     }
 
     /// Side markers and nodes of AIR-CRUSH notes (`FUN_14001ef70`).
@@ -515,7 +538,9 @@ impl<'a> Probe<'a> {
                     self.on_side_marker(child).then(|| Hit::SideNode(path.child(index)))
                 }
             });
-            child.or_else(|| (self.layout.shows(note.tick.0) && self.over(note) && self.near(note)).then_some(Hit::Note(path)))
+            child.or_else(|| {
+                (self.layout.shows(note.tick.0) && self.over(note) && self.near(note)).then_some(Hit::Note(path))
+            })
         })
     }
 
@@ -572,18 +597,23 @@ impl<'a> Probe<'a> {
 
     /// The bands and side-view lines of AIR-SLIDE notes (`FUN_14001d7e0`).
     fn air_slide_bodies(&self) -> Option<Hit> {
-        find_attached_visible(&self.chart.notes, &self.visible, &|note| begins(note, NoteKind::AirSlide), &|note, path| {
-            self.last_in_view(note)?;
-            let floor = self.layout.y(note.tick.0) - AIR_BODY_GAP;
-            self.cached_slide_path(note).windows(2).find_map(|pair| {
-                let (left, right, height) = self.on_segment(&pair[0], &pair[1], Some(floor))?;
-                if (left..=right).contains(&self.x) {
-                    Some(Hit::Body(path.clone()))
-                } else {
-                    self.on_side_line(height).then(|| Hit::SideBody(path.clone()))
-                }
-            })
-        })
+        find_attached_visible(
+            &self.chart.notes,
+            &self.visible,
+            &|note| begins(note, NoteKind::AirSlide),
+            &|note, path| {
+                self.last_in_view(note)?;
+                let floor = self.layout.y(note.tick.0) - AIR_BODY_GAP;
+                self.cached_slide_path(note).windows(2).find_map(|pair| {
+                    let (left, right, height) = self.on_segment(&pair[0], &pair[1], Some(floor))?;
+                    if (left..=right).contains(&self.x) {
+                        Some(Hit::Body(path.clone()))
+                    } else {
+                        self.on_side_line(height).then(|| Hit::SideBody(path.clone()))
+                    }
+                })
+            },
+        )
     }
 
     /// The bodies of SLIDE notes, then those of HOLD notes (`FUN_14001c200`).
@@ -597,7 +627,8 @@ impl<'a> Probe<'a> {
         };
         let slide = roots(NoteKind::Slide).filter(|_| shown(NoteKind::Slide)).find(|(_, note)| {
             self.cached_slide_path(note).windows(2).any(|pair| {
-                self.on_segment(&pair[0], &pair[1], None).is_some_and(|(left, right, _)| (left..=right).contains(&self.x))
+                self.on_segment(&pair[0], &pair[1], None)
+                    .is_some_and(|(left, right, _)| (left..=right).contains(&self.x))
             })
         });
         // Margrete does not ask whether HOLD notes are shown here.
@@ -684,8 +715,15 @@ mod tests {
     }
 
     fn probe(chart: &Chart, selection: &Selection, skip_frame: bool, timeline: i32, at: (i32, i32)) -> Option<Hit> {
-        let scene =
-            Scene { chart, layout: &layout(), selection, timeline, group: Group::Default, skip_frame, curved_slides: &[] };
+        let scene = Scene {
+            chart,
+            layout: &layout(),
+            selection,
+            timeline,
+            group: Group::Default,
+            skip_frame,
+            curved_slides: &[],
+        };
         hit(&scene, &|_| true, at.0, at.1)
     }
 
@@ -844,7 +882,12 @@ mod tests {
     fn events_are_reached_at_their_labels() {
         let mut chart = chart(Vec::new());
         chart.events.bpm_changes.push(BpmChange { id: ObjectId::new(), tick: Tick(1000), bpm: 120.0 });
-        chart.events.scroll_speeds.push(ScrollSpeedChange { id: ObjectId::new(), timeline: 1, tick: Tick(2000), speed: 1.0 });
+        chart.events.scroll_speeds.push(ScrollSpeedChange {
+            id: ObjectId::new(),
+            timeline: 1,
+            tick: Tick(2000),
+            speed: 1.0,
+        });
         let none = Selection::default();
         assert_eq!(at(&chart, 778, 440), Some(Hit::Event(Object::Bpm(0))));
         assert_eq!(at(&chart, 778, 452), None);

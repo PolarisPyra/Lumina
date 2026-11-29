@@ -28,7 +28,6 @@ pub(super) struct Pane {
     pub(super) selection_by_toggle: bool,
     pub(super) zoom: i32,
     pub(super) scroll: i32,
-    pub(super) scroll_range: i32,
     pub(super) cursor: i32,
     pub(super) note_width: i32,
     pub(super) wheel: i32,
@@ -78,8 +77,6 @@ impl Shell {
                 selection_by_toggle: false,
                 zoom: self.zoom,
                 scroll: self.scroll,
-                // Not among the fields Margrete copies; see the shell's first value.
-                scroll_range: 0,
                 cursor: self.cursor,
                 note_width: pen::DEFAULT_WIDTH,
                 wheel: 0,
@@ -104,7 +101,6 @@ impl Shell {
         mem::swap(&mut self.selection_by_toggle, &mut other.selection_by_toggle);
         mem::swap(&mut self.zoom, &mut other.zoom);
         mem::swap(&mut self.scroll, &mut other.scroll);
-        mem::swap(&mut self.scroll_range, &mut other.scroll_range);
         mem::swap(&mut self.cursor, &mut other.cursor);
         mem::swap(&mut self.note_width, &mut other.note_width);
         mem::swap(&mut self.wheel, &mut other.wheel);

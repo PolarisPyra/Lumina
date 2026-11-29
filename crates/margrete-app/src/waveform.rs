@@ -8,7 +8,10 @@
 
 // Rust guideline compliant 2026-10-09
 
-#![expect(clippy::cast_precision_loss, reason = "pixel coordinates and sample indices are far below the 2^24 limit of f32")]
+#![expect(
+    clippy::cast_precision_loss,
+    reason = "pixel coordinates and sample indices are far below the 2^24 limit of f32"
+)]
 
 use gpui::{App, Bounds, Hsla, PathBuilder, Pixels, Point, Window, fill, font, point, px};
 use margrete_audio::Waveform;
@@ -250,7 +253,9 @@ fn trace(chart: &Chart, wave: &Waveform, layout: &Layout, zoom: i32, width: f32)
                 continue;
             }
             let average = |sum: f64, count: f64| if count > 0.0 { sum / count } else { 0.0 };
-            let rms = |squares: f64, count: f64| if count > 0.0 { (squares / count).sqrt() } else { 0.0 };
+            let rms = |squares: f64, count: f64| {
+                if count > 0.0 { (squares / count).sqrt() } else { 0.0 }
+            };
             let values = [
                 (2.0 * average(sums.sum.1, positive)).min(highest),
                 (2.0 * average(sums.sum.0, negative)).max(lowest),
@@ -373,7 +378,7 @@ impl Painter<'_> {
         let line = self.window.text_system().shape_line(text.into(), px(NUMBER_HEIGHT), &[run], None);
         let origin = self.at(NUMBER_OFFSET.0, y - NUMBER_OFFSET.1);
         // A number that cannot be rasterized is left out; the lines still mark the bars.
-        line.paint(origin, px(NUMBER_HEIGHT), self.window, self.cx).ok();
+        line.paint(origin, px(NUMBER_HEIGHT), gpui::TextAlign::Left, None, self.window, self.cx).ok();
     }
 
     /// Draws a compact dark tooltip badge above (or below, near the top) the hover line.
@@ -391,7 +396,8 @@ impl Painter<'_> {
         let box_w = (f32::from(line.width) + pad_x * 2.0).min((self.width - 8.0).max(20.0));
         let box_h = 18.0;
         let left = (self.width - box_w - 4.0).max(4.0);
-        let top = if y - box_h - 4.0 >= 4.0 { y - box_h - 4.0 } else { (y + 4.0).min((pane_height - box_h - 2.0).max(2.0)) };
+        let top =
+            if y - box_h - 4.0 >= 4.0 { y - box_h - 4.0 } else { (y + 4.0).min((pane_height - box_h - 2.0).max(2.0)) };
         let bg: Hsla = gpui::rgba(0x1f1f_1fe6).into();
         let border: Hsla = gpui::rgba(0x5555_55ff).into();
         self.rect(left, top, left + box_w, top + box_h, bg);
@@ -399,7 +405,7 @@ impl Painter<'_> {
         self.rect(left, top + box_h - 1.0, left + box_w, top + box_h, border);
         self.rect(left, top, left + 1.0, top + box_h, border);
         self.rect(left + box_w - 1.0, top, left + box_w, top + box_h, border);
-        line.paint(self.at(left + pad_x, top + 2.0), px(11.0), self.window, self.cx).ok();
+        line.paint(self.at(left + pad_x, top + 2.0), px(11.0), gpui::TextAlign::Left, None, self.window, self.cx).ok();
     }
 
     fn trace(&self, builder: &mut PathBuilder, points: &[(f32, f32)]) {
