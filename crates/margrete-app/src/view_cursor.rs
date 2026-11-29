@@ -143,8 +143,9 @@ impl Raster {
     /// `from` faded into `to` by `amount` (0 to 1), both placed by their hotspots. Without
     /// `from`, `to` alone at that opacity.
     fn fade(from: Option<&Self>, to: &Self, amount: f32) -> Self {
-        let reach =
-            |image: &Self| (image.hotspot.0, image.hotspot.1, image.width - image.hotspot.0, image.height - image.hotspot.1);
+        let reach = |image: &Self| {
+            (image.hotspot.0, image.hotspot.1, image.width - image.hotspot.0, image.height - image.hotspot.1)
+        };
         let (mut left, mut top, mut right, mut bottom) = reach(to);
         if let Some(from) = from {
             let (l, t, r, b) = reach(from);
@@ -213,7 +214,13 @@ pub struct CursorFade {
 
 impl Default for CursorFade {
     fn default() -> Self {
-        Self { shown: ViewCursor::Arrow, from: ViewCursor::Arrow, start: None, rasters: HashMap::new(), styles: HashMap::new() }
+        Self {
+            shown: ViewCursor::Arrow,
+            from: ViewCursor::Arrow,
+            start: None,
+            rasters: HashMap::new(),
+            styles: HashMap::new(),
+        }
     }
 }
 

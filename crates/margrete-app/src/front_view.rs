@@ -21,7 +21,9 @@
 
 #![expect(clippy::cast_precision_loss, reason = "pixel coordinates and heights are far below the 2^24 limit of f32")]
 
-use gpui::{App, BorderStyle, Bounds, ContentMask, Hsla, PathBuilder, Pixels, Point, Window, fill, font, point, px, quad};
+use gpui::{
+    App, BorderStyle, Bounds, ContentMask, Hsla, PathBuilder, Pixels, Point, Window, fill, font, point, px, quad,
+};
 use margrete_edit::NotePath;
 use margrete_model::{Chart, FIELD_LANES, LongAttr, MAX_AIR_HEIGHT, Note, NoteKind, Tick};
 
@@ -223,7 +225,8 @@ impl FrontView {
         painter.window.paint_quad(fill(bounds, colorref(palette::BACKGROUND, 1.0)));
         painter.grid(&field, self);
         let (top, bottom) = (bounds.origin.y + px(field.top as f32), bounds.origin.y + px(field.bottom as f32));
-        let mask = Bounds::from_corners(point(bounds.origin.x, top), point(bounds.origin.x + bounds.size.width, bottom));
+        let mask =
+            Bounds::from_corners(point(bounds.origin.x, top), point(bounds.origin.x + bounds.size.width, bottom));
         painter.window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
             let mut painter = Painter { origin: bounds.origin, window, cx: &mut *painter.cx };
             for piece in traces(scene, self.reach()) {
@@ -241,8 +244,12 @@ impl FrontView {
     /// Paints the freehand `stroke` `(lane, height)` being drawn, over what [`Self::paint`] drew.
     pub fn paint_stroke(self, bounds: Bounds<Pixels>, extended: bool, stroke: &[(f64, f64)], window: &mut Window) {
         let field = Field::new(f32::from(bounds.size.width) as i32, f32::from(bounds.size.height) as i32, extended);
-        let at = |&(lane, height): &(f64, f64)| point(bounds.origin.x + px(field.x(lane / 16.0)), bounds.origin.y + px(field.y_at(self, height)));
-        let Some((first, rest)) = stroke.split_first() else { return };
+        let at = |&(lane, height): &(f64, f64)| {
+            point(bounds.origin.x + px(field.x(lane / 16.0)), bounds.origin.y + px(field.y_at(self, height)))
+        };
+        let Some((first, rest)) = stroke.split_first() else {
+            return;
+        };
         let mut builder = PathBuilder::stroke(px(2.0));
         builder.move_to(at(first));
         for p in rest {
@@ -277,13 +284,21 @@ impl FrontView {
         let lane = (f64::from(local_x) - f64::from(field.inner.0)) / span_x * 16.0;
         let span_y = f64::from((field.bottom - field.top).max(1));
         let t = (f64::from(field.bottom) - f64::from(local_y)) / span_y;
-        let raw_h = (t * f64::from(MAX_AIR_HEIGHT) / f64::from(self.magnification()) - f64::from(self.scroll)).round() as i32;
+        let raw_h =
+            (t * f64::from(MAX_AIR_HEIGHT) / f64::from(self.magnification()) - f64::from(self.scroll)).round() as i32;
         (lane, raw_h.clamp(0, MAX_AIR_HEIGHT))
     }
 
     /// Adds a point under window `pos` with [`add_point`], its height snapped to
     /// [`Self::height_step`] unless `free`; returns where the point is.
-    pub fn add_at(self, bounds: Bounds<Pixels>, chart: &mut Chart, at: (i32, i32), pos: Point<Pixels>, free: bool) -> Option<NotePath> {
+    pub fn add_at(
+        self,
+        bounds: Bounds<Pixels>,
+        chart: &mut Chart,
+        at: (i32, i32),
+        pos: Point<Pixels>,
+        free: bool,
+    ) -> Option<NotePath> {
         let (lane, height) = self.point_at(bounds, chart.meta.extended_field, pos);
         let height = if free { height } else { snap_height(height, self.height_step()) };
         add_point(chart, at, self.reach(), lane, height)
@@ -351,7 +366,8 @@ fn heads<'a>(scene: &Scene<'a>) -> Vec<(NotePath, &'a Note)> {
 
 /// The points of the long note `head`, the begin first, with where they are.
 fn points<'a>(head: &'a Note, head_path: &NotePath) -> impl Iterator<Item = (NotePath, &'a Note)> {
-    std::iter::once((head_path.clone(), head)).chain(head.children.iter().enumerate().map(|(i, child)| (head_path.child(i), child)))
+    std::iter::once((head_path.clone(), head))
+        .chain(head.children.iter().enumerate().map(|(i, child)| (head_path.child(i), child)))
 }
 
 /// The nodes the pane draws for `scene` within `reach` ticks of the cursor, AIR-SLIDE nodes
@@ -409,7 +425,8 @@ fn traces(scene: &Scene<'_>, reach: i32) -> Vec<Piece> {
         let color = trace_color(head);
         let lit = scene.highlight.contains(&head_path);
         let at = |note: &Note| (f64::from(note.x) + f64::from(note.width) * 0.5, f64::from(note.height));
-        let shown: Vec<&Note> = points(head, &head_path).map(|(_, n)| n).filter(|n| n.long_attr != LongAttr::CurveControl).collect();
+        let shown: Vec<&Note> =
+            points(head, &head_path).map(|(_, n)| n).filter(|n| n.long_attr != LongAttr::CurveControl).collect();
         for pair in shown.windows(2) {
             let (a, b) = (pair[0], pair[1]);
             let (start, end) = (a.tick.0.max(low), b.tick.0.min(high));
@@ -458,8 +475,11 @@ struct Crossing {
 fn crossings(scene: &Scene<'_>) -> Vec<Crossing> {
     let mut crossings = Vec::new();
     for (head_path, head) in heads(scene) {
-        let shown: Vec<&Note> = points(head, &head_path).map(|(_, n)| n).filter(|n| n.long_attr != LongAttr::CurveControl).collect();
-        let Some(pair) = shown.windows(2).find(|w| w[0].tick.0 < scene.cursor && scene.cursor < w[1].tick.0) else { continue };
+        let shown: Vec<&Note> =
+            points(head, &head_path).map(|(_, n)| n).filter(|n| n.long_attr != LongAttr::CurveControl).collect();
+        let Some(pair) = shown.windows(2).find(|w| w[0].tick.0 < scene.cursor && scene.cursor < w[1].tick.0) else {
+            continue;
+        };
         let (a, b) = (pair[0], pair[1]);
         let t = f64::from(scene.cursor - a.tick.0) / f64::from(b.tick.0 - a.tick.0);
         let mix = |from: i32, to: i32| f64::from(from) + f64::from(to - from) * t;
@@ -489,7 +509,13 @@ pub fn snap_height(height: i32, step: i32) -> i32 {
 /// the point before it. With no trace passing the tick, the nearest trace ending within `reach`
 /// ticks before it is extended: its end becomes a STEP or CONTROL and the new point its end.
 /// A tick a trace already has a point on is left alone.
-pub fn add_point(chart: &mut Chart, (tick, timeline): (i32, i32), reach: i32, lane: f64, height: i32) -> Option<NotePath> {
+pub fn add_point(
+    chart: &mut Chart,
+    (tick, timeline): (i32, i32),
+    reach: i32,
+    lane: f64,
+    height: i32,
+) -> Option<NotePath> {
     let scene = Scene { chart, cursor: tick, timeline, control_notes: true, highlight: &[] };
     let mut best: Option<(f64, NotePath, bool)> = None;
     for (path, head) in heads(&scene) {
@@ -498,7 +524,8 @@ pub fn add_point(chart: &mut Chart, (tick, timeline): (i32, i32), reach: i32, la
             continue;
         }
         let ranked = if head.tick.0 < tick && tick < last.tick.0 {
-            let shown: Vec<&Note> = points(head, &path).map(|(_, n)| n).filter(|n| n.long_attr != LongAttr::CurveControl).collect();
+            let shown: Vec<&Note> =
+                points(head, &path).map(|(_, n)| n).filter(|n| n.long_attr != LongAttr::CurveControl).collect();
             shown.windows(2).find(|w| w[0].tick.0 < tick && tick < w[1].tick.0).map(|w| {
                 let (before, after) = (w[0], w[1]);
                 let along = f64::from(tick - before.tick.0) / f64::from(after.tick.0 - before.tick.0);
@@ -529,7 +556,8 @@ pub fn add_point(chart: &mut Chart, (tick, timeline): (i32, i32), reach: i32, la
     #[expect(clippy::cast_possible_truncation, reason = "lanes are small")]
     let x = (lane - f64::from(width) * 0.5).round() as i32;
     let (min, max) = if chart.meta.extended_field { (-FIELD_LANES, 2 * FIELD_LANES) } else { (0, FIELD_LANES) };
-    let mut point = Note::new(head.kind, if extend { LongAttr::End } else { mid }, Tick(tick), x.clamp(min, max - width), width);
+    let mut point =
+        Note::new(head.kind, if extend { LongAttr::End } else { mid }, Tick(tick), x.clamp(min, max - width), width);
     (point.height, point.timeline, point.variation) = (height, before.timeline, before.variation);
     if extend && let Some(end) = head.children.last_mut() {
         end.long_attr = mid;
@@ -602,7 +630,7 @@ impl Painter<'_> {
         let line = self.window.text_system().shape_line(text.into(), px(LABEL_HEIGHT), &[run], None);
         let origin = self.at(right - f32::from(line.width), y - LABEL_HEIGHT / 2.0);
         // A label that cannot be rasterized is left out; the grid stays readable without it.
-        line.paint(origin, px(LABEL_HEIGHT), self.window, self.cx).ok();
+        line.paint(origin, px(LABEL_HEIGHT), gpui::TextAlign::Left, None, self.window, self.cx).ok();
     }
 
     /// A piece of the line of a trace, in the colour of its line in the chart view, or the
@@ -626,7 +654,8 @@ impl Painter<'_> {
         }
         let left = field.x(crossing.lanes.0 / 16.0) + 1.0;
         let right = field.x(crossing.lanes.1 / 16.0) - 1.0;
-        let frame = Bounds::from_corners(self.at(left - 1.0, y - NODE_HALF_HEIGHT - 1.0), self.at(right, y + NODE_HALF_HEIGHT));
+        let frame =
+            Bounds::from_corners(self.at(left - 1.0, y - NODE_HALF_HEIGHT - 1.0), self.at(right, y + NODE_HALF_HEIGHT));
         let color = colorref(if crossing.lit { palette::SELECTION } else { crossing.color }, 1.0);
         self.window.paint_quad(quad(frame, px(0.0), gpui::transparent_black(), px(1.0), color, BorderStyle::default()));
     }
@@ -642,13 +671,21 @@ impl Painter<'_> {
         let (top, bottom) = (y - NODE_HALF_HEIGHT, y + NODE_HALF_HEIGHT);
         // The outline lies on the pixels just inside each edge, as the chart view's do.
         let frame = Bounds::from_corners(self.at(left - 1.0, top - 1.0), self.at(right, bottom));
-        let background = if node.filled { colorref(palette::AIR_NODE, node.opacity) } else { gpui::transparent_black() };
+        let background =
+            if node.filled { colorref(palette::AIR_NODE, node.opacity) } else { gpui::transparent_black() };
         let border = colorref(palette::FOREGROUND, node.opacity);
         self.window.paint_quad(quad(frame, px(0.0), background, px(1.0), border, BorderStyle::default()));
         if node.lit {
             let ring = Bounds::from_corners(self.at(left - 3.0, top - 3.0), self.at(right + 2.0, bottom + 2.0));
             let clear = gpui::transparent_black();
-            self.window.paint_quad(quad(ring, px(0.0), clear, px(1.0), colorref(palette::SELECTION, 1.0), BorderStyle::default()));
+            self.window.paint_quad(quad(
+                ring,
+                px(0.0),
+                clear,
+                px(1.0),
+                colorref(palette::SELECTION, 1.0),
+                BorderStyle::default(),
+            ));
         }
     }
 }
@@ -723,7 +760,8 @@ mod tests {
 
     #[test]
     fn height_lines_step_closer_when_zoomed() {
-        let steps: Vec<i32> = (0..=MAX_LEVEL).map(|level| FrontView { level, ..FrontView::default() }.line_step()).collect();
+        let steps: Vec<i32> =
+            (0..=MAX_LEVEL).map(|level| FrontView { level, ..FrontView::default() }.line_step()).collect();
         assert_eq!(steps, [40, 40, 20, 4, 4]);
     }
 
@@ -801,7 +839,10 @@ mod tests {
         let added = add_point(&mut chart, (120, 0), REACH, 3.0, 200);
         assert_eq!(added, Some(head.child(0)));
         let point = head.child(0).get(&chart.notes).unwrap();
-        assert_eq!((point.long_attr, point.tick.0, point.x, point.width, point.height), (LongAttr::Step, 120, 0, 8, 200));
+        assert_eq!(
+            (point.long_attr, point.tick.0, point.x, point.width, point.height),
+            (LongAttr::Step, 120, 0, 8, 200)
+        );
         assert_eq!(head.child(1).get(&chart.notes).unwrap().long_attr, LongAttr::End);
         assert_eq!(add_point(&mut chart, (120, 0), REACH, 3.0, 200), None, "the tick is taken");
         assert_eq!(add_point(&mut chart, (60, 1), REACH, 3.0, 200), None, "another timeline");

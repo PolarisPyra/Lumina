@@ -172,7 +172,8 @@ fn follows(points: &[(i32, i32, i32)], other: &[(i32, i32, i32)]) -> bool {
 /// The `(left lane, width)` the slide `note` covers at `tick`, interpolated between its notes.
 #[must_use]
 pub fn slide_span_at(note: &Note, tick: i32) -> Option<(f32, f32)> {
-    let points: Vec<(i32, i32, i32)> = std::iter::once(note).chain(&note.children).map(|n| (n.tick.0, n.x, n.width)).collect();
+    let points: Vec<(i32, i32, i32)> =
+        std::iter::once(note).chain(&note.children).map(|n| (n.tick.0, n.x, n.width)).collect();
     span_in(&points, tick)
 }
 

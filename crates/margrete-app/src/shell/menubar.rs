@@ -1,16 +1,27 @@
-//! The menu triggers and floating menus of the modern chrome, consolidating Margrete's menus into
-//! four top-level groups (File, Edit, View, Tools) while preserving every command and shortcut.
+//! The menu bar and the floating menus, consolidating Margrete's menus into four top-level groups
+//! (File, Edit, View, Tools) while preserving every command and shortcut.
 //!
-//! Legacy color constants (`BAR`, `MENU_BORDER`, `HOT`, `SEPARATOR_LINE`, `TEXT`, `CHECK`, `frame`,
-//! `runs`) remain exported for the MFC-layout dialogs and docking panes.
+//! The bar is a [`size::MENU_BAR`] strip on the shell. Its drop-downs, the
+//! chart-view context menu and the Attribute Editing Mode popup are kit [`PopupMenu`]s on the
+//! overlay tier, whose rows draw a 16px Lucide icon column, the label and a right-aligned
+//! tabular shortcut.
+//!
+//! The legacy palette at the bottom of this file (`CHROME_BG`, `INK_PRIMARY`, `popup_shadow`,
+//! `runs`, ...) is only kept for the views that have not moved to [`crate::kit::ui`] yet; nothing
+//! in the menu bar uses it.
 
-// Rust guideline compliant 2026-10-09
+// Rust guideline compliant 2026-11-28
 
+use std::panic::Location;
 use std::sync::Arc;
 
+use gpui::assets::IconName;
+use gpui::component::Icon as KitIcon;
+use gpui::component::menu::{PopupMenu, PopupMenuItem};
 use gpui::{
-    AnyElement, BoxShadow, Div, FontWeight, MouseButton, Pixels, Point, Rgba, SharedString, Stateful, anchored, deferred, div,
-    hsla, point, prelude::*, px, relative, rgb,
+    AnyElement, App, Bounds, DismissEvent, Div, ElementId, Entity, FocusHandle, GlobalElementId, InspectorElementId,
+    LayoutId, MouseButton, Pixels, Point, Rgba, SharedString, Style, Subscription, WeakEntity, Window, anchored,
+    deferred, div, prelude::*, px,
 };
 use margrete_edit::NotePath;
 use margrete_edit::attributes::{self, Popup};
@@ -20,82 +31,32 @@ use super::panes::PaneKind;
 use super::{Command, Icon, Shell, extensions};
 use crate::i18n;
 use crate::icons;
+use crate::kit::{TypeScale as _, radius, size, ui};
 use crate::menus::{Item, attribute_menus, context_menu, main_menu};
 use crate::settings;
 
-/// Height of the unified primary header bar (Row 1), where the four menu triggers live.
-pub(super) const BAR_HEIGHT: f32 = 42.0;
-
-// --- Modern Antigravity-inspired obsidian palette (shared across shell chrome, panes, dialogs) ---
-
-/// Deep matte obsidian workspace backdrop behind floating panels.
-pub(super) const BACKDROP_BG: u32 = 0x0d_0e12;
-/// Primary header bar and status bar surface.
-pub(super) const CHROME_BG: u32 = 0x15_161b;
-/// Secondary note-palette bar surface.
-pub(super) const SUBBAR_BG: u32 = 0x13_1419;
-/// Docking panel card surface.
-pub(super) const PANEL_BG: u32 = 0x16_171d;
-/// Subtle elevated header strip inside docking panes.
-pub(super) const PANEL_HEADER_BG: u32 = 0x1a_1c23;
-/// Hairline border separating chrome bars and panels.
-pub(super) const CHROME_BORDER: u32 = 0x24_2630;
-/// Recessed tray background (segmented tool strip, note trays, transport capsule).
-pub(super) const TRAY_BG: u32 = 0x0f_1015;
-/// Subtle hairline around recessed trays.
-pub(super) const TRAY_BORDER: u32 = 0x20_222c;
-/// Elevated floating menu, dropdown, and tooltip surface.
-pub(super) const SURFACE: u32 = 0x1e_2028;
-/// Border of floating menus, dropdowns, inputs, and tooltips.
-pub(super) const SURFACE_BORDER: u32 = 0x33_3644;
-/// Pill input fill (Division / Timeline selectors and modern buttons).
-pub(super) const PILL_BG: u32 = 0x20_222b;
-/// Hover fill for buttons, menu triggers, and menu entries.
-pub(super) const HOVER_BG: u32 = 0x26_2935;
-/// Pressed fill for toolbar buttons.
-pub(super) const PRESSED_BG: u32 = 0x1d_1f29;
-/// Active / selected neutral fill, border, and crisp icon ink.
-pub(super) const ACCENT_BG: u32 = 0x2d_303e;
-pub(super) const ACCENT_BORDER: u32 = 0x4b_4f63;
-pub(super) const ACCENT_INK: u32 = 0xf4_f5fa;
-/// Active playback emerald tint, border, and icon ink.
-pub(super) const PLAYING_BG: u32 = 0x13_3528;
-pub(super) const PLAYING_BORDER: u32 = 0x22_c55e;
-pub(super) const PLAYING_INK: u32 = 0x86_efac;
-/// Chrome text hierarchy: primary, muted secondary, disabled.
-pub(super) const INK_PRIMARY: u32 = 0xea_ebf2;
-pub(super) const INK_MUTED: u32 = 0x8c_90a2;
-pub(super) const INK_DISABLED: u32 = 0x50_5362;
-/// Separator line inside floating menus and chrome dividers.
-pub(super) const DIVIDER: u32 = 0x28_2a36;
+/// Height of the menu bar, where the four menu triggers live; the menus' dismiss cover starts
+/// below it.
+pub(super) const BAR_HEIGHT: f32 = size::MENU_BAR;
 
 // --- Floating menu geometry ---
 
-/// Height of an entry inside a floating menu.
-const ITEM_HEIGHT: f32 = 26.0;
-/// Space from the left edge of a menu row to its label, and right padding.
-const TEXT_INSET: (f32, f32) = (30.0, 12.0);
-/// Space after the text of an entry with nothing right of it.
-const PLAIN_TAIL: f32 = 10.0;
-/// Space between the text of an entry and its shortcut.
-const SHORTCUT_GAP: f32 = 28.0;
-/// Space after the text of an entry that opens a nested menu.
-const ARROW_TAIL: f32 = 28.0;
-/// Left, top, width and height of the icon / check gutter inside a menu row.
-const MARK_BOX: (f32, f32, f32, f32) = (6.0, 4.0, 18.0, 18.0);
-
-// --- Legacy MFC text palette kept for curved-slide overlay icon tint ---
-
-/// Legacy MFC text colors: normal, hot and disabled (slot 39).
-pub(super) const TEXT: (u32, u32, u32) = (0xd6_d6d6, 0xfa_fafa, 0x5c_5c5c);
-
-/// Runs of the check mark as left, top and width, in its box.
-pub(super) const CHECK: [(u8, u8, u8); 8] =
-    [(13, 7, 1), (12, 8, 2), (7, 9, 1), (11, 9, 2), (7, 10, 2), (10, 10, 2), (8, 11, 3), (9, 12, 1)];
-/// Runs of the bullet of the chosen entry of a group, in its box.
-const BULLET: [(u8, u8, u8); 5] = [(8, 6, 3), (7, 7, 5), (7, 8, 5), (7, 9, 5), (8, 10, 3)];
-/// Runs of the arrow of an entry that opens a nested menu.
-const ARROW: [(u8, u8, u8); 7] = [(0, 0, 1), (0, 1, 2), (0, 2, 3), (0, 3, 4), (0, 4, 3), (0, 5, 2), (0, 6, 1)];
+/// Narrowest width of a floating menu.
+const MENU_MIN_WIDTH: f32 = 224.0;
+/// Offset from an entry's content back to the left edge of its 16px icon column. The kit menu
+/// reserves a 12px gutter plus a 4px gap before the content of every row; the column overlaps
+/// the gutter and 4px of the row's padding, so the label keeps a 4px gap after the icon.
+const ICON_COLUMN_LEFT: f32 = -20.0;
+/// Vertical margin that stretches the kit's 12px gutter icon to a [`size::ROW`] high row, so
+/// submenu rows (which the kit lays out itself) match the custom-drawn entries.
+const GUTTER_MARGIN: f32 = (size::ROW - 12.0) / 2.0;
+/// Menus with more rows than this scroll instead of running off the window.
+const SCROLL_ROWS: usize = 24;
+/// Space kept between a scrolling menu and the window edges.
+const SCROLL_MARGIN: f32 = 16.0;
+/// Offset of a top-level menu below the top of its trigger: one bar height, which leaves a 4px
+/// gap under the bar.
+const DROP_OFFSET: f32 = size::MENU_BAR;
 
 /// Command of the entry MFC replaces with the toolbars and docking panes (`ID_VIEW_TOOLBAR`).
 const TOOLBARS_PLACEHOLDER: u16 = 59392;
@@ -111,36 +72,24 @@ const CRASH_APP_ID: u16 = 33056;
 const PREFERENCE_ID: u16 = 32904;
 
 /// Docking panes toggled from View > Panes.
-const PANE_ENTRIES: [PaneKind; 6] =
-    [PaneKind::Proofread, PaneKind::FrontView, PaneKind::Waveform, PaneKind::VisibleNotes, PaneKind::Overview, PaneKind::Umiguri];
+const PANE_ENTRIES: [PaneKind; 6] = [
+    PaneKind::Proofread,
+    PaneKind::FrontView,
+    PaneKind::Waveform,
+    PaneKind::VisibleNotes,
+    PaneKind::Overview,
+    PaneKind::Umiguri,
+];
 
-/// Soft drop shadow shared by floating menus, dropdown lists, and tooltips.
-pub(super) fn popup_shadow() -> Vec<BoxShadow> {
-    vec![
-        BoxShadow {
-            color: hsla(0.0, 0.0, 0.0, 0.55),
-            offset: point(px(0.0), px(10.0)),
-            blur_radius: px(24.0),
-            spread_radius: px(0.0),
-        },
-        BoxShadow {
-            color: hsla(0.0, 0.0, 0.0, 0.35),
-            offset: point(px(0.0), px(2.0)),
-            blur_radius: px(6.0),
-            spread_radius: px(0.0),
-        },
-    ]
-}
-
-/// Which menus are open and what is under the pointer.
+/// Which menus are open and which trigger is under the pointer.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct MenuState {
     /// The open menu, by its place in the consolidated four-menu strip.
     open: Option<usize>,
-    /// The entry of the open menu whose nested menu is open.
-    nested: Option<usize>,
-    /// What the pointer is over.
-    hot: Option<Spot>,
+    /// The top-level trigger the pointer is over.
+    hot: Option<usize>,
+    /// Bumped whenever a menu opens or the menus close, so each opening builds a fresh kit menu.
+    serial: u64,
 }
 
 impl MenuState {
@@ -148,15 +97,22 @@ impl MenuState {
     pub(super) const fn open_index(&self) -> Option<usize> {
         self.open
     }
+
+    /// The state with the top-level menu `open` (or none) and the pointer over `hot`.
+    const fn opened(self, open: Option<usize>, hot: Option<usize>) -> Self {
+        Self { open, hot, serial: self.serial.wrapping_add(1) }
+    }
 }
 
-/// Something in the menus the pointer can be over.
+/// One of the floating menu surfaces drawn with the kit's [`PopupMenu`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Spot {
-    /// A top-level menu trigger in the header bar.
-    Title(usize),
-    /// An entry of the open menu, or of its nested menu.
-    Entry { nested: bool, index: usize },
+enum Surface {
+    /// The top-level menu at this place in the four-menu strip.
+    Top(usize),
+    /// The chart-view right-click context menu.
+    Context,
+    /// The popup of Attribute Editing Mode.
+    Attribute,
 }
 
 /// What is drawn in the gutter left of an entry.
@@ -237,7 +193,7 @@ impl TopMenu {
 impl Shell {
     /// Closes the menus, the attribute popup, and the context menu.
     pub(super) fn close_menus(&mut self) {
-        self.menu = MenuState::default();
+        self.menu = self.menu.opened(None, None);
         self.attribute_menu = None;
         self.context_menu = None;
     }
@@ -360,7 +316,9 @@ impl Shell {
     /// and dynamically loaded extensions).
     fn item_rows(&self, item: &Item) -> Vec<Row> {
         match *item {
-            Item::Command { id: extensions::FIRST_COMMAND, .. } if self.extensions.iter().any(|r| r.label().is_some()) => {
+            Item::Command { id: extensions::FIRST_COMMAND, .. }
+                if self.extensions.iter().any(|r| r.label().is_some()) =>
+            {
                 self.extension_rows()
             }
             // Linux-first convenience entry right after Import Other Format File...
@@ -410,7 +368,15 @@ impl Shell {
         const COUNTS: [u32; 5] = [1, 2, 3, 4, 7];
         let japanese = matches!(i18n::language(), i18n::Language::Japanese);
         let entry = |label: String, enabled, command, nested| {
-            Row::Entry(Entry { label: label.into(), shortcut: None, icon: None, mark: Mark::None, enabled, command, nested })
+            Row::Entry(Entry {
+                label: label.into(),
+                shortcut: None,
+                icon: None,
+                mark: Mark::None,
+                enabled,
+                command,
+                nested,
+            })
         };
         let selected = !self.selection.is_empty();
         let kinds = [
@@ -442,7 +408,15 @@ impl Shell {
     fn brush_row(&self) -> Row {
         let japanese = matches!(i18n::language(), i18n::Language::Japanese);
         let entry = |label: String, mark, command| {
-            Row::Entry(Entry { label: label.into(), shortcut: None, icon: None, mark, enabled: true, command: Some(command), nested: None })
+            Row::Entry(Entry {
+                label: label.into(),
+                shortcut: None,
+                icon: None,
+                mark,
+                enabled: true,
+                command: Some(command),
+                nested: None,
+            })
         };
         let bullet = |on: bool| if on { Mark::Bullet } else { Mark::None };
         let brush = self.brush;
@@ -461,13 +435,33 @@ impl Shell {
         }
         rows.push(Row::Separator);
         let taper = if japanese { "先細り" } else { "Taper" };
-        rows.push(entry(taper.to_owned(), if brush.taper { Mark::Check } else { Mark::None }, Command::ToggleBrushTaper));
+        rows.push(entry(
+            taper.to_owned(),
+            if brush.taper { Mark::Check } else { Mark::None },
+            Command::ToggleBrushTaper,
+        ));
         let mirrored = if japanese { "左右反転 (M)" } else { "Mirrored (M)" };
-        rows.push(entry(mirrored.to_owned(), if brush.mirrored { Mark::Check } else { Mark::None }, Command::ToggleBrushMirrored));
+        rows.push(entry(
+            mirrored.to_owned(),
+            if brush.mirrored { Mark::Check } else { Mark::None },
+            Command::ToggleBrushMirrored,
+        ));
         let replace = if japanese { "重なるノーツを置換" } else { "Replace Overlapping Notes" };
-        rows.push(entry(replace.to_owned(), if brush.replace { Mark::Check } else { Mark::None }, Command::ToggleBrushReplace));
+        rows.push(entry(
+            replace.to_owned(),
+            if brush.replace { Mark::Check } else { Mark::None },
+            Command::ToggleBrushReplace,
+        ));
         let label = if japanese { "ノーツブラシ (ペン+Alt ドラッグ)" } else { "Note Brush (Pen+Alt Drag)" };
-        Row::Entry(Entry { label: label.into(), shortcut: None, icon: None, mark: Mark::None, enabled: true, command: None, nested: Some(rows) })
+        Row::Entry(Entry {
+            label: label.into(),
+            shortcut: None,
+            icon: None,
+            mark: Mark::None,
+            enabled: true,
+            command: None,
+            nested: Some(rows),
+        })
     }
 
     /// Context-menu Save Selection as Pattern... and Stamp Pattern ([`crate::patterns`]).
@@ -491,7 +485,13 @@ impl Shell {
         rows.push(Row::Separator);
         let (mirrored, scale) = self.stamp;
         let flip = if japanese { "左右反転" } else { "Mirrored" };
-        rows.push(entry(flip.to_owned(), if mirrored { Mark::Check } else { Mark::None }, true, Some(Command::ToggleStampMirrored), None));
+        rows.push(entry(
+            flip.to_owned(),
+            if mirrored { Mark::Check } else { Mark::None },
+            true,
+            Some(Command::ToggleStampMirrored),
+            None,
+        ));
         for percent in crate::patterns::SCALES {
             #[expect(clippy::cast_precision_loss, reason = "the scales are small")]
             let factor = percent as f32 / 100.0;
@@ -523,7 +523,15 @@ impl Shell {
             })
             .collect();
         let label = if japanese { "スライドプリセット" } else { "Slide Presets" };
-        Row::Entry(Entry { label: label.into(), shortcut: None, icon: None, mark: Mark::None, enabled: true, command: None, nested: Some(rows) })
+        Row::Entry(Entry {
+            label: label.into(),
+            shortcut: None,
+            icon: None,
+            mark: Mark::None,
+            enabled: true,
+            command: None,
+            nested: Some(rows),
+        })
     }
 
     /// Context-menu TRACE (3D) Presets: 3D AIR-CRUSH art put at the right-click ([`crate::air_shapes`]).
@@ -545,7 +553,15 @@ impl Shell {
             })
             .collect();
         let label = if japanese { "Traces (3D) プリセット" } else { "Traces (3D) Presets" };
-        Row::Entry(Entry { label: label.into(), shortcut: None, icon: None, mark: Mark::None, enabled: true, command: None, nested: Some(rows) })
+        Row::Entry(Entry {
+            label: label.into(),
+            shortcut: None,
+            icon: None,
+            mark: Mark::None,
+            enabled: true,
+            command: None,
+            nested: Some(rows),
+        })
     }
 
     /// Context-menu Traces (2D) Presets: 2D AIR-CRUSH shapes lying flat on the playfield (`height = 0`),
@@ -576,7 +592,15 @@ impl Shell {
             Command::ImportOutline,
         ));
         let label = if japanese { "Traces (2D) プリセット" } else { "Traces (2D) Presets" };
-        Row::Entry(Entry { label: label.into(), shortcut: None, icon: None, mark: Mark::None, enabled: true, command: None, nested: Some(rows) })
+        Row::Entry(Entry {
+            label: label.into(),
+            shortcut: None,
+            icon: None,
+            mark: Mark::None,
+            enabled: true,
+            command: None,
+            nested: Some(rows),
+        })
     }
 
     /// Paste preserving both lanes and each note's/event's original timeline.
@@ -597,7 +621,8 @@ impl Shell {
     /// Tools > Snap AIR-CRUSH Art to Divisions.
     fn division_snap_row(&self) -> Row {
         let japanese = matches!(i18n::language(), i18n::Language::Japanese);
-        let label = if japanese { "AIR-CRUSHアートを分割線にスナップ" } else { "Snap AIR-CRUSH Art to Divisions" };
+        let label =
+            if japanese { "AIR-CRUSHアートを分割線にスナップ" } else { "Snap AIR-CRUSH Art to Divisions" };
         Row::Entry(Entry {
             label: label.into(),
             shortcut: None,
@@ -765,11 +790,11 @@ impl Shell {
         }
     }
 
-    /// The image beside the command `id` in a menu: its Phosphor icon, or the toolbar image MFC
+    /// The image beside the command `id` in a menu: its Lucide icon, or the toolbar image MFC
     /// shows.
     pub(super) fn menu_icon(&self, id: u16) -> Option<Icon> {
-        if let Some(path) = icons::phosphor(id) {
-            return Some(Icon::Phosphor(path));
+        if let Some(icon) = icons::command_icon(id) {
+            return Some(Icon::Lucide(icon));
         }
         self.toolbars.iter().chain([&self.menu_images]).find_map(|toolbar| {
             let index = toolbar.image_ids().position(|button| button == id)?;
@@ -777,48 +802,170 @@ impl Shell {
         })
     }
 
-    /// Notes that the pointer entered or left `spot`.
-    fn hover(&mut self, spot: Spot, entered: bool, nested: Option<usize>) {
+    /// Notes that the pointer entered or left the trigger of the top-level menu `index`.
+    fn hover_title(&mut self, index: usize, entered: bool) {
         if entered {
-            self.menu.hot = Some(spot);
-            match spot {
-                // Moving onto another trigger while a menu is open opens that menu instead.
-                Spot::Title(index) if self.menu.open.is_some_and(|open| open != index) => {
-                    self.menu = MenuState { open: Some(index), nested: None, hot: Some(spot) };
-                }
-                Spot::Entry { nested: false, .. } => self.menu.nested = nested,
-                _ => {}
+            // Moving onto another trigger while a menu is open opens that menu instead.
+            if self.menu.open.is_some_and(|open| open != index) {
+                self.menu = self.menu.opened(Some(index), Some(index));
+            } else {
+                self.menu.hot = Some(index);
             }
-        } else if self.menu.hot == Some(spot) {
+        } else if self.menu.hot == Some(index) {
             self.menu.hot = None;
         }
     }
 
-    /// The four compact top-level menu triggers (`File`, `Edit`, `View`, `Tools`) embedded directly
-    /// into the primary header bar.
-    pub(super) fn render_menu_triggers(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The rows of the menu `surface`.
+    fn surface_rows(&self, surface: Surface) -> Vec<Row> {
+        match surface {
+            Surface::Top(index) => TopMenu::ALL.get(index).map(|&which| self.top_menu_rows(which)).unwrap_or_default(),
+            Surface::Attribute => {
+                self.attribute_menu.as_ref().map(|menu| self.attribute_rows(menu)).unwrap_or_default()
+            }
+            Surface::Context => {
+                let Some(menu) = self.context_menu else {
+                    return Vec::new();
+                };
+                let mut rows = self.rows(context_menu());
+                if let Some(id) = menu.slide {
+                    rows.push(Row::Separator);
+                    rows.extend(self.slide_rows(id));
+                }
+                rows.push(Row::Separator);
+                rows.push(self.measure_row());
+                rows.extend(self.repeat_rows());
+                rows.push(self.brush_row());
+                rows.push(Self::preset_row());
+                rows.push(Self::air_shapes_row());
+                rows.push(Self::flat_outlines_row());
+                rows.extend(self.pattern_rows());
+                rows
+            }
+        }
+    }
+
+    /// Whether `surface`, opened with menu serial `serial` at `at`, is still the one shown.
+    fn is_current(&self, surface: Surface, serial: u64, at: Point<Pixels>) -> bool {
+        self.menu.serial == serial
+            && match surface {
+                Surface::Top(index) => self.menu.open == Some(index),
+                Surface::Context => self.context_menu.is_some_and(|menu| menu.at == at),
+                Surface::Attribute => self.attribute_menu.as_ref().is_some_and(|menu| menu.at == at),
+            }
+    }
+
+    /// The kit menu of `surface` at `at`, built once per opening and placed by `place`.
+    fn menu_layer(
+        &self,
+        surface: Surface,
+        at: Point<Pixels>,
+        place: impl FnOnce(AnyElement) -> AnyElement + 'static,
+        cx: &mut Context<Self>,
+    ) -> MenuLayer {
+        let serial = self.menu.serial;
+        let name = match surface {
+            Surface::Top(index) => format!("top-menu-{index}"),
+            Surface::Context => format!("context-menu-{at:?}"),
+            Surface::Attribute => format!("attribute-menu-{at:?}"),
+        };
+        let shell = cx.entity().downgrade();
+        let focus = self.focus.clone();
+        let build = move |window: &mut Window, cx: &mut App| {
+            let rows = shell.upgrade()?.read(cx).surface_rows(surface);
+            let menu = PopupMenu::build(window, cx, {
+                let shell = shell.clone();
+                move |menu, window, cx| fill_menu(menu, rows, &shell, &focus, window, cx)
+            });
+            let subscription = cx.subscribe(&menu, move |_, _: &DismissEvent, cx| {
+                drop(shell.update(cx, |this, cx| {
+                    if this.is_current(surface, serial, at) {
+                        this.close_menus();
+                        cx.notify();
+                    }
+                }));
+            });
+            Some((menu, subscription))
+        };
+        let progress = self.ui_motion.popup_progress();
+        let frame = move |menu: Entity<PopupMenu>| {
+            let framed = div()
+                .occlude()
+                // Keep presses inside the menu from reaching the header bar and the trigger.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .when(progress < 1.0, |el| el.mt(px(-4.0 * (1.0 - progress))).opacity(0.2 + 0.8 * progress))
+                .child(menu);
+            place(framed.into_any_element())
+        };
+        MenuLayer {
+            id: ElementId::NamedInteger(name.into(), serial),
+            build: Some(Box::new(build)),
+            frame: Some(Box::new(frame)),
+        }
+    }
+
+    /// The menu bar: the four top-level menu triggers on a strip on the shell.
+    ///
+    /// A press on the bar outside a trigger closes the open menu or combo list.
+    pub(super) fn render_menu_bar(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex_none()
+            .h(px(size::MENU_BAR))
+            .px_2()
+            .flex()
+            .items_center()
+            .bg(ui().base)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.menus_open() || this.combo.is_some() {
+                        this.close_menus();
+                        this.combo = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(self.render_menu_triggers(cx))
+    }
+
+    /// The four top-level menu triggers (`File`, `Edit`, `View`, `Tools`).
+    ///
+    /// The triggers stay hand-drawn so that moving the pointer onto another trigger while a menu
+    /// is open switches menus, which the kit's `DropdownMenu` cannot do; the drop-downs themselves
+    /// are kit [`PopupMenu`]s. Esc closes the open menu (`Shell::on_key_down`).
+    fn render_menu_triggers(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let triggers = TopMenu::ALL.into_iter().enumerate().map(|(index, which)| {
             let open = self.menu.open == Some(index);
-            let hot = self.menu.hot == Some(Spot::Title(index)) && self.menu.open.is_none();
-            let mut trigger = div()
+            let hot = self.menu.hot == Some(index) && self.menu.open.is_none();
+            let layer = open.then(|| {
+                self.menu_layer(
+                    Surface::Top(index),
+                    Point::default(),
+                    |menu| {
+                        deferred(div().absolute().left_0().top(px(DROP_OFFSET)).child(menu))
+                            .with_priority(1)
+                            .into_any_element()
+                    },
+                    cx,
+                )
+            });
+            div()
                 .id(("menu-title", index))
                 .relative()
-                .h(px(28.0))
-                .px(px(10.0))
-                .rounded(px(8.0))
+                .h(px(size::CONTROL))
+                .px_2()
                 .flex()
                 .items_center()
+                .rounded(px(radius::CONTROL))
                 .cursor_pointer()
-                .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
-                .border_1()
-                .border_color(if open { rgb(ACCENT_BORDER) } else { rgb(CHROME_BG) })
-                .text_color(rgb(INK_PRIMARY))
-                .when(open, |el| el.bg(rgb(ACCENT_BG)))
-                .when(!open && hot, |el| el.bg(rgb(HOVER_BG)).border_color(rgb(HOVER_BG)))
+                .type_body()
+                .text_color(if open || hot { ui().text } else { ui().text_muted })
+                .when(open, |el| el.bg(ui().selected))
+                .when(hot, |el| el.bg(ui().hover))
+                .when(!open, |el| el.active(|el| el.bg(ui().pressed)))
                 .child(which.title())
                 .on_hover(cx.listener(move |this, &entered, _, cx| {
-                    this.hover(Spot::Title(index), entered, None);
+                    this.hover_title(index, entered);
                     cx.notify();
                 }))
                 .on_mouse_down(
@@ -826,47 +973,26 @@ impl Shell {
                     cx.listener(move |this, _, _, cx| {
                         this.combo = None;
                         let open = (this.menu.open != Some(index)).then_some(index);
-                        this.menu = MenuState { open, nested: None, hot: Some(Spot::Title(index)) };
+                        this.menu = this.menu.opened(open, Some(index));
                         cx.stop_propagation();
                         cx.notify();
                     }),
-                );
-            if open {
-                let rows = self.top_menu_rows(which);
-                trigger = trigger.child(
-                    deferred(div().absolute().left_0().top(px(33.0)).child(self.popup(rows, false, cx))).with_priority(1),
-                );
-            }
-            trigger
+                )
+                .children(layer)
         });
-        div().flex().items_center().gap(px(3.0)).children(triggers)
+        div().flex().items_center().gap_1().children(triggers)
     }
 
     /// The open attribute popup at the pointer, kept inside the window.
     pub(super) fn render_attribute_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let menu = self.attribute_menu.as_ref()?;
-        let popup = self.popup(self.attribute_rows(menu), false, cx);
-        Some(deferred(anchored().position(menu.at).child(popup)).with_priority(1))
+        let at = self.attribute_menu.as_ref()?.at;
+        Some(self.menu_layer(Surface::Attribute, at, move |menu| at_pointer(at, menu), cx))
     }
 
     /// The open right-click context menu at the pointer (menu 119 + Note Type submenu).
     pub(super) fn render_context_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let menu = self.context_menu?;
-        let mut rows = self.rows(context_menu());
-        if let Some(id) = menu.slide {
-            rows.push(Row::Separator);
-            rows.extend(self.slide_rows(id));
-        }
-        rows.push(Row::Separator);
-        rows.push(self.measure_row());
-        rows.extend(self.repeat_rows());
-        rows.push(self.brush_row());
-        rows.push(Self::preset_row());
-        rows.push(Self::air_shapes_row());
-        rows.push(Self::flat_outlines_row());
-        rows.extend(self.pattern_rows());
-        let popup = self.popup(rows, false, cx);
-        Some(deferred(anchored().position(menu.at).child(popup)).with_priority(1))
+        let at = self.context_menu?.at;
+        Some(self.menu_layer(Surface::Context, at, move |menu| at_pointer(at, menu), cx))
     }
 
     /// While a menu is open, a cover over the window below the header bar that closes the menu on
@@ -874,170 +1000,244 @@ impl Shell {
     pub(super) fn render_menu_dismiss(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         self.menus_open().then(|| {
             let top = if self.attribute_menu.is_some() || self.context_menu.is_some() { 0.0 } else { BAR_HEIGHT };
-            let cover = div().absolute().top(px(top)).left_0().right_0().bottom_0().occlude().on_any_mouse_down(cx.listener(
-                |this, _, _, cx| {
+            let cover = div().absolute().top(px(top)).left_0().right_0().bottom_0().occlude().on_any_mouse_down(
+                cx.listener(|this, _, _, cx| {
                     this.close_menus();
                     cx.notify();
-                },
-            ));
+                }),
+            );
             deferred(cover).with_priority(0)
         })
     }
+}
 
-    /// A modern floating menu surface with soft shadow and rounded highlight rows.
-    fn popup(&self, rows: Vec<Row>, nested: bool, cx: &mut Context<Self>) -> Stateful<Div> {
-        let open_nested = if nested { None } else { self.menu.nested };
-        let rows: Vec<AnyElement> = rows
-            .into_iter()
-            .enumerate()
-            .map(|(index, row)| match row {
-                Row::Separator => div()
-                    .my(px(4.0))
-                    .mx(px(10.0))
-                    .h(px(1.0))
-                    .bg(rgb(DIVIDER))
-                    .into_any_element(),
-                Row::Entry(entry) => {
-                    let spot = Spot::Entry { nested, index };
-                    let opens = open_nested == Some(index) && entry.nested.is_some();
-                    let hot = entry.enabled && (self.menu.hot == Some(spot) || opens);
-                    self.entry(entry, spot, index, hot, opens, cx)
-                }
-            })
-            .collect();
-        let mut menu_div = div()
-            .id(("menu", usize::from(nested)))
-            .relative()
-            .min_w(px(184.0))
-            .py(px(5.0))
-            .rounded(px(10.0))
-            .bg(rgb(SURFACE))
-            .border_1()
-            .border_color(rgb(SURFACE_BORDER))
-            .shadow(popup_shadow())
-            .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(div().flex().flex_col().whitespace_nowrap().children(rows));
-        if !nested {
-            let t = self.ui_motion.popup_progress();
-            if t < 1.0 {
-                menu_div = menu_div.mt(px(-4.0 * (1.0 - t))).opacity(0.2 + 0.8 * t);
-            }
+/// `menu` drawn above the window with its top left corner at `at`.
+fn at_pointer(at: Point<Pixels>, menu: AnyElement) -> AnyElement {
+    deferred(anchored().position(at).child(menu)).with_priority(1).into_any_element()
+}
+
+/// Fills the kit menu `menu` with `rows`, whose entries run their command on the Shell `shell`.
+///
+/// The menu never takes the keyboard focus for good: `focus` (the Shell's) gets it back when the
+/// menu closes, so Esc and the accelerators keep reaching the Shell.
+fn fill_menu(
+    menu: PopupMenu,
+    rows: Vec<Row>,
+    shell: &WeakEntity<Shell>,
+    focus: &FocusHandle,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let scrolls = rows.len() > SCROLL_ROWS;
+    let max_height = window.viewport_size().height - px(SCROLL_MARGIN);
+    let menu = menu
+        .min_w(px(MENU_MIN_WIDTH))
+        .action_context(focus.clone())
+        .when(scrolls, |menu| menu.scrollable(true).max_h(max_height));
+    rows.into_iter().fold(menu, |menu, row| match row {
+        Row::Separator => menu.separator(),
+        Row::Entry(entry) => {
+            let item = menu_item(entry, shell, focus, window, cx);
+            menu.item(item)
         }
-        menu_div
+    })
+}
+
+/// The kit's left gutter icon, empty and stretched so the row is [`size::ROW`] high.
+///
+/// Every item reserves the gutter, so labels line up whether or not an entry has an icon; the
+/// 16px icon column itself is drawn by [`entry_content`] over it.
+fn gutter() -> KitIcon {
+    KitIcon::empty().my(px(GUTTER_MARGIN))
+}
+
+/// The kit menu item of `entry`.
+///
+/// Leaf entries draw their own content ([`entry_content`]): the icon column, the label and the
+/// shortcut, since kit items show shortcuts only for gpui actions and only 12px icons. Entries
+/// that open a nested menu are kit submenu items.
+fn menu_item(
+    entry: Entry,
+    shell: &WeakEntity<Shell>,
+    focus: &FocusHandle,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenuItem {
+    let Entry { label, shortcut, icon, mark, enabled, command, nested } = entry;
+    if let Some(rows) = nested {
+        let submenu = PopupMenu::build(window, cx, {
+            let (shell, focus) = (shell.clone(), focus.clone());
+            move |menu, window, cx| fill_menu(menu, rows, &shell, &focus, window, cx)
+        });
+        return PopupMenuItem::submenu(label, submenu).icon(gutter()).disabled(!enabled);
+    }
+    PopupMenuItem::element(move |_, _| entry_content(&label, shortcut, icon.clone(), mark, enabled))
+        .icon(gutter())
+        .disabled(!enabled)
+        .when_some(command.filter(|_| enabled), |item, command| {
+            let shell = shell.clone();
+            item.on_click(move |_, window, cx| {
+                drop(shell.update(cx, |this, cx| {
+                    this.run(command, window, cx);
+                    this.close_menus();
+                    cx.notify();
+                }));
+            })
+        })
+}
+
+/// The content of a menu row: the 16px icon column (command icon, check or bullet), the label,
+/// and the shortcut right-aligned in caption type.
+///
+/// A checked entry with a command icon shows the icon in the accent on an accent tint; one
+/// without shows a check mark in the accent. Disabled entries are muted.
+fn entry_content(
+    label: &SharedString,
+    shortcut: Option<&'static str>,
+    icon: Option<Icon>,
+    mark: Mark,
+    enabled: bool,
+) -> Div {
+    let ink = if enabled { ui().text } else { ui().text_muted };
+    let marked = mark != Mark::None && enabled;
+    let boxed = marked && icon.is_some();
+    let glyph = match (icon, mark) {
+        (Some(icon), _) => {
+            let color = if marked { ui().accent } else { ink };
+            Some(icon.render(!enabled, Rgba::from(color)).into_any_element())
+        }
+        (None, Mark::Check) => Some(
+            KitIcon::new(IconName::Check)
+                .size(px(size::ICON))
+                .text_color(if enabled { ui().accent } else { ink })
+                .into_any_element(),
+        ),
+        (None, Mark::Bullet) => Some(div().size_1p5().rounded_full().bg(ink).into_any_element()),
+        (None, Mark::None) => None,
+    };
+    let column = div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(px(ICON_COLUMN_LEFT))
+        .w(px(size::ICON))
+        .flex()
+        .items_center()
+        .justify_center()
+        .children(glyph.map(|glyph| {
+            div()
+                .size(px(size::ICON))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(radius::CONTROL))
+                .when(boxed, |frame| frame.bg(ui().accent_subtle))
+                .child(glyph)
+        }));
+    div()
+        .relative()
+        .flex_1()
+        .h(px(size::ROW))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_6()
+        .whitespace_nowrap()
+        .type_body()
+        .text_color(ink)
+        .child(column)
+        .child(label.clone())
+        .when_some(shortcut, |row, shortcut| row.child(div().type_caption().tabular().child(shortcut)))
+}
+
+/// Builds the kit menu of one open menu surface once per opening and lays it out every frame.
+///
+/// The menu entity and its dismiss subscription live in the element state under `id`, which
+/// changes with every opening, so gpui drops them on the first frame the menu is not drawn.
+struct MenuLayer {
+    id: ElementId,
+    build: Option<Box<MenuBuild>>,
+    frame: Option<Box<dyn FnOnce(Entity<PopupMenu>) -> AnyElement>>,
+}
+
+/// Builds a menu entity and the subscription that closes the Shell's menus when it dismisses.
+type MenuBuild = dyn FnOnce(&mut Window, &mut App) -> Option<(Entity<PopupMenu>, Subscription)>;
+
+impl Element for MenuLayer {
+    type RequestLayoutState = Option<AnyElement>;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
     }
 
-    /// The row of `entry`, the `index`th of its menu, at `spot`, highlighted if `hot`, with its
-    /// nested menu if `opens`.
-    fn entry(&self, entry: Entry, spot: Spot, index: usize, hot: bool, opens: bool, cx: &mut Context<Self>) -> AnyElement {
-        let Entry { label, shortcut, icon, mark, enabled, command, nested } = entry;
-        let color = rgb(if !enabled {
-            INK_DISABLED
-        } else if hot {
-            0xf6_f7fb
-        } else {
-            INK_PRIMARY
-        });
-        let boxed = mark != Mark::None;
-        let mark_color = rgb(if enabled { ACCENT_INK } else { INK_DISABLED });
-        let mark_box = div()
-            .absolute()
-            .left(px(MARK_BOX.0))
-            .top(px(MARK_BOX.1))
-            .w(px(MARK_BOX.2))
-            .h(px(MARK_BOX.3))
-            .rounded(px(4.0))
-            .when(icon.is_some(), |box_el| box_el.bg(rgb(ACCENT_BG)).border_1().border_color(rgb(ACCENT_BORDER)))
-            .when(icon.is_none(), |box_el| {
-                box_el.children(runs(if mark == Mark::Bullet { &BULLET } else { &CHECK }, mark_color))
-            });
-        let icon = icon.map(|icon| {
-            icon.render(!enabled, if boxed { mark_color } else { color })
-                .absolute()
-                .left(px(MARK_BOX.0 + 1.0))
-                .top(px(MARK_BOX.1 + 1.5))
-        });
-        let has_nested = nested.is_some();
-        let tail = match (shortcut, has_nested) {
-            (_, true) => div().flex_none().w(px(ARROW_TAIL)).into_any_element(),
-            (Some(shortcut), false) => div()
-                .flex_1()
-                .flex()
-                .justify_end()
-                .pl(px(SHORTCUT_GAP))
-                .text_size(px(11.0))
-                .text_color(rgb(if !enabled {
-                    INK_DISABLED
-                } else if hot {
-                    0xb6_b9c9
-                } else {
-                    INK_MUTED
-                }))
-                .child(shortcut)
-                .into_any_element(),
-            (None, false) => div().flex_none().w(px(PLAIN_TAIL)).into_any_element(),
-        };
-        let arrow = has_nested.then(|| {
-            let arrow_color = rgb(if !enabled {
-                INK_DISABLED
-            } else if hot {
-                0xf6_f7fb
-            } else {
-                INK_MUTED
-            });
-            div().absolute().right(px(10.0)).top(px(9.0)).w(px(4.0)).h(px(7.0)).children(runs(&ARROW, arrow_color))
-        });
-        let nested_menu = nested.filter(|_| opens).map(|rows| {
-            let popup = anchored().snap_to_window().child(self.popup(rows, true, cx));
-            div().absolute().left(relative(1.0)).top(px(-5.0)).pl(px(4.0)).child(popup)
-        });
-        div()
-            .id(("menu-entry", index))
-            .relative()
-            .mx(px(4.0))
-            .rounded(px(5.0))
-            .flex()
-            .items_center()
-            .h(px(ITEM_HEIGHT))
-            .pl(px(TEXT_INSET.0))
-            .pr(px(TEXT_INSET.1))
-            .text_size(px(12.0))
-            .text_color(color)
-            .when(enabled, gpui::Styled::cursor_pointer)
-            .when(hot, |row| row.bg(rgb(HOVER_BG)))
-            .when(boxed, |row| row.child(mark_box))
-            .children(icon)
-            .child(div().relative().child(label))
-            .child(tail)
-            .children(arrow)
-            .on_hover(cx.listener(move |this, &entered, _, cx| {
-                this.hover(spot, entered, has_nested.then_some(index));
-                cx.notify();
-            }))
-            .when_some(command.filter(|_| enabled), |row, command| {
-                row.on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| {
-                        this.run(command, window, cx);
-                        this.close_menus();
-                    }),
-                )
+    fn source_location(&self) -> Option<&'static Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Option<AnyElement>) {
+        let menu = id.and_then(|id| {
+            window.with_element_state(id, |state: Option<Option<(Entity<PopupMenu>, Subscription)>>, window| {
+                let state = state.flatten().or_else(|| self.build.take().and_then(|build| build(window, cx)));
+                (state.as_ref().map(|(menu, _)| menu.clone()), state)
             })
-            .children(nested_menu)
-            .into_any_element()
+        });
+        match menu.zip(self.frame.take()) {
+            Some((menu, frame)) => {
+                let mut element = frame(menu);
+                (element.request_layout(window, cx), Some(element))
+            }
+            None => (window.request_layout(Style::default(), None, cx), None),
+        }
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        element: &mut Option<AnyElement>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(element) = element {
+            element.prepaint(window, cx);
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        element: &mut Option<AnyElement>,
+        (): &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(element) = element {
+            element.paint(window, cx);
+        }
     }
 }
 
 /// A disabled heading entry labeled `label` that sends no command.
 fn heading(label: &'static str) -> Entry {
-    Entry { label: label.into(), shortcut: None, icon: None, mark: Mark::None, enabled: false, command: None, nested: None }
-}
-
-/// One-pixel-high runs of `color`, each a left, top and width in its parent.
-pub(super) fn runs(runs: &'static [(u8, u8, u8)], color: Rgba) -> impl Iterator<Item = Div> {
-    runs.iter().map(move |&(left, top, width)| {
-        div().absolute().left(px(f32::from(left))).top(px(f32::from(top))).w(px(f32::from(width))).h(px(1.0)).bg(color)
-    })
+    Entry {
+        label: label.into(),
+        shortcut: None,
+        icon: None,
+        mark: Mark::None,
+        enabled: false,
+        command: None,
+        nested: None,
+    }
 }
 
 #[cfg(test)]

@@ -267,7 +267,11 @@ impl CopyOffset {
 
     /// The offset one more step along from `prev` to `self`, as the next copy of an array.
     fn stepped(self, prev: Self) -> Self {
-        Self { mirror: self.mirror, dt: 2 * self.dt - prev.dt, dx: (2 * self.dx.0 - prev.dx.0, 2 * self.dx.1 - prev.dx.1) }
+        Self {
+            mirror: self.mirror,
+            dt: 2 * self.dt - prev.dt,
+            dx: (2 * self.dx.0 - prev.dx.0, 2 * self.dx.1 - prev.dx.1),
+        }
     }
 }
 
@@ -489,7 +493,8 @@ impl CurvedSlide {
         };
 
         // Fitting needs the notes in tick order; anything else keeps straight segments.
-        let ascending = note.children.iter().try_fold(note.tick.0, |prev, n| (n.tick.0 > prev).then_some(n.tick.0)).is_some();
+        let ascending =
+            note.children.iter().try_fold(note.tick.0, |prev, n| (n.tick.0 > prev).then_some(n.tick.0)).is_some();
         // Extra anchors would become extra `Step` notes in `StepMode::Anchors`.
         let split = step_mode != StepMode::Anchors;
         let mut seg = 0;
@@ -503,7 +508,9 @@ impl CurvedSlide {
             };
             slide.fit_segment(seg, points);
             match slide.worst_fit(seg, points) {
-                Some(i) if split && slide.anchors.len() < MAX_FIT_ANCHORS => slide.anchors.insert(seg + 1, anchor_of(&points[i])),
+                Some(i) if split && slide.anchors.len() < MAX_FIT_ANCHORS => {
+                    slide.anchors.insert(seg + 1, anchor_of(&points[i]));
+                }
                 _ => seg += 1,
             }
         }
@@ -517,7 +524,8 @@ impl CurvedSlide {
         let span = p3y - p0y;
         let (dx, dt) = ((p3x - p0x) / 3.0, span / 3.0);
         self.anchors[seg].handle_out = (dx.clamp(-CONTROL_LANE_LIMIT, CONTROL_LANE_LIMIT), clamp_out_tick(dt, span));
-        self.anchors[seg + 1].handle_in = ((-dx).clamp(-CONTROL_LANE_LIMIT, CONTROL_LANE_LIMIT), clamp_in_tick(-dt, span));
+        self.anchors[seg + 1].handle_in =
+            ((-dx).clamp(-CONTROL_LANE_LIMIT, CONTROL_LANE_LIMIT), clamp_in_tick(-dt, span));
     }
 
     /// Least-squares fit of segment `seg`'s `handle_out` and `handle_in` to interior chart notes.
@@ -631,7 +639,10 @@ impl CurvedSlide {
 
     /// The chart notes this slide replaces or deletes on commit, which stay hidden meanwhile.
     pub fn replaced(&self) -> impl Iterator<Item = ObjectId> + '_ {
-        self.replacing.into_iter().chain(self.copies.iter().filter_map(|c| c.replacing)).chain(self.discarded.iter().copied())
+        self.replacing
+            .into_iter()
+            .chain(self.copies.iter().filter_map(|c| c.replacing))
+            .chain(self.discarded.iter().copied())
     }
 
     /// Whether the mirrored twin ([`CopyOffset::TWIN`]) is among the copies.
@@ -723,8 +734,10 @@ impl CurvedSlide {
                 CurvePreset::EaseOut => ((dx * 0.35, dt * 0.15), (0.0, -dt * 0.65)),
                 CurvePreset::Linear => ((dx / 3.0, dt / 3.0), (-dx / 3.0, -dt / 3.0)),
             };
-            self.anchors[seg].handle_out = (out_h.0.clamp(-CONTROL_LANE_LIMIT, CONTROL_LANE_LIMIT), clamp_out_tick(out_h.1, dt));
-            self.anchors[seg + 1].handle_in = (in_h.0.clamp(-CONTROL_LANE_LIMIT, CONTROL_LANE_LIMIT), clamp_in_tick(in_h.1, dt));
+            self.anchors[seg].handle_out =
+                (out_h.0.clamp(-CONTROL_LANE_LIMIT, CONTROL_LANE_LIMIT), clamp_out_tick(out_h.1, dt));
+            self.anchors[seg + 1].handle_in =
+                (in_h.0.clamp(-CONTROL_LANE_LIMIT, CONTROL_LANE_LIMIT), clamp_in_tick(in_h.1, dt));
         }
         self.invalidate();
     }
@@ -754,7 +767,8 @@ impl CurvedSlide {
 
     /// Inserts an intermediate anchor at the midpoint (`t = 0.5`) of the longest segment.
     pub fn insert_anchor_midpoint(&mut self) -> Option<usize> {
-        let seg = (0..self.anchors.len() - 1).max_by_key(|&i| (self.anchors[i + 1].tick - self.anchors[i].tick).abs())?;
+        let seg =
+            (0..self.anchors.len() - 1).max_by_key(|&i| (self.anchors[i + 1].tick - self.anchors[i].tick).abs())?;
         if (self.anchors[seg + 1].tick - self.anchors[seg].tick).abs() < 2 {
             return None;
         }
@@ -1288,7 +1302,13 @@ impl CurvedSlide {
             if prev_dir != 0 && dir != 0 && dir != prev_dir {
                 let w = prev.1.round().clamp(1.0, LANES as f32) as i32;
                 let x = (prev.0.round() as i32).clamp(0, LANES - w);
-                raw.push(SampledPoint { x, width: w, tick: prev.2.round() as i32, height: prev.3.round() as i32, step: false });
+                raw.push(SampledPoint {
+                    x,
+                    width: w,
+                    tick: prev.2.round() as i32,
+                    height: prev.3.round() as i32,
+                    step: false,
+                });
             }
             if dir != 0 {
                 prev_dir = dir;
@@ -1311,7 +1331,13 @@ impl CurvedSlide {
             } else if prev.1.round() as i32 != cur.1.round() as i32 {
                 let w = cur.1.round().clamp(1.0, LANES as f32) as i32;
                 let x = (cur.0.round() as i32).clamp(0, LANES - w);
-                raw.push(SampledPoint { x, width: w, tick: cur.2.round() as i32, height: cur.3.round() as i32, step: false });
+                raw.push(SampledPoint {
+                    x,
+                    width: w,
+                    tick: cur.2.round() as i32,
+                    height: cur.3.round() as i32,
+                    step: false,
+                });
             }
             prev = cur;
         }
@@ -1358,7 +1384,8 @@ impl CurvedSlide {
         let span = (self.end_tick() - self.begin_tick()).abs();
         if self.symmetry_v && span > 0 {
             let base = self.min_tick();
-            let half: Vec<SampledPoint> = raw.iter().map(|e| SampledPoint { tick: base + (e.tick - base) / 2, ..*e }).collect();
+            let half: Vec<SampledPoint> =
+                raw.iter().map(|e| SampledPoint { tick: base + (e.tick - base) / 2, ..*e }).collect();
             let mut mirrored = half.clone();
             for e in half.iter().rev().skip(1) {
                 mirrored.push(SampledPoint { tick: base + span - (e.tick - base), ..*e });
@@ -1399,7 +1426,8 @@ fn clamp_in_tick(dt: f32, span: f32) -> f32 {
 /// The absolute multiples of `interval` strictly between `lo` and `hi`, where
 /// `StepMode::Snap` places `Step` notes.
 fn snap_ticks(lo: i32, hi: i32, interval: i32) -> impl Iterator<Item = i32> {
-    std::iter::successors(Some((lo / interval + 1) * interval), move |t| Some(t + interval)).take_while(move |&t| t < hi)
+    std::iter::successors(Some((lo / interval + 1) * interval), move |t| Some(t + interval))
+        .take_while(move |&t| t < hi)
 }
 
 /// The interval of the `Step` ticks `steps` of a slide from `begin` to `end`, when they are
@@ -1587,7 +1615,8 @@ impl Recipes {
                 return None;
             }
             let mut copies = Vec::new();
-            for ((copy, id), points) in recipe.slide.copies.iter().zip(&recipe.copies).zip(recipe.slide.copy_elements()) {
+            for ((copy, id), points) in recipe.slide.copies.iter().zip(&recipe.copies).zip(recipe.slide.copy_elements())
+            {
                 let moved = (dt, if copy.offset.mirror { -dx } else { dx });
                 if let Some(id) = id.filter(|&id| find_note(notes, id).and_then(|n| offset(n, points)) == Some(moved)) {
                     copies.push(LinkedCopy { offset: copy.offset, replacing: Some(id) });
@@ -1625,7 +1654,8 @@ fn offset(note: &Note, points: &[SampledPoint]) -> Option<(i32, i32)> {
         .chain(&note.children)
         .zip(points)
         .all(|(n, p)| {
-            (n.tick.0 - dt, n.x - dx, n.width, n.height, n.long_attr == LongAttr::Step) == (p.tick, p.x, p.width, p.height, p.step)
+            (n.tick.0 - dt, n.x - dx, n.width, n.height, n.long_attr == LongAttr::Step)
+                == (p.tick, p.x, p.width, p.height, p.step)
         })
         .then_some((dt, dx))
 }

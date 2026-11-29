@@ -1,31 +1,27 @@
 //! The question Margrete asks after Open and Import when the chart is in compatibility mode:
 //! whether to convert it to the UMIGURI NEXT format (`FUN_1400d3270`).
 //!
-//! Margrete builds the dialog itself, much like a task dialog: an information icon, an
-//! instruction (string 565), its content (566), a check box (524) and the buttons Yes (`IDYES`)
-//! and No (`IDNO`), with the file name as the title and no close button. Yes sets the chart's
-//! `ex_version` to [`EX_VERSION_NEXT`]; with the check box ticked, Yes and No are remembered in
-//! `ConvertNextChart` and the question is not asked again. The layout and the colors were
-//! measured on the original running under Wine (`docs/rendering.md` §8).
+//! Margrete builds the dialog itself, much like a task dialog: an instruction (string 565), its
+//! content (566), a check box (524) and the buttons Yes (`IDYES`) and No (`IDNO`), with the file
+//! name as the title and no close button. Yes sets the chart's `ex_version` to
+//! [`EX_VERSION_NEXT`]; with the check box ticked, Yes and No are remembered in
+//! `ConvertNextChart` and the question is not asked again. The question is a kit modal in the
+//! main window, titled with the instruction; the file name heads its body.
 
-// Rust guideline compliant 2026-10-09
+// Rust guideline compliant 2026-11-28
 
 use std::rc::Rc;
 
-use gpui::{
-    App, Bounds, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, Pixels, WeakEntity, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowOptions, div, point, prelude::*, px, rgb,
-    size,
-};
+use gpui::component::button::{Button, ButtonVariants as _};
+use gpui::component::checkbox::Checkbox;
+use gpui::component::dialog::DialogFooter;
+use gpui::component::{Sizable as _, v_flex};
+use gpui::{App, FocusHandle, Focusable, KeyDownEvent, SharedString, WeakEntity, Window, div, prelude::*};
 use margrete_model::EX_VERSION_NEXT;
 
 use super::Shell;
-use super::menubar::{
-    ACCENT_BG, ACCENT_BORDER, ACCENT_INK, CHROME_BG, CHROME_BORDER, HOVER_BG, INK_MUTED, INK_PRIMARY, PILL_BG, PRESSED_BG,
-    SURFACE, SURFACE_BORDER, TRAY_BG, runs,
-};
-use super::snap_dialog::{CAPTION, DIALOG_RADIUS, dialog_frame};
 use crate::i18n;
+use crate::kit::{TypeScale as _, size, ui};
 
 /// The instruction, its content and the label of the check box (string table).
 const INSTRUCTION: u16 = 565;
@@ -34,16 +30,6 @@ const DONT_ASK: u16 = 524;
 /// Labels of the buttons, `IDYES` and `IDNO`, which Windows draws in its own language.
 const YES: &str = "Yes";
 const NO: &str = "No";
-
-/// Size of the window in pixels, its caption included.
-const WINDOW: (f32, f32) = (440.0, 202.0);
-/// Size of the check box (shared with `image_dialog`).
-pub(super) const CHECK_SIZE: f32 = 13.0;
-/// Frame of the check box and color of its mark (shared with `image_dialog`).
-pub(super) const CHECK_COLORS: (u32, u32) = (SURFACE_BORDER, ACCENT_INK);
-/// Runs of the check mark, from the check box's top left corner.
-pub(super) const CHECK_MARK: [(u8, u8, u8); 8] =
-    [(9, 4, 1), (8, 5, 2), (3, 6, 1), (7, 6, 2), (3, 7, 2), (6, 7, 2), (4, 8, 3), (5, 9, 1)];
 
 /// The answer remembered in `ConvertNextChart` when the check box was ticked
 /// (`DAT_140406704`).
@@ -100,36 +86,22 @@ pub(super) fn conversion(ex_version: i32, remembered: ConvertNextChart) -> Conve
     }
 }
 
-/// The question, in a window of its own that the main window waits on.
+/// The question, a kit modal over the main window, which waits on it.
+///
+/// The check box and the buttons are gpui-kit's; the kit's [`Root`](gpui::component::Root) moves
+/// the focus between them with Tab and Shift+Tab.
 #[derive(Debug)]
 pub(super) struct CompatDialog {
     shell: WeakEntity<Shell>,
-    title: String,
+    /// Name of the opened file, which Margrete shows as the title.
+    file: SharedString,
     dont_ask: bool,
     focus: FocusHandle,
 }
 
 impl CompatDialog {
-    fn new(shell: WeakEntity<Shell>, title: String, cx: &mut Context<Self>) -> Self {
-        Self { shell, title, dont_ask: false, focus: cx.focus_handle() }
-    }
-
-    /// Options of the dialog's window, centered on `parent`. Like the Snap grid interval dialog,
-    /// the window draws its own caption, as Margrete does.
-    fn window_options(title: &str, parent: Bounds<Pixels>) -> WindowOptions {
-        let size = size(px(WINDOW.0), px(WINDOW.1));
-        let origin = parent.center() - point(size.width / 2.0, size.height / 2.0);
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds { origin, size })),
-            titlebar: Some(gpui::TitlebarOptions { title: Some(title.to_owned().into()), ..Default::default() }),
-            kind: WindowKind::Floating,
-            is_resizable: false,
-            is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Transparent,
-            window_decorations: Some(WindowDecorations::Client),
-            app_id: Some("margrete".into()),
-            ..Default::default()
-        }
+    fn new(shell: WeakEntity<Shell>, file: String, cx: &mut Context<Self>) -> Self {
+        Self { shell, file: file.into(), dont_ask: false, focus: cx.focus_handle() }
     }
 
     /// Ends the dialog with Yes (`Some(true)`), No (`Some(false)`) or neither (`None`, as Esc
@@ -150,86 +122,23 @@ impl CompatDialog {
                 })
                 .ok();
         }
-        window.remove_window();
+        crate::kit::close_dialog(window, cx);
     }
 
+    /// Esc closes the dialog without an answer from any control; Enter does while no control
+    /// has the focus (a focused button or check box takes Enter itself).
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // Esc closes the dialog without an answer. Enter did too under Wine: the chart kept its
+        // Enter closed the dialog without an answer under Wine too: the chart kept its
         // `ex_version`; whether Margrete takes it as No, which matters only with the check box
         // ticked, was not observed.
-        if matches!(event.keystroke.key.as_str(), "escape" | "enter") {
-            self.finish(None, window, cx);
+        match event.keystroke.key.as_str() {
+            "escape" => {}
+            "enter" if self.focus.is_focused(window) => {}
+            _ => return,
         }
+        cx.stop_propagation();
+        self.finish(None, window, cx);
     }
-
-    /// A unified modern rounded action button.
-    fn render_button(label: &'static str, yes: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .id(label)
-            .min_w(px(86.0))
-            .h(px(30.0))
-            .px(px(14.0))
-            .rounded(px(6.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .border_1()
-            .bg(rgb(PILL_BG))
-            .border_color(rgb(SURFACE_BORDER))
-            .text_size(px(12.5))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(INK_PRIMARY))
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(HOVER_BG)).border_color(rgb(ACCENT_BORDER)))
-            .active(|s| s.bg(rgb(PRESSED_BG)))
-            .child(label)
-            .on_click(cx.listener(move |this, _, window, cx| this.finish(Some(yes), window, cx)))
-    }
-
-    /// The check box and its label; a click on either ticks or clears it.
-    fn render_check(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mark = self.dont_ask.then(|| runs(&CHECK_MARK, rgb(CHECK_COLORS.1)));
-        div()
-            .id("compat-check")
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.dont_ask = !this.dont_ask;
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .relative()
-                    .size(px(CHECK_SIZE))
-                    .rounded(px(4.0))
-                    .bg(rgb(if self.dont_ask { ACCENT_BG } else { TRAY_BG }))
-                    .border_1()
-                    .border_color(rgb(if self.dont_ask { ACCENT_BORDER } else { CHECK_COLORS.0 }))
-                    .children(mark.into_iter().flatten()),
-            )
-            .child(div().text_size(px(12.0)).text_color(rgb(INK_PRIMARY)).whitespace_nowrap().child(i18n::string(DONT_ASK)))
-    }
-}
-
-/// Neutral grey information badge matching [`super::prompt`].
-fn render_icon() -> impl IntoElement {
-    div()
-        .flex_shrink_0()
-        .size(px(32.0))
-        .rounded_full()
-        .bg(rgb(ACCENT_BG))
-        .border_1()
-        .border_color(rgb(ACCENT_BORDER))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(16.0))
-        .font_weight(FontWeight::BOLD)
-        .text_color(rgb(ACCENT_INK))
-        .child("i")
 }
 
 impl Focusable for CompatDialog {
@@ -240,84 +149,38 @@ impl Focusable for CompatDialog {
 
 impl Render for CompatDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let caption = div()
-            .w_full()
-            .h(px(CAPTION.0))
-            .px(px(CAPTION.1))
-            .rounded_t(px(DIALOG_RADIUS))
-            .bg(rgb(CHROME_BG))
-            .border_b_1()
-            .border_color(rgb(CHROME_BORDER))
-            .flex()
-            .items_center()
-            .text_size(px(12.5))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(INK_PRIMARY))
-            .child(self.title.clone())
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move());
-        let body = div()
-            .flex_1()
-            .px(px(18.0))
-            .py(px(14.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(14.0))
-            .child(render_icon())
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_size(px(13.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(ACCENT_INK))
-                            .child(i18n::string(INSTRUCTION)),
-                    )
-                    .child(div().text_size(px(12.0)).text_color(rgb(INK_MUTED)).child(i18n::string(CONTENT))),
+        let check =
+            Checkbox::new("compat-check").small().label(i18n::string(DONT_ASK)).checked(self.dont_ask).on_click(
+                cx.listener(|this, checked: &bool, _, cx| {
+                    this.dont_ask = *checked;
+                    cx.notify();
+                }),
             );
-        let footer = div()
-            .w_full()
-            .px(px(16.0))
-            .py(px(12.0))
-            .rounded_b(px(DIALOG_RADIUS))
-            .bg(rgb(CHROME_BG))
-            .border_t_1()
-            .border_color(rgb(CHROME_BORDER))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .child(self.render_check(cx))
+        let body = v_flex()
+            .gap_4()
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(8.0))
-                    .child(Self::render_button(YES, true, cx))
-                    .child(Self::render_button(NO, false, cx)),
-            );
-        div()
+                v_flex()
+                    .gap_1()
+                    .child(div().type_meta().truncate().child(self.file.clone()))
+                    .child(div().text_color(ui().text_secondary).child(i18n::string(CONTENT))),
+            )
+            .child(check);
+        let answer = |id: &'static str, label: &'static str, yes: bool| {
+            Button::new(id)
+                .small()
+                .label(label)
+                .on_click(cx.listener(move |this, _, window, cx| this.finish(Some(yes), window, cx)))
+        };
+        let footer =
+            DialogFooter::new().child(answer("compat-no", NO, false)).child(answer("compat-yes", YES, true).primary());
+        v_flex()
             .id("compat-dialog")
-            .relative()
-            .size_full()
-            .rounded(px(DIALOG_RADIUS))
-            .bg(rgb(SURFACE))
-            .flex()
-            .flex_col()
-            .text_color(rgb(INK_PRIMARY))
-            .text_size(px(12.0))
-            .font_family(crate::fonts::UI_FONT)
+            .gap_6()
+            .type_body()
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key_down))
-            .child(caption)
+            .capture_key_down(cx.listener(Self::on_key_down))
             .child(body)
             .child(footer)
-            .child(dialog_frame())
     }
 }
 
@@ -339,23 +202,12 @@ impl Shell {
         Rc::make_mut(&mut self.chart).meta.ex_version = EX_VERSION_NEXT;
     }
 
-    /// Opens the question titled `title` centered on `window`, which then waits on it.
-    pub(super) fn open_compat_dialog(&mut self, title: String, window: &Window, cx: &mut Context<Self>) {
+    /// Asks the question about the file named `file` as a modal over `window`, which then waits
+    /// on it.
+    pub(super) fn open_compat_dialog(&mut self, file: String, window: &mut Window, cx: &mut Context<Self>) {
         let shell = cx.entity().downgrade();
-        let opened = cx.open_window(CompatDialog::window_options(&title, window.bounds()), |window, cx| {
-            let dialog = cx.new(|cx| CompatDialog::new(shell, title, cx));
-            window.focus(&dialog.focus_handle(cx));
-            dialog
-        });
-        let Ok(handle) = opened else { return };
-        if let Ok(dialog) = handle.entity(cx) {
-            cx.observe_release(&dialog, |this, _, cx| {
-                this.dialog = None;
-                cx.notify();
-            })
-            .detach();
-        }
-        self.dialog = Some(super::DialogWindow(handle.into()));
+        let spec = crate::kit::DialogSpec::modal(i18n::string(INSTRUCTION), size::DIALOG_MD);
+        self.open_dialog(spec, window, cx, |_, cx| cx.new(|cx| CompatDialog::new(shell, file, cx)));
     }
 }
 

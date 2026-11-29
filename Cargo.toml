@@ -8,7 +8,9 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
-gpui = "0.2.2"
+# GPUI through gpui-kit: GPUI itself (`gpui-pre`) plus its base and component layers.
+# `use gpui::...` resolves to gpui-kit, which re-exports GPUI.
+gpui = { package = "gpui-kit", version = "0.11" }
 margrete-model = { path = "crates/margrete-model" }
 margrete-format = { path = "crates/margrete-format" }
 margrete-edit = { path = "crates/margrete-edit" }
@@ -60,13 +62,18 @@ module_name_repetitions = "allow"
 # Docs use the game's own note names (ExTAP, AIR-SLIDE), which are not code identifiers.
 doc_markdown = "allow"
 
-# xattr 0.2.3 (pulled in by gpui -> zed-async-tar) references libc::ENOATTR, which
-# current libc no longer defines for Linux. Vendored copy maps it to ENODATA.
+# GPUI (gpui-pre 0.3.14, under gpui-kit) with three additions GPUI has no other way to do:
+# `invert_background()` (the splitter tracker inverts what is under it, GDI's PATINVERT),
+# `register_cursor_image()` (custom cursor pixels), and `Window::paint_mesh()` (the UMIGURI
+# preview's triangle meshes). Each platform crate handles the new variants. See vendor/README.md.
 [patch.crates-io]
-xattr = { path = "vendor/xattr-0.2.3" }
-# GPUI 0.2.2 with one addition, `invert_background()`: the splitter tracker inverts what is
-# under it (GDI's PATINVERT) and GPUI has no other way to do that. See vendor/README.md.
-gpui = { path = "vendor/gpui-0.2.2" }
+gpui-pre = { path = "vendor/gpui-pre-0.3.14" }
+gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu-0.3.14" }
+gpui-pre-linux = { path = "vendor/gpui-pre-linux-0.3.14" }
+gpui-pre-macos = { path = "vendor/gpui-pre-macos-0.3.14" }
+gpui-pre-windows = { path = "vendor/gpui-pre-windows-0.3.14" }
+gpui-pre-web = { path = "vendor/gpui-pre-web-0.3.14" }
+gpui-pre-apple = { path = "vendor/gpui-pre-apple-0.3.14" }
 
 # Keep interactive 60 FPS performance even in dev builds by optimizing GPUI, audio, and layout
 # dependencies while keeping workspace crates fast to recompile.

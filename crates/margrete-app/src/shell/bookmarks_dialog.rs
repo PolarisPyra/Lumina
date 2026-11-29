@@ -8,29 +8,29 @@
 //!
 //! The list is a report-view list control with full-row selection whose rows Margrete gives on
 //! request (`LVS_OWNERDATA`, `FUN_1400065d0`), so it keeps the selected row by its index when
-//! the bookmarks change. The layout is the template's, in dialog units; the colors and the
-//! list's pixels were measured on the original running under Wine (`docs/rendering.md` §8).
+//! the bookmarks change. The dialog is a kit modal; dialog 536 stacks over it as a second modal
+//! and the list stays open under it. With no bookmarks the list shows an empty state whose
+//! button inserts one.
 
-// Rust guideline compliant 2026-10-09
+// Rust guideline compliant 2026-11-28
 
 use std::rc::Rc;
 
+use gpui::assets::IconName;
+use gpui::component::button::{Button, ButtonVariants as _};
+use gpui::component::dialog::DialogFooter;
+use gpui::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui::{
-    AnyWindowHandle, App, Bounds, Div, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, Pixels,
-    PromptLevel, ScrollHandle, Size, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
-    WindowHandle, WindowKind, WindowOptions, div, point, prelude::*, px, rgb, rgba, size,
+    App, ClickEvent, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, PromptLevel, ScrollHandle, WeakEntity,
+    Window, div, prelude::*, px,
 };
 use margrete_edit::events;
 use margrete_model::Bookmark;
 
 use super::Shell;
-use super::bookmark_dialog::{BookmarkDialog, Done, Mode, NEW_BOOKMARK_COLOR, mnemonic};
-use super::menubar::{
-    ACCENT_BG, ACCENT_BORDER, ACCENT_INK, CHROME_BG, CHROME_BORDER, HOVER_BG, INK_DISABLED, INK_MUTED, INK_PRIMARY, PILL_BG,
-    PRESSED_BG, SURFACE, SURFACE_BORDER, TRAY_BG, TRAY_BORDER,
-};
-use super::snap_dialog::{BUTTON_SIZE, CAPTION, DIALOG_RADIUS, dlu_x, dlu_y, dialog_frame, render_caption};
+use super::bookmark_dialog::{BookmarkDialog, Done, Mode, NEW_BOOKMARK_COLOR, without_mnemonic};
 use crate::i18n;
+use crate::kit::{DialogSpec, TypeScale as _, radius, size, ui};
 use crate::layout::bottom_margin;
 
 /// Title of the dialog (template 535).
@@ -45,34 +45,36 @@ const ASK_TO_DELETE: u16 = 540;
 /// Answers of the question (`MB_YESNO`).
 const ANSWERS: [&str; 2] = ["Yes", "No"];
 
-/// Size of the dialog's client area in dialog units.
-const CLIENT: (i32, i32) = (373, 118);
-/// Left, top, width and height in dialog units of the list (1080).
-const LIST_AT: (i32, i32, i32, i32) = (12, 12, 288, 98);
+/// Width of the Position column, in pixels.
+const POSITION_WIDTH: f32 = 160.0;
+/// Rows the list shows before it scrolls.
+const VISIBLE_ROWS: f32 = 10.0;
 
-/// Widths of the list's columns: 120 and 300 at 96 dpi (`FUN_1400061e0`, the floats at
-/// `0x1403987d0` and `0x1403987ec`, scaled by dpi / 96).
-const COLUMN_WIDTHS: [f32; 2] = [120.0, 300.0];
-/// Height of the list's header, under the list's border; its bottom line follows.
-const HEADER_HEIGHT: f32 = 18.0;
-/// Top and bottom of the header's column separators, from the top of the header.
-const HEADER_SEPARATOR: (f32, f32) = (2.0, 17.0);
-/// Height of a row.
-const ROW_HEIGHT: f32 = 15.0;
-/// Left of the selected row's fill and focus frame from the list's inside, and its right end.
-const ROW_SPAN: (f32, f32) = (3.0, 421.0);
-/// Space left of a header's text in its column, and of the row's text in each column.
-const HEADER_TEXT: f32 = 3.0;
-const ROW_TEXT: [f32; 2] = [4.0, 3.0];
-/// Text of a disabled button.
-const DISABLED_TEXT: u32 = INK_DISABLED;
-
-/// Size of the dialog's client area in pixels.
-fn client_size() -> Size<Pixels> {
-    size(px(dlu_x(CLIENT.0)), px(dlu_y(CLIENT.1)))
+/// The empty state's title, description and action, which Margrete does not have.
+fn empty_texts() -> [&'static str; 3] {
+    [
+        i18n::ui("No bookmarks", "ブックマークはありません"),
+        i18n::ui(
+            "Bookmarks mark positions in the chart to jump back to.",
+            "ブックマークで譜面の位置に印を付けておくと、すぐにそこへ戻れます。",
+        ),
+        i18n::ui("Add bookmark", "ブックマークを追加"),
+    ]
 }
 
-/// The controls of the dialog, in tab order.
+/// The row a list key moves the selection from `selected` to among `count` rows, if it moves it.
+fn row_after_key(key: &str, selected: Option<usize>, count: usize) -> Option<usize> {
+    let last = count.checked_sub(1)?;
+    match (key, selected) {
+        ("up", Some(index)) => Some(index.saturating_sub(1)),
+        ("down", Some(index)) => Some((index + 1).min(last)),
+        ("up" | "down" | "home", None) | ("home", Some(_)) => Some(0),
+        ("end", _) => Some(last),
+        _ => None,
+    }
+}
+
+/// The controls of the dialog, in the template's order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Field {
     Close,
@@ -83,66 +85,54 @@ enum Field {
 }
 
 impl Field {
-    const ORDER: [Self; 5] = [Self::Close, Self::List, Self::Insert, Self::Edit, Self::Delete];
+    /// The buttons of the footer, in their order.
+    const BUTTONS: [Self; 4] = [Self::Insert, Self::Edit, Self::Delete, Self::Close];
 
-    /// The button's label with its mnemonic mark, and its left and top in dialog units.
-    fn button(self) -> (&'static str, (i32, i32)) {
+    /// The button's label with its mnemonic mark, and its icon.
+    fn button(self) -> (&'static str, Option<IconName>) {
         match self {
-            Self::Close | Self::List => (i18n::dialog(535, "Close"), (312, 96)),
-            Self::Insert => (i18n::dialog(535, "&Insert"), (312, 12)),
-            Self::Edit => (i18n::dialog(535, "&Edit"), (312, 30)),
-            Self::Delete => (i18n::dialog(535, "&Delete"), (312, 54)),
+            Self::Close | Self::List => (i18n::dialog(535, "Close"), None),
+            Self::Insert => (i18n::dialog(535, "&Insert"), Some(IconName::Plus)),
+            Self::Edit => (i18n::dialog(535, "&Edit"), Some(IconName::Pencil)),
+            Self::Delete => (i18n::dialog(535, "&Delete"), Some(IconName::Trash)),
         }
     }
 }
 
-/// The dialog, in a window of its own that the main window waits on.
+/// The dialog, a kit modal over the main window.
+///
+/// The buttons are gpui-kit's, and the kit's [`Root`](gpui::component::Root) moves the focus
+/// with Tab and Shift+Tab, skipping disabled buttons. The list stays Margrete's own: its
+/// selection is a row index that the arrow keys, Home and End move, and that follows the
+/// bookmarks as they change; Enter on it edits the selected bookmark and Delete deletes it.
 pub(super) struct BookmarksDialog {
     shell: WeakEntity<Shell>,
     /// Index of the selected row.
     selected: Option<usize>,
-    focused: Field,
-    focus: FocusHandle,
+    /// Focus of each control, by [`Field`].
+    focus: [FocusHandle; 5],
     scroll: ScrollHandle,
     /// Dialog 536 while it is open over this one.
-    child: Option<AnyWindowHandle>,
+    child: Option<WeakEntity<BookmarkDialog>>,
 }
 
 impl BookmarksDialog {
-    /// Opens the dialog centered on `parent`, for the bookmarks of `shell`.
-    fn open(shell: &Entity<Shell>, parent: Bounds<Pixels>, cx: &mut App) -> Option<WindowHandle<Self>> {
-        let client = client_size();
-        let size = size(client.width, px(CAPTION.0) + client.height);
-        let origin = parent.center() - point(size.width / 2.0, size.height / 2.0);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds { origin, size })),
-            titlebar: Some(gpui::TitlebarOptions { title: Some(title().into()), ..Default::default() }),
-            kind: WindowKind::Floating,
-            is_resizable: false,
-            is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Transparent,
-            window_decorations: Some(WindowDecorations::Client),
-            app_id: Some("margrete".into()),
-            ..Default::default()
-        };
-        cx.open_window(options, |window, cx| {
-            let dialog = cx.new(|cx| {
-                // The list follows the bookmarks as they change.
-                cx.observe(shell, |_, _, cx| cx.notify()).detach();
-                Self {
-                    shell: shell.downgrade(),
-                    selected: None,
-                    // The template's first control, Close, has the focus.
-                    focused: Field::Close,
-                    focus: cx.focus_handle(),
-                    scroll: ScrollHandle::new(),
-                    child: None,
-                }
-            });
-            window.focus(&dialog.focus_handle(cx));
-            dialog
-        })
-        .ok()
+    /// The dialog for the bookmarks of `shell`.
+    fn new(shell: &Entity<Shell>, cx: &mut Context<Self>) -> Self {
+        // The list follows the bookmarks as they change.
+        cx.observe(shell, |_, _, cx| cx.notify()).detach();
+        Self {
+            shell: shell.downgrade(),
+            selected: None,
+            focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            scroll: ScrollHandle::new(),
+            child: None,
+        }
+    }
+
+    /// The focus of `field`.
+    fn focus_of(&self, field: Field) -> &FocusHandle {
+        &self.focus[field as usize]
     }
 
     /// Number of bookmarks in the list.
@@ -166,7 +156,9 @@ impl BookmarksDialog {
         self.selected = index;
         let Some(index) = index else { return };
         self.scroll.scroll_to_item(index);
-        let Some(tick) = self.bookmark(index, cx).map(|mark| mark.tick.0) else { return };
+        let Some(tick) = self.bookmark(index, cx).map(|mark| mark.tick.0) else {
+            return;
+        };
         self.shell
             .update(cx, |shell, cx| {
                 shell.jump_to(tick);
@@ -175,22 +167,33 @@ impl BookmarksDialog {
             .ok();
     }
 
-    /// Opens dialog 536 over this one, which waits on it.
-    fn open_child(&mut self, handle: Option<WindowHandle<BookmarkDialog>>, cx: &mut Context<Self>) {
-        let Some(handle) = handle else { return };
-        if let Ok(child) = handle.entity(cx) {
-            cx.observe_release(&child, |this, _, cx| {
-                this.child = None;
-                cx.notify();
-            })
-            .detach();
-        }
-        self.child = Some(handle.into());
+    /// Opens dialog 536 of `mode` over this one, stacked as a second modal. When it closes the
+    /// kit gives the focus back to the control that had it here, and the list, which follows
+    /// the bookmarks, shows the change.
+    fn open_child(
+        &mut self,
+        mode: Mode,
+        (position, name, color): (String, String, u32),
+        done: Done,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let child = cx.new(|cx| BookmarkDialog::new(mode, position, name, color, done, window, cx));
+        cx.observe_release(&child, |this, _, cx| {
+            this.child = None;
+            cx.notify();
+        })
+        .detach();
+        let focus = child.focus_handle(cx);
+        crate::kit::open_dialog(window, cx, mode.spec(), &child, focus);
+        self.child = Some(child.downgrade());
     }
 
     /// Insert: dialog 536 for a new bookmark at the cursor (`FUN_140006fd0`).
-    fn insert(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(shell) = self.shell.upgrade() else { return };
+    fn insert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(shell) = self.shell.upgrade() else {
+            return;
+        };
         let weak = self.shell.clone();
         let done: Done = Box::new(move |name, color, cx| {
             weak.update(cx, |shell, cx| {
@@ -200,15 +203,18 @@ impl BookmarksDialog {
             .ok();
         });
         let (position, name) = shell.read(cx).new_bookmark_texts();
-        let handle = BookmarkDialog::open(Mode::Insert, &position, &name, NEW_BOOKMARK_COLOR, window.bounds(), done, cx);
-        self.open_child(handle, cx);
+        self.open_child(Mode::Insert, (position, name, NEW_BOOKMARK_COLOR), done, window, cx);
     }
 
     /// Edit: dialog 536 for the selected bookmark, which takes its new name and color
     /// (`FUN_1400068c0`).
-    fn edit(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(shell) = self.shell.upgrade() else { return };
-        let Some(bookmark) = self.selected.and_then(|index| self.bookmark(index, cx)) else { return };
+    fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(shell) = self.shell.upgrade() else {
+            return;
+        };
+        let Some(bookmark) = self.selected.and_then(|index| self.bookmark(index, cx)) else {
+            return;
+        };
         let position = events::position_text(&shell.read(cx).chart.events, bookmark.tick);
         let (name, color) = (bookmark.name.clone(), bookmark.color);
         let weak = self.shell.clone();
@@ -219,12 +225,12 @@ impl BookmarksDialog {
             })
             .ok();
         });
-        let handle = BookmarkDialog::open(Mode::Edit, &position, &name, color, window.bounds(), done, cx);
-        self.open_child(handle, cx);
+        self.open_child(Mode::Edit, (position, name, color), done, window, cx);
     }
 
     /// Delete: asks, then deletes the selected bookmark (`FUN_140006c20`). The selection stays
-    /// at its index, or moves to the last row when the deleted one was last.
+    /// at its index, or moves to the last row when the deleted one was last; with no bookmarks
+    /// left, the focus moves from the disabled buttons to the empty list.
     fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((index, bookmark)) = self.selected.and_then(|index| Some((index, self.bookmark(index, cx)?))) else {
             return;
@@ -235,7 +241,7 @@ impl BookmarksDialog {
             if answer.await != Ok(0) {
                 return;
             }
-            this.update(cx, |this, cx| {
+            this.update_in(cx, |this, window, cx| {
                 this.shell
                     .update(cx, |shell, cx| {
                         shell.delete_bookmark(&bookmark.id);
@@ -245,8 +251,8 @@ impl BookmarksDialog {
                 let count = this.count(cx);
                 if count == 0 {
                     this.selected = None;
-                    if !this.enabled(this.focused) {
-                        this.focused = Field::List;
+                    if [Field::Edit, Field::Delete].iter().any(|&field| this.focus_of(field).is_focused(window)) {
+                        window.focus(this.focus_of(Field::List), cx);
                     }
                 } else if index >= count {
                     this.select(Some(count - 1), cx);
@@ -264,7 +270,7 @@ impl BookmarksDialog {
             return;
         }
         match field {
-            Field::Close => window.remove_window(),
+            Field::Close => crate::kit::close_dialog(window, cx),
             Field::Insert => self.insert(window, cx),
             Field::Edit => self.edit(window, cx),
             Field::Delete => self.delete(window, cx),
@@ -272,329 +278,187 @@ impl BookmarksDialog {
         }
     }
 
-    /// The control after `self.focused` in tab order that takes the focus, or the one before if
-    /// `back`.
-    fn step(&self, back: bool) -> Field {
-        let count = Field::ORDER.len();
-        let mut index = Field::ORDER.iter().position(|&field| field == self.focused).unwrap_or(0);
-        for _ in 0..count {
-            index = if back { (index + count - 1) % count } else { (index + 1) % count };
-            if self.enabled(Field::ORDER[index]) {
-                break;
-            }
-        }
-        Field::ORDER[index]
-    }
-
-    /// The row a list key moves the selection to, if it moves it.
-    fn row_after_key(&self, key: &str, count: usize) -> Option<usize> {
-        let last = count.checked_sub(1)?;
-        match (key, self.selected) {
-            ("up", Some(index)) => Some(index.saturating_sub(1)),
-            ("down", Some(index)) => Some((index + 1).min(last)),
-            ("up" | "down" | "home", None) | ("home", Some(_)) => Some(0),
-            ("end", _) => Some(last),
-            _ => None,
-        }
-    }
-
+    /// The dialog's keys; a focused button takes Enter and Space itself.
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.child.is_some() {
             return;
         }
         let keystroke = &event.keystroke;
-        let (key, shift, alt) = (keystroke.key.as_str(), keystroke.modifiers.shift, keystroke.modifiers.alt);
+        let (key, alt) = (keystroke.key.as_str(), keystroke.modifiers.alt);
+        let on_list = self.focus_of(Field::List).is_focused(window);
         match (key, alt) {
-            ("tab", _) => self.focused = self.step(shift),
             // The mnemonics of the buttons press them.
             ("i", true) => self.press(Field::Insert, window, cx),
             ("e", true) => self.press(Field::Edit, window, cx),
             ("d", true) => self.press(Field::Delete, window, cx),
             ("escape", _) => self.press(Field::Close, window, cx),
-            // Enter presses the focused button, or Close, the default one, from the list.
-            ("enter", _) => self.press(if self.focused == Field::List { Field::Close } else { self.focused }, window, cx),
-            ("space", _) if self.focused != Field::List => self.press(self.focused, window, cx),
-            (_, false) if self.focused == Field::List => {
-                let Some(index) = self.row_after_key(key, self.count(cx)) else { return };
+            // On the list, Enter edits the selected bookmark and Delete deletes it.
+            ("enter", false) if on_list && self.selected.is_some() => self.press(Field::Edit, window, cx),
+            ("delete", false) if on_list => self.press(Field::Delete, window, cx),
+            // Enter presses Close, the default button, from anywhere but a focused button.
+            ("enter", _) if !Field::BUTTONS.iter().any(|&field| self.focus_of(field).is_focused(window)) => {
+                self.press(Field::Close, window, cx);
+            }
+            (_, false) if on_list => {
+                let Some(index) = row_after_key(key, self.selected, self.count(cx)) else {
+                    return;
+                };
                 self.select(Some(index), cx);
             }
             _ => return,
         }
+        cx.stop_propagation();
         cx.notify();
     }
 
-    /// The list: the header with its column separators, and a row for each bookmark.
-    fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (left, top, width, height) = (dlu_x(LIST_AT.0), dlu_y(LIST_AT.1), dlu_x(LIST_AT.2), dlu_y(LIST_AT.3));
-        let total: f32 = COLUMN_WIDTHS.iter().sum();
+    /// The list: the header and a row for each bookmark, or the empty state when there are
+    /// none. Either takes the list's focus.
+    fn render_list(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let events = self.shell.upgrade().map(|shell| shell.read(cx).chart.events.clone()).unwrap_or_default();
-        let focused = self.focused == Field::List;
+        if events.bookmarks.is_empty() {
+            let [heading, description, action] = empty_texts();
+            let add = Button::new("bookmarks-add")
+                .primary()
+                .small()
+                .icon(IconName::Plus)
+                .label(action)
+                .on_click(cx.listener(|this, _, window, cx| this.press(Field::Insert, window, cx)));
+            return div()
+                .id("bookmark-list")
+                .flex()
+                .rounded(px(radius::CARD))
+                .border_1()
+                .border_color(ui().border)
+                .track_focus(self.focus_of(Field::List))
+                .child(crate::kit::empty_state(IconName::Bookmark, heading, description, Some(add.into_any_element())))
+                .into_any_element();
+        }
+        let focused = self.focus_of(Field::List).is_focused(window);
         let rows = events.bookmarks.iter().enumerate().map(|(index, mark)| {
-            let texts = [events::position_text(&events, mark.tick), mark.name.clone()];
             let selected = self.selected == Some(index);
-            let mut row = div()
+            h_flex()
                 .id(("bookmark-row", index))
-                .relative()
-                .h(px(ROW_HEIGHT))
-                .w(px(total + 1.0))
+                .flex_none()
+                .h(px(size::ROW))
+                .px_3()
+                .gap_3()
                 .cursor_pointer()
-                .when(!selected, |r| r.hover(|r| r.bg(rgb(HOVER_BG))));
-            if selected {
-                let fill = div()
-                    .absolute()
-                    .left(px(ROW_SPAN.0))
-                    .top_0()
-                    .w(px(ROW_SPAN.1 - ROW_SPAN.0))
-                    .h(px(ROW_HEIGHT))
-                    .rounded(px(3.0))
-                    .bg(rgb(ACCENT_BG))
-                    .when(focused, |fill| fill.border_1().border_color(rgb(ACCENT_BORDER)));
-                row = row.text_color(rgb(ACCENT_INK)).child(fill);
-            }
-            let mut column_left = 0.0;
-            for ((text, column_width), text_left) in texts.into_iter().zip(COLUMN_WIDTHS).zip(ROW_TEXT) {
-                row = row.child(
+                .when(selected, |row| row.bg(if focused { ui().accent_subtle } else { ui().selected }))
+                .when(!selected, |row| row.hover(|row| row.bg(ui().hover)).active(|row| row.bg(ui().pressed)))
+                .child(
                     div()
-                        .absolute()
-                        .left(px(column_left + text_left))
-                        .top_0()
-                        .w(px(column_width - text_left))
-                        .h(px(ROW_HEIGHT))
-                        .line_height(px(ROW_HEIGHT))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .child(text),
-                );
-                column_left += column_width;
-            }
-            row.on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    this.focused = Field::List;
-                    if this.selected != Some(index) {
-                        this.select(Some(index), cx);
+                        .flex_none()
+                        .w(px(POSITION_WIDTH))
+                        .truncate()
+                        .tabular()
+                        .text_color(ui().text_secondary)
+                        .child(events::position_text(&events, mark.tick)),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(mark.name.clone()))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        window.focus(this.focus_of(Field::List), cx);
+                        if this.selected != Some(index) {
+                            this.select(Some(index), cx);
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                // A double click edits the bookmark.
+                .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                    if event.click_count() == 2 {
+                        this.press(Field::Edit, window, cx);
                     }
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
+                }))
         });
-        let body = div()
+        let header = h_flex()
+            .flex_none()
+            .h(px(size::ROW))
+            .px_3()
+            .gap_3()
+            .border_b_1()
+            .border_color(ui().border)
+            .bg(ui().raised)
+            .child(div().flex_none().w(px(POSITION_WIDTH)).type_meta().child(i18n::string(COLUMNS[0])))
+            .child(div().flex_1().type_meta().child(i18n::string(COLUMNS[1])));
+        let body = v_flex()
             .id("bookmark-rows")
-            .flex_1()
+            .max_h(px(size::ROW * VISIBLE_ROWS))
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .children(rows)
-            // A click under the rows clears the selection, as in a list control.
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.focused = Field::List;
-                    this.select(None, cx);
-                    cx.notify();
-                }),
-            );
-        div()
+            .children(rows);
+        v_flex()
             .id("bookmark-list")
-            .absolute()
-            .left(px(left))
-            .top(px(top))
-            .w(px(width))
-            .h(px(height))
-            .rounded(px(6.0))
+            .rounded(px(radius::CARD))
             .border_1()
-            .border_color(rgb(if focused { ACCENT_BORDER } else { TRAY_BORDER }))
-            .bg(rgb(TRAY_BG))
-            .flex()
-            .flex_col()
+            .border_color(if focused { ui().accent } else { ui().border })
+            .bg(ui().interactive)
             .overflow_hidden()
-            .child(render_header())
+            .track_focus(self.focus_of(Field::List))
+            .child(header)
             .child(body)
+            .into_any_element()
     }
 
-    /// A push button with the unified modern dialog style, dimmed while disabled.
+    /// A button of the footer, disabled and out of the tab order while it takes no clicks.
     fn render_button(&self, field: Field, cx: &mut Context<Self>) -> impl IntoElement {
-        let (label, (left, top)) = field.button();
+        let (label, icon) = field.button();
         let enabled = self.enabled(field);
-        let button = div()
-            .id(("bookmarks-button", field as usize))
-            .absolute()
-            .left(px(dlu_x(left)))
-            .top(px(dlu_y(top)))
-            .w(px(dlu_x(BUTTON_SIZE.0)))
-            .h(px(dlu_y(BUTTON_SIZE.1)))
-            .rounded(px(6.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .border_1()
-            .font_weight(FontWeight::MEDIUM)
-            .child(mnemonic(label));
-        if !enabled {
-            return button.border_color(rgb(CHROME_BORDER)).bg(rgb(CHROME_BG)).text_color(rgb(DISABLED_TEXT));
-        }
-        button
-            .cursor_pointer()
-            .bg(rgb(PILL_BG))
-            .border_color(rgb(SURFACE_BORDER))
-            .text_color(rgb(INK_PRIMARY))
-            .hover(|button| button.bg(rgb(HOVER_BG)).border_color(rgb(ACCENT_BORDER)))
-            .active(|button| button.bg(rgb(PRESSED_BG)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    this.focused = field;
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
+        let button = Button::new(("bookmarks-button", field as usize))
+            .small()
+            .label(without_mnemonic(label))
+            .disabled(!enabled)
+            .tab_stop(enabled)
+            .track_focus(self.focus_of(field))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.press(field, window, cx);
                 cx.notify();
-            }))
+            }));
+        match icon {
+            Some(icon) => button.ghost().icon(icon),
+            None => button.primary(),
+        }
     }
-
-    /// While dialog 536 is open, a cover that keeps the mouse from this dialog; a press on it
-    /// brings dialog 536 to the front and closes its color bar.
-    fn render_child_cover(&self) -> Option<impl IntoElement> {
-        let child = self.child?;
-        let cover = div()
-            .absolute()
-            .inset_0()
-            .rounded(px(DIALOG_RADIUS))
-            .bg(rgba(0x0000_0048))
-            .occlude()
-            .on_any_mouse_down(move |_, _, cx| raise(child, cx));
-        Some(gpui::deferred(cover).with_priority(2))
-    }
-}
-
-/// The list's header: the column titles, the separators between them and the bottom line.
-fn render_header() -> Div {
-    let total: f32 = COLUMN_WIDTHS.iter().sum();
-    let mut header = div()
-        .relative()
-        .flex_none()
-        .h(px(HEADER_HEIGHT + 1.0))
-        .w_full()
-        .bg(rgb(CHROME_BG))
-        .text_color(rgb(INK_MUTED))
-        .font_weight(FontWeight::MEDIUM);
-    let mut column_left = 0.0;
-    for (title, column_width) in COLUMNS.into_iter().zip(COLUMN_WIDTHS) {
-        header = header
-            .child(
-                div()
-                    .absolute()
-                    .left(px(column_left + HEADER_TEXT))
-                    .top_0()
-                    .h(px(HEADER_HEIGHT))
-                    .line_height(px(HEADER_HEIGHT))
-                    .child(i18n::string(title)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(column_left + column_width))
-                    .top(px(HEADER_SEPARATOR.0))
-                    .w(px(1.0))
-                    .h(px(HEADER_SEPARATOR.1 - HEADER_SEPARATOR.0))
-                    .bg(rgb(CHROME_BORDER)),
-            );
-        column_left += column_width;
-    }
-    header = header.child(div().absolute().left_0().right_0().top(px(HEADER_HEIGHT)).min_w(px(total)).h(px(1.0)).bg(rgb(CHROME_BORDER)));
-    header
-}
-
-/// Closes the color bar of dialog 536 `dialog`, if it is that dialog, and brings it to the front.
-fn raise(dialog: AnyWindowHandle, cx: &mut App) {
-    if let Some(bookmark) = dialog.downcast::<BookmarkDialog>() {
-        bookmark
-            .update(cx, |dialog, window, cx| {
-                dialog.close_bar(window);
-                cx.notify();
-            })
-            .ok();
-    }
-    dialog.update(cx, |_, window, _| window.activate_window()).ok();
 }
 
 impl Focusable for BookmarksDialog {
     fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus.clone()
+        self.focus_of(Field::List).clone()
     }
 }
 
 impl Render for BookmarksDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A bookmark deleted elsewhere cannot leave the selection past the end.
         if self.selected.is_some_and(|index| index >= self.count(cx)) {
             self.selected = None;
         }
-        let client = div()
-            .relative()
-            .w(client_size().width)
-            .h(client_size().height)
-            .rounded_b(px(DIALOG_RADIUS))
-            .bg(rgb(SURFACE))
-            .child(self.render_list(cx))
+        let actions = h_flex()
+            .gap_1()
             .child(self.render_button(Field::Insert, cx))
             .child(self.render_button(Field::Edit, cx))
-            .child(self.render_button(Field::Delete, cx))
-            .child(self.render_button(Field::Close, cx));
-        div()
+            .child(self.render_button(Field::Delete, cx));
+        let footer = DialogFooter::new().justify_between().child(actions).child(self.render_button(Field::Close, cx));
+        v_flex()
             .id("bookmarks-dialog")
-            .relative()
-            .size_full()
-            .rounded(px(DIALOG_RADIUS))
-            .flex()
-            .flex_col()
-            .bg(rgb(SURFACE))
-            .text_color(rgb(INK_PRIMARY))
-            .text_size(px(12.0))
-            .font_family(crate::fonts::UI_FONT)
-            .track_focus(&self.focus)
+            .gap_6()
+            .type_body()
             .on_key_down(cx.listener(Self::on_key_down))
-            .child(render_caption(title(), |_: &mut Self, window, _| window.remove_window(), cx))
-            .child(client)
-            .child(dialog_frame())
-            .children(self.render_child_cover())
+            .child(self.render_list(window, cx))
+            .child(footer)
     }
 }
 
 impl Shell {
-    /// Insert > Edit Bookmarks: opens dialog 535 centered on `window`, which then waits on it
+    /// Insert > Edit Bookmarks: opens dialog 535 over `window`, which then waits on it
     /// (`FUN_1400e2740`).
-    #[expect(clippy::unused_self, reason = "a command of `Shell::run`, like the other dialogs' openers")]
-    pub(super) fn open_bookmarks_dialog(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let (shell, parent) = (cx.entity(), window.bounds());
-        // The list reads the shell as it opens, so it opens once this update of the shell ends.
-        App::defer(cx, move |cx| {
-            let Some(handle) = BookmarksDialog::open(&shell, parent, cx) else { return };
-            shell.update(cx, |this, cx| {
-                if let Ok(dialog) = handle.entity(cx) {
-                    cx.observe_release(&dialog, |this, _, cx| {
-                        this.dialog = None;
-                        cx.notify();
-                    })
-                    .detach();
-                }
-                this.dialog = Some(super::DialogWindow(handle.into()));
-                cx.notify();
-            });
+    pub(super) fn open_bookmarks_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shell = cx.entity();
+        self.open_dialog(DialogSpec::modal(title(), size::DIALOG_MD), window, cx, |_, cx| {
+            cx.new(|cx| BookmarksDialog::new(&shell, cx))
         });
-    }
-
-    /// Brings the bookmark dialog `dialog` to the front: dialog 536 with its color bar closed,
-    /// or dialog 535 and then dialog 536 when that is open over it.
-    pub(super) fn raise_bookmark_dialog(dialog: AnyWindowHandle, cx: &mut App) {
-        if let Some(child) = dialog.downcast::<BookmarksDialog>().and_then(|list| list.read(cx).ok()?.child) {
-            dialog.update(cx, |_, window, _| window.activate_window()).ok();
-            raise(child, cx);
-        } else if dialog.downcast::<BookmarkDialog>().is_some() {
-            raise(dialog, cx);
-        }
     }
 
     /// Moves the cursor to `tick` and scrolls it into view when it is near an edge
@@ -620,16 +484,16 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{COLUMN_WIDTHS, LIST_AT, ROW_SPAN, client_size};
-    use crate::shell::snap_dialog::{dlu_x, dlu_y};
-    use gpui::{px, size};
+    use super::row_after_key;
 
     #[test]
-    fn the_template_maps_to_the_pixels_measured_under_wine() {
-        assert_eq!(client_size(), size(px(653.0), px(207.0)));
-        // The list's border starts at (21, 21) and is 504 wide.
-        assert_eq!((dlu_x(LIST_AT.0), dlu_y(LIST_AT.1), dlu_x(LIST_AT.2)), (21.0, 21.0, 504.0));
-        // The selected row ends under the last column separator.
-        assert_eq!(ROW_SPAN.1, COLUMN_WIDTHS.iter().sum::<f32>() + 1.0);
+    fn the_list_keys_move_the_selection_within_the_rows() {
+        assert_eq!(row_after_key("down", None, 3), Some(0));
+        assert_eq!(row_after_key("down", Some(2), 3), Some(2));
+        assert_eq!(row_after_key("up", Some(0), 3), Some(0));
+        assert_eq!(row_after_key("end", Some(0), 3), Some(2));
+        assert_eq!(row_after_key("home", Some(2), 3), Some(0));
+        assert_eq!(row_after_key("down", None, 0), None);
+        assert_eq!(row_after_key("x", Some(1), 3), None);
     }
 }

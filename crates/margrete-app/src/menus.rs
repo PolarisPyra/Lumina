@@ -114,7 +114,6 @@ const NOTE_TYPE_SUBMENU_EN: &[Item] = &[
     Item::Command { label: "AIR-CRUSH (Trace)", id: 0x802a, shortcut: None },
     Item::Separator,
     Item::Command { label: "DAMAGE", id: 0x802b, shortcut: Some("I") },
-    Item::Command { label: "CLICK", id: 0x8104, shortcut: None },
 ];
 
 const NOTE_TYPE_SUBMENU_JA: &[Item] = &[
@@ -139,7 +138,6 @@ const NOTE_TYPE_SUBMENU_JA: &[Item] = &[
     Item::Command { label: "AIR-CRUSH (トレース)", id: 0x802a, shortcut: None },
     Item::Separator,
     Item::Command { label: "DAMAGE", id: 0x802b, shortcut: Some("I") },
-    Item::Command { label: "CLICK", id: 0x8104, shortcut: None },
 ];
 
 const CONTEXT_MENU_EN: &[Item] = &[
@@ -167,7 +165,9 @@ const CONTEXT_MENU_JA: &[Item] = &[
     Item::Command { label: "全選択(A)", id: 57642, shortcut: Some("Ctrl+A") },
     Item::Command { label: "選択解除(N)", id: 32827, shortcut: Some("Ctrl+Shift+A") },
     Item::Separator,
-    Item::Command { label: "選択ノーツを現在のタイムラインに移動(M)", id: 32830, shortcut: Some("Ctrl+T") },
+    Item::Command {
+        label: "選択ノーツを現在のタイムラインに移動(M)", id: 32830, shortcut: Some("Ctrl+T")
+    },
     Item::Separator,
     Item::Submenu { label: "ノーツ種類", items: NOTE_TYPE_SUBMENU_JA },
 ];
@@ -181,7 +181,10 @@ const MAIN_MENU_EN: &[Menu] = &[
             Item::Command { label: "New window", id: 33024, shortcut: None },
             Item::Command { label: "Open...", id: 57601, shortcut: Some("Ctrl+O") },
             Item::Command { label: "Import Other Format File...", id: 32782, shortcut: None },
-            Item::Submenu { label: "Open Recent", items: &[Item::Command { label: "Open Recent", id: 57616, shortcut: None }] },
+            Item::Submenu {
+                label: "Open Recent",
+                items: &[Item::Command { label: "Open Recent", id: 57616, shortcut: None }],
+            },
             Item::Separator,
             Item::Command { label: "Save", id: 57603, shortcut: Some("Ctrl+S") },
             Item::Command { label: "Save As...", id: 57604, shortcut: Some("Ctrl+Shift+S") },
@@ -271,7 +274,10 @@ const MAIN_MENU_EN: &[Menu] = &[
             Item::Command { label: "Status Bar", id: 59393, shortcut: None },
             Item::Command { label: "Lock Toolbars", id: 33015, shortcut: None },
             Item::Separator,
-            Item::Submenu { label: "Language", items: &[Item::Command { label: "Language", id: 8070, shortcut: None }] },
+            Item::Submenu {
+                label: "Language",
+                items: &[Item::Command { label: "Language", id: 8070, shortcut: None }],
+            },
         ],
     },
     Menu {
@@ -574,7 +580,10 @@ const MAIN_MENU_JA: &[Menu] = &[
             Item::Command { label: "ステータス バー(S)", id: 59393, shortcut: None },
             Item::Command { label: "ツール バーを固定する(K)", id: 33015, shortcut: None },
             Item::Separator,
-            Item::Submenu { label: "言語 / Language", items: &[Item::Command { label: "Language", id: 8070, shortcut: None }] },
+            Item::Submenu {
+                label: "言語 / Language",
+                items: &[Item::Command { label: "Language", id: 8070, shortcut: None }],
+            },
         ],
     },
     Menu {

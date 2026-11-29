@@ -231,7 +231,11 @@ pub fn build(preset: Preset, place: Place) -> Vec<Vec<SampledPoint>> {
             let mid_tick = start + place.length / 2;
             vec![
                 vec![place.point(low, start, false), place.point(mid_x, mid_tick, true), place.point(low, end, false)],
-                vec![place.point(high, start, false), place.point(mid_x, mid_tick, true), place.point(high, end, false)],
+                vec![
+                    place.point(high, start, false),
+                    place.point(mid_x, mid_tick, true),
+                    place.point(high, end, false),
+                ],
             ]
         }
         Preset::Diamond => {
@@ -239,8 +243,16 @@ pub fn build(preset: Preset, place: Place) -> Vec<Vec<SampledPoint>> {
             let mid_x = place.left(place.lane);
             let mid_tick = start + place.length / 2;
             vec![
-                vec![place.point(mid_x, start, false), place.point(low, mid_tick, true), place.point(mid_x, end, false)],
-                vec![place.point(mid_x, start, false), place.point(high, mid_tick, true), place.point(mid_x, end, false)],
+                vec![
+                    place.point(mid_x, start, false),
+                    place.point(low, mid_tick, true),
+                    place.point(mid_x, end, false),
+                ],
+                vec![
+                    place.point(mid_x, start, false),
+                    place.point(high, mid_tick, true),
+                    place.point(mid_x, end, false),
+                ],
             ]
         }
         Preset::Staircase => {

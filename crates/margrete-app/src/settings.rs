@@ -190,7 +190,10 @@ impl Settings {
             last_proofread_items: profile.get(SETTINGS, "LastProofreadItems").and_then(from_hex).unwrap_or_default(),
             last_proofread_template_index: int("LastProofreadTemplateIndex", defaults.last_proofread_template_index),
             plugins: string("Plugins"),
-            hide_unsaved_notice: profile.get(DONT_SHOW, UNSAVED_NOTICE).and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(0)
+            hide_unsaved_notice: profile
+                .get(DONT_SHOW, UNSAVED_NOTICE)
+                .and_then(|v| v.trim().parse::<i32>().ok())
+                .unwrap_or(0)
                 != 0,
             recent_files,
             umiguri: umiguri::UmiguriSettings::parse_from(|k| profile.get(UMIGURI, k)),
@@ -230,7 +233,8 @@ impl Settings {
         for (key, value) in ints {
             writeln!(text, "{key}={value}").expect("writing to a String cannot fail");
         }
-        writeln!(text, "DefaultNotesDesigner={}", self.default_notes_designer).expect("writing to a String cannot fail");
+        writeln!(text, "DefaultNotesDesigner={}", self.default_notes_designer)
+            .expect("writing to a String cannot fail");
         writeln!(text, "UmiguriAppDir={}", self.umiguri_app_dir).expect("writing to a String cannot fail");
         let ints = [
             ("PlayVolumeBGM", self.play_volume_bgm),
@@ -242,7 +246,8 @@ impl Settings {
         for (key, value) in ints {
             writeln!(text, "{key}={value}").expect("writing to a String cannot fail");
         }
-        writeln!(text, "LastProofreadItems={}", to_hex(&self.last_proofread_items)).expect("writing to a String cannot fail");
+        writeln!(text, "LastProofreadItems={}", to_hex(&self.last_proofread_items))
+            .expect("writing to a String cannot fail");
         writeln!(text, "LastProofreadTemplateIndex={}", self.last_proofread_template_index)
             .expect("writing to a String cannot fail");
         writeln!(text, "Plugins={}", self.plugins).expect("writing to a String cannot fail");
@@ -250,8 +255,10 @@ impl Settings {
             writeln!(text, "SnapTick={}", self.snap_tick).expect("writing to a String cannot fail");
         }
         if self.custom_snap_numerator != "1" || self.custom_snap_denominator != "4" {
-            writeln!(text, "CustomSnapNumerator={}", self.custom_snap_numerator).expect("writing to a String cannot fail");
-            writeln!(text, "CustomSnapDenominator={}", self.custom_snap_denominator).expect("writing to a String cannot fail");
+            writeln!(text, "CustomSnapNumerator={}", self.custom_snap_numerator)
+                .expect("writing to a String cannot fail");
+            writeln!(text, "CustomSnapDenominator={}", self.custom_snap_denominator)
+                .expect("writing to a String cannot fail");
         }
         let brush = self.brush;
         let ints = [
@@ -424,7 +431,10 @@ fn from_hex(text: &str) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) {
         return None;
     }
-    (0..text.len()).step_by(2).map(|at| text.get(at..at + 2).and_then(|pair| u8::from_str_radix(pair, 16).ok())).collect()
+    (0..text.len())
+        .step_by(2)
+        .map(|at| text.get(at..at + 2).and_then(|pair| u8::from_str_radix(pair, 16).ok()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -507,7 +517,8 @@ mod tests {
 
     #[test]
     fn an_added_recent_file_goes_first_once() {
-        let mut settings = Settings { recent_files: vec!["/a".into(), "/b".into(), "/c".into()], ..Settings::default() };
+        let mut settings =
+            Settings { recent_files: vec!["/a".into(), "/b".into(), "/c".into()], ..Settings::default() };
         settings.add_recent_file("/c", 3);
         assert_eq!(settings.recent_files, ["/c", "/a", "/b"]);
         settings.add_recent_file("/d", 3);
@@ -516,7 +527,8 @@ mod tests {
 
     #[test]
     fn save_then_load_round_trips_through_the_file() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-scratch/settings-round-trip");
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-scratch/settings-round-trip");
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(Settings::load(&dir).expect("a missing profile reads as the defaults"), Settings::default());
         let settings = Settings { conf_version: 1, convert_next_chart: 1, ..Settings::default() };

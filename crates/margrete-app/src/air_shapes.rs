@@ -160,7 +160,13 @@ impl Place {
     fn point(&self, (lane, height): (f64, f64), tick: i32) -> SampledPoint {
         let (min, max) = self.lanes();
         let x = ((lane - f64::from(self.width) * 0.5).round() as i32).clamp(min, max - self.width);
-        SampledPoint { x, width: self.width, tick, height: (height.round() as i32).clamp(0, MAX_AIR_HEIGHT), step: false }
+        SampledPoint {
+            x,
+            width: self.width,
+            tick,
+            height: (height.round() as i32).clamp(0, MAX_AIR_HEIGHT),
+            step: false,
+        }
     }
 
     /// `points` `(lane, height)` from `tick`, a tick apart.
@@ -178,11 +184,8 @@ impl Place {
     fn point_half_lane(&self, twice_lane: i32, height: f64, tick: i32) -> SampledPoint {
         let (min, max) = self.lanes();
         let clamped = twice_lane.clamp(2 * min + 1, 2 * max - 1);
-        let (x, width) = if clamped.rem_euclid(2) == 0 {
-            (clamped.div_euclid(2) - 1, 2)
-        } else {
-            (clamped.div_euclid(2), 1)
-        };
+        let (x, width) =
+            if clamped.rem_euclid(2) == 0 { (clamped.div_euclid(2) - 1, 2) } else { (clamped.div_euclid(2), 1) };
         SampledPoint { x, width, tick, height: (height.round() as i32).clamp(0, MAX_AIR_HEIGHT), step: false }
     }
 
@@ -259,11 +262,8 @@ impl Place {
                 i += 1;
             }
             let slice = &dedup[start..=i];
-            let iter: Vec<(i32, i32)> = if cmp == std::cmp::Ordering::Greater {
-                slice.to_vec()
-            } else {
-                slice.iter().rev().copied().collect()
-            };
+            let iter: Vec<(i32, i32)> =
+                if cmp == std::cmp::Ordering::Greater { slice.to_vec() } else { slice.iter().rev().copied().collect() };
             paths.push(iter.into_iter().map(|(tl, t)| self.point_half_lane(tl, 0.0, t)).collect());
         }
         paths
@@ -472,7 +472,8 @@ pub fn build_flat(shape: Shape, place: Place) -> Vec<Vec<SampledPoint>> {
 /// The AIR-CRUSHes of `shape` at `place`, each as its points in tick order.
 #[must_use]
 pub fn build(shape: Shape, place: Place) -> Vec<Vec<SampledPoint>> {
-    let mut place = Place { width: place.width.clamp(1, FIELD_LANES), snap: place.snap.clamp(1, place.length.max(1)), ..place };
+    let mut place =
+        Place { width: place.width.clamp(1, FIELD_LANES), snap: place.snap.clamp(1, place.length.max(1)), ..place };
     let (min, max) = place.lanes();
     place.lane = place.lane.clamp(f64::from(min) + RADIUS, f64::from(max) - RADIUS);
     match shape {
@@ -573,7 +574,9 @@ pub fn thin(points: &[[f64; 2]], tolerance: f64) -> Vec<[f64; 2]> {
     (keep[0], keep[last]) = (true, true);
     let mut spans = vec![(0, last)];
     while let Some((from, to)) = spans.pop() {
-        let far = (from + 1..to).map(|i| (i, distance(points[i], points[from], points[to]))).max_by(|a, b| a.1.total_cmp(&b.1));
+        let far = (from + 1..to)
+            .map(|i| (i, distance(points[i], points[from], points[to])))
+            .max_by(|a, b| a.1.total_cmp(&b.1));
         if let Some((i, d)) = far
             && d > tolerance
         {
@@ -788,7 +791,8 @@ impl ImportedArt {
                 .collect();
         }
 
-        let default_style = if stroke_only || (rel_thickness > 0.0 && rel_thickness < 0.085 && !centerlines.is_empty()) {
+        let default_style = if stroke_only || (rel_thickness > 0.0 && rel_thickness < 0.085 && !centerlines.is_empty())
+        {
             TraceStyle::Centerline
         } else {
             TraceStyle::Outline
@@ -863,7 +867,8 @@ impl Mask {
             let (width, height) = ((size.width() * scale).ceil() as u32, (size.height() * scale).ceil() as u32);
             let mut pixmap = tiny_skia::Pixmap::new(width.max(1), height.max(1)).ok_or("the SVG has no size")?;
             resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
-            image::RgbaImage::from_raw(pixmap.width(), pixmap.height(), pixmap.take()).ok_or("the SVG could not be drawn")?
+            image::RgbaImage::from_raw(pixmap.width(), pixmap.height(), pixmap.take())
+                .ok_or("the SVG could not be drawn")?
         } else {
             let image = image::open(path).map_err(|error| error.to_string())?;
             image.thumbnail(MASK_SIDE, MASK_SIDE).to_rgba8()
@@ -913,7 +918,9 @@ impl Mask {
     }
 
     fn at(&self, x: i32, y: i32) -> bool {
-        (0..self.width as i32).contains(&x) && (0..self.height as i32).contains(&y) && self.inside[y as usize * self.width + x as usize]
+        (0..self.width as i32).contains(&x)
+            && (0..self.height as i32).contains(&y)
+            && self.inside[y as usize * self.width + x as usize]
     }
 
     /// Average stroke thickness (`2 * area / boundary`) divided by the longer side.
@@ -1168,10 +1175,8 @@ impl Mask {
                 })
                 .sum()
         };
-        let mut active: Vec<(Vec<usize>, bool)> = chains
-            .into_iter()
-            .filter(|(chain, closed)| !*closed || chain_len(chain) > 6.0)
-            .collect();
+        let mut active: Vec<(Vec<usize>, bool)> =
+            chains.into_iter().filter(|(chain, closed)| !*closed || chain_len(chain) > 6.0).collect();
         for _ in 0..4 {
             let mut deg: HashMap<usize, usize> = HashMap::new();
             for (chain, closed) in &active {
@@ -1312,7 +1317,8 @@ impl Mask {
                     | u8::from(self.at(x + 1, y)) << 2
                     | u8::from(self.at(x + 1, y + 1)) << 1
                     | u8::from(self.at(x, y + 1));
-                let (top, right, bottom, left) = ((2 * x + 1, 2 * y), (2 * x + 2, 2 * y + 1), (2 * x + 1, 2 * y + 2), (2 * x, 2 * y + 1));
+                let (top, right, bottom, left) =
+                    ((2 * x + 1, 2 * y), (2 * x + 2, 2 * y + 1), (2 * x + 1, 2 * y + 2), (2 * x, 2 * y + 1));
                 let pairs: &[[(i32, i32); 2]] = match case {
                     1 | 14 => &[[left, bottom]],
                     2 | 13 => &[[bottom, right]],
@@ -1484,7 +1490,10 @@ fn smooth_polyline(points: &[[f64; 2]], closed: bool) -> Vec<[f64; 2]> {
         let mut out = Vec::with_capacity(points.len());
         out.push(points[0]);
         for w in points.windows(3) {
-            out.push([0.25 * w[0][0] + 0.5 * w[1][0] + 0.25 * w[2][0], 0.25 * w[0][1] + 0.5 * w[1][1] + 0.25 * w[2][1]]);
+            out.push([
+                0.25 * w[0][0] + 0.5 * w[1][0] + 0.25 * w[2][0],
+                0.25 * w[0][1] + 0.5 * w[1][1] + 0.25 * w[2][1],
+            ]);
         }
         out.push(points[points.len() - 1]);
         out
@@ -1594,11 +1603,8 @@ fn fit_strokes_budget(strokes: &[VectorStroke], norm: f64, budget: usize) -> Vec
         ordered
             .iter()
             .filter_map(|s| {
-                let pts = if s.closed && s.points.len() >= 4 {
-                    thin_ring(&s.points, tol)
-                } else {
-                    thin(&s.points, tol)
-                };
+                let pts =
+                    if s.closed && s.points.len() >= 4 { thin_ring(&s.points, tol) } else { thin(&s.points, tol) };
                 (pts.len() >= 2).then_some(VectorStroke { points: pts, closed: s.closed, rgb: s.rgb })
             })
             .collect()
@@ -1642,7 +1648,12 @@ struct HalfLaneSample {
 /// Projects a continuous `(lane, y)` curve onto exact half-lane center crossings (`lane = 0.5 * k`)
 /// plus true corners and local X/Y extrema so smooth curves stay genuinely curved with zero
 /// staircase artifacts while preserving fine details (fingers, eyes, toes, sharp corners).
-fn sample_curve_half_lanes(pts: &[[f64; 2]], closed: bool, y_per_lane: f64, y_clamp: Option<(i32, i32)>) -> Vec<(i32, i32)> {
+fn sample_curve_half_lanes(
+    pts: &[[f64; 2]],
+    closed: bool,
+    y_per_lane: f64,
+    y_clamp: Option<(i32, i32)>,
+) -> Vec<(i32, i32)> {
     if pts.len() < 2 {
         return Vec::new();
     }
@@ -1657,7 +1668,10 @@ fn sample_curve_half_lanes(pts: &[[f64; 2]], closed: bool, y_per_lane: f64, y_cl
             clean.push(p);
         }
     }
-    if closed && clean.len() >= 3 && (clean[0][0] - clean[clean.len() - 1][0]).hypot(clean[0][1] - clean[clean.len() - 1][1]) > 1e-6 {
+    if closed
+        && clean.len() >= 3
+        && (clean[0][0] - clean[clean.len() - 1][0]).hypot(clean[0][1] - clean[clean.len() - 1][1]) > 1e-6
+    {
         clean.push(clean[0]);
     }
     let n = clean.len();
@@ -1694,7 +1708,10 @@ fn sample_curve_half_lanes(pts: &[[f64; 2]], closed: bool, y_per_lane: f64, y_cl
     for i in 0..n - 1 {
         let (p0, p1) = (clean[i], clean[i + 1]);
         if is_feature[i] {
-            push_sample(&mut samples, HalfLaneSample { tl: (p0[0] * 2.0).round() as i32, y: clamp_y(p0[1]), exact_crossing: false });
+            push_sample(
+                &mut samples,
+                HalfLaneSample { tl: (p0[0] * 2.0).round() as i32, y: clamp_y(p0[1]), exact_crossing: false },
+            );
         }
         let (u0, u1) = (p0[0] * 2.0, p1[0] * 2.0);
         let du = u1 - u0;
@@ -1712,7 +1729,10 @@ fn sample_curve_half_lanes(pts: &[[f64; 2]], closed: bool, y_per_lane: f64, y_cl
     }
     if !closed && is_feature[n - 1] {
         let p = clean[n - 1];
-        push_sample(&mut samples, HalfLaneSample { tl: (p[0] * 2.0).round() as i32, y: clamp_y(p[1]), exact_crossing: false });
+        push_sample(
+            &mut samples,
+            HalfLaneSample { tl: (p[0] * 2.0).round() as i32, y: clamp_y(p[1]), exact_crossing: false },
+        );
     }
 
     let mut out: Vec<(i32, i32)> = Vec::with_capacity(samples.len() + 1);
@@ -1720,8 +1740,10 @@ fn sample_curve_half_lanes(pts: &[[f64; 2]], closed: bool, y_per_lane: f64, y_cl
         if !s.exact_crossing && (closed || (idx > 0 && idx + 1 < samples.len())) {
             let prev = samples[(idx + samples.len() - 1) % samples.len()];
             let next = samples[(idx + 1) % samples.len()];
-            let near_prev = prev.exact_crossing && prev.tl == s.tl && f64::from((s.y - prev.y).abs()) < 0.08 * y_per_lane;
-            let near_next = next.exact_crossing && next.tl == s.tl && f64::from((s.y - next.y).abs()) < 0.08 * y_per_lane;
+            let near_prev =
+                prev.exact_crossing && prev.tl == s.tl && f64::from((s.y - prev.y).abs()) < 0.08 * y_per_lane;
+            let near_next =
+                next.exact_crossing && next.tl == s.tl && f64::from((s.y - next.y).abs()) < 0.08 * y_per_lane;
             if (near_prev || near_next) && (s.y - prev.y) * (next.y - s.y) >= 0 {
                 continue;
             }
@@ -1809,16 +1831,13 @@ fn simplify_quantized(pts: &[(i32, i32)], closed: bool, y_per_lane: f64, tol_lan
 /// traces directly from continuous vector / skeleton coordinates at the live `opts`.
 #[must_use]
 pub fn build_imported(art: &ImportedArt, place: Place, opts: ImportOptions) -> Vec<ColoredCrush> {
-    let place = Place {
-        width: place.width.clamp(1, FIELD_LANES),
-        length: place.length.max(2),
-        ..place
-    };
+    let place = Place { width: place.width.clamp(1, FIELD_LANES), length: place.length.max(2), ..place };
     let raw_strokes = art.strokes_for(opts.style);
     if raw_strokes.is_empty() {
         return Vec::new();
     }
-    let (mut left, mut right, mut top, mut bottom) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+    let (mut left, mut right, mut top, mut bottom) =
+        (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
     for s in raw_strokes {
         for &[x, y] in &s.points {
             left = left.min(x);
@@ -1855,7 +1874,8 @@ pub fn build_imported(art: &ImportedArt, place: Place, opts: ImportOptions) -> V
         let lane_scale = (target_lanes / src_w).min((target_lanes * 1.35) / src_h);
         let tick_scale = lane_scale * ticks_per_lane;
         let half_lanes = src_w * lane_scale * 0.5;
-        let anchor_lane = place.lane.clamp(f64::from(min_lane) + 0.5 + half_lanes, f64::from(max_lane) - 0.5 - half_lanes);
+        let anchor_lane =
+            place.lane.clamp(f64::from(min_lane) + 0.5 + half_lanes, f64::from(max_lane) - 0.5 - half_lanes);
         for s in &strokes {
             let variation = map_crush_variation(s.rgb, art.has_distinct_colors, opts.use_colors);
             let cont: Vec<[f64; 2]> = s
@@ -1880,8 +1900,10 @@ pub fn build_imported(art: &ImportedArt, place: Place, opts: ImportOptions) -> V
         let height_scale = lane_scale * HEIGHT_PER_LANE;
         let half_lanes = src_w * lane_scale * 0.5;
         let half_height = src_h * height_scale * 0.5;
-        let anchor_lane = place.lane.clamp(f64::from(min_lane) + 0.5 + half_lanes, f64::from(max_lane) - 0.5 - half_lanes);
-        let center_h = IMPORT_3D_CENTER_HEIGHT.clamp(10.0 + half_height, f64::from(MAX_AIR_HEIGHT) - 10.0 - half_height);
+        let anchor_lane =
+            place.lane.clamp(f64::from(min_lane) + 0.5 + half_lanes, f64::from(max_lane) - 0.5 - half_lanes);
+        let center_h =
+            IMPORT_3D_CENTER_HEIGHT.clamp(10.0 + half_height, f64::from(MAX_AIR_HEIGHT) - 10.0 - half_height);
 
         for s in &strokes {
             let variation = map_crush_variation(s.rgb, art.has_distinct_colors, opts.use_colors);
@@ -1965,7 +1987,11 @@ mod tests {
         let (right, left) = (&halves[0], &halves[1]);
         assert_eq!(right.len(), HALF_CIRCLE_SEGMENTS + 1);
         assert_eq!(left.len(), HALF_CIRCLE_SEGMENTS + 1);
-        assert!(rising(right) && right[0].tick == 960 && right[HALF_CIRCLE_SEGMENTS].tick == 960 + HALF_CIRCLE_SEGMENTS as i32);
+        assert!(
+            rising(right)
+                && right[0].tick == 960
+                && right[HALF_CIRCLE_SEGMENTS].tick == 960 + HALF_CIRCLE_SEGMENTS as i32
+        );
         // Top and bottom meet seamlessly on the centre axis.
         assert_eq!((right[0].x, right[0].width, right[0].height), (left[0].x, left[0].width, left[0].height));
         assert_eq!(
@@ -2061,13 +2087,15 @@ mod tests {
 
     #[test]
     fn thinning_keeps_corners_and_drops_straight_runs() {
-        let line: Vec<[f64; 2]> = (0..=10).map(|i| [f64::from(i), 0.0]).chain((1..=10).map(|i| [10.0, f64::from(i)])).collect();
+        let line: Vec<[f64; 2]> =
+            (0..=10).map(|i| [f64::from(i), 0.0]).chain((1..=10).map(|i| [10.0, f64::from(i)])).collect();
         assert_eq!(thin(&line, 0.1), [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]);
     }
 
     #[test]
     fn a_freehand_stroke_is_thinned_to_its_turns() {
-        let stroke: Vec<(f64, f64)> = (0..=20).map(|i| (4.0 + f64::from(i) * 0.4, 60.0 + f64::from(i) * 12.0)).collect();
+        let stroke: Vec<(f64, f64)> =
+            (0..=20).map(|i| (4.0 + f64::from(i) * 0.4, 60.0 + f64::from(i) * 12.0)).collect();
         let points = freehand(&stroke, PLACE).unwrap();
         assert_eq!(points.len(), 2);
         assert_eq!((points[0].tick, points[1].tick), (960, 961));
@@ -2191,7 +2219,14 @@ mod tests {
             <ellipse cx="50" cy="75" rx="40" ry="65" fill="none" stroke="#ffffff" stroke-width="4"/>
         </svg>"##;
         let art = ImportedArt::from_svg_bytes(svg).expect("parse upright svg");
-        let opts = ImportOptions { flat: false, style: TraceStyle::Centerline, scale: 1.0, mirrored: false, use_colors: true, budget: IMPORT_BUDGET };
+        let opts = ImportOptions {
+            flat: false,
+            style: TraceStyle::Centerline,
+            scale: 1.0,
+            mirrored: false,
+            use_colors: true,
+            budget: IMPORT_BUDGET,
+        };
         let crushes = build_imported(&art, PLACE, opts);
         assert_ne!(crushes.len(), 0);
         for c in &crushes {
@@ -2207,7 +2242,9 @@ mod tests {
         // Scaling up + mirroring re-samples continuously without bloating point widths.
         let scaled = build_imported(&art, PLACE, ImportOptions { scale: 1.5, mirrored: true, ..opts });
         assert_ne!(scaled.len(), 0);
-        assert!(scaled.iter().flat_map(|c| &c.points).all(|p| p.width <= 2 && (0..=MAX_AIR_HEIGHT).contains(&p.height)));
+        assert!(
+            scaled.iter().flat_map(|c| &c.points).all(|p| p.width <= 2 && (0..=MAX_AIR_HEIGHT).contains(&p.height))
+        );
     }
 
     #[test]
@@ -2254,7 +2291,12 @@ mod tests {
         let art = ImportedArt::from_svg_bytes(svg).expect("parse T-junction svg");
         assert_eq!(art.default_style, TraceStyle::Centerline);
         // Horizontal bar merges cleanly across the T-junction, plus vertical stem -> 2 strokes, no speck or micro-loop.
-        assert_eq!(art.centerlines.len(), 2, "expected 2 clean strokes without micro-loops or specks, got {:?}", art.centerlines.len());
+        assert_eq!(
+            art.centerlines.len(),
+            2,
+            "expected 2 clean strokes without micro-loops or specks, got {:?}",
+            art.centerlines.len()
+        );
     }
 
     #[test]

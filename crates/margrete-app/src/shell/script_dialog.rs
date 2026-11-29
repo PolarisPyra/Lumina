@@ -3,131 +3,82 @@
 //! The dialog lists the scripts of `scripts/slide`, shows a control for each `variable` entry of
 //! the chosen script's header in a scrolling panel, and runs the script's `main` again whenever a
 //! control changes (`FUN_14003d7f0`). The preview draws the SLIDE the last successful run gave
-//! (`FUN_1400b8320`); Insert adds it at the cursor (`FUN_1400e05c0`, `FUN_1400c5a30`). The layout
-//! is the template's in dialog units; the panel rows, the preview and the colors were measured on
-//! the original running under Wine (`docs/rendering.md` §8, Script SLIDE dialog).
+//! (`FUN_1400b8320`); Insert adds it at the cursor (`FUN_1400e05c0`, `FUN_1400c5a30`). The
+//! preview's drawing was measured on the original running under Wine (`docs/rendering.md` §8,
+//! Script SLIDE dialog); the dialog around it is a kit modal with gpui-kit controls.
+//!
+//! Margrete shows a message box instead of the dialog when the folder has no scripts
+//! (`FUN_14003df50`), and one for every failed run. Here the dialog opens either way: an empty
+//! folder gives an empty state that can read the folder again, and a failed run shows its error
+//! in place of the preview, with a Retry that runs the script again.
 
-// Rust guideline compliant 2026-10-09
+// Rust guideline compliant 2026-11-28
 
+use std::fmt;
 use std::rc::Rc;
 
+use gpui::assets::IconName;
+use gpui::component::button::{Button, ButtonVariants as _};
+use gpui::component::checkbox::Checkbox;
+use gpui::component::dialog::DialogFooter;
+use gpui::component::input::{InputEvent, InputState, NumberInput, NumberInputEvent, StepAction};
+use gpui::component::scroll::ScrollableElement as _;
+use gpui::component::select::{Select, SelectEvent, SelectItem, SelectState};
+use gpui::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
+use gpui::component::{Disableable as _, Icon, IndexPath, Sizable as _, h_flex, v_flex};
 use gpui::{
-    AnyElement, App, Bounds, ContentMask, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Pixels, PromptLevel, Rgba, ScrollDelta, ScrollWheelEvent, Size, WeakEntity, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowOptions, canvas, div, fill, point, prelude::*,
-    px, quad, rgb, rgba, size,
+    AnyElement, App, Bounds, ContentMask, Entity, FocusHandle, Focusable, KeyDownEvent, Pixels, Rgba, SharedString,
+    Subscription, WeakEntity, Window, canvas, div, fill, point, prelude::*, px, quad, rgb, rgba, size,
 };
 use margrete_edit::insert::{SlidePoint, insert_slide_points};
 use margrete_edit::{NotePath, Object};
 use margrete_model::Tick;
-use margrete_script::{BEAT_DIVISIONS, Beat, Element, Script, ScriptRunner, Track, VariableKind, beat_value};
+use margrete_script::{
+    BEAT_DIVISIONS, Beat, Element, Script, ScriptRunner, Track, VariableKind, beat_value, load_scripts,
+};
 
 use super::Shell;
-use super::bookmark_dialog::mnemonic;
-use super::menubar::{
-    ACCENT_BG, ACCENT_BORDER, ACCENT_INK, CHROME_BG, CHROME_BORDER, HOVER_BG, INK_MUTED, INK_PRIMARY, PILL_BG, PRESSED_BG,
-    SUBBAR_BG, SURFACE, SURFACE_BORDER, TRAY_BG, TRAY_BORDER, popup_shadow, runs,
-};
-use super::snap_dialog::{
-    ARROW, CAPTION, COMBO_HEIGHT, DIALOG_RADIUS, EDIT_LINE, Edit, LIST_COLORS, LIST_ENTRY, LIST_HOT, dialog_frame, dlu_x, dlu_y,
-    edit_line, render_caption,
-};
 use crate::i18n;
+use crate::kit::{TypeScale as _, radius, size as sizes, ui};
+use crate::settings;
 
 /// Title of the dialog (template 514).
 fn caption() -> &'static str {
     i18n::dialog(514, "Script SLIDE")
 }
-/// The message box the dialog shows instead of opening when the folder has no scripts
-/// (`FUN_14003df50`). It is a literal in the code, not a resource, so it stays English.
+/// What the dialog says when the folder has no scripts (`FUN_14003df50`). It is a literal in the
+/// code, not a resource, so it stays English.
 const NO_SCRIPTS: &str = "No scripts loaded";
+/// Why, and the way out.
+fn no_scripts_description() -> &'static str {
+    crate::i18n::ui(
+        "Put Lua scripts in the scripts/slide folder next to Margrete, then reload.",
+        "Margrete と同じ場所の scripts/slide フォルダーに Lua スクリプトを置いてから、再読み込みしてください。",
+    )
+}
+/// Label of the empty state's button.
+fn reload() -> &'static str {
+    crate::i18n::ui("Reload", "再読み込み")
+}
+/// Label of the error state's button.
+fn retry() -> &'static str {
+    crate::i18n::ui("Retry", "再試行")
+}
 
-/// Size of the client area in pixels, measured under Wine. The template's 463 × 214 dialog units
-/// give 810 × 374; the window Wine shows is 808 wide (the caption's close glyph confirms it).
-const CLIENT: (f32, f32) = (808.0, 373.0);
-/// Left, top and width in dialog units of the "Script:" label, its height being 8.
-const SCRIPT_LABEL_AT: (i32, i32, i32, i32) = (12, 6, 72, 8);
-/// Left, top and width in dialog units of the script combo box (1073).
-const SCRIPT_COMBO_AT: (i32, i32, i32) = (12, 18, 246);
-/// Left, top, width and height in dialog units of the variables panel (1074).
-const PANEL_AT: (i32, i32, i32, i32) = (12, 36, 246, 144);
-/// Left and top in dialog units of the "Preview:" label.
-const PREVIEW_LABEL_AT: (i32, i32) = (270, 6);
-/// Left, top, width and height in dialog units of the preview (1014).
-const PREVIEW_AT: (i32, i32, i32, i32) = (270, 18, 180, 162);
-/// Left and top in dialog units of the Insert (`IDOK`) and Close (`IDCANCEL`) buttons, and their
-/// size.
-const INSERT_AT: (i32, i32) = (342, 192);
-const CLOSE_AT: (i32, i32) = (402, 192);
-const BUTTON_SIZE: (i32, i32) = (50, 14);
-/// Height of a static label line.
-const LABEL_HEIGHT: f32 = 14.0;
+/// Size of the preview in pixels: the template's 180 × 162 dialog units (315 × 284) on the
+/// grid. The preview paints in pixels of the original from its top left corner.
+const PREVIEW_SIZE: (f32, f32) = (320.0, 288.0);
+/// Width of the column of the panel's row labels.
+const LABEL_WIDTH: f32 = 120.0;
+/// Width of the text that shows a track's value.
+const VALUE_WIDTH: f32 = 40.0;
+/// Highest number of pixels a drop-down list takes before it scrolls.
+const MENU_HEIGHT: f32 = 240.0;
 
-/// Heights of the panel rows of a `track`, `beat` and `check` variable (`FUN_1400948d0`).
-const TRACK_ROW: i32 = 34;
-const BEAT_ROW: i32 = 38;
-const CHECK_ROW: i32 = 34;
-/// Left of a row's control from the panel's left edge; its label starts at the edge.
-const CONTROL_LEFT: f32 = 155.0;
-
-/// Width of a trackbar; it fills its row.
-const TRACKBAR_WIDTH: f32 = 229.0;
-/// Left, top, width and height of the channel within the trackbar.
-const CHANNEL: (f32, f32, f32, f32) = (8.0, 9.0, 213.0, 4.0);
-/// Pixels the thumb and the ticks travel from the lowest to the highest position.
-const TRACK_SPAN: i64 = 203;
-/// Left of the first tick and the top and height of the ticks, within the trackbar.
-const TICKS: (f32, f32, f32) = (13.0, 23.0, 3.0);
-/// Left at the lowest position, top, width and height of the thumb, within the trackbar.
-const THUMB: (f32, f32, f32, f32) = (8.0, 2.0, 9.0, 21.0);
-/// Color of the trackbar tick marks.
-const TICK: u32 = SURFACE_BORDER;
-/// Left from the panel's edge, top, width and height of the static that shows a track's value.
-const VALUE_AT: (f32, f32, f32, f32) = (384.0, 8.0, 30.0, 18.0);
-
-/// Top and height of the measures and numerator fields, and the space left of their text.
-const SPIN_AT: (f32, f32) = (5.0, 24.0);
-const SPIN_TEXT: f32 = 6.0;
-/// Left from the panel's edge and width of the measures field, the colon after it, the
-/// numerator field, the slash and the division combo box.
-const MEASURES_AT: (f32, f32) = (155.0, 78.0);
-const COLON_AT: (f32, f32) = (235.0, 30.0);
-const NUMERATOR_AT: (f32, f32) = (265.0, 58.0);
-const SLASH_AT: (f32, f32) = (325.0, 10.0);
-const DIVISION_AT: (f32, f32) = (335.0, 60.0);
-/// Width of an up-down control at the right end of a field, and where its halves meet.
-const UPDOWN_WIDTH: f32 = 16.0;
-const UPDOWN_SPLIT: f32 = 12.0;
-/// Top of the divider line between the up and down halves of the stepper.
-const UPDOWN_LINE_TOP: f32 = 11.0;
-/// Runs of the arrows of an up-down control, within it.
-const UP_ARROW: [(u8, u8, u8); 3] = [(8, 5, 1), (7, 6, 3), (6, 7, 5)];
-const DOWN_ARROW: [(u8, u8, u8); 3] = [(6, 17, 5), (7, 18, 3), (8, 19, 1)];
-/// Top of the division combo box within its row.
-const DIVISION_TOP: f32 = 5.0;
-/// Space left of a combo box's text, and where its arrow is from its right edge and its top.
-const COMBO_TEXT: f32 = 6.0;
-const COMBO_ARROW: (f32, f32) = (13.0, 10.0);
-
-/// Left and top of a check box within its row, its size, and the left of its label.
-const CHECK_AT: (f32, f32) = (2.0, 10.0);
-const CHECK_SIZE: f32 = 13.0;
-const CHECK_LABEL: f32 = 21.0;
-/// Runs of the check mark of a checked box. Not measured: no capture shows a checked box.
-const CHECK_MARK: [(u8, u8, u8); 8] = [(9, 3, 1), (8, 4, 2), (2, 5, 1), (7, 5, 2), (2, 6, 2), (6, 6, 2), (3, 7, 4), (4, 8, 2)];
-
-/// Pixels a scroll bar arrow moves the panel (`FUN_140094d60`).
-const SCROLL_LINE: i32 = 20;
-/// Width of the panel's scroll bar and the height of its arrow buttons.
-pub(super) const SCROLL_BAR: f32 = 17.0;
-/// Dark zinc palette for dialog scroll bars, shared with the image preview dialog.
-pub(super) const SCROLL_BORDER: u32 = SURFACE_BORDER;
-pub(super) const SCROLL_FILL: u32 = ACCENT_BG;
-pub(super) const SCROLL_TRACK: u32 = TRAY_BG;
-pub(super) const SCROLL_ARROW: u32 = INK_MUTED;
-/// Runs of the scroll bar's up and down arrows, within their buttons.
-pub(super) const SCROLL_UP: [(u8, u8, u8); 6] = [(8, 6, 1), (7, 7, 3), (6, 8, 1), (10, 8, 1), (5, 9, 1), (11, 9, 1)];
-pub(super) const SCROLL_DOWN: [(u8, u8, u8); 6] = [(5, 6, 1), (11, 6, 1), (6, 7, 1), (10, 7, 1), (7, 8, 3), (8, 9, 1)];
+/// The folder the scripts are read from, next to the program.
+fn scripts_dir() -> std::path::PathBuf {
+    settings::app_dir().join("scripts").join("slide")
+}
 
 /// Lane geometry of the preview (`FUN_1400b8320`): left and right of the field, the rows of
 /// tick 480 and tick 0, and the ticks the preview spans.
@@ -166,73 +117,6 @@ const MARK_FILL: u32 = 0xee_eeee;
 /// Share of the box the mark covers, by the point's width in lanes.
 const MARK_SHARE: [f32; 17] =
     [0.0, 0.4, 0.5, 0.63, 0.69, 0.7, 0.7, 0.73, 0.75, 0.765, 0.78, 0.795, 0.81, 0.825, 0.84, 0.855, 0.87];
-
-/// `MulDiv`: `a * b / c` rounded to the nearest, 0 when `c` is 0.
-fn mul_div(a: i64, b: i64, c: i64) -> i64 {
-    if c == 0 { 0 } else { (2 * a * b + c.signum() * c) / (2 * c) }
-}
-
-/// Pixels from the trackbar's first tick to the tick or thumb of position `index` of `range`.
-fn track_offset(index: i64, range: i64) -> i64 {
-    if range <= 0 { 0 } else { mul_div(TRACK_SPAN, index, range) }
-}
-
-/// The columns of a trackbar's ticks from its first tick, one per position, as
-/// `TBS_AUTOTICKS` draws them; past [`TRACK_SPAN`] positions every column has one.
-fn tick_columns(range: i64) -> Vec<i64> {
-    match range {
-        ..=0 => vec![0],
-        _ if range >= TRACK_SPAN => (0..=TRACK_SPAN).collect(),
-        _ => (0..=range).map(|index| TRACK_SPAN * index / range).collect(),
-    }
-}
-
-/// The trackbar position nearest to `x`, measured from the trackbar's left edge.
-fn track_position(track: &Track, x: f32) -> i32 {
-    let range = i64::from(track.max) - i64::from(track.min);
-    let center = f64::from(x - THUMB.0 - THUMB.2 / 2.0);
-    let index = (center * range as f64 / TRACK_SPAN as f64).round() as i64;
-    clamp_track(track, i64::from(track.min) + index)
-}
-
-/// `position` within the track's range, low end first, as the trackbar keeps it.
-fn clamp_track(track: &Track, position: i64) -> i32 {
-    i32::try_from(position.max(i64::from(track.min)).min(i64::from(track.max))).unwrap_or(track.min)
-}
-
-/// The text of a numeric field as its up-down control reads it: the number if the text is only
-/// digits and it is within `0..=max`.
-fn spin_value(text: &str, max: i32) -> Option<i32> {
-    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    text.parse::<i32>().ok().filter(|value| (0..=max).contains(value))
-}
-
-/// The top and the length in pixels of the panel's scroll bar thumb for content `total` pixels
-/// high scrolled by `scroll`, as Wine sizes it with `nPage` at the panel's height.
-fn scroll_thumb(total: i32, scroll: i32) -> (i32, i32) {
-    let page = panel_height();
-    let track = page - 2 * SCROLL_BAR as i32;
-    let length = mul_div(i64::from(track), i64::from(page), i64::from(total) + 1);
-    let top = mul_div(i64::from(track) - length, i64::from(scroll), i64::from(total) + 1 - i64::from(page));
-    (SCROLL_BAR as i32 + top as i32, length as i32)
-}
-
-/// The scroll position for a thumb dragged so that its top is `top` pixels below the panel's top.
-fn scroll_for_thumb(total: i32, top: f32) -> i32 {
-    let page = panel_height();
-    let (_, length) = scroll_thumb(total, 0);
-    let free = page - 2 * SCROLL_BAR as i32 - length;
-    let offset = (top - SCROLL_BAR).round() as i64;
-    let position = mul_div(offset, i64::from(total) + 1 - i64::from(page), i64::from(free));
-    i32::try_from(position).unwrap_or(0).clamp(0, (total - page).max(0))
-}
-
-/// Height of the variables panel in pixels.
-fn panel_height() -> i32 {
-    dlu_y(PANEL_AT.3) as i32
-}
 
 /// The preview row of `tick` ticks after the first point.
 fn preview_y(tick: i32) -> f32 {
@@ -275,199 +159,360 @@ fn body_color(y: f32, from: f32, to: f32) -> Rgba {
     Rgba { r: mix(low.r, high.r), g: mix(low.g, high.g), b: mix(low.b, high.b), a: mix(low.a, high.a) }
 }
 
+/// `position` within the track's range, low end first, as the trackbar keeps it.
+fn clamp_track(track: &Track, position: i64) -> i32 {
+    i32::try_from(position.max(i64::from(track.min)).min(i64::from(track.max))).unwrap_or(track.min)
+}
+
+/// The text of a numeric field as its up-down control reads it: the number if the text is only
+/// digits and it is within `0..=max`.
+fn spin_value(text: &str, max: i32) -> Option<i32> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<i32>().ok().filter(|value| (0..=max).contains(value))
+}
+
+/// The position an up-down control at `position` steps to by `by` within `0..=max`, starting
+/// from the field's `text` if the control can read it.
+fn spin_step(text: &str, position: i32, max: i32, by: i32) -> i32 {
+    (spin_value(text, max).unwrap_or(position) + by).clamp(0, max)
+}
+
+/// One entry of a combo box: its place in the list and its text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Choice {
+    index: usize,
+    title: SharedString,
+}
+
+impl SelectItem for Choice {
+    type Value = usize;
+
+    fn title(&self) -> SharedString {
+        self.title.clone()
+    }
+
+    fn value(&self) -> &usize {
+        &self.index
+    }
+}
+
+/// The entries of a combo box with `titles`.
+fn choices(titles: impl IntoIterator<Item = impl Into<SharedString>>) -> Vec<Choice> {
+    titles.into_iter().enumerate().map(|(index, title)| Choice { index, title: title.into() }).collect()
+}
+
+/// A combo box of the dialog.
+type ComboBox = Entity<SelectState<Vec<Choice>>>;
+
+/// A numeric field with an up-down control: the kit's field and the position the control holds.
+struct Spin {
+    field: Entity<InputState>,
+    position: i32,
+    max: i32,
+}
+
 /// One row of the variables panel, from a `variable` entry of the script's header.
-#[derive(Debug, Clone)]
 enum Control {
-    Track { track: Track, position: i32 },
+    Track { track: Track, position: i32, slider: Entity<SliderState> },
     Check { checked: bool },
-    Beat { measures: Spin, numerator: Spin, division: Option<usize> },
+    Beat { measures: Spin, numerator: Spin, division: Option<usize>, divisions: ComboBox },
 }
 
 impl Control {
-    fn new(kind: VariableKind) -> Self {
-        match kind {
-            VariableKind::Track(track) => Self::Track { track, position: clamp_track(&track, i64::from(track.default)) },
-            VariableKind::Check { default } => Self::Check { checked: default },
-            VariableKind::Beat(beat) => Self::Beat {
-                measures: Spin::new(beat.measures, Beat::MEASURES_MAX),
-                numerator: Spin::new(beat.numerator, Beat::NUMERATOR_MAX),
-                division: beat.initial_division_index(),
-            },
-        }
-    }
-
-    fn height(&self) -> i32 {
-        match self {
-            Self::Track { .. } => TRACK_ROW,
-            Self::Check { .. } => CHECK_ROW,
-            Self::Beat { .. } => BEAT_ROW,
-        }
-    }
-
     /// The value the script reads for this control.
     fn value(&self) -> i32 {
         match self {
-            Self::Track { track, position } => track.value(*position),
+            Self::Track { track, position, .. } => track.value(*position),
             Self::Check { checked } => i32::from(*checked),
-            Self::Beat { measures, numerator, division } => {
+            Self::Beat { measures, numerator, division, .. } => {
                 beat_value(measures.position, numerator.position, division.map_or("", |index| BEAT_DIVISIONS[index]))
             }
         }
     }
 }
 
-/// A numeric field with an up-down control: its text and the position the control holds.
+/// Why the last run failed: the kind of failure and the Lua error message.
 #[derive(Debug, Clone)]
-struct Spin {
-    edit: Edit,
-    position: i32,
-    max: i32,
+struct RunFailure {
+    status: SharedString,
+    message: SharedString,
 }
 
-impl Spin {
-    fn new(position: i32, max: i32) -> Self {
-        let position = position.clamp(0, max);
-        Self { edit: Edit::selected(&position.to_string()), position, max }
-    }
-
-    /// Takes the text's number as the position if the up-down control would.
-    fn sync(&mut self) {
-        if let Some(value) = spin_value(&self.edit.text, self.max) {
-            self.position = value;
-        }
-    }
-
-    /// Steps the position by `by` within the range and writes it into the field, caret first.
-    fn step(&mut self, by: i32) {
-        self.sync();
-        self.position = (self.position + by).clamp(0, self.max);
-        self.edit = Edit::selected(&self.position.to_string());
-        self.edit.move_to(0, false);
-    }
-}
-
-/// The controls of the dialog that take the focus.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Focus {
-    Script,
-    Measures(usize),
-    Numerator(usize),
-    Division(usize),
-    Track(usize),
-    Check(usize),
-    Insert,
-    Close,
-}
-
-/// An open drop-down list: the combo box it belongs to and the entry under the pointer.
-#[derive(Debug, Clone, Copy)]
-struct OpenList {
-    owner: Focus,
-    hot: usize,
-}
-
-/// A drag of a trackbar's thumb or of the panel's scroll bar thumb, with where the scroll bar
-/// thumb was grabbed from its top.
-#[derive(Debug, Clone, Copy)]
-enum Drag {
-    Track(usize),
-    ScrollBar(f32),
-}
-
-/// The dialog, in a window of its own that the main window waits on.
-#[derive(Debug)]
+/// The dialog, a kit modal over the main window, which waits on it.
+///
+/// The script and division combo boxes are gpui-kit [`Select`]s, the trackbars [`Slider`]s, the
+/// check boxes [`Checkbox`]es and the measures and numerator fields [`NumberInput`]s whose
+/// steppers move their up-down controls. The kit's [`Root`](gpui::component::Root) moves the
+/// focus with Tab and Shift+Tab; Enter in a field inserts, Alt+S focuses the script combo box
+/// and Escape closes (an open list closes first).
 pub(super) struct ScriptDialog {
     shell: WeakEntity<Shell>,
+    /// The scripts of the folder; empty shows the empty state.
     scripts: Rc<[Script]>,
     current: usize,
-    runner: ScriptRunner,
+    /// The Lua state of the current script; none without scripts.
+    runner: Option<ScriptRunner>,
+    script_box: ComboBox,
     controls: Vec<Control>,
-    /// Pixels the panel is scrolled by.
-    scroll: i32,
     /// The points of the last run, which Insert adds; empty after a failed run.
     elements: Vec<Element>,
     /// The points the preview draws: those of the last successful run.
     preview: Vec<Element>,
-    focused: Focus,
-    /// The combo box whose entry is drawn selected while it has the focus. Under Wine the
-    /// dialog's combo boxes start doing so once their entry changes.
-    highlight: Option<Focus>,
-    list: Option<OpenList>,
-    drag: Option<Drag>,
+    /// Why the last run failed; shown in place of the preview until a run succeeds.
+    failure: Option<RunFailure>,
+    /// The focus of the dialog itself, which has it when there is no combo box.
     focus: FocusHandle,
+    /// The subscription to the script combo box, made again with it.
+    script_subscription: Subscription,
+    /// The subscriptions to the panel's controls, made again with the panel.
+    panel_subscriptions: Vec<Subscription>,
+}
+
+impl fmt::Debug for ScriptDialog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScriptDialog")
+            .field("scripts", &self.scripts.len())
+            .field("current", &self.current)
+            .field("elements", &self.elements.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ScriptDialog {
-    fn new(shell: WeakEntity<Shell>, scripts: Rc<[Script]>, initial: Option<&str>, cx: &mut Context<Self>) -> Self {
-        let current = initial.and_then(|key| scripts.iter().position(|script| script.key == key)).unwrap_or(0);
+    fn new(
+        shell: WeakEntity<Shell>,
+        scripts: Rc<[Script]>,
+        initial: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (script_box, script_subscription) = Self::script_box(&scripts, 0, window, cx);
         let mut dialog = Self {
-            runner: ScriptRunner::new(&scripts[current].path),
             shell,
-            scripts,
-            current,
+            scripts: Rc::from([]),
+            current: 0,
+            runner: None,
+            script_box,
             controls: Vec::new(),
-            scroll: 0,
             elements: Vec::new(),
             preview: Vec::new(),
-            focused: Focus::Script,
-            highlight: None,
-            list: None,
-            drag: None,
+            failure: None,
             focus: cx.focus_handle(),
+            script_subscription,
+            panel_subscriptions: Vec::new(),
         };
-        dialog.build_panel();
+        dialog.set_scripts(scripts, initial, window, cx);
         dialog
     }
 
-    /// Options of the dialog's window, centered on `parent`; see [`super::snap_dialog`] for why
-    /// it draws its own caption.
-    fn window_options(parent: Bounds<Pixels>) -> WindowOptions {
-        let size = window_size(None);
-        let origin = parent.center() - point(size.width / 2.0, size.height / 2.0);
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds { origin, size })),
-            titlebar: Some(gpui::TitlebarOptions { title: Some(caption().into()), ..Default::default() }),
-            kind: WindowKind::Floating,
-            is_resizable: false,
-            is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Transparent,
-            window_decorations: Some(WindowDecorations::Client),
-            app_id: Some("margrete".into()),
-            ..Default::default()
+    /// The script combo box listing `scripts` with the `current`th chosen, and its subscription.
+    fn script_box(
+        scripts: &[Script],
+        current: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (ComboBox, Subscription) {
+        let titles = choices(scripts.iter().map(|script| script.title.clone()));
+        let chosen = (current < scripts.len()).then_some(IndexPath::new(current));
+        let script_box = cx.new(|cx| SelectState::new(titles, chosen, window, cx));
+        let subscription =
+            cx.subscribe_in(&script_box, window, |this, _, event: &SelectEvent<Vec<Choice>>, window, cx| {
+                if let SelectEvent::Confirm(Some(index)) = event {
+                    this.select_script(*index, window, cx);
+                }
+            });
+        (script_box, subscription)
+    }
+
+    /// Shows `scripts`, choosing the one keyed `initial` or the first, and runs it.
+    fn set_scripts(
+        &mut self,
+        scripts: Rc<[Script]>,
+        initial: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.current = initial.and_then(|key| scripts.iter().position(|script| script.key == key)).unwrap_or(0);
+        (self.script_box, self.script_subscription) = Self::script_box(&scripts, self.current, window, cx);
+        self.runner = scripts.get(self.current).map(|script| ScriptRunner::new(&script.path));
+        self.scripts = scripts;
+        self.build_panel(window, cx);
+        self.run(cx);
+    }
+
+    /// Reads the folder again, for the empty state's Reload; with scripts found, the shell keeps
+    /// them and the dialog shows them.
+    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let scripts: Rc<[Script]> = load_scripts(&scripts_dir()).unwrap_or_default().into();
+        if scripts.is_empty() {
+            return;
         }
+        let kept = Rc::clone(&scripts);
+        self.shell.update(cx, |shell, _| shell.scripts = kept).ok();
+        self.set_scripts(scripts, None, window, cx);
+        window.focus(&self.script_box.focus_handle(cx), cx);
     }
 
     /// Makes the panel's controls for the current script's variables (`FUN_1400948d0`).
-    fn build_panel(&mut self) {
-        let header = &self.scripts[self.current].header;
-        self.controls = header.variables.iter().map(|variable| Control::new(variable.kind)).collect();
-        self.scroll = 0;
+    fn build_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let kinds: Vec<VariableKind> = self
+            .scripts
+            .get(self.current)
+            .map(|script| script.header.variables.iter().map(|variable| variable.kind).collect())
+            .unwrap_or_default();
+        let mut subscriptions = Vec::new();
+        self.controls = kinds
+            .into_iter()
+            .enumerate()
+            .map(|(row, kind)| Self::control(row, kind, &mut subscriptions, window, cx))
+            .collect();
+        self.panel_subscriptions = subscriptions;
     }
 
-    /// Height of the panel's content.
-    fn total_height(&self) -> i32 {
-        self.controls.iter().map(Control::height).sum()
+    /// The control of the `row`th row for a variable of `kind`, with its subscriptions.
+    fn control(
+        row: usize,
+        kind: VariableKind,
+        subscriptions: &mut Vec<Subscription>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Control {
+        match kind {
+            VariableKind::Track(track) => {
+                let position = clamp_track(&track, i64::from(track.default));
+                #[expect(clippy::cast_precision_loss, reason = "trackbar positions are small")]
+                let (low, high) = (track.min.min(track.max) as f32, track.max.max(track.min) as f32);
+                #[expect(clippy::cast_precision_loss, reason = "trackbar positions are small")]
+                let slider = cx.new(|_| SliderState::new().min(low).max(high).step(1.0).default_value(position as f32));
+                subscriptions.push(cx.subscribe_in(&slider, window, move |this, _, event: &SliderEvent, _, cx| {
+                    let SliderEvent::Change(SliderValue::Single(value)) = event else {
+                        return;
+                    };
+                    let Some(Control::Track { track, .. }) = this.controls.get(row) else {
+                        return;
+                    };
+                    let to = clamp_track(track, value.round() as i64);
+                    this.set_track(row, to, cx);
+                }));
+                Control::Track { track, position, slider }
+            }
+            VariableKind::Check { default } => Control::Check { checked: default },
+            VariableKind::Beat(beat) => {
+                let division = beat.initial_division_index();
+                let divisions = cx.new(|cx| {
+                    SelectState::new(choices(BEAT_DIVISIONS.iter().copied()), division.map(IndexPath::new), window, cx)
+                });
+                subscriptions.push(cx.subscribe_in(
+                    &divisions,
+                    window,
+                    move |this, _, event: &SelectEvent<Vec<Choice>>, _, cx| {
+                        let SelectEvent::Confirm(Some(index)) = event else {
+                            return;
+                        };
+                        if let Some(Control::Beat { division, .. }) = this.controls.get_mut(row)
+                            && *division != Some(*index)
+                        {
+                            *division = Some(*index);
+                            this.run(cx);
+                        }
+                    },
+                ));
+                Control::Beat {
+                    measures: Self::spin(row, false, beat.measures, Beat::MEASURES_MAX, subscriptions, window, cx),
+                    numerator: Self::spin(row, true, beat.numerator, Beat::NUMERATOR_MAX, subscriptions, window, cx),
+                    division,
+                    divisions,
+                }
+            }
+        }
     }
 
-    /// Top of the `row`th row within the panel's content.
-    fn row_top(&self, row: usize) -> i32 {
-        self.controls[..row].iter().map(Control::height).sum()
+    /// The measures field of the `row`th row, or its numerator field if `numerator`, at
+    /// `position` within `0..=max`. The fields take only digits (`ES_NUMBER`).
+    fn spin(
+        row: usize,
+        numerator: bool,
+        position: i32,
+        max: i32,
+        subscriptions: &mut Vec<Subscription>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Spin {
+        let position = position.clamp(0, max);
+        let field = cx.new(|cx| {
+            let mut field =
+                InputState::new(window, cx).validate(|text, _| text.bytes().all(|byte| byte.is_ascii_digit()));
+            field.set_value(position.to_string(), window, cx);
+            field
+        });
+        subscriptions.push(cx.subscribe_in(&field, window, move |this, _, event: &NumberInputEvent, window, cx| {
+            let NumberInputEvent::Step(action) = event;
+            this.step_spin(row, numerator, if *action == StepAction::Increment { 1 } else { -1 }, window, cx);
+        }));
+        subscriptions.push(cx.subscribe_in(
+            &field,
+            window,
+            move |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let Some(spin) = this.spin_mut(row, numerator) else {
+                        return;
+                    };
+                    if let Some(value) = spin_value(&spin.field.read(cx).value(), spin.max) {
+                        spin.position = value;
+                    }
+                    this.run(cx);
+                }
+                InputEvent::PressEnter { .. } => this.finish(true, window, cx),
+                _ => {}
+            },
+        ));
+        Spin { field, position, max }
     }
 
-    /// Runs the script with the controls' values (`FUN_14003d7f0`); a failure shows its message
-    /// and leaves nothing to insert, but the preview as it was.
-    fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let names = &self.scripts[self.current].header.variables;
-        let values: Vec<(&str, i32)> =
-            names.iter().zip(&self.controls).map(|(variable, control)| (variable.name.as_str(), control.value())).collect();
-        match self.runner.run(values) {
+    /// The measures field of the `row`th row, or its numerator field if `numerator`.
+    fn spin_mut(&mut self, row: usize, numerator: bool) -> Option<&mut Spin> {
+        match self.controls.get_mut(row) {
+            Some(Control::Beat { measures, numerator: field, .. }) => Some(if numerator { field } else { measures }),
+            _ => None,
+        }
+    }
+
+    /// Steps a field's up-down control by `by`, writes its position into the field and runs the
+    /// script.
+    fn step_spin(&mut self, row: usize, numerator: bool, by: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(spin) = self.spin_mut(row, numerator) else {
+            return;
+        };
+        spin.position = spin_step(&spin.field.read(cx).value(), spin.position, spin.max, by);
+        let (field, text) = (spin.field.clone(), spin.position.to_string());
+        field.update(cx, |field, cx| field.set_value(text, window, cx));
+        self.run(cx);
+    }
+
+    /// Runs the script with the controls' values (`FUN_14003d7f0`); a failure is shown in place
+    /// of the preview and leaves nothing to insert, but the preview as it was.
+    fn run(&mut self, cx: &mut Context<Self>) {
+        let (Some(runner), Some(script)) = (&mut self.runner, self.scripts.get(self.current)) else {
+            return;
+        };
+        let values: Vec<(&str, i32)> = script
+            .header
+            .variables
+            .iter()
+            .zip(&self.controls)
+            .map(|(variable, control)| (variable.name.as_str(), control.value()))
+            .collect();
+        match runner.run(values) {
             Ok(elements) => {
                 self.preview.clone_from(&elements);
                 self.elements = elements;
+                self.failure = None;
             }
             Err(error) => {
                 self.elements.clear();
-                drop(window.prompt(PromptLevel::Critical, error.status.text(), Some(&error.message), &["OK"], cx));
+                self.failure = Some(RunFailure { status: error.status.text().into(), message: error.message.into() });
             }
         }
         cx.notify();
@@ -479,10 +524,11 @@ impl ScriptDialog {
         if index == self.current {
             return;
         }
+        let Some(script) = self.scripts.get(index) else { return };
         self.current = index;
-        self.runner = ScriptRunner::new(&self.scripts[index].path);
-        self.build_panel();
-        self.run(window, cx);
+        self.runner = Some(ScriptRunner::new(&script.path));
+        self.build_panel(window, cx);
+        self.run(cx);
     }
 
     /// Ends the dialog; with `insert`, adds the SLIDE of the last run first.
@@ -496,762 +542,167 @@ impl ScriptDialog {
                 })
                 .ok();
         }
-        window.remove_window();
-    }
-
-    /// The tab stops: the script combo box, the panel's controls in order, then the buttons.
-    fn tab_stops(&self) -> Vec<Focus> {
-        let mut stops = vec![Focus::Script];
-        for (row, control) in self.controls.iter().enumerate() {
-            match control {
-                Control::Track { .. } => stops.push(Focus::Track(row)),
-                Control::Check { .. } => stops.push(Focus::Check(row)),
-                Control::Beat { .. } => stops.extend([Focus::Measures(row), Focus::Numerator(row), Focus::Division(row)]),
-            }
-        }
-        stops.extend([Focus::Insert, Focus::Close]);
-        stops
-    }
-
-    /// Moves the focus to the next tab stop, or the previous one if `back`; a field that gets
-    /// the focus has its text selected.
-    fn tab(&mut self, back: bool) {
-        let stops = self.tab_stops();
-        let index = stops.iter().position(|&stop| stop == self.focused).unwrap_or(0);
-        let count = stops.len();
-        self.focused = stops[if back { (index + count - 1) % count } else { (index + 1) % count }];
-        if let Some(spin) = self.spin_mut(self.focused) {
-            spin.edit = Edit::selected(&spin.edit.text);
-        }
-    }
-
-    /// The numeric field behind `focus`, if it is one.
-    fn spin_mut(&mut self, focus: Focus) -> Option<&mut Spin> {
-        match focus {
-            Focus::Measures(row) | Focus::Numerator(row) => match self.controls.get_mut(row) {
-                Some(Control::Beat { measures, numerator, .. }) => {
-                    Some(if matches!(focus, Focus::Measures(_)) { measures } else { numerator })
-                }
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    /// The entries of a combo box's list.
-    fn entries(&self, owner: Focus) -> Vec<String> {
-        match owner {
-            Focus::Script => self.scripts.iter().map(|script| script.title.clone()).collect(),
-            _ => BEAT_DIVISIONS.iter().map(|&entry| entry.to_owned()).collect(),
-        }
-    }
-
-    /// The entry a combo box shows.
-    fn shown(&self, owner: Focus) -> Option<usize> {
-        match (owner, self.controls.get(row_of(owner))) {
-            (Focus::Script, _) => Some(self.current),
-            (_, Some(Control::Beat { division, .. })) => *division,
-            _ => None,
-        }
-    }
-
-    /// Shows the `index`th entry in a combo box and acts on the change.
-    fn pick(&mut self, owner: Focus, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.highlight = Some(owner);
-        if owner == Focus::Script {
-            self.select_script(index, window, cx);
-        } else {
-            if let Some(Control::Beat { division, .. }) = self.controls.get_mut(row_of(owner)) {
-                *division = Some(index);
-            }
-            self.run(window, cx);
-        }
-    }
-
-    /// Top left corner of a combo box in the client area.
-    fn combo_at(&self, owner: Focus) -> (f32, f32) {
-        if owner == Focus::Script {
-            (dlu_x(SCRIPT_COMBO_AT.0), dlu_y(SCRIPT_COMBO_AT.1))
-        } else {
-            (dlu_x(PANEL_AT.0) + DIVISION_AT.0, self.row_client_top(row_of(owner)) + DIVISION_TOP)
-        }
-    }
-
-    /// Top of the `row`th row in the client area, after the panel's scroll.
-    fn row_client_top(&self, row: usize) -> f32 {
-        dlu_y(PANEL_AT.1) + (self.row_top(row) - self.scroll) as f32
-    }
-
-    fn combo_width(owner: Focus) -> f32 {
-        if owner == Focus::Script { dlu_x(SCRIPT_COMBO_AT.2) } else { DIVISION_AT.1 }
-    }
-
-    /// Closes the open drop-down list, if any, and shrinks the window back to the dialog.
-    fn close_list(&mut self, window: &mut Window) {
-        if self.list.take().is_some() {
-            window.resize(window_size(None));
-        }
-    }
-
-    /// Opens `owner`'s list under its combo box, growing the window to hold it, or closes the
-    /// open list.
-    fn toggle_list(&mut self, owner: Focus, window: &mut Window) {
-        if self.list.is_some() {
-            self.close_list(window);
-            return;
-        }
-        self.list = Some(OpenList { owner, hot: self.shown(owner).unwrap_or(0) });
-        let bottom = self.combo_at(owner).1 + COMBO_HEIGHT + self.entries(owner).len() as f32 * LIST_ENTRY.0 + 2.0;
-        window.resize(window_size(Some(bottom)));
-    }
-
-    /// Closes the open list and takes its `index`th entry.
-    fn choose(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(list) = self.list else { return };
-        self.close_list(window);
-        self.focused = list.owner;
-        if self.shown(list.owner) != Some(index) {
-            self.pick(list.owner, index, window, cx);
-        }
-        cx.notify();
-    }
-
-    /// Scrolls the panel to `to`, clamped to its content (`FUN_140094d60`).
-    fn scroll_to(&mut self, to: i32) {
-        self.scroll = to.clamp(0, (self.total_height() - panel_height()).max(0));
-    }
-
-    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let keystroke = &event.keystroke;
-        let (key, shift, alt) = (keystroke.key.as_str(), keystroke.modifiers.shift, keystroke.modifiers.alt);
-        if let Some(list) = self.list {
-            let last = self.entries(list.owner).len().saturating_sub(1);
-            match key {
-                "up" => self.list = Some(OpenList { hot: list.hot.saturating_sub(1), ..list }),
-                "down" => self.list = Some(OpenList { hot: (list.hot + 1).min(last), ..list }),
-                "enter" => self.choose(list.hot, window, cx),
-                "escape" | "f4" => self.close_list(window),
-                "tab" => {
-                    self.choose(list.hot, window, cx);
-                    self.tab(shift);
-                }
-                _ => {}
-            }
-            cx.notify();
-            return;
-        }
-        let focused = self.focused;
-        match (key, focused) {
-            ("tab", _) => self.tab(shift),
-            ("escape", _) => return self.finish(false, window, cx),
-            ("enter", _) => return self.finish(focused != Focus::Close, window, cx),
-            ("space", Focus::Insert | Focus::Close) => return self.finish(focused == Focus::Insert, window, cx),
-            ("s", _) if alt => self.focused = Focus::Script,
-            ("space", Focus::Check(row)) => self.toggle_check(row, window, cx),
-            ("f4", Focus::Script | Focus::Division(_)) => self.toggle_list(focused, window),
-            ("down", Focus::Script | Focus::Division(_)) if alt => self.toggle_list(focused, window),
-            ("up" | "down" | "left" | "right" | "home" | "end" | "pageup" | "pagedown", Focus::Script | Focus::Division(_)) => {
-                // The list shows every entry, so a page is the whole list.
-                let last = self.entries(focused).len().saturating_sub(1);
-                let index = match (self.shown(focused), key) {
-                    (_, "home" | "pageup") => 0,
-                    (_, "end" | "pagedown") => last,
-                    (Some(index), "up" | "left") => index.saturating_sub(1),
-                    (Some(index), _) => (index + 1).min(last),
-                    (None, _) => 0,
-                };
-                if self.shown(focused) != Some(index) {
-                    self.pick(focused, index, window, cx);
-                }
-            }
-            (_, Focus::Script | Focus::Division(_)) => {
-                // A typed character selects the next entry that begins with it.
-                let Some(typed) = keystroke.key_char.as_deref().filter(|typed| !typed.is_empty()) else { return };
-                let entries = self.entries(focused);
-                let start = self.shown(focused).unwrap_or(entries.len() - 1);
-                let typed = typed.to_lowercase();
-                if let Some(index) = (1..=entries.len())
-                    .map(|step| (start + step) % entries.len())
-                    .find(|&index| entries[index].to_lowercase().starts_with(&typed))
-                    && self.shown(focused) != Some(index)
-                {
-                    self.pick(focused, index, window, cx);
-                }
-            }
-            (_, Focus::Track(row)) => self.track_key(row, key, window, cx),
-            ("up" | "down", Focus::Measures(_) | Focus::Numerator(_)) => {
-                if let Some(spin) = self.spin_mut(focused) {
-                    spin.step(if key == "up" { 1 } else { -1 });
-                }
-                self.run(window, cx);
-            }
-            (_, Focus::Measures(_) | Focus::Numerator(_)) => {
-                let typed = keystroke.key_char.clone().filter(|_| !keystroke.modifiers.control && !alt);
-                let Some(spin) = self.spin_mut(focused) else { return };
-                let before = spin.edit.text.clone();
-                if !spin.edit.key(key, shift) {
-                    // The fields take only digits (`ES_NUMBER`).
-                    let Some(typed) = typed.filter(|typed| !typed.is_empty() && typed.bytes().all(|b| b.is_ascii_digit())) else {
-                        return;
-                    };
-                    spin.edit.insert(&typed);
-                }
-                if spin.edit.text != before {
-                    spin.sync();
-                    self.run(window, cx);
-                }
-            }
-            _ => return,
-        }
-        cx.notify();
-    }
-
-    /// Acts on a key pressed on the `row`th row's trackbar.
-    fn track_key(&mut self, row: usize, key: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Control::Track { track, position }) = self.controls.get(row) else { return };
-        let (track, position) = (*track, i64::from(*position));
-        let page = ((i64::from(track.max) - i64::from(track.min)) / 5).max(1);
-        let to = match key {
-            "left" | "up" => position - 1,
-            "right" | "down" => position + 1,
-            "pageup" => position - page,
-            "pagedown" => position + page,
-            "home" => i64::from(track.min),
-            "end" => i64::from(track.max),
-            _ => return,
-        };
-        self.set_track(row, clamp_track(&track, to), window, cx);
+        crate::kit::close_dialog(window, cx);
     }
 
     /// Moves the `row`th row's trackbar to `to`, running the script if it moved.
-    fn set_track(&mut self, row: usize, to: i32, window: &mut Window, cx: &mut Context<Self>) {
+    fn set_track(&mut self, row: usize, to: i32, cx: &mut Context<Self>) {
         if let Some(Control::Track { position, .. }) = self.controls.get_mut(row)
             && *position != to
         {
             *position = to;
-            self.run(window, cx);
+            self.run(cx);
         }
     }
 
-    fn toggle_check(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// Sets the check box of the `row`th row and runs the script.
+    fn set_check(&mut self, row: usize, to: bool, cx: &mut Context<Self>) {
         if let Some(Control::Check { checked }) = self.controls.get_mut(row) {
-            *checked = !*checked;
-            self.run(window, cx);
+            *checked = to;
+            self.run(cx);
         }
     }
 
-    /// The pointer moved while a thumb is dragged.
-    fn on_mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !event.dragging() {
-            self.drag = None;
-            return;
-        }
-        match self.drag {
-            Some(Drag::Track(row)) => {
-                let Some(Control::Track { track, .. }) = self.controls.get(row) else { return };
-                let x = f32::from(event.position.x) - dlu_x(PANEL_AT.0) - CONTROL_LEFT;
-                let to = track_position(track, x);
-                self.set_track(row, to, window, cx);
+    /// Escape closes the dialog unless a control used it (an open list closes first, as the
+    /// list takes Escape before the dialog sees it); Alt+S moves the focus to the script combo
+    /// box.
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        match keystroke.key.as_str() {
+            "escape" => self.finish(false, window, cx),
+            "s" if keystroke.modifiers.alt && !self.scripts.is_empty() => {
+                window.focus(&self.script_box.focus_handle(cx), cx);
             }
-            Some(Drag::ScrollBar(grab)) => {
-                let top = f32::from(event.position.y) - CAPTION.0 - dlu_y(PANEL_AT.1) - grab;
-                self.scroll = scroll_for_thumb(self.total_height(), top);
-                cx.notify();
-            }
-            None => {}
-        }
-    }
-
-    /// The wheel turned over the panel: a line per notch, down for a turn toward the user
-    /// (`FUN_14003fa60`).
-    fn on_scroll_wheel(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if event.modifiers.shift || event.modifiers.control || self.total_height() <= panel_height() {
-            return;
-        }
-        let delta = match event.delta {
-            ScrollDelta::Lines(lines) => lines.y,
-            ScrollDelta::Pixels(pixels) => f32::from(pixels.y),
-        };
-        if delta != 0.0 {
-            self.scroll_to(self.scroll + if delta < 0.0 { SCROLL_LINE } else { -SCROLL_LINE });
-            cx.notify();
-        }
-    }
-
-    /// A press on the panel's scroll bar: an arrow moves a line, the track a page, and the thumb
-    /// starts a drag.
-    fn press_scroll_bar(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
-        let y = f32::from(event.position.y) - CAPTION.0 - dlu_y(PANEL_AT.1);
-        let (top, length) = scroll_thumb(self.total_height(), self.scroll);
-        let page = panel_height();
-        if y < SCROLL_BAR {
-            self.scroll_to(self.scroll - SCROLL_LINE);
-        } else if y >= page as f32 - SCROLL_BAR {
-            self.scroll_to(self.scroll + SCROLL_LINE);
-        } else if y < top as f32 {
-            self.scroll_to(self.scroll - page);
-        } else if y >= (top + length) as f32 {
-            self.scroll_to(self.scroll + page);
-        } else {
-            self.drag = Some(Drag::ScrollBar(y - top as f32));
+            _ => return,
         }
         cx.stop_propagation();
-        cx.notify();
     }
 }
 
-/// The row of a focus inside the panel, 0 for the others.
-fn row_of(focus: Focus) -> usize {
-    match focus {
-        Focus::Measures(row) | Focus::Numerator(row) | Focus::Division(row) | Focus::Track(row) | Focus::Check(row) => row,
-        _ => 0,
-    }
-}
-
-/// Size of the dialog's window: the caption and the client area, and down to `list_bottom` in
-/// the client area while a list is open.
-fn window_size(list_bottom: Option<f32>) -> Size<Pixels> {
-    let height = list_bottom.map_or(CLIENT.1, |bottom| CLIENT.1.max(bottom));
-    size(px(CLIENT.0), px(CAPTION.0 + height))
+/// A label of the dialog's template without its mnemonic mark.
+fn label(text: &'static str) -> impl IntoElement {
+    div().type_meta().whitespace_nowrap().child(text.replace('&', ""))
 }
 
 impl ScriptDialog {
-    /// A combo box with a drop-down list, highlighted while focused.
-    fn render_combo(&self, owner: Focus, left: f32, top: f32, text: String, cx: &mut Context<Self>) -> AnyElement {
-        let width = Self::combo_width(owner);
-        let focused = self.focused == owner;
-        let highlighted = focused && self.highlight == Some(owner);
-        let arrow = div().absolute().left(px(width - COMBO_ARROW.0)).top(px(COMBO_ARROW.1)).children(runs(&ARROW, rgb(INK_MUTED)));
-        let id = match owner {
-            Focus::Script => usize::MAX,
-            _ => row_of(owner),
-        };
-        div()
-            .id(("script-combo", id))
-            .absolute()
-            .left(px(left))
-            .top(px(top))
-            .w(px(width))
-            .h(px(COMBO_HEIGHT))
-            .rounded(px(5.0))
-            .border_1()
-            .border_color(rgb(if focused { ACCENT_BORDER } else { SURFACE_BORDER }))
-            .bg(rgb(if highlighted {
-                ACCENT_BG
-            } else if focused {
-                HOVER_BG
-            } else {
-                TRAY_BG
-            }))
-            .hover(|d| d.bg(rgb(HOVER_BG)))
-            .cursor_pointer()
-            .child(
-                div()
-                    .absolute()
-                    .when(highlighted, |el| el.text_color(rgb(ACCENT_INK)))
-                    .left(px(COMBO_TEXT))
-                    .right(px(COMBO_ARROW.0))
-                    .top_0()
-                    .bottom_0()
-                    .flex()
-                    .items_center()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .child(text),
-            )
-            .child(arrow)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    this.focused = owner;
-                    this.toggle_list(owner, window);
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-            .into_any_element()
-    }
-
-    /// A numeric field with its up-down control at its right end.
-    fn render_spin(&self, focus: Focus, spin: &Spin, (left, width): (f32, f32), cx: &mut Context<Self>) -> AnyElement {
-        let focused = self.focused == focus;
-        let updown = div()
-            .absolute()
-            .left(px(width - UPDOWN_WIDTH - 1.0))
-            .top_0()
-            .w(px(UPDOWN_WIDTH))
-            .h_full()
-            .bg(rgb(PILL_BG))
-            .border_l_1()
-            .border_color(rgb(SURFACE_BORDER))
-            .hover(|d| d.bg(rgb(HOVER_BG)))
-            .cursor_pointer()
-            .child(div().absolute().left_0().right_0().top(px(UPDOWN_LINE_TOP)).h(px(1.0)).bg(rgb(TRAY_BORDER)))
-            .children(runs(&UP_ARROW, rgb(INK_MUTED)))
-            .children(runs(&DOWN_ARROW, rgb(INK_MUTED)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    this.close_list(window);
-                    let row_top = this.row_client_top(row_of(focus)) + SPIN_AT.0;
-                    let up = f32::from(event.position.y) - CAPTION.0 - row_top < UPDOWN_SPLIT;
-                    if let Some(spin) = this.spin_mut(focus) {
-                        spin.step(if up { 1 } else { -1 });
-                    }
-                    this.focused = focus;
-                    this.run(window, cx);
-                    cx.stop_propagation();
-                }),
-            );
-        div()
-            .id(("script-spin", row_of(focus) * 2 + usize::from(matches!(focus, Focus::Numerator(_)))))
-            .absolute()
-            .left(px(left))
-            .top(px(SPIN_AT.0))
-            .w(px(width))
-            .h(px(SPIN_AT.1))
-            .rounded(px(5.0))
-            .overflow_hidden()
-            .border_1()
-            .border_color(rgb(if focused { ACCENT_BORDER } else { SURFACE_BORDER }))
-            .bg(rgb(TRAY_BG))
-            .cursor_text()
-            .child(div().absolute().left(px(SPIN_TEXT)).top_0().bottom_0().flex().items_center().child(edit_line(
-                &spin.edit,
-                focused,
-                EDIT_LINE.1,
-            )))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    this.close_list(window);
-                    this.focused = focus;
-                    if let Some(spin) = this.spin_mut(focus) {
-                        let end = spin.edit.text.chars().count();
-                        spin.edit.move_to(end, false);
-                    }
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-            .child(updown)
-            .into_any_element()
-    }
-
-    /// The trackbar of the `row`th row and the static with its value.
-    fn render_track(row: usize, track: &Track, position: i32, cx: &mut Context<Self>) -> [AnyElement; 2] {
-        let range = i64::from(track.max) - i64::from(track.min);
-        let index = i64::from(position) - i64::from(track.min);
-        let thumb_left = THUMB.0 + track_offset(index, range) as f32;
-        let ticks = tick_columns(range).into_iter().map(|column| {
-            div().absolute().left(px(TICKS.0 + column as f32)).top(px(TICKS.1)).w(px(1.0)).h(px(TICKS.2)).bg(rgb(TICK))
-        });
-        let channel = div()
-            .absolute()
-            .left(px(CHANNEL.0))
-            .top(px(CHANNEL.1))
-            .w(px(CHANNEL.2))
-            .h(px(CHANNEL.3))
-            .rounded_full()
-            .bg(rgb(TRAY_BG))
-            .border_1()
-            .border_color(rgb(TRAY_BORDER));
-        let thumb = div()
-            .absolute()
-            .left(px(thumb_left))
-            .top(px(THUMB.1))
-            .w(px(THUMB.2))
-            .h(px(THUMB.3))
-            .rounded(px(3.0))
-            .bg(rgb(ACCENT_BG))
-            .border_1()
-            .border_color(rgb(ACCENT_BORDER));
-        let track = *track;
-        let trackbar = div()
-            .id(("script-track", row))
-            .absolute()
-            .left(px(CONTROL_LEFT))
-            .top_0()
-            .w(px(TRACKBAR_WIDTH))
-            .h(px(TRACK_ROW as f32))
-            .rounded(px(5.0))
-            .bg(rgb(SUBBAR_BG))
-            .cursor_pointer()
-            .child(channel)
-            .children(ticks)
-            .child(thumb)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    this.close_list(window);
-                    this.focused = Focus::Track(row);
-                    let x = f32::from(event.position.x) - dlu_x(PANEL_AT.0) - CONTROL_LEFT;
-                    let y = f32::from(event.position.y) - CAPTION.0 - this.row_client_top(row);
-                    let on_thumb = (thumb_left..thumb_left + THUMB.2).contains(&x) && (THUMB.1..THUMB.1 + THUMB.3).contains(&y);
-                    if on_thumb {
-                        this.drag = Some(Drag::Track(row));
-                    } else {
-                        // A press on the channel moves a page toward the pointer.
-                        let page = (range / 5).max(1);
-                        let to = if x < thumb_left { i64::from(position) - page } else { i64::from(position) + page };
-                        this.set_track(row, clamp_track(&track, to), window, cx);
-                    }
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            );
-        let value = div()
-            .absolute()
-            .left(px(VALUE_AT.0))
-            .top(px(VALUE_AT.1))
-            .w(px(VALUE_AT.2))
-            .h(px(VALUE_AT.3))
-            .rounded(px(5.0))
-            .bg(rgb(TRAY_BG))
-            .border_1()
-            .border_color(rgb(TRAY_BORDER))
-            .text_color(rgb(INK_PRIMARY))
-            .flex()
-            .items_center()
-            .justify_center()
-            .whitespace_nowrap()
-            .child(track.value(position).to_string());
-        [trackbar.into_any_element(), value.into_any_element()]
-    }
-
     /// The `row`th row of the panel: its label and its control.
     fn render_row(&self, row: usize, cx: &mut Context<Self>) -> AnyElement {
-        let control = &self.controls[row];
-        let height = control.height() as f32;
-        let label = &self.scripts[self.current].header.variables[row].label;
-        let row_label = || {
-            div()
-                .absolute()
-                .left_0()
-                .top_0()
-                .h_full()
-                .flex()
-                .items_center()
-                .text_color(rgb(INK_MUTED))
-                .whitespace_nowrap()
-                .child(label.clone())
-        };
-        let mut line =
-            div().absolute().left_0().top(px((self.row_top(row) - self.scroll) as f32)).w(px(dlu_x(PANEL_AT.2))).h(px(height));
-        match control {
-            Control::Track { track, position } => {
-                line = line.child(row_label()).children(Self::render_track(row, track, *position, cx));
-            }
-            Control::Check { checked } => {
-                let checked = *checked;
-                let check = div()
-                    .absolute()
-                    .left(px(CHECK_AT.0))
-                    .top(px(CHECK_AT.1))
-                    .size(px(CHECK_SIZE))
-                    .rounded(px(4.0))
-                    .border_1()
-                    .when(checked, |c| {
-                        c.bg(rgb(ACCENT_BG))
-                            .border_color(rgb(ACCENT_BORDER))
-                            .children(runs(&CHECK_MARK, rgb(ACCENT_INK)))
-                    })
-                    .when(!checked, |c| c.bg(rgb(TRAY_BG)).border_color(rgb(SURFACE_BORDER)));
-                let text = div()
-                    .absolute()
-                    .left(px(CHECK_LABEL))
-                    .top_0()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .text_color(rgb(INK_PRIMARY))
-                    .whitespace_nowrap()
-                    .child(label.clone());
-                line = line.child(
+        let label: SharedString = self.scripts[self.current].header.variables[row].label.clone().into();
+        let row_label = || div().w(px(LABEL_WIDTH)).flex_shrink_0().type_meta().truncate().child(label.clone());
+        let line = h_flex().w_full().min_h(px(sizes::ROW)).gap_2().items_center();
+        match &self.controls[row] {
+            Control::Track { track, position, slider } => line
+                .child(row_label())
+                .child(Slider::new(slider).flex_1().accessibility_label(label.clone()))
+                .child(
                     div()
-                        .id(("script-check", row))
-                        .absolute()
-                        .inset_0()
-                        .cursor_pointer()
-                        .child(check)
-                        .child(text)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
-                                this.close_list(window);
-                                this.focused = Focus::Check(row);
-                                cx.stop_propagation();
-                                cx.notify();
-                            }),
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| this.toggle_check(row, window, cx))),
-                );
-            }
-            Control::Beat { measures, numerator, division } => {
-                let centered = |(left, width): (f32, f32), text: &'static str| {
-                    div()
-                        .absolute()
-                        .left(px(left))
-                        .w(px(width))
-                        .top_0()
-                        .h_full()
-                        .text_color(rgb(INK_MUTED))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(text)
-                };
-                let text = division.map_or(String::new(), |index| BEAT_DIVISIONS[index].to_owned());
-                line = line
-                    .child(row_label())
-                    .child(self.render_spin(Focus::Measures(row), measures, MEASURES_AT, cx))
-                    .child(centered(COLON_AT, ":"))
-                    .child(self.render_spin(Focus::Numerator(row), numerator, NUMERATOR_AT, cx))
-                    .child(centered(SLASH_AT, "/"))
-                    .child(self.render_combo(Focus::Division(row), DIVISION_AT.0, DIVISION_TOP, text, cx));
+                        .w(px(VALUE_WIDTH))
+                        .flex_shrink_0()
+                        .text_right()
+                        .tabular()
+                        .child(track.value(*position).to_string()),
+                )
+                .into_any_element(),
+            Control::Check { checked } => line
+                .child(
+                    Checkbox::new(("script-check", row))
+                        .label(label.clone())
+                        .checked(*checked)
+                        .small()
+                        .on_click(cx.listener(move |this, checked: &bool, _, cx| this.set_check(row, *checked, cx))),
+                )
+                .into_any_element(),
+            Control::Beat { measures, numerator, divisions, .. } => {
+                let mark = |text: &'static str| div().flex_shrink_0().text_color(ui().text_muted).child(text);
+                line.child(row_label())
+                    .child(NumberInput::new(&measures.field).flex_1().small().tabular())
+                    .child(mark(":"))
+                    .child(NumberInput::new(&numerator.field).flex_1().small().tabular())
+                    .child(mark("/"))
+                    .child(
+                        Select::new(divisions)
+                            .id(("script-division", row))
+                            .flex_1()
+                            .small()
+                            .menu_max_h(px(MENU_HEIGHT)),
+                    )
+                    .into_any_element()
             }
         }
-        line.into_any_element()
     }
 
-    /// The panel's dark zinc vertical scroll bar.
-    fn render_scroll_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let (top, length) = scroll_thumb(self.total_height(), self.scroll);
-        let raised = |top: f32, height: f32| {
-            div()
-                .absolute()
-                .left(px(1.0))
-                .top(px(top))
-                .w(px(SCROLL_BAR - 2.0))
-                .h(px(height))
-                .rounded(px(4.0))
-                .border_1()
-                .border_color(rgb(SCROLL_BORDER))
-                .bg(rgb(SCROLL_FILL))
-        };
-        let height = panel_height() as f32;
-        div()
-            .id("script-scroll-bar")
-            .absolute()
-            .left(px(dlu_x(PANEL_AT.2) - SCROLL_BAR))
-            .top_0()
-            .w(px(SCROLL_BAR))
-            .h(px(height))
-            .rounded(px(5.0))
-            .bg(rgb(SCROLL_TRACK))
-            .border_1()
-            .border_color(rgb(TRAY_BORDER))
-            .cursor_pointer()
-            .child(raised(0.0, SCROLL_BAR).children(runs(&SCROLL_UP, rgb(SCROLL_ARROW))))
-            .child(raised(top as f32, length as f32))
-            .child(raised(height - SCROLL_BAR, SCROLL_BAR).children(runs(&SCROLL_DOWN, rgb(SCROLL_ARROW))))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    this.close_list(window);
-                    this.press_scroll_bar(event, cx);
-                }),
-            )
-            .into_any_element()
-    }
-
-    /// The variables panel, which scrolls when its rows are higher than it.
-    fn render_panel(&self, cx: &mut Context<Self>) -> AnyElement {
-        let rows = (0..self.controls.len()).map(|row| self.render_row(row, cx)).collect::<Vec<_>>();
-        div()
-            .id("script-panel")
-            .absolute()
-            .left(px(dlu_x(PANEL_AT.0)))
-            .top(px(dlu_y(PANEL_AT.1)))
-            .w(px(dlu_x(PANEL_AT.2)))
-            .h(px(dlu_y(PANEL_AT.3)))
+    /// The preview of the last successful run, or why the last run failed with a Retry that runs
+    /// the script again. Both take the preview's place, so nothing moves.
+    fn render_preview(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let frame = div()
+            .w(px(PREVIEW_SIZE.0))
+            .h(px(PREVIEW_SIZE.1))
+            .flex_shrink_0()
+            .rounded(px(radius::CARD))
             .overflow_hidden()
-            .children(rows)
-            .when(self.total_height() > panel_height(), |panel| panel.child(self.render_scroll_bar(cx)))
-            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
-            .into_any_element()
-    }
-
-    /// A push button with the unified modern dialog style.
-    fn render_button(insert: bool, cx: &mut Context<Self>) -> AnyElement {
-        let ((left, top), label, focus) = if insert {
-            (INSERT_AT, i18n::dialog(514, "Insert"), Focus::Insert)
-        } else {
-            (CLOSE_AT, i18n::dialog(514, "Close"), Focus::Close)
-        };
-        div()
-            .id(("script-button", usize::from(insert)))
-            .absolute()
-            .left(px(dlu_x(left)))
-            .top(px(dlu_y(top)))
-            .w(px(dlu_x(BUTTON_SIZE.0)))
-            .h(px(dlu_y(BUTTON_SIZE.1)))
-            .rounded(px(6.0))
             .border_1()
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .bg(rgb(PILL_BG))
-            .border_color(rgb(SURFACE_BORDER))
-            .text_color(rgb(INK_PRIMARY))
-            .font_weight(FontWeight::MEDIUM)
-            .hover(|b| b.bg(rgb(HOVER_BG)).border_color(rgb(ACCENT_BORDER)))
-            .active(|button| button.bg(rgb(PRESSED_BG)))
-            .child(label)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    this.close_list(window);
-                    this.focused = focus;
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-            .on_click(cx.listener(move |this, _, window, cx| this.finish(insert, window, cx)))
-            .into_any_element()
-    }
-
-    /// The open drop-down list under its combo box.
-    fn render_list(&self, list: OpenList, cx: &mut Context<Self>) -> AnyElement {
-        let (border, fill, text) = LIST_COLORS;
-        let (left, top) = self.combo_at(list.owner);
-        let entries = self.entries(list.owner).into_iter().enumerate().map(|(index, entry)| {
-            div()
-                .id(("script-entry", index))
-                .h(px(LIST_ENTRY.0))
-                .pl(px(LIST_ENTRY.1))
-                .flex()
+            .border_color(ui().border);
+        let Some(failure) = &self.failure else {
+            let elements = self.preview.clone();
+            return frame.child(
+                canvas(|_, _, _| {}, move |bounds, (), window, _| paint_preview(bounds, &elements, window)).size_full(),
+            );
+        };
+        frame.bg(ui().raised).child(
+            v_flex()
+                .size_full()
                 .items_center()
-                .whitespace_nowrap()
-                .overflow_hidden()
-                .cursor_pointer()
-                .when(index == list.hot, |entry| entry.bg(rgb(LIST_HOT.0)).text_color(rgb(LIST_HOT.1)))
-                .child(entry)
-                .on_hover(cx.listener(move |this, &entered, _, cx| {
-                    if let Some(open) = this.list.as_mut().filter(|_| entered) {
-                        open.hot = index;
-                        cx.notify();
-                    }
-                }))
-                .on_mouse_up(MouseButton::Left, cx.listener(move |this, _, window, cx| this.choose(index, window, cx)))
-        });
-        div()
-            .id("script-list")
-            .absolute()
-            .left(px(left))
-            .top(px(top + CAPTION.0 + COMBO_HEIGHT + 2.0))
-            .w(px(Self::combo_width(list.owner)))
-            .rounded(px(6.0))
-            .overflow_hidden()
+                .justify_center()
+                .gap_2()
+                .p_6()
+                .text_center()
+                .child(Icon::new(IconName::CircleAlert).size(px(sizes::ICON)).text_color(ui().danger))
+                .child(div().type_section().child(failure.status.clone()))
+                .child(
+                    div()
+                        .id("script-failure")
+                        .max_h(px(120.0))
+                        .w_full()
+                        .overflow_y_scroll()
+                        .type_mono()
+                        .text_color(ui().text_secondary)
+                        .child(failure.message.clone()),
+                )
+                .child(
+                    div().pt_2().child(
+                        Button::new("script-retry")
+                            .small()
+                            .icon(IconName::RotateCw)
+                            .label(retry())
+                            .on_click(cx.listener(|this, _, _, cx| this.run(cx))),
+                    ),
+                ),
+        )
+    }
+
+    /// The script combo box and the variables panel beside the preview.
+    fn render_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        let rows = (0..self.controls.len()).map(|row| self.render_row(row, cx)).collect::<Vec<_>>();
+        // A new panel for each script, so that it starts scrolled to the top.
+        let panel = div()
+            .id(("script-panel", self.current))
+            .flex_1()
+            .min_h_0()
+            .rounded(px(radius::CARD))
             .border_1()
-            .border_color(rgb(border))
-            .bg(rgb(fill))
-            .text_color(rgb(text))
-            .shadow(popup_shadow())
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .children(entries)
-            .into_any_element()
+            .border_color(ui().border)
+            .bg(ui().raised)
+            .overflow_y_scrollbar()
+            .child(v_flex().p_2().gap_1().children(rows));
+        let settings = v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_2()
+            .child(label(i18n::dialog(514, "&Script:")))
+            .child(Select::new(&self.script_box).id("script-select").small().menu_max_h(px(MENU_HEIGHT)))
+            .child(panel);
+        let preview = v_flex().gap_2().child(label(i18n::dialog(514, "Preview:"))).child(self.render_preview(cx));
+        h_flex().items_stretch().gap_4().child(settings).child(preview).into_any_element()
     }
 }
 
@@ -1263,9 +714,13 @@ fn paint_preview(bounds: Bounds<Pixels>, elements: &[Element], window: &mut Wind
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
         for lane in 0..=LANES {
             let color = if lane % 2 == 0 { LANE_LINES.0 } else { LANE_LINES.1 };
-            window.paint_quad(fill(rect(lane_x(lane as f32).round(), 0.0, 1.0, f32::from(bounds.size.height)), rgb(color)));
+            window.paint_quad(fill(
+                rect(lane_x(lane as f32).round(), 0.0, 1.0, f32::from(bounds.size.height)),
+                rgb(color),
+            ));
         }
-        window.paint_quad(fill(rect(PREVIEW_LEFT, PREVIEW_BOTTOM, PREVIEW_RIGHT - PREVIEW_LEFT, 1.0), rgb(EDGE_LINES.0)));
+        window
+            .paint_quad(fill(rect(PREVIEW_LEFT, PREVIEW_BOTTOM, PREVIEW_RIGHT - PREVIEW_LEFT, 1.0), rgb(EDGE_LINES.0)));
         window.paint_quad(fill(rect(PREVIEW_LEFT, PREVIEW_TOP, PREVIEW_RIGHT - PREVIEW_LEFT, 1.0), rgb(EDGE_LINES.1)));
         let [first, .., last] = elements else { return };
         let lane = |element: &Element, share: f32| lane_x(element.x as f32 + share * element.width as f32);
@@ -1276,7 +731,8 @@ fn paint_preview(bounds: Bounds<Pixels>, elements: &[Element], window: &mut Wind
         let height = f32::from(bounds.size.height) as i32;
         let body = outline(elements, |element| lane(element, 1.0), |element| lane(element, 0.0));
         let (from, to) = (preview_y(last.tick), preview_y(first.tick));
-        let center = outline(elements, |element| lane(element, 0.5) + CENTER_LINE, |element| lane(element, 0.5) - CENTER_LINE);
+        let center =
+            outline(elements, |element| lane(element, 0.5) + CENTER_LINE, |element| lane(element, 0.5) - CENTER_LINE);
         for (polygon, solid) in [(&body, None), (&center, Some(rgb(CENTER_FILL)))] {
             for row in 0..height {
                 let color = solid.unwrap_or_else(|| body_color(row as f32 + PIXEL_CENTER, from, to));
@@ -1329,138 +785,81 @@ fn spans(polygon: &[(f32, f32)], y: f32) -> Vec<(i32, i32)> {
 }
 
 impl Focusable for ScriptDialog {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus.clone()
+    /// The script combo box, which has the focus when the dialog opens, or the dialog itself
+    /// when there are no scripts.
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        if self.scripts.is_empty() { self.focus.clone() } else { self.script_box.focus_handle(cx) }
     }
 }
 
 impl Render for ScriptDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let label = |(left, top): (f32, f32)| {
-            div()
-                .absolute()
-                .left(px(left))
-                .top(px(top))
-                .h(px(LABEL_HEIGHT))
-                .text_color(rgb(INK_MUTED))
-                .flex()
-                .items_center()
-        };
-        let script_label = label((dlu_x(SCRIPT_LABEL_AT.0), dlu_y(SCRIPT_LABEL_AT.1)))
-            .w(px(dlu_x(SCRIPT_LABEL_AT.2)))
-            .child(mnemonic(i18n::dialog(514, "&Script:")));
-        let preview_label = label((dlu_x(PREVIEW_LABEL_AT.0), dlu_y(PREVIEW_LABEL_AT.1))).child(i18n::dialog(514, "Preview:"));
-        let title = self.scripts[self.current].title.clone();
-        let (left, top) = self.combo_at(Focus::Script);
-        let combo = self.render_combo(Focus::Script, left, top, title, cx);
-        let elements = self.preview.clone();
-        let preview = div()
-            .absolute()
-            .left(px(dlu_x(PREVIEW_AT.0)))
-            .top(px(dlu_y(PREVIEW_AT.1)))
-            .w(px(dlu_x(PREVIEW_AT.2)))
-            .h(px(dlu_y(PREVIEW_AT.3)))
-            .rounded(px(6.0))
-            .overflow_hidden()
-            .border_1()
-            .border_color(rgb(TRAY_BORDER))
-            .child(canvas(|_, _, _| {}, move |bounds, (), window, _| paint_preview(bounds, &elements, window)).size_full());
-        let footer = div()
-            .absolute()
-            .left_0()
-            .right_0()
-            .top(px(dlu_y(INSERT_AT.1) - 10.0))
-            .bottom_0()
-            .rounded_b(px(DIALOG_RADIUS))
-            .bg(rgb(CHROME_BG))
-            .border_t_1()
-            .border_color(rgb(CHROME_BORDER));
-        let client = div()
-            .relative()
-            .w(px(CLIENT.0))
-            .h(px(CLIENT.1))
-            .rounded_b(px(DIALOG_RADIUS))
-            .bg(rgb(SURFACE))
-            .child(script_label)
-            .child(combo)
-            .child(self.render_panel(cx))
-            .child(preview_label)
-            .child(preview)
-            .child(footer)
-            .child(Self::render_button(true, cx))
-            .child(Self::render_button(false, cx));
-        let shell = div()
-            .relative()
-            .w(px(CLIENT.0))
-            .rounded(px(DIALOG_RADIUS))
-            .bg(rgb(SURFACE))
-            .flex()
-            .flex_col()
-            .child(render_caption(caption(), |this: &mut Self, window, cx| this.finish(false, window, cx), cx))
-            .child(client)
-            .child(dialog_frame());
-        div()
-            .id("script-dialog")
-            .relative()
-            .size_full()
-            .flex()
-            .flex_col()
-            .text_color(rgb(INK_PRIMARY))
-            .text_size(px(12.0))
-            .font_family(crate::fonts::UI_FONT)
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key_down))
-            .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.drag = None))
-            // A press anywhere else in the window closes the open list, which takes the mouse.
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.close_list(window);
-                    cx.notify();
-                }),
+        let body = if self.scripts.is_empty() {
+            let reload = Button::new("script-reload")
+                .small()
+                .icon(IconName::RotateCw)
+                .label(reload())
+                .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx)));
+            crate::kit::empty_state(
+                IconName::ScrollText,
+                NO_SCRIPTS,
+                no_scripts_description(),
+                Some(reload.into_any_element()),
             )
-            .child(shell)
-            .children(self.list.map(|list| self.render_list(list, cx)))
+            .into_any_element()
+        } else {
+            self.render_body(cx)
+        };
+        let footer = DialogFooter::new()
+            .child(
+                Button::new("script-close")
+                    .small()
+                    .label(i18n::dialog(514, "Close"))
+                    .on_click(cx.listener(|this, _, window, cx| this.finish(false, window, cx))),
+            )
+            .child(
+                Button::new("script-insert")
+                    .primary()
+                    .small()
+                    .label(i18n::dialog(514, "Insert"))
+                    .disabled(self.scripts.is_empty())
+                    .on_click(cx.listener(|this, _, window, cx| this.finish(true, window, cx))),
+            );
+        v_flex()
+            .id("script-dialog")
+            .gap_6()
+            .type_body()
+            .track_focus(&self.focus)
+            .capture_key_down(cx.listener(Self::on_key_down))
+            .child(body)
+            .child(footer)
     }
 }
 
 impl Shell {
-    /// Opens the Script SLIDE dialog centered on `window` with the script keyed `initial`
-    /// selected, or the first one (`FUN_1400e05c0`). Without scripts it only says so.
-    pub(super) fn open_script_dialog(&mut self, initial: Option<&'static str>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.scripts.is_empty() {
-            drop(window.prompt(PromptLevel::Critical, NO_SCRIPTS, None, &["OK"], cx));
-            return;
-        }
+    /// Opens the Script SLIDE dialog as a modal over `window` with the script keyed `initial`
+    /// selected, or the first one (`FUN_1400e05c0`). Without scripts it shows an empty state.
+    pub(super) fn open_script_dialog(
+        &mut self,
+        initial: Option<&'static str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let shell = cx.entity().downgrade();
         let scripts = Rc::clone(&self.scripts);
-        let opened = cx.open_window(ScriptDialog::window_options(window.bounds()), |window, cx| {
-            let dialog = cx.new(|cx| {
-                // The first run happens once the window is up, so that an error can be shown.
-                cx.defer_in(window, |this: &mut ScriptDialog, window, cx| this.run(window, cx));
-                ScriptDialog::new(shell, scripts, initial, cx)
-            });
-            window.focus(&dialog.focus_handle(cx));
-            dialog
+        self.open_dialog(crate::kit::DialogSpec::modal(caption(), sizes::DIALOG_LG), window, cx, |window, cx| {
+            cx.new(|cx| ScriptDialog::new(shell, scripts, initial, window, cx))
         });
-        let Ok(handle) = opened else { return };
-        if let Ok(dialog) = handle.entity(cx) {
-            cx.observe_release(&dialog, |this, _, cx| {
-                this.dialog = None;
-                cx.notify();
-            })
-            .detach();
-        }
-        self.dialog = Some(super::DialogWindow(handle.into()));
     }
 
     /// Adds the SLIDE through `elements` at the cursor on the current timeline as one undo step
     /// and selects its notes (`FUN_1400e05c0`). Fewer than two points add nothing; the original
     /// crashes there.
     fn insert_script_slide(&mut self, elements: &[Element]) {
-        let points: Vec<SlidePoint> =
-            elements.iter().map(|element| SlidePoint { x: element.x, width: element.width, offset: element.tick }).collect();
+        let points: Vec<SlidePoint> = elements
+            .iter()
+            .map(|element| SlidePoint { x: element.x, width: element.width, offset: element.tick })
+            .collect();
         let (cursor, timeline) = (self.cursor, self.timeline);
         let mut begin: Option<NotePath> = None;
         super::record(&mut self.history, &mut self.chart, &mut self.links, |chart| {
@@ -1473,18 +872,6 @@ impl Shell {
             self.selection.insert(Object::Note(begin.child(child)));
         }
     }
-
-    /// Closes the open list of the Script SLIDE dialog `dialog`, if it is that dialog.
-    pub(super) fn close_script_list(dialog: gpui::AnyWindowHandle, cx: &mut App) {
-        if let Some(script) = dialog.downcast::<ScriptDialog>() {
-            script
-                .update(cx, |dialog, window, cx| {
-                    dialog.close_list(window);
-                    cx.notify();
-                })
-                .ok();
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1492,36 +879,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_template_maps_to_the_pixels_measured_under_wine() {
-        assert_eq!((dlu_x(SCRIPT_COMBO_AT.0), dlu_y(SCRIPT_COMBO_AT.1), dlu_x(SCRIPT_COMBO_AT.2)), (21.0, 32.0, 431.0));
-        assert_eq!((dlu_y(PANEL_AT.1), dlu_y(PANEL_AT.3)), (63.0, 252.0));
-        assert_eq!(
-            (dlu_x(PREVIEW_AT.0), dlu_y(PREVIEW_AT.1), dlu_x(PREVIEW_AT.2), dlu_y(PREVIEW_AT.3)),
-            (473.0, 32.0, 315.0, 284.0)
-        );
-        assert_eq!((dlu_x(INSERT_AT.0), dlu_y(INSERT_AT.1), dlu_x(CLOSE_AT.0)), (599.0, 336.0, 704.0));
-    }
-
-    #[test]
-    fn trackbar_ticks_and_thumb_follow_the_measured_columns() {
-        // Zigzag's division slider, 1 to 8 at 4: ticks 29 pixels apart, thumb 87 right.
-        assert_eq!(tick_columns(7), [0, 29, 58, 87, 116, 145, 174, 203]);
-        assert_eq!(track_offset(3, 7), 87);
-        // Past 203 positions every column has a tick; an empty range has one.
-        assert_eq!(tick_columns(500).len(), 204);
-        assert_eq!(tick_columns(0), [0]);
+    fn a_trackbar_keeps_its_position_in_range() {
         let track = Track { min: -15, max: 15, default: 0, pow2: false };
-        assert_eq!(track_position(&track, THUMB.0 + THUMB.2 / 2.0), -15);
-        assert_eq!(track_position(&track, 1000.0), 15);
+        assert_eq!(clamp_track(&track, -20), -15);
+        assert_eq!(clamp_track(&track, 3), 3);
+        assert_eq!(clamp_track(&track, 1000), 15);
         assert_eq!(clamp_track(&Track { min: 5, max: 1, default: 0, pow2: false }, 3), 1);
-    }
-
-    #[test]
-    fn the_scroll_bar_thumb_matches_wine() {
-        // Curve's rows are 276 high: a 198-pixel thumb under the up arrow.
-        assert_eq!(scroll_thumb(276, 0), (17, 198));
-        assert_eq!(scroll_for_thumb(276, 17.0), 0);
-        assert_eq!(scroll_for_thumb(276, 1000.0), 24);
     }
 
     #[test]
@@ -1530,13 +893,17 @@ mod tests {
         assert_eq!(spin_value("1000", 999), None);
         assert_eq!(spin_value("", 999), None);
         assert_eq!(spin_value("1a", 999), None);
-        let mut spin = Spin::new(998, 999);
-        spin.step(1);
-        spin.step(1);
-        assert_eq!((spin.position, spin.edit.text.as_str()), (999, "999"));
-        spin.edit = Edit::selected("abc");
-        spin.step(-1);
-        assert_eq!(spin.position, 998);
+        assert_eq!(spin_step("998", 998, 999, 1), 999);
+        assert_eq!(spin_step("999", 999, 999, 1), 999);
+        // A field the control cannot read steps from its last position.
+        assert_eq!(spin_step("abc", 999, 999, -1), 998);
+        assert_eq!(spin_step("0", 0, 999, -1), 0);
+    }
+
+    #[test]
+    fn combo_box_entries_carry_their_index() {
+        let entries = choices(["4", "8", "16"]);
+        assert_eq!(entries[2], Choice { index: 2, title: "16".into() });
     }
 
     #[test]

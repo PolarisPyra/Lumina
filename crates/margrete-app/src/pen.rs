@@ -67,13 +67,11 @@ pub enum NoteType {
     AirCrushControl,
     /// DAMAGE.
     Damage,
-    /// Click-sound marker.
-    Click,
 }
 
 impl NoteType {
     /// Every type next to its command identifier, in the order of the note toolbar (toolbar 312).
-    pub const COMMANDS: [(u16, Self); 19] = [
+    pub const COMMANDS: [(u16, Self); 18] = [
         (0x8019, Self::Tap),
         (0x801a, Self::ExTap),
         (0x801b, Self::Flick),
@@ -92,7 +90,6 @@ impl NoteType {
         (0x8029, Self::AirCrush),
         (0x802a, Self::AirCrushControl),
         (0x802b, Self::Damage),
-        (0x8104, Self::Click),
     ];
 
     /// The type a Margrete command identifier selects.
@@ -228,7 +225,11 @@ pub fn applies(note_type: NoteType, chart: &Chart, hit: Option<&Hit>, in_field: 
 /// Returns `None` when the note cannot be created; an AIR created or turned on the way stays.
 pub fn place(chart: &mut Chart, pen: &Pen, hit: Option<&Hit>, lane: f32, tick: i32) -> Option<NotePath> {
     let (min, max) = if chart.meta.extended_field { (-FIELD_LANES, 2 * FIELD_LANES) } else { (0, FIELD_LANES) };
-    #[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss, reason = "lanes and widths are small numbers")]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        reason = "lanes and widths are small numbers"
+    )]
     let x = ((lane - pen.width as f32 * 0.5).round() as i32).clamp(min, max - 1);
     let new = |kind, long_attr, direction, crush_interval| NewNote {
         kind,
@@ -252,8 +253,13 @@ pub fn place(chart: &mut Chart, pen: &Pen, hit: Option<&Hit>, lane: f32, tick: i
             parent.child(index)
         } else {
             // The AIR takes its place from the note it sits on.
-            let air =
-                NewNote { x: 0, width: 0, tick: Tick(0), length: 0, ..new(NoteKind::Air, LongAttr::None, Direction::Up, 0) };
+            let air = NewNote {
+                x: 0,
+                width: 0,
+                tick: Tick(0),
+                length: 0,
+                ..new(NoteKind::Air, LongAttr::None, Direction::Up, 0)
+            };
             insert::insert(chart, &air, Some(parent))?
         };
         air.get_mut(&mut chart.notes)?.direction = Direction::Up;
@@ -264,7 +270,6 @@ pub fn place(chart: &mut Chart, pen: &Pen, hit: Option<&Hit>, lane: f32, tick: i
         NoteType::ExTap => new(NoteKind::ExTap, LongAttr::None, Direction::Up, 0),
         NoteType::Flick => new(NoteKind::Flick, LongAttr::None, Direction::Auto, 0),
         NoteType::Damage => new(NoteKind::Damage, LongAttr::None, Direction::None, 0),
-        NoteType::Click => new(NoteKind::Click, LongAttr::None, Direction::None, 0),
         NoteType::Slide | NoteType::SlideStep => new(NoteKind::Slide, LongAttr::Begin, Direction::None, 0),
         NoteType::Hold => new(NoteKind::Hold, LongAttr::Begin, Direction::None, 0),
         NoteType::AirCrush => new(NoteKind::AirCrush, LongAttr::Begin, Direction::None, pen.snap),
@@ -284,7 +289,14 @@ pub fn place(chart: &mut Chart, pen: &Pen, hit: Option<&Hit>, lane: f32, tick: i
 ///
 /// Returns `None` for any other type, and when `tick` is not strictly inside the long note,
 /// another point is on it, or the long note is of another kind than the type.
-pub fn add_point(chart: &mut Chart, pen: &Pen, begin: &NotePath, curve: bool, lane: f32, tick: i32) -> Option<NotePath> {
+pub fn add_point(
+    chart: &mut Chart,
+    pen: &Pen,
+    begin: &NotePath,
+    curve: bool,
+    lane: f32,
+    tick: i32,
+) -> Option<NotePath> {
     let control = if curve { LongAttr::CurveControl } else { LongAttr::Control };
     let (kind, long_attr) = match pen.note_type {
         NoteType::Slide => (NoteKind::Slide, control),
@@ -298,7 +310,11 @@ pub fn add_point(chart: &mut Chart, pen: &Pen, begin: &NotePath, curve: bool, la
     let long = begin.get(&chart.notes)?;
     let before = long.children.iter().take_while(|point| point.tick.0 <= tick).last().unwrap_or(long);
     let (width, height) = (before.width, before.height);
-    #[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss, reason = "lanes and widths are small numbers")]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        reason = "lanes and widths are small numbers"
+    )]
     let x = (lane - width as f32 * 0.5).round() as i32;
     let point = NewNote {
         kind,
@@ -340,7 +356,8 @@ pub fn add_side_point(chart: &mut Chart, pen: &Pen, begin: &NotePath, tick: i32)
             let t = f64::from((tick - before.tick.0) as f32 / (after.tick.0 - before.tick.0) as f32);
             #[expect(clippy::cast_possible_truncation, reason = "lanes and heights are small numbers")]
             let between = |from: i32, to: i32| ((1.0 - t) * f64::from(from) + f64::from(to) * t).round() as i32;
-            shape = (between(before.x, after.x), between(before.width, after.width), between(before.height, after.height));
+            shape =
+                (between(before.x, after.x), between(before.width, after.width), between(before.height, after.height));
             break;
         }
         before = after;
@@ -433,7 +450,11 @@ pub fn grip(chart: &Chart, layout: &Layout, hit: Option<&Hit>, x: i32, y: i32) -
 /// arrow; every other note shows the four-way arrow.
 pub fn move_cursor(note: &Note) -> ViewCursor {
     let later_hold = note.kind == NoteKind::Hold && note.long_attr != LongAttr::Begin;
-    if later_hold || matches!(note.kind, NoteKind::AirHold | NoteKind::Click) { ViewCursor::SizeNs } else { ViewCursor::SizeAll }
+    if later_hold || matches!(note.kind, NoteKind::AirHold | NoteKind::Click) {
+        ViewCursor::SizeNs
+    } else {
+        ViewCursor::SizeAll
+    }
 }
 
 /// Cursor over a side-view marker that MoveNoteSideView would drag (`FUN_1400a6fb0`).
@@ -455,8 +476,9 @@ pub fn side_cursor(note: &Note) -> ViewCursor {
 pub fn hold(chart: &Chart, layout: &Layout, path: &NotePath, x: i32, y: i32) -> Option<Grip> {
     let note = path.get(&chart.notes)?;
     if note.kind == NoteKind::Air {
-        let starts_long =
-            |child: &Note| matches!(child.kind, NoteKind::AirHold | NoteKind::AirSlide) && child.long_attr == LongAttr::Begin;
+        let starts_long = |child: &Note| {
+            matches!(child.kind, NoteKind::AirHold | NoteKind::AirSlide) && child.long_attr == LongAttr::Begin
+        };
         return (!note.children.iter().any(starts_long)).then_some(Grip::Air(x));
     }
     let (left, top) = corner(chart, layout, path)?;
@@ -525,12 +547,14 @@ pub fn drag(
     let note = path.get(&chart.notes)?;
     #[expect(clippy::cast_possible_truncation, reason = "the lane is inside the field")]
     let lane_at = |x: i32| layout.lane_at(x).floor() as i32;
-    let mut linked =
-        !(unlink_begins && matches!(note.kind, NoteKind::Slide | NoteKind::AirCrush) && note.long_attr == LongAttr::Begin);
+    let mut linked = !(unlink_begins
+        && matches!(note.kind, NoteKind::Slide | NoteKind::AirCrush)
+        && note.long_attr == LongAttr::Begin);
     let (target, width) = match grip {
         Grip::Left | Grip::Right => {
             let right = note.x + note.width;
-            let width = if grip == Grip::Left { right - lane_at(x) } else { lane_at(x) - note.x + 1 }.clamp(1, FIELD_LANES);
+            let width =
+                if grip == Grip::Left { right - lane_at(x) } else { lane_at(x) - note.x + 1 }.clamp(1, FIELD_LANES);
             if width == note.width {
                 return Some(Dragged { path: path.clone(), width: None });
             }
@@ -552,7 +576,13 @@ pub fn drag(
             }
             let raw = (height + row - y).clamp(0, MAX_AIR_HEIGHT);
             linked = false;
-            (Target { height: Some(if free { raw } else { crate::front_view::snap_height(raw, HEIGHT_SNAP) }), ..Target::default() }, None)
+            (
+                Target {
+                    height: Some(if free { raw } else { crate::front_view::snap_height(raw, HEIGHT_SNAP) }),
+                    ..Target::default()
+                },
+                None,
+            )
         }
         Grip::Interval => {
             let tick = chart.events.snap_tick(Tick(layout.tick_at(y)), snap).0;
@@ -624,8 +654,8 @@ mod tests {
     fn tab_wheel_steps_through_the_toolbar_order_and_wraps() {
         assert_eq!(NoteType::Tap.stepped(false), NoteType::ExTap);
         assert_eq!(NoteType::Slide.stepped(false), NoteType::SlideStep);
-        assert_eq!(NoteType::Click.stepped(false), NoteType::Tap);
-        assert_eq!(NoteType::Tap.stepped(true), NoteType::Click);
+        assert_eq!(NoteType::Damage.stepped(false), NoteType::Tap);
+        assert_eq!(NoteType::Tap.stepped(true), NoteType::Damage);
         assert_eq!(NoteType::Hold.stepped(true), NoteType::SlideStep);
     }
 
@@ -665,7 +695,8 @@ mod tests {
         assert_eq!(add_point(&mut chart, &pen(NoteType::AirSlide), &slide, false, 5.4, 600), None);
         assert_eq!(add_point(&mut chart, &pen(NoteType::Tap), &slide, false, 5.4, 600), None);
 
-        let points: Vec<_> = chart.notes[1].children.iter().map(|p| (p.long_attr, p.tick.0, p.x, p.width, p.height)).collect();
+        let points: Vec<_> =
+            chart.notes[1].children.iter().map(|p| (p.long_attr, p.tick.0, p.x, p.width, p.height)).collect();
         assert_eq!(
             points,
             [
@@ -745,7 +776,10 @@ mod tests {
         let held = hold(&chart, &layout, &tap, x, y).unwrap();
         // Three lanes right and one snap step up.
         let (x, y) = pixel(&layout, 11.5, 720);
-        assert_eq!(drag(&mut chart, &layout, &tap, held, 240, false, x, y), Some(Dragged { path: tap.clone(), width: None }));
+        assert_eq!(
+            drag(&mut chart, &layout, &tap, held, 240, false, x, y),
+            Some(Dragged { path: tap.clone(), width: None })
+        );
         assert_eq!((chart.notes[0].x, chart.notes[0].tick), (9, Tick(720)));
         // Out of the field the note only follows in time.
         let (x, y) = pixel(&layout, 15.5, 960);
@@ -831,7 +865,8 @@ mod tests {
         assert_eq!(add_side_point(&mut chart, &pen(NoteType::AirHold), &slide, 480), None);
         assert_eq!(add_side_point(&mut chart, &pen(NoteType::Tap), &slide, 480), None);
 
-        let points: Vec<_> = chart.notes[0].children.iter().map(|p| (p.long_attr, p.tick.0, p.x, p.width, p.height)).collect();
+        let points: Vec<_> =
+            chart.notes[0].children.iter().map(|p| (p.long_attr, p.tick.0, p.x, p.width, p.height)).collect();
         assert_eq!(
             points,
             [
@@ -887,7 +922,11 @@ mod tests {
         drag(&mut chart, &layout, &head, grip(false), 240, false, 0, 300).unwrap();
         assert_eq!(chart.notes[0].height, 80, "no move, no change");
         drag(&mut chart, &layout, &head, grip(false), 240, false, 0, 270).unwrap();
-        assert_eq!((chart.notes[0].height, chart.notes[0].children[0].height), (120, 80), "110 snaps to 120; the end stays");
+        assert_eq!(
+            (chart.notes[0].height, chart.notes[0].children[0].height),
+            (120, 80),
+            "110 snaps to 120; the end stays"
+        );
         drag(&mut chart, &layout, &head, grip(true), 240, false, 0, 270).unwrap();
         assert_eq!(chart.notes[0].height, 110);
         drag(&mut chart, &layout, &head, grip(false), 240, false, 0, -1000).unwrap();

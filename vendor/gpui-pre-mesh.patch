@@ -1,0 +1,1311 @@
+diff --git a/gpui-pre-0.3.14/src/gpui.rs b/gpui-pre-0.3.14/src/gpui.rs
+index abd966d..5db1d5e 100644
+--- a/gpui-pre-0.3.14/src/gpui.rs
++++ b/gpui-pre-0.3.14/src/gpui.rs
+@@ -43,6 +43,7 @@ mod inspector;
+ mod interactive;
+ mod key_dispatch;
+ mod keymap;
++mod mesh;
+ mod path_builder;
+ mod path_winding;
+ mod platform;
+@@ -134,6 +135,7 @@ pub use input::*;
+ pub use inspector::*;
+ pub use interactive::*;
+ pub use keymap::*;
++pub use mesh::*;
+ pub use path_builder::*;
+ pub(crate) use path_winding::*;
+ pub use platform::*;
+diff --git a/gpui-pre-0.3.14/src/mesh.rs b/gpui-pre-0.3.14/src/mesh.rs
+new file mode 100644
+index 0000000..7ac4553
+--- /dev/null
++++ b/gpui-pre-0.3.14/src/mesh.rs
+@@ -0,0 +1,160 @@
++//! Retained triangle meshes drawn by the GPU renderer (margrete patch, see `vendor/README.md`).
++//!
++//! A [`MeshData`] is a list of clip-space vertices plus draw ranges. Each draw picks a shading mode, a
++//! blend mode, and optionally a [`MeshTexture`] whose pixels are produced lazily by a loader closure the
++//! first time the renderer needs them. Paint one with [`crate::Window::paint_mesh`]; the clip space
++//! `(-1, -1)..(1, 1)` maps onto the bounds passed there.
++
++use std::sync::Arc;
++use std::sync::atomic::{AtomicU64, Ordering};
++
++/// One mesh vertex. Field meaning depends on the draw's [`MeshShade`].
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++pub struct MeshVertex {
++    /// Clip-space position `(x, y, z, w)`.
++    pub pos: [f32; 4],
++    /// Texture coordinates in `xy`; `zw` unused.
++    pub uv: [f32; 4],
++    /// Straight (non-premultiplied) RGBA color or tint.
++    pub color: [f32; 4],
++    /// Shade-specific flat data (field line / hline parameters).
++    pub aa: [f32; 4],
++    /// Shade-specific flat data (field line / hline parameters).
++    pub extra: [f32; 4],
++}
++
++/// How fragments are combined with the target. Destination alpha is always preserved.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub enum MeshBlend {
++    /// `src * a + dst * (1 - a)`.
++    Alpha,
++    /// `src * a + dst`.
++    Additive,
++}
++
++/// Fragment shading mode of a draw.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub enum MeshShade {
++    /// Vertex color.
++    Solid,
++    /// `min(texel * clamp(color, 0..2.5 rgb, 0..2 a), 1)`, nearest texel within one mip level.
++    /// When `extra[0] > 0.5`, `uv` is clamped to the inclusive base-level texel rectangle in `aa`
++    /// (`min_x, min_y, max_x, max_y`).
++    Textured,
++    /// Like [`MeshShade::Textured`] with bilinear filtering within the mip level.
++    TexturedLinear,
++    /// Anti-aliased trapezoid field line (vertical strip textured by its `v` coordinate).
++    /// `aa = (y_far, dy, far_left_x, far_right_x)`, `extra = (near_left_x, near_right_x, iw_far, iw_near)`
++    /// in normalized `[0, 1]` bounds coordinates; `uv.xy` holds a device-pixel quad expansion.
++    FieldLine,
++    /// Anti-aliased horizontal line with a center-weighted color ramp.
++    /// `color` = edge color, `extra` = middle color, `aa = (center_y, left_x, right_x, 0)` in normalized `[0, 1]` bounds; `uv.xy` expands the quad in device pixels.
++    HLine,
++}
++
++/// Texture addressing per axis.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub enum MeshWrap {
++    /// Clamp to edge.
++    Clamp,
++    /// Repeat.
++    Repeat,
++    /// Mirrored repeat.
++    Mirror,
++}
++
++/// A run of triangles sharing state.
++#[derive(Clone, Debug)]
++pub struct MeshDraw {
++    /// First vertex index.
++    pub first: u32,
++    /// Vertex count (multiple of 3).
++    pub count: u32,
++    /// Texture, if the shade samples one.
++    pub texture: Option<Arc<MeshTexture>>,
++    /// Blend mode.
++    pub blend: MeshBlend,
++    /// Shading mode.
++    pub shade: MeshShade,
++    /// When set, writes opaque black wherever the shaded alpha is visible and discards elsewhere.
++    pub cover: bool,
++    /// Wrap mode for `u` and `v`.
++    pub wrap: [MeshWrap; 2],
++    /// Highest mip level the shader may select.
++    pub max_lod: u32,
++}
++
++impl MeshDraw {
++    /// Whether `next` can be appended to this draw (same state, contiguous vertices).
++    pub fn merges_with(&self, next: &MeshDraw) -> bool {
++        self.first + self.count == next.first
++            && self.blend == next.blend
++            && self.shade == next.shade
++            && self.cover == next.cover
++            && self.wrap == next.wrap
++            && self.max_lod == next.max_lod
++            && match (&self.texture, &next.texture) {
++                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
++                (None, None) => true,
++                _ => false,
++            }
++    }
++}
++
++/// Vertices plus draw ranges painted together.
++#[derive(Clone, Debug, Default)]
++pub struct MeshData {
++    /// All vertices.
++    pub vertices: Vec<MeshVertex>,
++    /// Draws in painter's order.
++    pub draws: Vec<MeshDraw>,
++}
++
++/// One RGBA8 level of a [`MeshTexture`].
++#[derive(Clone, Debug)]
++pub struct MeshMip {
++    /// Width in texels.
++    pub width: u32,
++    /// Height in texels.
++    pub height: u32,
++    /// Tightly packed straight RGBA8.
++    pub rgba: Vec<u8>,
++}
++
++/// Loader producing every mip level (level 0 first) when the renderer uploads the texture.
++pub type MeshTextureLoader = Box<dyn Fn() -> Vec<MeshMip> + Send + Sync>;
++
++/// A texture uploaded on first use and cached by [`MeshTexture::id`] until meshes stop being drawn.
++pub struct MeshTexture {
++    id: u64,
++    /// Base width in texels.
++    pub width: u32,
++    /// Base height in texels.
++    pub height: u32,
++    loader: MeshTextureLoader,
++}
++
++impl MeshTexture {
++    /// Creates a texture whose levels come from `loader`. Level sizes must halve (min 1) from `width`/`height`.
++    pub fn new(width: u32, height: u32, loader: MeshTextureLoader) -> Self {
++        static NEXT: AtomicU64 = AtomicU64::new(1);
++        Self { id: NEXT.fetch_add(1, Ordering::Relaxed), width, height, loader }
++    }
++
++    /// Unique id used as the renderer cache key.
++    pub fn id(&self) -> u64 {
++        self.id
++    }
++
++    /// Runs the loader.
++    pub fn load(&self) -> Vec<MeshMip> {
++        (self.loader)()
++    }
++}
++
++impl std::fmt::Debug for MeshTexture {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("MeshTexture").field("id", &self.id).field("width", &self.width).field("height", &self.height).finish()
++    }
++}
+diff --git a/gpui-pre-0.3.14/src/scene.rs b/gpui-pre-0.3.14/src/scene.rs
+index cccc924..0625e87 100644
+--- a/gpui-pre-0.3.14/src/scene.rs
++++ b/gpui-pre-0.3.14/src/scene.rs
+@@ -5,13 +5,14 @@ use schemars::JsonSchema;
+ use serde::{Deserialize, Serialize};
+ 
+ use crate::{
+-    AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, HitboxId, Hsla,
++    AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, HitboxId, Hsla, MeshData,
+     NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size, TimedTransformation,
+     bounds_tree::BoundsTree,
+ };
+ use smallvec::SmallVec;
+ use std::{
+-    collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice, time::Duration,
++    collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice, sync::Arc,
++    time::Duration,
+ };
+ 
+ #[expect(missing_docs)]
+@@ -63,6 +64,7 @@ pub struct Scene {
+     pub subpixel_sprites: Vec<SubpixelSprite>,
+     pub polychrome_sprites: Vec<PolychromeSprite>,
+     pub surfaces: Vec<PaintSurface>,
++    pub meshes: Vec<PaintMesh>,
+     pub native_views: Vec<PaintNativeView>,
+     animations: Vec<SpriteAnimation>,
+ }
+@@ -82,6 +84,7 @@ impl Scene {
+         self.subpixel_sprites.clear();
+         self.polychrome_sprites.clear();
+         self.surfaces.clear();
++        self.meshes.clear();
+         self.native_views.clear();
+         self.animations.clear();
+     }
+@@ -276,6 +279,10 @@ impl Scene {
+                 surface.order = order;
+                 self.surfaces.push(surface);
+             }
++            Primitive::Mesh(mut mesh) => {
++                mesh.order = order;
++                self.meshes.push(mesh);
++            }
+             Primitive::NativeView(native_view) => self.native_views.push(PaintNativeView {
+                 order,
+                 ..native_view
+@@ -320,6 +327,7 @@ impl Scene {
+             (sprite.order, sprite.tile.texture_id.index)
+         });
+         self.surfaces.sort_by_key(|surface| surface.order);
++        self.meshes.sort_by_key(|mesh| mesh.order);
+         self.native_views
+             .sort_by_key(|native_view| native_view.order);
+         self.keep_first_painted_native_views();
+@@ -387,6 +395,8 @@ impl Scene {
+             polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
+             surfaces_start: 0,
+             surfaces_iter: self.surfaces.iter().peekable(),
++            meshes_start: 0,
++            meshes_iter: self.meshes.iter().peekable(),
+             native_views_start: 0,
+             native_views_iter: self.native_views.iter().peekable(),
+         }
+@@ -462,6 +472,7 @@ pub(crate) enum PrimitiveKind {
+     SubpixelSprite,
+     PolychromeSprite,
+     Surface,
++    Mesh,
+     NativeView,
+ }
+ 
+@@ -499,6 +510,7 @@ pub enum Primitive {
+     SubpixelSprite(SubpixelSprite),
+     PolychromeSprite(PolychromeSprite),
+     Surface(PaintSurface),
++    Mesh(PaintMesh),
+     NativeView(PaintNativeView),
+ }
+ 
+@@ -514,6 +526,7 @@ impl Primitive {
+             Primitive::SubpixelSprite(_) => PrimitiveKind::SubpixelSprite,
+             Primitive::PolychromeSprite(_) => PrimitiveKind::PolychromeSprite,
+             Primitive::Surface(_) => PrimitiveKind::Surface,
++            Primitive::Mesh(_) => PrimitiveKind::Mesh,
+             Primitive::NativeView(_) => PrimitiveKind::NativeView,
+         }
+     }
+@@ -528,6 +541,7 @@ impl Primitive {
+             Primitive::SubpixelSprite(sprite) => &sprite.bounds,
+             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
+             Primitive::Surface(surface) => &surface.bounds,
++            Primitive::Mesh(mesh) => &mesh.bounds,
+             Primitive::NativeView(native_view) => &native_view.bounds,
+         }
+     }
+@@ -556,6 +570,7 @@ impl Primitive {
+             Primitive::SubpixelSprite(sprite) => &sprite.content_mask,
+             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
+             Primitive::Surface(surface) => &surface.content_mask,
++            Primitive::Mesh(mesh) => &mesh.content_mask,
+             Primitive::NativeView(native_view) => &native_view.content_mask,
+         }
+     }
+@@ -585,6 +600,8 @@ struct BatchIterator<'a> {
+     polychrome_sprites_iter: Peekable<slice::Iter<'a, PolychromeSprite>>,
+     surfaces_start: usize,
+     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
++    meshes_start: usize,
++    meshes_iter: Peekable<slice::Iter<'a, PaintMesh>>,
+     native_views_start: usize,
+     native_views_iter: Peekable<slice::Iter<'a, PaintNativeView>>,
+ }
+@@ -623,6 +640,10 @@ impl<'a> Iterator for BatchIterator<'a> {
+                 self.surfaces_iter.peek().map(|s| s.order),
+                 PrimitiveKind::Surface,
+             ),
++            (
++                self.meshes_iter.peek().map(|mesh| mesh.order),
++                PrimitiveKind::Mesh,
++            ),
+             (
+                 self.native_views_iter
+                     .peek()
+@@ -774,6 +795,20 @@ impl<'a> Iterator for BatchIterator<'a> {
+                 self.surfaces_start = surfaces_end;
+                 Some(PrimitiveBatch::Surfaces(surfaces_start..surfaces_end))
+             }
++            PrimitiveKind::Mesh => {
++                let meshes_start = self.meshes_start;
++                let mut meshes_end = meshes_start + 1;
++                self.meshes_iter.next();
++                while self
++                    .meshes_iter
++                    .next_if(|mesh| (mesh.order, batch_kind) < max_order_and_kind)
++                    .is_some()
++                {
++                    meshes_end += 1;
++                }
++                self.meshes_start = meshes_end;
++                Some(PrimitiveBatch::Meshes(meshes_start..meshes_end))
++            }
+             PrimitiveKind::NativeView => {
+                 let native_views_start = self.native_views_start;
+                 let mut native_views_end = native_views_start + 1;
+@@ -822,6 +857,7 @@ pub enum PrimitiveBatch {
+         range: Range<usize>,
+     },
+     Surfaces(Range<usize>),
++    Meshes(Range<usize>),
+     NativeViews(Range<usize>),
+ }
+ 
+@@ -855,6 +891,7 @@ impl PrimitiveBatch {
+                 )
+             }
+             Self::Surfaces(range) => format!("surfaces ({})", range.len()),
++            Self::Meshes(range) => format!("meshes ({})", range.len()),
+             Self::NativeViews(range) => format!("native views ({})", range.len()),
+         }
+     }
+@@ -1180,6 +1217,28 @@ impl From<PaintSurface> for Primitive {
+     }
+ }
+ 
++/// A [`MeshData`] painted into `bounds` (margrete patch, see `vendor/README.md`).
++///
++/// The mesh's clip space `(-1, -1)..(1, 1)` maps onto `bounds`, and the renderer
++/// clips its fragments to `bounds` intersected with `content_mask`.
++#[derive(Clone, Debug)]
++pub struct PaintMesh {
++    /// The mesh's position among the scene's other primitives.
++    pub order: DrawOrder,
++    /// Where the mesh's clip space lands, in device pixels.
++    pub bounds: Bounds<ScaledPixels>,
++    /// The clip applied to the mesh.
++    pub content_mask: ContentMask<ScaledPixels>,
++    /// The vertices and draws to render.
++    pub data: Arc<MeshData>,
++}
++
++impl From<PaintMesh> for Primitive {
++    fn from(mesh: PaintMesh) -> Self {
++        Primitive::Mesh(mesh)
++    }
++}
++
+ /// Where a platform view shows through the scene.
+ ///
+ /// The view sits beneath the window's rendered content, so the renderer
+diff --git a/gpui-pre-0.3.14/src/window.rs b/gpui-pre-0.3.14/src/window.rs
+index 775021f..ff007a0 100644
+--- a/gpui-pre-0.3.14/src/window.rs
++++ b/gpui-pre-0.3.14/src/window.rs
+@@ -5665,6 +5665,29 @@ impl Window {
+         });
+     }
+ 
++    /// Paints a retained [`crate::MeshData`] stretched over `bounds`, clipped to the current content mask.
++    ///
++    /// The mesh's clip space `(-1, -1)..(1, 1)` maps onto `bounds`. Neither the bounds nor the mask
++    /// are snapped to device pixels. Renderers without mesh support skip it (margrete patch, see
++    /// `vendor/README.md`).
++    ///
++    /// This method should only be called as part of the paint phase of element drawing.
++    pub fn paint_mesh(&mut self, bounds: Bounds<Pixels>, data: Arc<crate::MeshData>) {
++        use crate::PaintMesh;
++
++        self.invalidator.debug_assert_paint();
++
++        let scale_factor = self.scale_factor();
++        let bounds = bounds.scale(scale_factor);
++        let content_mask = self.content_mask().scale(scale_factor);
++        self.next_frame.scene.insert_primitive(PaintMesh {
++            order: 0,
++            bounds,
++            content_mask,
++            data,
++        });
++    }
++
+     /// Removes an image from the sprite atlas.
+     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
+         for frame_index in 0..data.frame_count() {
+diff --git a/gpui-pre-wgpu-0.3.14/src/mesh.wgsl b/gpui-pre-wgpu-0.3.14/src/mesh.wgsl
+new file mode 100644
+index 0000000..57cec5d
+--- /dev/null
++++ b/gpui-pre-wgpu-0.3.14/src/mesh.wgsl
+@@ -0,0 +1,184 @@
++// Retained-mesh shader (margrete patch, see vendor/README.md). Compiled as its own module for
++// every backend, including WebGL2: vertices come from a vertex buffer, not a storage buffer.
++// Bind group 0 (globals) is shared with the other pipelines but unused here. The pipeline's
++// viewport pins depth to the batch's draw order, so `z` is always 0.
++//
++// Reproduces the umiguri software rasterizer's sampling rules: one mip level picked from the
++// larger axis footprint, nearest or bilinear inside that level, vertex-color modulation clamped
++// to 2.5 (rgb) / 2.0 (alpha), and analytic AA for field lines and horizontal lines. Blending happens on the stored (gamma-space) surface values.
++
++struct MeshVertex {
++    @location(0) pos: vec4<f32>,
++    @location(1) uv: vec4<f32>,
++    @location(2) color: vec4<f32>,
++    @location(3) aa: vec4<f32>,
++    @location(4) extra: vec4<f32>,
++}
++
++struct MeshParams {
++    // Mesh bounds in device pixels: origin xy, size zw.
++    bounds: vec4<f32>,
++    // Surface size in xy.
++    viewport: vec4<f32>,
++    // Texture base size xy, max mip level z.
++    tex: vec4<f32>,
++    // x: shade, y: cover flag.
++    mode: vec4<u32>,
++}
++
++@group(1) @binding(0) var<uniform> params: MeshParams;
++@group(2) @binding(0) var t_mesh: texture_2d<f32>;
++@group(2) @binding(1) var s_mesh: sampler;
++
++const SHADE_SOLID: u32 = 0u;
++const SHADE_TEXTURED: u32 = 1u;
++const SHADE_TEXTURED_LINEAR: u32 = 2u;
++const SHADE_FIELD_LINE: u32 = 3u;
++const SHADE_HLINE: u32 = 4u;
++
++struct MeshVarying {
++    @builtin(position) position: vec4<f32>,
++    @location(0) uv: vec2<f32>,
++    @location(1) color: vec4<f32>,
++    @location(2) @interpolate(flat) aa: vec4<f32>,
++    @location(3) @interpolate(flat) extra: vec4<f32>,
++}
++
++@vertex
++fn vs_mesh(v: MeshVertex) -> MeshVarying {
++    let p = v.pos;
++    // Clip space of the mesh maps onto `bounds`; rewrite it into surface clip space while keeping
++    // `w`, so attribute interpolation stays perspective-correct.
++    let sx = 2.0 * params.bounds.z / params.viewport.x;
++    let ox = 2.0 * params.bounds.x / params.viewport.x - 1.0;
++    let sy = 2.0 * params.bounds.w / params.viewport.y;
++    let oy = 1.0 - 2.0 * params.bounds.y / params.viewport.y;
++    var pos = vec4<f32>(
++        p.x * 0.5 * sx + p.w * (0.5 * sx + ox),
++        p.y * 0.5 * sy + p.w * (oy - 0.5 * sy),
++        0.0,
++        p.w,
++    );
++    if params.mode.x == SHADE_FIELD_LINE || params.mode.x == SHADE_HLINE {
++        // `v.uv.xy` holds a device-pixel expansion so AA quads keep full coverage under scaling.
++        pos.x += v.uv.x * (2.0 / params.viewport.x) * p.w;
++        pos.y -= v.uv.y * (2.0 / params.viewport.y) * p.w;
++    }
++    var out: MeshVarying;
++    out.position = pos;
++    out.uv = v.uv.xy;
++    out.color = v.color;
++    out.aa = v.aa;
++    out.extra = v.extra;
++    return out;
++}
++
++fn overlap(px: f32, lo: f32, hi: f32) -> f32 {
++    return clamp(min(px + 1.0, hi) - max(px, lo), 0.0, 1.0);
++}
++
++fn shade_field_line(in: MeshVarying, local: vec2<f32>) -> vec4<f32> {
++    let w = params.bounds.z;
++    let h = params.bounds.w;
++    let px = floor(local.x);
++    let py = floor(local.y);
++    let y_far = in.aa.x * h;
++    let dy = in.aa.y * h;
++    let y_lo = min(y_far, y_far + dy);
++    let y_hi = max(y_far, y_far + dy);
++    if py < floor(y_lo) || py > ceil(y_hi) {
++        return vec4<f32>(0.0);
++    }
++    let t = clamp((py + 0.5 - y_far) / dy, 0.0, 1.0);
++    let xl = mix(in.aa.z, in.extra.x, t) * w;
++    let xr = mix(in.aa.w, in.extra.y, t) * w;
++    let left = min(xl, xr);
++    let right = max(xl, xr);
++    let w_px = max(right - left, 0.0);
++    let iw = mix(in.extra.z, in.extra.w, t);
++    var v = t;
++    if iw > 1e-7 {
++        v = clamp(in.extra.w * t / iw, 0.0, 1.0);
++    }
++    var u = 0.5;
++    var cov = 0.0;
++    if w_px >= 1.5 {
++        cov = overlap(px, left, right);
++        u = clamp((px + 0.5 - left) / w_px, 0.0, 1.0);
++    } else {
++        let xc = 0.5 * (left + right);
++        let r = max(0.5 * w_px, 0.65);
++        let scale = clamp(w_px / (2.0 * r), 0.22, 1.0);
++        cov = overlap(px, xc - r, xc + r) * scale;
++    }
++    let s = textureSampleLevel(t_mesh, s_mesh, vec2<f32>(u, v), 0.0);
++    return vec4<f32>(s.rgb, s.a * cov);
++}
++
++fn shade_hline(in: MeshVarying, local: vec2<f32>) -> vec4<f32> {
++    let w = params.bounds.z;
++    let h = params.bounds.w;
++    let px = floor(local.x);
++    let py = floor(local.y);
++    let sy = in.aa.x * h;
++    let x_left = in.aa.y * w;
++    let x_right = in.aa.z * w;
++    let wy = max(0.0, 1.0 - abs(py + 0.5 - sy));
++    if wy <= 0.004 {
++        return vec4<f32>(0.0);
++    }
++    let cov = overlap(px, x_left, x_right) * wy;
++    if cov <= 0.004 {
++        return vec4<f32>(0.0);
++    }
++    let span = max(x_right - x_left, 1.0);
++    let center = 0.5 * (x_left + x_right);
++    let t = clamp(1.0 - abs(px + 0.5 - center) * 2.0 / span, 0.0, 1.0);
++    let c = mix(in.color, in.extra, t);
++    return vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(c.a * cov, 0.0, 1.0));
++}
++
++@fragment
++fn fs_mesh(in: MeshVarying) -> @location(0) vec4<f32> {
++    let size = params.tex.xy;
++    // Derivatives first, while control flow is still uniform.
++    let du = dpdx(in.uv.x) * size.x;
++    let dv = dpdy(in.uv.y) * size.y;
++    let rho = max(abs(du), abs(dv));
++    var lod = 0.0;
++    if rho > 1.5 {
++        lod = min(floor(log2(rho)), params.tex.z);
++    }
++    let local = in.position.xy - params.bounds.xy;
++
++    var color = vec4<f32>(0.0);
++    switch params.mode.x {
++        case SHADE_TEXTURED, SHADE_TEXTURED_LINEAR: {
++            var uv = in.uv;
++            // `extra.x` flags a texel clamp rectangle in `aa` (inclusive texel indices, base level).
++            if in.extra.x > 0.5 {
++                uv = clamp(uv, (in.aa.xy + 0.5) / size, (in.aa.zw + 0.5) / size);
++            }
++            let texel = textureSampleLevel(t_mesh, s_mesh, uv, lod);
++            let m = clamp(in.color, vec4<f32>(0.0), vec4<f32>(2.5, 2.5, 2.5, 2.0));
++            color = min(texel * m, vec4<f32>(1.0));
++        }
++        case SHADE_FIELD_LINE: {
++            color = shade_field_line(in, local);
++        }
++        case SHADE_HLINE: {
++            color = shade_hline(in, local);
++        }
++        default: {
++            color = clamp(in.color, vec4<f32>(0.0), vec4<f32>(1.0));
++        }
++    }
++
++    if color.a <= 0.5 / 255.0 {
++        discard;
++    }
++    if params.mode.y != 0u {
++        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
++    }
++    return color;
++}
+diff --git a/gpui-pre-wgpu-0.3.14/src/wgpu_renderer.rs b/gpui-pre-wgpu-0.3.14/src/wgpu_renderer.rs
+index 41be0d3..470fdd7 100644
+--- a/gpui-pre-wgpu-0.3.14/src/wgpu_renderer.rs
++++ b/gpui-pre-wgpu-0.3.14/src/wgpu_renderer.rs
+@@ -4,8 +4,9 @@ use anyhow::{Context as _, Result};
+ use bytemuck::{Pod, Zeroable};
+ use collections::FxHashMap;
+ use gpui::{
+-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PrimitiveBatch, ScaledPixels,
+-    Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
++    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, MeshBlend, MeshMip, MeshShade, MeshTexture,
++    MeshVertex, MeshWrap, PaintMesh, PaintedPath, PrimitiveBatch, ScaledPixels, Scene, Size,
++    get_gamma_correction_ratios, quad_depth, quad_depth_scale,
+ };
+ use log::warn;
+ #[cfg(not(target_family = "wasm"))]
+@@ -45,6 +46,14 @@ const SUBPIXEL_SHADERS: &str = concat!(
+     include_str!("shaders_subpixel.wgsl"),
+ );
+ 
++/// Retained-mesh shader (margrete mesh patch). Its own module, the same for every backend.
++const MESH_SHADER: &str = include_str!("mesh.wgsl");
++
++/// Mesh textures not drawn for this long are freed (margrete mesh patch).
++const MESH_TEXTURE_IDLE_SECONDS: f64 = 5.0;
++
++const _: () = assert!(std::mem::size_of::<MeshVertex>() == 80);
++
+ fn least_common_multiple(left: u64, right: u64) -> u64 {
+     let mut first = left;
+     let mut second = right;
+@@ -108,6 +117,175 @@ struct GammaParams {
+     _pad: u32,
+ }
+ 
++/// Per-draw uniforms of `mesh.wgsl`, bound at a dynamic offset.
++#[repr(C)]
++#[derive(Clone, Copy, Pod, Zeroable)]
++struct MeshParams {
++    bounds: [f32; 4],
++    viewport: [f32; 4],
++    tex: [f32; 4],
++    mode: [u32; 4],
++}
++
++/// Filtering and wrap modes of a mesh sampler: linear or nearest, then `u` and `v` wrap.
++type MeshSamplerKey = (bool, MeshWrap, MeshWrap);
++
++/// A mesh texture resident on the GPU.
++struct MeshTextureEntry {
++    _texture: wgpu::Texture,
++    view: wgpu::TextureView,
++    width: u32,
++    height: u32,
++    levels: u32,
++    last_used: f64,
++    /// Texture and sampler bind groups, one per sampler this texture is drawn with.
++    bind_groups: FxHashMap<MeshSamplerKey, wgpu::BindGroup>,
++}
++
++/// GPU state for [`PrimitiveBatch::Meshes`]: textures, samplers, and the per-frame buffers.
++#[derive(Default)]
++struct MeshResources {
++    textures: FxHashMap<u64, MeshTextureEntry>,
++    /// 1x1 white texture bound by untextured draws.
++    white: Option<MeshTextureEntry>,
++    samplers: FxHashMap<MeshSamplerKey, wgpu::Sampler>,
++    /// Every visible mesh's vertices for the current frame, back to back.
++    vertex_buffer: Option<wgpu::Buffer>,
++    /// One [`MeshParams`] per draw at aligned offsets, and the bind group reading one of them.
++    params_buffer: Option<(wgpu::Buffer, wgpu::BindGroup)>,
++}
++
++/// One recorded mesh draw.
++struct MeshCall {
++    additive: bool,
++    params_offset: u32,
++    texture: wgpu::BindGroup,
++    vertices: Range<u32>,
++}
++
++/// One scene mesh: its scissor rectangle (`x, y, width, height`) and its draws in
++/// [`MeshFrame::calls`]. Meshes clipped away entirely have no draws.
++struct MeshPlan {
++    scissor: [u32; 4],
++    calls: Range<usize>,
++}
++
++/// The mesh draws of one frame, indexed like `Scene::meshes`.
++#[derive(Default)]
++struct MeshFrame {
++    meshes: Vec<MeshPlan>,
++    calls: Vec<MeshCall>,
++}
++
++/// Seconds on a monotonic clock, for mesh texture idle times.
++fn mesh_clock_seconds() -> f64 {
++    #[cfg(target_family = "wasm")]
++    {
++        js_sys::Date::now() / 1000.0
++    }
++    #[cfg(not(target_family = "wasm"))]
++    {
++        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
++        START
++            .get_or_init(std::time::Instant::now)
++            .elapsed()
++            .as_secs_f64()
++    }
++}
++
++/// Creates a texture from `levels` (level 0 first) and queues the uploads of its pixels.
++/// Levels whose size or byte length does not match the halving chain are dropped.
++fn create_mesh_texture(
++    device: &wgpu::Device,
++    queue: &wgpu::Queue,
++    levels: &[MeshMip],
++    now: f64,
++) -> Option<MeshTextureEntry> {
++    let base = levels.first()?;
++    let max_size = device.limits().max_texture_dimension_2d;
++    if base.width == 0 || base.height == 0 || base.width > max_size || base.height > max_size {
++        return None;
++    }
++    let mut count = 0;
++    let (mut width, mut height) = (base.width, base.height);
++    for level in levels {
++        if level.width != width
++            || level.height != height
++            || level.rgba.len() != (width as usize) * (height as usize) * 4
++        {
++            break;
++        }
++        count += 1;
++        width = (width / 2).max(1);
++        height = (height / 2).max(1);
++    }
++    let levels = &levels[..count];
++    let texture = device.create_texture(&wgpu::TextureDescriptor {
++        label: Some("mesh_texture"),
++        size: wgpu::Extent3d {
++            width: base.width,
++            height: base.height,
++            depth_or_array_layers: 1,
++        },
++        mip_level_count: count as u32,
++        sample_count: 1,
++        dimension: wgpu::TextureDimension::D2,
++        format: wgpu::TextureFormat::Rgba8Unorm,
++        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
++        view_formats: &[],
++    });
++    for (mip_level, level) in levels.iter().enumerate() {
++        queue.write_texture(
++            wgpu::TexelCopyTextureInfo {
++                texture: &texture,
++                mip_level: mip_level as u32,
++                origin: wgpu::Origin3d::ZERO,
++                aspect: wgpu::TextureAspect::All,
++            },
++            &level.rgba,
++            wgpu::TexelCopyBufferLayout {
++                offset: 0,
++                bytes_per_row: Some(level.width * 4),
++                rows_per_image: Some(level.height),
++            },
++            wgpu::Extent3d {
++                width: level.width,
++                height: level.height,
++                depth_or_array_layers: 1,
++            },
++        );
++    }
++    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
++    Some(MeshTextureEntry {
++        _texture: texture,
++        view,
++        width: base.width,
++        height: base.height,
++        levels: count as u32,
++        last_used: now,
++        bind_groups: FxHashMap::default(),
++    })
++}
++
++/// The device-pixel scissor rectangle of `mesh` within a `size` target, or `None` when the
++/// mesh is clipped away entirely.
++fn mesh_scissor(mesh: &PaintMesh, size: Size<DevicePixels>) -> Option<[u32; 4]> {
++    let clip = mesh.bounds.intersect(&mesh.content_mask.bounds);
++    let x0 = clip.origin.x.0.floor().max(0.0);
++    let y0 = clip.origin.y.0.floor().max(0.0);
++    let x1 = (clip.origin.x.0 + clip.size.width.0)
++        .ceil()
++        .min(size.width.0 as f32);
++    let y1 = (clip.origin.y.0 + clip.size.height.0)
++        .ceil()
++        .min(size.height.0 as f32);
++    // Written so that NaN bounds count as empty.
++    if !(x1 > x0 && y1 > y0) {
++        return None;
++    }
++    Some([x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32])
++}
++
+ pub struct WgpuSurfaceConfig {
+     pub size: Size<DevicePixels>,
+     pub transparent: bool,
+@@ -122,6 +300,10 @@ pub struct WgpuSurfaceConfig {
+ 
+ struct WgpuPipelines {
+     quads: wgpu::RenderPipeline,
++    /// Retained meshes with `MeshBlend::Alpha`, also used for cover draws (margrete mesh patch).
++    mesh_alpha: wgpu::RenderPipeline,
++    /// Retained meshes with `MeshBlend::Additive`.
++    mesh_additive: wgpu::RenderPipeline,
+     opaque_quads: wgpu::RenderPipeline,
+     shadows: wgpu::RenderPipeline,
+     path_tiles: wgpu::RenderPipeline,
+@@ -174,6 +356,8 @@ struct WgpuBindGroupLayouts {
+     path_tiles: wgpu::BindGroupLayout,
+     texture: wgpu::BindGroupLayout,
+     surfaces: wgpu::BindGroupLayout,
++    /// One [`MeshParams`] uniform at a dynamic offset.
++    mesh_params: wgpu::BindGroupLayout,
+ }
+ 
+ /// Shared GPU context reference, used to coordinate device recovery across multiple windows.
+@@ -202,6 +386,7 @@ struct WgpuResources {
+     globals_buffer: wgpu::Buffer,
+     globals_bind_group: wgpu::BindGroup,
+     instance_data: InstanceData,
++    meshes: MeshResources,
+ }
+ 
+ struct CachedTextureBindGroup {
+@@ -674,12 +859,27 @@ impl WgpuRendererCore {
+             ],
+         });
+ 
++        let mesh_params = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
++            label: Some("mesh_params_layout"),
++            entries: &[wgpu::BindGroupLayoutEntry {
++                binding: 0,
++                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
++                ty: wgpu::BindingType::Buffer {
++                    ty: wgpu::BufferBindingType::Uniform,
++                    has_dynamic_offset: true,
++                    min_binding_size: NonZeroU64::new(std::mem::size_of::<MeshParams>() as u64),
++                },
++                count: None,
++            }],
++        });
++
+         WgpuBindGroupLayouts {
+             globals,
+             instances,
+             path_tiles,
+             texture,
+             surfaces,
++            mesh_params,
+         }
+     }
+ 
+@@ -981,8 +1181,88 @@ impl WgpuRendererCore {
+             &shader_module,
+         );
+ 
++        let mesh_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
++            label: Some("gpui_mesh_shader"),
++            source: wgpu::ShaderSource::Wgsl(MESH_SHADER.into()),
++        });
++        let mesh_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
++            label: Some("meshes_layout"),
++            bind_group_layouts: &[
++                Some(&layouts.globals),
++                Some(&layouts.mesh_params),
++                Some(&layouts.texture),
++            ],
++            immediate_size: 0,
++        });
++        let mesh_attributes = wgpu::vertex_attr_array![
++            0 => Float32x4,
++            1 => Float32x4,
++            2 => Float32x4,
++            3 => Float32x4,
++            4 => Float32x4,
++        ];
++        // Both mesh pipelines blend straight-alpha color on the stored surface values and keep
++        // the destination alpha, whatever the surface's alpha mode.
++        let mesh_pipeline = |name: &str, dst_factor: wgpu::BlendFactor| {
++            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
++                label: Some(name),
++                layout: Some(&mesh_layout),
++                vertex: wgpu::VertexState {
++                    module: &mesh_module,
++                    entry_point: Some("vs_mesh"),
++                    buffers: &[Some(wgpu::VertexBufferLayout {
++                        array_stride: std::mem::size_of::<MeshVertex>() as u64,
++                        step_mode: wgpu::VertexStepMode::Vertex,
++                        attributes: &mesh_attributes,
++                    })],
++                    compilation_options: wgpu::PipelineCompilationOptions::default(),
++                },
++                fragment: Some(wgpu::FragmentState {
++                    module: &mesh_module,
++                    entry_point: Some("fs_mesh"),
++                    targets: &[Some(wgpu::ColorTargetState {
++                        format: surface_format,
++                        blend: Some(wgpu::BlendState {
++                            color: wgpu::BlendComponent {
++                                src_factor: wgpu::BlendFactor::SrcAlpha,
++                                dst_factor,
++                                operation: wgpu::BlendOperation::Add,
++                            },
++                            alpha: wgpu::BlendComponent {
++                                src_factor: wgpu::BlendFactor::Zero,
++                                dst_factor: wgpu::BlendFactor::One,
++                                operation: wgpu::BlendOperation::Add,
++                            },
++                        }),
++                        write_mask: wgpu::ColorWrites::ALL,
++                    })],
++                    compilation_options: wgpu::PipelineCompilationOptions::default(),
++                }),
++                primitive: wgpu::PrimitiveState {
++                    topology: wgpu::PrimitiveTopology::TriangleList,
++                    ..Default::default()
++                },
++                // Like every batch but quads, meshes test against the depth that the viewport
++                // pins to their draw order, so later opaque quads still cover them.
++                depth_stencil: Some(wgpu::DepthStencilState {
++                    format: DEPTH_FORMAT,
++                    depth_write_enabled: Some(false),
++                    depth_compare: Some(wgpu::CompareFunction::Greater),
++                    stencil: wgpu::StencilState::default(),
++                    bias: wgpu::DepthBiasState::default(),
++                }),
++                multisample: wgpu::MultisampleState::default(),
++                multiview_mask: None,
++                cache: None,
++            })
++        };
++        let mesh_alpha = mesh_pipeline("mesh_alpha", wgpu::BlendFactor::OneMinusSrcAlpha);
++        let mesh_additive = mesh_pipeline("mesh_additive", wgpu::BlendFactor::One);
++
+         WgpuPipelines {
+             quads,
++            mesh_alpha,
++            mesh_additive,
+             opaque_quads,
+             shadows,
+             path_tiles,
+@@ -1280,6 +1560,7 @@ impl WgpuRendererCore {
+                 globals_buffer,
+                 globals_bind_group,
+                 instance_data,
++                meshes: MeshResources::default(),
+             },
+             atlas,
+             gamma_offset,
+@@ -1403,6 +1684,7 @@ impl WgpuRendererCore {
+             bytemuck::bytes_of(&globals),
+         );
+         self.prepare_texture_bind_groups(scene);
++        let mesh_frame = self.prepare_meshes(scene, size);
+         self.ensure_depth_texture(size);
+         let depth_view = &self
+             .depth_texture
+@@ -1541,6 +1823,9 @@ impl WgpuRendererCore {
+                             &mut pass,
+                         )?;
+                     }
++                    PrimitiveBatch::Meshes(range) => {
++                        self.draw_meshes(&mesh_frame, range, size, &mut pass);
++                    }
+                     // Surfaces are macOS-only for video playback and are not
+                     // implemented by the WGPU renderer.
+                     PrimitiveBatch::Surfaces(_surfaces) => {}
+@@ -1702,6 +1987,286 @@ impl WgpuRendererCore {
+         }
+     }
+ 
++    /// Frees idle mesh textures, uploads the textures the scene's meshes reference for the
++    /// first time, and writes this frame's mesh vertices and per-draw parameters.
++    fn prepare_meshes(&mut self, scene: &Scene, size: Size<DevicePixels>) -> MeshFrame {
++        let now = mesh_clock_seconds();
++        let resources = &mut self.resources;
++        let meshes = &mut resources.meshes;
++        let mut missing: Vec<&Arc<MeshTexture>> = Vec::new();
++        for mesh in &scene.meshes {
++            for texture in mesh.data.draws.iter().filter_map(|draw| draw.texture.as_ref()) {
++                if let Some(entry) = meshes.textures.get_mut(&texture.id()) {
++                    entry.last_used = now;
++                } else if !missing.iter().any(|other| other.id() == texture.id()) {
++                    missing.push(texture);
++                }
++            }
++        }
++        meshes
++            .textures
++            .retain(|_, entry| now - entry.last_used < MESH_TEXTURE_IDLE_SECONDS);
++
++        let mut frame = MeshFrame::default();
++        if scene.meshes.is_empty() {
++            return frame;
++        }
++        let device = &resources.device;
++        let queue = &resources.queue;
++        if meshes.white.is_none() {
++            let white = [MeshMip {
++                width: 1,
++                height: 1,
++                rgba: vec![255; 4],
++            }];
++            meshes.white = create_mesh_texture(device, queue, &white, now);
++        }
++        for texture in missing {
++            match create_mesh_texture(device, queue, &texture.load(), now) {
++                Some(entry) => {
++                    meshes.textures.insert(texture.id(), entry);
++                }
++                None => warn!("mesh texture {} has no valid levels", texture.id()),
++            }
++        }
++
++        let viewport = [size.width.0 as f32, size.height.0 as f32, 0.0, 0.0];
++        let params_stride = (std::mem::size_of::<MeshParams>() as u64)
++            .next_multiple_of(u64::from(device.limits().min_uniform_buffer_offset_alignment));
++        let mut params = Vec::new();
++        let mut vertex_count: u32 = 0;
++        let mut vertex_bases = Vec::with_capacity(scene.meshes.len());
++        for mesh in &scene.meshes {
++            let first_call = frame.calls.len();
++            let data = &mesh.data;
++            let scissor = mesh_scissor(mesh, size);
++            let mesh_vertices = u32::try_from(data.vertices.len()).unwrap_or(u32::MAX);
++            let Some(scissor) = scissor.filter(|_| {
++                !data.draws.is_empty()
++                    && mesh_vertices > 0
++                    && vertex_count.checked_add(mesh_vertices).is_some()
++            }) else {
++                frame.meshes.push(MeshPlan {
++                    scissor: [0; 4],
++                    calls: first_call..first_call,
++                });
++                vertex_bases.push(None);
++                continue;
++            };
++            let base = vertex_count;
++            vertex_count += mesh_vertices;
++            vertex_bases.push(Some(base));
++            let bounds = [
++                mesh.bounds.origin.x.0,
++                mesh.bounds.origin.y.0,
++                mesh.bounds.size.width.0,
++                mesh.bounds.size.height.0,
++            ];
++            for draw in &data.draws {
++                if draw.count == 0 || draw.first.saturating_add(draw.count) > mesh_vertices {
++                    continue;
++                }
++                let entry = match &draw.texture {
++                    Some(texture) => match meshes.textures.get_mut(&texture.id()) {
++                        Some(entry) => entry,
++                        None => continue,
++                    },
++                    None => match meshes.white.as_mut() {
++                        Some(white) => white,
++                        None => continue,
++                    },
++                };
++                let tex = if draw.texture.is_some() {
++                    let max_lod = draw.max_lod.min(entry.levels - 1);
++                    [entry.width as f32, entry.height as f32, max_lod as f32, 0.0]
++                } else {
++                    [1.0, 1.0, 0.0, 0.0]
++                };
++                let linear = matches!(draw.shade, MeshShade::TexturedLinear | MeshShade::FieldLine);
++                let key = (linear, draw.wrap[0], draw.wrap[1]);
++                let sampler = meshes.samplers.entry(key).or_insert_with(|| {
++                    let address_mode = |wrap: MeshWrap| match wrap {
++                        MeshWrap::Clamp => wgpu::AddressMode::ClampToEdge,
++                        MeshWrap::Repeat => wgpu::AddressMode::Repeat,
++                        MeshWrap::Mirror => wgpu::AddressMode::MirrorRepeat,
++                    };
++                    let filter = if linear {
++                        wgpu::FilterMode::Linear
++                    } else {
++                        wgpu::FilterMode::Nearest
++                    };
++                    device.create_sampler(&wgpu::SamplerDescriptor {
++                        label: Some("mesh_sampler"),
++                        address_mode_u: address_mode(draw.wrap[0]),
++                        address_mode_v: address_mode(draw.wrap[1]),
++                        address_mode_w: wgpu::AddressMode::ClampToEdge,
++                        mag_filter: filter,
++                        min_filter: filter,
++                        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
++                        ..Default::default()
++                    })
++                });
++                let texture = entry
++                    .bind_groups
++                    .entry(key)
++                    .or_insert_with(|| {
++                        device.create_bind_group(&wgpu::BindGroupDescriptor {
++                            label: Some("mesh_texture_bind_group"),
++                            layout: &resources.bind_group_layouts.texture,
++                            entries: &[
++                                wgpu::BindGroupEntry {
++                                    binding: 0,
++                                    resource: wgpu::BindingResource::TextureView(&entry.view),
++                                },
++                                wgpu::BindGroupEntry {
++                                    binding: 1,
++                                    resource: wgpu::BindingResource::Sampler(sampler),
++                                },
++                            ],
++                        })
++                    })
++                    .clone();
++                let shade = match draw.shade {
++                    MeshShade::Solid => 0,
++                    MeshShade::Textured => 1,
++                    MeshShade::TexturedLinear => 2,
++                    MeshShade::FieldLine => 3,
++                    MeshShade::HLine => 4,
++                };
++                let params_offset = params.len() as u64;
++                params.extend_from_slice(bytemuck::bytes_of(&MeshParams {
++                    bounds,
++                    viewport,
++                    tex,
++                    mode: [shade, u32::from(draw.cover), 0, 0],
++                }));
++                params.resize((params_offset + params_stride) as usize, 0);
++                let start = base + draw.first;
++                frame.calls.push(MeshCall {
++                    additive: draw.blend == MeshBlend::Additive && !draw.cover,
++                    params_offset: params_offset as u32,
++                    texture,
++                    vertices: start..start + draw.count,
++                });
++            }
++            frame.meshes.push(MeshPlan {
++                scissor,
++                calls: first_call..frame.calls.len(),
++            });
++        }
++        if frame.calls.is_empty() {
++            return frame;
++        }
++
++        let vertex_stride = std::mem::size_of::<MeshVertex>() as u64;
++        let vertex_bytes = u64::from(vertex_count) * vertex_stride;
++        let params_bytes = params.len() as u64;
++        let max_buffer_size = device.limits().max_buffer_size;
++        if vertex_bytes > max_buffer_size || params_bytes > u64::from(u32::MAX) {
++            log::error!(
++                "meshes too large: {vertex_count} vertices, {} draws",
++                frame.calls.len()
++            );
++            return MeshFrame::default();
++        }
++        let capacity = |bytes: u64| bytes.next_power_of_two().max(64 * 1024).min(max_buffer_size);
++        if meshes
++            .vertex_buffer
++            .as_ref()
++            .is_none_or(|buffer| buffer.size() < vertex_bytes)
++        {
++            meshes.vertex_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
++                label: Some("mesh_vertex_buffer"),
++                size: capacity(vertex_bytes),
++                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
++                mapped_at_creation: false,
++            }));
++        }
++        if meshes
++            .params_buffer
++            .as_ref()
++            .is_none_or(|(buffer, _)| buffer.size() < params_bytes)
++        {
++            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
++                label: Some("mesh_params_buffer"),
++                size: capacity(params_bytes),
++                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
++                mapped_at_creation: false,
++            });
++            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
++                label: Some("mesh_params_bind_group"),
++                layout: &resources.bind_group_layouts.mesh_params,
++                entries: &[wgpu::BindGroupEntry {
++                    binding: 0,
++                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
++                        buffer: &buffer,
++                        offset: 0,
++                        size: NonZeroU64::new(std::mem::size_of::<MeshParams>() as u64),
++                    }),
++                }],
++            });
++            meshes.params_buffer = Some((buffer, bind_group));
++        }
++        if let Some(vertex_buffer) = &meshes.vertex_buffer {
++            for (mesh, base) in scene.meshes.iter().zip(vertex_bases) {
++                if let Some(base) = base {
++                    // SAFETY: `MeshVertex` is `repr(C)` and made of `f32`s only, so it has no
++                    // padding bytes.
++                    let bytes = unsafe { Self::instance_bytes(&mesh.data.vertices) };
++                    queue.write_buffer(vertex_buffer, u64::from(base) * vertex_stride, bytes);
++                }
++            }
++        }
++        if let Some((params_buffer, _)) = &meshes.params_buffer {
++            queue.write_buffer(params_buffer, 0, &params);
++        }
++        frame
++    }
++
++    /// Draws the scene meshes in `range`, each clipped to its scissor rectangle, then restores
++    /// the full-target scissor for the batches that follow.
++    fn draw_meshes(
++        &self,
++        frame: &MeshFrame,
++        range: Range<usize>,
++        size: Size<DevicePixels>,
++        pass: &mut wgpu::RenderPass<'_>,
++    ) {
++        let resources = self.resources();
++        let (Some(vertex_buffer), Some((_, params_bind_group)), Some(plans)) = (
++            &resources.meshes.vertex_buffer,
++            &resources.meshes.params_buffer,
++            frame.meshes.get(range),
++        ) else {
++            return;
++        };
++        let mut scissored = false;
++        for plan in plans {
++            if plan.calls.is_empty() {
++                continue;
++            }
++            let [x, y, width, height] = plan.scissor;
++            pass.set_scissor_rect(x, y, width, height);
++            if !scissored {
++                pass.set_vertex_buffer(0, vertex_buffer.slice(..));
++                scissored = true;
++            }
++            for call in &frame.calls[plan.calls.clone()] {
++                pass.set_pipeline(if call.additive {
++                    &resources.pipelines.mesh_additive
++                } else {
++                    &resources.pipelines.mesh_alpha
++                });
++                pass.set_bind_group(1, params_bind_group, &[call.params_offset]);
++                pass.set_bind_group(2, &call.texture, &[]);
++                pass.draw(call.vertices.clone(), 0..1);
++            }
++        }
++        if scissored {
++            pass.set_scissor_rect(0, 0, size.width.0 as u32, size.height.0 as u32);
++        }
++    }
++
+     fn draw_instances(
+         &self,
+         instances: &InstanceBinding,
+@@ -2742,6 +3307,18 @@ mod tests {
+         validate_wgsl(STORAGE_BUFFER_SHADERS, naga::valid::Capabilities::empty());
+     }
+ 
++    #[test]
++    fn mesh_shader_is_valid_wgsl_without_storage_buffers() {
++        assert!(!MESH_SHADER.contains("var<storage"));
++        validate_wgsl(MESH_SHADER, naga::valid::Capabilities::empty());
++    }
++
++    #[test]
++    fn mesh_params_match_shader_layout() {
++        assert_eq!(std::mem::size_of::<MeshParams>(), 64);
++        assert_eq!(std::mem::size_of::<MeshVertex>(), 80);
++    }
++
+     #[test]
+     fn subpixel_shader_is_valid_wgsl() {
+         validate_wgsl(
+diff --git a/gpui-pre-windows-0.3.14/src/directx_renderer.rs b/gpui-pre-windows-0.3.14/src/directx_renderer.rs
+index 5ab9167..9c6c302 100644
+--- a/gpui-pre-windows-0.3.14/src/directx_renderer.rs
++++ b/gpui-pre-windows-0.3.14/src/directx_renderer.rs
+@@ -440,6 +440,8 @@ impl DirectXRenderer {
+                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
+                 // Native views are only composited on macOS.
+                 PrimitiveBatch::NativeViews(_) => Ok(()),
++                // Retained meshes are only drawn by the wgpu renderer.
++                PrimitiveBatch::Meshes(_) => Ok(()),
+             }
+             .with_context(|| {
+                 format!(
+diff --git a/gpui-pre-apple-0.3.14/src/metal_renderer.rs b/gpui-pre-apple-0.3.14/src/metal_renderer.rs
+index 33c5299..5b20ec6 100644
+--- a/gpui-pre-apple-0.3.14/src/metal_renderer.rs
++++ b/gpui-pre-apple-0.3.14/src/metal_renderer.rs
+@@ -874,6 +874,8 @@ impl MetalRenderer {
+                 PrimitiveBatch::NativeViews(range) => {
+                     self.draw_native_views(range, instance_bindings, &command_encoder)
+                 }
++                // Retained meshes are only drawn by the wgpu renderer.
++                PrimitiveBatch::Meshes(_) => {}
+                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
+             }
+         }

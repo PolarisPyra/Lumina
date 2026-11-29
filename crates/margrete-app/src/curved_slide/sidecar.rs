@@ -41,7 +41,8 @@ impl Recipes {
     /// begin tick, or `None` when none does.
     #[must_use]
     pub fn to_sidecar(&self, notes: &[Note]) -> Option<String> {
-        let mut slides: Vec<CurvedSlide> = self.by_note.keys().filter_map(|&id| self.lift_primary(notes, id, None)).collect();
+        let mut slides: Vec<CurvedSlide> =
+            self.by_note.keys().filter_map(|&id| self.lift_primary(notes, id, None)).collect();
         if slides.is_empty() {
             return None;
         }
@@ -68,7 +69,9 @@ impl Recipes {
             let primary = slide.sample_elements(interval);
             let copies: Vec<_> = slide.copies.iter().map(|c| c.offset.apply(&primary)).collect();
             let mut find = |kind: NoteKind, points: &[SampledPoint]| {
-                let note = notes.iter().find(|n| n.kind == kind && !used.contains(&n.id) && offset(n, points) == Some((0, 0)))?;
+                let note = notes
+                    .iter()
+                    .find(|n| n.kind == kind && !used.contains(&n.id) && offset(n, points) == Some((0, 0)))?;
                 used.insert(note.id);
                 Some(note.id)
             };
@@ -141,7 +144,9 @@ fn parse(text: &str) -> Result<Vec<CurvedSlide>, String> {
         match (words.first().copied(), current.as_mut()) {
             (None, _) => {}
             (Some("slide"), None) => current = Some(parse_slide(&words).ok_or_else(|| fail("bad slide"))?),
-            (Some("anchor"), Some(slide)) => slide.anchors.push(parse_anchor(&words).ok_or_else(|| fail("bad anchor"))?),
+            (Some("anchor"), Some(slide)) => {
+                slide.anchors.push(parse_anchor(&words).ok_or_else(|| fail("bad anchor"))?);
+            }
             (Some("copy"), Some(slide)) => slide.copies.push(parse_copy(&words).ok_or_else(|| fail("bad copy"))?),
             (Some("end"), Some(_)) => {
                 let slide = current.take().filter(valid).ok_or_else(|| fail("bad anchors"))?;

@@ -128,6 +128,15 @@ pub fn dialog(dialog: u16, english: &'static str) -> &'static str {
     }
 }
 
+/// A text of the redesigned interface that has no counterpart in Margrete's resources (empty
+/// states, toasts, Retry), given in both languages, in the display language.
+pub fn ui(english: &'static str, japanese: &'static str) -> &'static str {
+    match language() {
+        Language::English => english,
+        Language::Japanese => japanese,
+    }
+}
+
 /// The (English, Japanese) texts of dialog template `dialog`.
 fn dialog_texts(dialog: u16) -> Option<&'static [(&'static str, &'static str)]> {
     let at = resources::DIALOGS.binary_search_by_key(&dialog, |&(key, _)| key).ok()?;
@@ -223,8 +232,12 @@ fn set_value(text: &str, section: &str, key: &str, value: &str) -> String {
     let line = format!("{key}={value}");
     let header = |line: &str| line.trim().strip_prefix('[').and_then(|rest| rest.strip_suffix(']')).map(str::to_owned);
     if let Some(start) = lines.iter().position(|line| header(line).as_deref() == Some(section)) {
-        let end = lines[start + 1..].iter().position(|line| header(line).is_some()).map_or(lines.len(), |at| start + 1 + at);
-        match lines[start + 1..end].iter().position(|line| line.split_once('=').is_some_and(|(name, _)| name.trim() == key)) {
+        let end =
+            lines[start + 1..].iter().position(|line| header(line).is_some()).map_or(lines.len(), |at| start + 1 + at);
+        match lines[start + 1..end]
+            .iter()
+            .position(|line| line.split_once('=').is_some_and(|(name, _)| name.trim() == key))
+        {
             Some(at) => lines[start + 1 + at] = line,
             None => lines.insert(end, line),
         }
@@ -253,7 +266,10 @@ mod tests {
         let entries = parse_lang_list(&utf16("ja_JP\t日本語\r\nen_US\tEnglish (US)\r\n"));
         assert_eq!(
             entries,
-            [Entry { code: "ja_JP".into(), name: "日本語".into() }, Entry { code: "en_US".into(), name: "English (US)".into() }]
+            [
+                Entry { code: "ja_JP".into(), name: "日本語".into() },
+                Entry { code: "en_US".into(), name: "English (US)".into() }
+            ]
         );
     }
 
@@ -295,7 +311,10 @@ mod tests {
     fn set_value_replaces_appends_or_adds_the_section() {
         assert_eq!(set_value("", "app", "lang", "en_US"), "[app]\r\nlang=en_US\r\n");
         assert_eq!(set_value("[app]\nlang=ja_JP\nx=1\n", "app", "lang", "en_US"), "[app]\r\nlang=en_US\r\nx=1\r\n");
-        assert_eq!(set_value("[app]\nx=1\n[b]\ny=2\n", "app", "lang", "en_US"), "[app]\r\nx=1\r\nlang=en_US\r\n[b]\r\ny=2\r\n");
+        assert_eq!(
+            set_value("[app]\nx=1\n[b]\ny=2\n", "app", "lang", "en_US"),
+            "[app]\r\nx=1\r\nlang=en_US\r\n[b]\r\ny=2\r\n"
+        );
     }
 
     #[test]
@@ -323,7 +342,9 @@ mod tests {
         let mut calls = 0;
         while let Some(path) = files.pop() {
             if path.is_dir() {
-                files.extend(fs::read_dir(&path).expect("reads the source folder").map(|entry| entry.expect("entry").path()));
+                files.extend(
+                    fs::read_dir(&path).expect("reads the source folder").map(|entry| entry.expect("entry").path()),
+                );
                 continue;
             }
             let text = fs::read_to_string(&path).expect("reads a source file");

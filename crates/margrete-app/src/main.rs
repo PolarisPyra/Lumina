@@ -15,12 +15,13 @@ mod front_view;
 mod hit;
 mod i18n;
 mod icons;
+mod kit;
 mod layout;
 mod menus;
 mod note_filter;
 mod overview;
-mod patterns;
 mod palette;
+mod patterns;
 mod pen;
 mod reference_images;
 mod scrollbar;
@@ -33,7 +34,7 @@ mod timeline;
 mod view_cursor;
 mod waveform;
 
-use gpui::{App, AppContext, Application, Bounds, Focusable, WindowBounds, WindowOptions, point, px, size};
+use gpui::{App, AppContext, Bounds, WindowBounds, WindowOptions, point, px, size};
 
 use crate::shell::Shell;
 
@@ -65,8 +66,10 @@ fn main() {
         }
     }
     let mut ipc = single_instance::bind_default();
-    Application::new().with_assets(icons::Assets).run(move |cx: &mut App| {
-        cx.on_window_closed(|cx| {
+    gpui::application().with_assets(icons::Assets).run(move |cx: &mut App| {
+        // gpui-kit's components and their theme.
+        gpui::init(cx);
+        cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
@@ -76,6 +79,7 @@ fn main() {
         if let Err(error) = fonts::load(cx) {
             eprintln!("Cannot load the Inter font: {error}");
         }
+        kit::apply_theme(cx);
         cx.set_prompt_builder(shell::prompt::build);
         let mut bounds = Bounds::centered(None, initial_window_size(cx), cx);
         // `SetWindowPos` with `SWP_NOSIZE`: only the corner moves.
@@ -90,15 +94,14 @@ fn main() {
             ..Default::default()
         };
         let listener = ipc.take();
-        cx.open_window(options, |window, cx| {
+        let opened = kit::open_window(options, cx, |window, cx| {
             let shell = cx.new(|cx| Shell::new(command_line.chart.as_deref(), listener, window, cx));
-            window.focus(&shell.focus_handle(cx));
             let closing = shell.downgrade();
             window.on_window_should_close(cx, move |window, cx| {
                 closing.update(cx, |shell, cx| shell.should_close(window, cx)).unwrap_or(true)
             });
             shell
-        })
-        .expect("the main window can be opened");
+        });
+        assert!(opened.is_some(), "the main window can be opened");
     });
 }

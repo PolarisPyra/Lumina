@@ -80,7 +80,11 @@ impl Playback {
     /// The texts of the status bar's COMBO, BPM and bar panes (`FUN_1400dce10` case 5).
     pub(super) fn status_texts(&self) -> [String; 3] {
         let status = self.session.status();
-        [format!("COMBO {}", status.combo), format!("BPM {:.2}", status.bpm), format!("{} : {}", status.bar + 1, status.beat + 1)]
+        [
+            format!("COMBO {}", status.combo),
+            format!("BPM {:.2}", status.bpm),
+            format!("{} : {}", status.bar + 1, status.beat + 1),
+        ]
     }
 }
 
@@ -303,7 +307,8 @@ impl Shell {
             let elapsed = i64::try_from(elapsed_dur.as_millis()).unwrap_or(i64::MAX);
             let step = playback.session.advance(elapsed, metronome, high_performance);
             // Monotonic `f64` clock free of 1ms / `f32` quantization jitter.
-            let visual_time = (playback.start_secs + elapsed_dur.as_secs_f64() * f64::from(playback.rate)).max(playback.time);
+            let visual_time =
+                (playback.start_secs + elapsed_dur.as_secs_f64() * f64::from(playback.rate)).max(playback.time);
             playback.time = visual_time;
             (step, dt, visual_time)
         };
@@ -415,7 +420,8 @@ mod tests {
         assert!((defaults.tap - MAX_PLAYBACK_GAIN).abs() < 1e-6);
         assert!((defaults.metronome - MAX_PLAYBACK_GAIN).abs() < 1e-6);
 
-        let custom = volumes(&Settings { play_volume_bgm: 5, play_volume_note: 0, play_volume_met: 99, ..Settings::default() });
+        let custom =
+            volumes(&Settings { play_volume_bgm: 5, play_volume_note: 0, play_volume_met: 99, ..Settings::default() });
         assert!((custom.music - MAX_PLAYBACK_GAIN * 0.5).abs() < 1e-6);
         assert_eq!(custom.tap, 0.0);
         assert!((custom.metronome - MAX_PLAYBACK_GAIN).abs() < 1e-6);

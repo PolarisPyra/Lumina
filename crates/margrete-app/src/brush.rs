@@ -248,7 +248,8 @@ mod tests {
     fn taper_narrows_to_one_lane() {
         let brush = Brush { pattern: Pattern::Jack, step: 1, taper: true, ..Brush::default() };
         let ticks = [0, 120, 240, 360];
-        let widths: Vec<i32> = brush.run(&ticks, 8.0, 8.0, &[8.0; 4], 4, (0, FIELD_LANES)).iter().map(|s| s.width).collect();
+        let widths: Vec<i32> =
+            brush.run(&ticks, 8.0, 8.0, &[8.0; 4], 4, (0, FIELD_LANES)).iter().map(|s| s.width).collect();
         assert_eq!(widths, [4, 3, 2, 1]);
     }
 
