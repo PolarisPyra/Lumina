@@ -161,11 +161,7 @@ fn build_rich_chart(note_groups: i32, with_bpm: bool, with_scroll_mods: bool) ->
             tick: Tick(7680),
             speed: 1.0,
         });
-        chart.events.note_speeds.push(NoteSpeedChange {
-            id: ObjectId::new(),
-            tick: Tick(1920),
-            speed: 1.25,
-        });
+        chart.events.note_speeds.push(NoteSpeedChange { id: ObjectId::new(), tick: Tick(1920), speed: 1.25 });
     }
     for i in 0..note_groups {
         let tick = Tick(480 + i * 120);
@@ -334,8 +330,7 @@ fn run_perf_audit() {
     );
 
     // 4. margrete-model::slide_path (200 curved slides)
-    let curved_slides: Vec<&Note> =
-        chart_3000.notes.iter().filter(|n| n.kind == NoteKind::Slide).take(200).collect();
+    let curved_slides: Vec<&Note> = chart_3000.notes.iter().filter(|n| n.kind == NoteKind::Slide).take(200).collect();
     let (_, slide_stats) = measure(|| {
         let mut total_pts = 0usize;
         for note in &curved_slides {
@@ -442,19 +437,14 @@ fn run_perf_audit() {
 
     // 12. margrete-image::render (1500 notes + music_info)
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let icons_dir = root.join("research/margrete");
     let font_path = root.join("crates/margrete-app/assets/fonts/Inter-Regular.ttf");
-    if icons_dir.join("data/note_icons.png").exists() && font_path.exists() {
-        let icons = NoteIcons::load(&icons_dir).expect("icons");
+    if font_path.exists() {
+        let icons = NoteIcons::built_in().expect("icons");
         let font = std::fs::read(&font_path).expect("font");
         let (img, img_stats) = measure(|| {
             render_chart_image(&chart_1500, ImageOptions { music_info: true, extended_field: false }, &icons, &font)
                 .expect("render")
         });
-        print_row(
-            "image::render (1500n + header)",
-            &img_stats,
-            &format!("{}x{}", img.width(), img.height()),
-        );
+        print_row("image::render (1500n + header)", &img_stats, &format!("{}x{}", img.width(), img.height()));
     }
 }

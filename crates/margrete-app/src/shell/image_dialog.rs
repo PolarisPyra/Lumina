@@ -32,7 +32,7 @@ use margrete_model::Chart;
 
 use super::Shell;
 use crate::kit::{DialogSpec, Tone, TypeScale as _, radius, size, ui};
-use crate::{fonts, i18n, settings};
+use crate::{fonts, i18n};
 
 /// Title of the dialog (template 496).
 fn title() -> &'static str {
@@ -99,7 +99,7 @@ pub(super) struct ImageDialog {
 
 impl ImageDialog {
     fn new(chart: Rc<Chart>, directory: PathBuf, cx: &mut Context<Self>) -> Self {
-        let icons = NoteIcons::load(&settings::app_dir()).map_err(|e| e.to_string());
+        let icons = NoteIcons::built_in().map_err(|e| e.to_string());
         let mut dialog = Self {
             chart,
             icons,

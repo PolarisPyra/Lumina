@@ -5586,7 +5586,13 @@ mod tests {
         assert_eq!(accelerator(&keystroke("z", None, true, false)), Some(57643));
         assert_eq!(accelerator(&keystroke("z", Some("z"), false, false)), Some(32944));
         assert_eq!(accelerator(&keystroke("z", Some("Z"), false, true)), None);
-        assert_eq!(accelerator(&keystroke("w", Some("w"), false, false)), Some(32790));
+        assert_eq!(accelerator(&keystroke("w", Some("w"), false, false)), None);
+        assert_eq!(accelerator(&keystroke("1", Some("1"), true, false)), Some(32790));
+        assert_eq!(accelerator(&keystroke("4", Some("4"), true, false)), Some(32837));
+        assert_eq!(accelerator(&keystroke("1", Some("1"), false, false)), Some(32793));
+        assert_eq!(accelerator(&keystroke("8", Some("8"), false, false)), Some(32800));
+        assert_eq!(accelerator(&keystroke("0", Some("0"), false, false)), Some(32802));
+        assert_eq!(accelerator(&keystroke("i", Some("i"), false, false)), Some(32811));
     }
 
     #[test]

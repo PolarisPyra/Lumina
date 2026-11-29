@@ -43,6 +43,9 @@ use crate::text::{Align, Text};
 /// The file with the note sprites and bar number digits, in the program's `data` folder.
 pub const NOTE_ICONS_FILE: &str = "data/note_icons.png";
 
+/// Margrete's `data/note_icons.png`, built in so the port does not need the original program.
+const BUILT_IN_NOTE_ICONS: &[u8] = include_bytes!("../assets/note_icons.png");
+
 /// Height of the music info header.
 const HEADER_HEIGHT: i32 = 128;
 const WHITE: u32 = 0xffff_ffff;
@@ -79,6 +82,15 @@ impl NoteIcons {
     /// Returns an error if the bytes are not a PNG.
     pub fn from_png(bytes: &[u8]) -> Result<Self, Error> {
         Pixmap::decode_png(bytes).map(Self).map_err(|e| Error::new(format!("cannot decode the note icons: {e}")))
+    }
+
+    /// The sprite sheet built into the port: Margrete's own `data/note_icons.png`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the built-in PNG cannot be decoded.
+    pub fn built_in() -> Result<Self, Error> {
+        Self::from_png(BUILT_IN_NOTE_ICONS)
     }
 
     /// Reads [`NOTE_ICONS_FILE`] from the program folder.
@@ -197,11 +209,13 @@ fn music_info(canvas: &mut Canvas, text: &mut Text<'_>, chart: &Chart) {
         Difficulty::WorldsEnd => 0xffdd_ddff,
         Difficulty::Ultima => 0xffff_80bf,
     };
-    let level = if meta.difficulty == Difficulty::WorldsEnd { stars(&meta.play_level) } else { meta.play_level.clone() };
+    let level =
+        if meta.difficulty == Difficulty::WorldsEnd { stars(&meta.play_level) } else { meta.play_level.clone() };
     let heading = format!("■{} Lv.{level}", meta.difficulty.label());
     let (points, top) = DIFFICULTY_LINE;
     text.draw(canvas, &heading, points, (HEADER_X, top), Align::Near, color);
-    let lines = [format!("TITLE: {}", meta.title), format!("ARTIST: {}", meta.artist), format!("DESIGNER: {}", meta.designer)];
+    let lines =
+        [format!("TITLE: {}", meta.title), format!("ARTIST: {}", meta.artist), format!("DESIGNER: {}", meta.designer)];
     for (line, top) in lines.iter().zip(INFO_ROWS) {
         text.draw(canvas, line, INFO_POINTS, (HEADER_X, top), Align::Near, WHITE);
     }

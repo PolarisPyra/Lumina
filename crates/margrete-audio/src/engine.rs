@@ -1,7 +1,8 @@
 //! The sound output: the tap sound, the metronome and the music, in place of BASS.
 //!
 //! Margrete loads `data\tap.wav` and `data\met2.wav` from its program folder as BASS samples
-//! with one channel each (`FUN_1400bd390`), so that playing one again restarts it, and opens
+//! with one channel each. The port builds those two files in (`assets/margrete`, with their
+//! licences) so it plays the same sounds without the original program, (`FUN_1400bd390`), so that playing one again restarts it, and opens
 //! the music as a stream (`FUN_14000a5a0`). Anything that cannot be opened plays nothing, as a
 //! BASS handle of 0 does. The port does the same with rodio: each sample is a [`Voice`] that
 //! stays in the output's mixer and starts over when told to, without waiting on the audio
@@ -19,12 +20,10 @@ use std::time::Duration;
 
 use rodio::{ChannelCount, Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, SampleRate, Source};
 
-/// The tap sound, in the `data` folder of the program.
-const TAP_SAMPLE: &str = "tap.wav";
-/// The metronome's sound.
-const METRONOME_SAMPLE: &str = "met2.wav";
-/// The folder of the samples.
-const DATA_FOLDER: &str = "data";
+/// Margrete's tap sound, `data/tap.wav` (CC BY 3.0, see `assets/margrete/License.txt`).
+const TAP_WAV: &[u8] = include_bytes!("../assets/margrete/tap.wav");
+/// Margrete's metronome sound, `data/met2.wav` (CC0).
+const METRONOME_WAV: &[u8] = include_bytes!("../assets/margrete/met2.wav");
 /// Sample rate of the built-in synthesized hitsound and metronome fallback voices.
 const SYNTH_RATE: u32 = 44_100;
 
@@ -139,18 +138,16 @@ impl std::fmt::Debug for Engine {
 }
 
 impl Engine {
-    /// Opens the default output and the samples in the `data` folder of `program_dir`, falling
-    /// back to built-in synthesized hitsound and metronome voices when `data/tap.wav` or
-    /// `data/met2.wav` is absent.
+    /// Opens the default output and Margrete's built-in tap and metronome samples, falling back
+    /// to synthesized voices only if a sample cannot be decoded.
     ///
     /// Without an output device the engine still works and plays silently.
     #[must_use]
-    pub fn open(program_dir: &Path, volumes: Volumes) -> Self {
+    pub fn open(volumes: Volumes) -> Self {
         let output = DeviceSinkBuilder::open_default_sink().ok().map(|mut output| {
             output.log_on_drop(false);
             output
         });
-        let data = program_dir.join(DATA_FOLDER);
         let bank_starts = Arc::new(AtomicU64::new(0));
         let mut bank_voices: Vec<BankVoice> = Vec::new();
         let mut attach = |mut voice: Voice| {
@@ -165,12 +162,12 @@ impl Engine {
             })
         };
         let tap = output.as_ref().and_then(|_| {
-            let loaded = Voice::load(&data.join(TAP_SAMPLE), volumes.tap)
+            let loaded = Voice::from_wav_bytes(TAP_WAV, volumes.tap)
                 .unwrap_or_else(|| Voice::from_mono(synthesize_tap(), SYNTH_RATE, volumes.tap));
             attach(loaded)
         });
         let (metronome, metronome_accent) = if output.is_some() {
-            if let Some(loaded) = Voice::load(&data.join(METRONOME_SAMPLE), volumes.metronome) {
+            if let Some(loaded) = Voice::from_wav_bytes(METRONOME_WAV, volumes.metronome) {
                 (attach(loaded), None)
             } else {
                 let beat = attach(Voice::from_mono(synthesize_metronome(false), SYNTH_RATE, volumes.metronome));
@@ -180,11 +177,8 @@ impl Engine {
         } else {
             (None, None)
         };
-        let tap_path = data.join(TAP_SAMPLE);
         let umiguri_se = if output.is_some() {
-            UmiguriSe::ALL.map(|kind| {
-                attach(load_umiguri_se_voice_shared(kind, tap.as_ref(), &tap_path, 0.0))
-            })
+            UmiguriSe::ALL.map(|kind| attach(load_umiguri_se_voice_shared(kind, tap.as_ref(), 0.0)))
         } else {
             [const { None }; UmiguriSe::COUNT]
         };
@@ -234,7 +228,8 @@ impl Engine {
     /// Plays the metronome's sound, using the downbeat accent when `accent` is true and the
     /// built-in synthesized metronome is active.
     pub fn metronome_beat(&self, accent: bool) {
-        let voice = if accent { self.metronome_accent.as_ref().or(self.metronome.as_ref()) } else { self.metronome.as_ref() };
+        let voice =
+            if accent { self.metronome_accent.as_ref().or(self.metronome.as_ref()) } else { self.metronome.as_ref() };
         if let Some(voice) = voice {
             voice.restart();
         }
@@ -343,19 +338,6 @@ struct Voice {
 }
 
 impl Voice {
-    /// The sound in the file at `path`, decoded, or `None` when it cannot be read.
-    fn load(path: &Path, volume: f32) -> Option<Self> {
-        let decoder = open(path)?;
-        let (channels, rate) = (decoder.channels(), decoder.sample_rate());
-        let samples: Arc<[f32]> = decoder.collect();
-        let state = Arc::new(VoiceState {
-            starts: AtomicU64::new(0),
-            volume: AtomicU32::new(volume.to_bits()),
-            bank_starts: None,
-        });
-        Some(Self { samples, channels, rate, state })
-    }
-
     /// Shares decoded PCM buffers with an existing voice under a fresh trigger/volume state.
     fn clone_shared(&self, volume: f32) -> Self {
         Self {
@@ -719,7 +701,7 @@ fn synthesize_metronome(accent: bool) -> Vec<f32> {
 /// Loads a UMIGURI gameplay SE voice from its embedded WAV, falling back to a shared copy of the
 /// editor's `tap` voice for AIR sound effects (avoiding redundant `tap.wav` decodes) or synthesis
 /// when the shipped WAV is a silent placeholder stub (e.g. `ExTap.wav` in UMIGURI NEXT).
-fn load_umiguri_se_voice_shared(kind: UmiguriSe, shared_tap: Option<&Voice>, editor_tap_path: &Path, volume: f32) -> Voice {
+fn load_umiguri_se_voice_shared(kind: UmiguriSe, shared_tap: Option<&Voice>, volume: f32) -> Voice {
     if let Some(voice) = Voice::from_wav_bytes(kind.embedded_wav(), volume) {
         return voice;
     }
@@ -727,7 +709,7 @@ fn load_umiguri_se_voice_shared(kind: UmiguriSe, shared_tap: Option<&Voice>, edi
         if let Some(tap) = shared_tap {
             return tap.clone_shared(volume);
         }
-        if let Some(voice) = Voice::load(editor_tap_path, volume) {
+        if let Some(voice) = Voice::from_wav_bytes(TAP_WAV, volume) {
             return voice;
         }
         return Voice::from_mono(synthesize_tap(), SYNTH_RATE, volume);
@@ -736,8 +718,8 @@ fn load_umiguri_se_voice_shared(kind: UmiguriSe, shared_tap: Option<&Voice>, edi
 }
 
 #[cfg(test)]
-fn load_umiguri_se_voice(kind: UmiguriSe, editor_tap_path: &Path, volume: f32) -> Voice {
-    load_umiguri_se_voice_shared(kind, None, editor_tap_path, volume)
+fn load_umiguri_se_voice(kind: UmiguriSe, volume: f32) -> Voice {
+    load_umiguri_se_voice_shared(kind, None, volume)
 }
 
 /// Synthesizes a distinct, crisp UMIGURI gameplay SE waveform at [`SYNTH_RATE`].
@@ -771,9 +753,8 @@ fn synthesize_umiguri_se(kind: UmiguriSe) -> Vec<f32> {
             UmiguriSe::Guide => (TAU * 1850.0 * t).sin() * (-t / 0.006).exp(),
             UmiguriSe::Tap => (TAU * 1600.0 * t).sin() * (-t / 0.010).exp(),
             UmiguriSe::ExTap => {
-                let chime = (TAU * 1760.0 * t).sin() * 0.45
-                    + (TAU * 2637.0 * t).sin() * 0.35
-                    + (TAU * 3520.0 * t).sin() * 0.25;
+                let chime =
+                    (TAU * 1760.0 * t).sin() * 0.45 + (TAU * 2637.0 * t).sin() * 0.35 + (TAU * 3520.0 * t).sin() * 0.25;
                 chime * (-t / 0.036).exp() + noise * (-t / 0.012).exp() * 0.22
             }
             UmiguriSe::Flick => {
@@ -790,9 +771,8 @@ fn synthesize_umiguri_se(kind: UmiguriSe) -> Vec<f32> {
                 phase.sin() * (-t / 0.028).exp() * 0.65 + noise * (-t / 0.020).exp() * 0.2
             }
             UmiguriSe::AirAction | UmiguriSe::AirCrush => {
-                let chord = (TAU * 1318.5 * t).sin() * 0.45
-                    + (TAU * 1975.5 * t).sin() * 0.35
-                    + (TAU * 2637.0 * t).sin() * 0.25;
+                let chord =
+                    (TAU * 1318.5 * t).sin() * 0.45 + (TAU * 1975.5 * t).sin() * 0.35 + (TAU * 2637.0 * t).sin() * 0.25;
                 chord * (-t / 0.038).exp()
             }
             UmiguriSe::Attack => (TAU * 620.0 * t).sin() * (-t / 0.014).exp() + noise * (-t / 0.005).exp() * 0.15,
@@ -893,7 +873,8 @@ mod tests {
 
     #[test]
     fn voice_plays_through_stereo_48khz_mixer_after_silence() {
-        let (mixer, mut out) = rodio::mixer::mixer(NonZero::new(2).expect("stereo"), NonZero::new(48_000).expect("48kHz"));
+        let (mixer, mut out) =
+            rodio::mixer::mixer(NonZero::new(2).expect("stereo"), NonZero::new(48_000).expect("48kHz"));
         let voice = Voice::from_mono(synthesize_tap(), SYNTH_RATE, 0.35);
         mixer.add(voice.source());
         // Pull initial silence as the audio callback thread does before any note fires.
@@ -906,27 +887,19 @@ mod tests {
     }
 
     #[test]
-    fn shipped_wav_samples_decode_when_present() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../research/margrete");
-        for name in [super::TAP_SAMPLE, super::METRONOME_SAMPLE] {
-            let path = root.join(super::DATA_FOLDER).join(name);
-            if path.is_file() {
-                let loaded = Voice::load(&path, 0.35).expect("shipped WAV sample decodes");
-                assert!(!loaded.samples.is_empty(), "{name} has samples");
-                let peak = loaded.samples.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
-                assert!(peak > 0.05, "{name} has audible signal (peak {peak})");
-            }
+    fn built_in_margrete_samples_decode() {
+        for (name, bytes) in [("tap.wav", super::TAP_WAV), ("met2.wav", super::METRONOME_WAV)] {
+            let loaded = Voice::from_wav_bytes(bytes, 0.35).expect("built-in WAV sample decodes");
+            assert!(!loaded.samples.is_empty(), "{name} has samples");
+            let peak = loaded.samples.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+            assert!(peak > 0.05, "{name} has audible signal (peak {peak})");
         }
     }
 
     #[test]
     fn embedded_umiguri_wav_samples_decode() {
-        let tap_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../research/margrete")
-            .join(super::DATA_FOLDER)
-            .join(super::TAP_SAMPLE);
         for kind in super::UmiguriSe::ALL {
-            let voice = super::load_umiguri_se_voice(kind, &tap_path, 0.5);
+            let voice = super::load_umiguri_se_voice(kind, 0.5);
             assert!(!voice.samples.is_empty(), "{kind:?} has samples");
             let peak = voice.samples.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
             assert!(peak > 0.1, "{kind:?} has audible signal (peak {peak})");

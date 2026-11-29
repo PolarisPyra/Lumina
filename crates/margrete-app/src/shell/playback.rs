@@ -21,7 +21,7 @@ use margrete_model::{Chart, Note, Tick};
 use super::Shell;
 use super::panes::PaneKind;
 use crate::layout::bottom_margin;
-use crate::settings::{self, Settings};
+use crate::settings::Settings;
 
 /// Playback clock poll interval (~120 Hz for smooth 120 FPS UMIGURI viewport pacing).
 const TIMER_INTERVAL: Duration = Duration::from_micros(8_333);
@@ -50,12 +50,70 @@ pub(super) enum PlayFrom {
     CursorAtSpeed,
 }
 
+/// The display refresh period assumed until frames have been timed, in seconds.
+const DEFAULT_FRAME_PERIOD: f64 = 1.0 / 120.0;
+/// The refresh periods the frame clock accepts, in seconds (30 Hz to 480 Hz).
+const FRAME_PERIOD_RANGE: (f64, f64) = (1.0 / 480.0, 1.0 / 30.0);
+/// How fast the frame clock's period follows the measured frame interval.
+const FRAME_PERIOD_GAIN: f64 = 0.02;
+/// How fast the frame clock closes its distance to the real clock, per frame.
+const FRAME_PULL_GAIN: f64 = 0.05;
+/// The distance to the real clock, in frame periods, past which the frame clock jumps to it.
+const FRAME_SNAP_PERIODS: f64 = 4.0;
+
+/// A clock for animation that advances by one display refresh period per frame.
+///
+/// The compositor delivers frame callbacks a few milliseconds early or late, while the frames
+/// themselves are shown at even intervals. Animating by the time read at each callback turns
+/// that delivery jitter into uneven motion; this clock instead steps by the measured refresh
+/// period and only drifts gently toward the real clock, so it stays in sync with the audio.
+#[derive(Debug, Clone, Copy)]
+struct FrameClock {
+    /// The measured refresh period, in seconds.
+    period: f64,
+    /// The smoothed time, in seconds.
+    time: f64,
+    /// The real time of the previous frame, in seconds.
+    last_real: f64,
+}
+
+impl FrameClock {
+    /// A clock starting at `real` seconds.
+    fn new(real: f64) -> Self {
+        Self { period: DEFAULT_FRAME_PERIOD, time: real, last_real: real }
+    }
+
+    /// Advances by one frame shown at `real` seconds and returns the smoothed time.
+    fn tick(&mut self, real: f64) -> f64 {
+        let interval = real - self.last_real;
+        self.last_real = real;
+        if interval > self.period * FRAME_SNAP_PERIODS {
+            // Frames stopped for a while (a hidden window, a stall): start over from the real clock.
+            self.time = real;
+            return self.time;
+        }
+        // Early and late callbacks average out, so the mean interval is the refresh period.
+        let (shortest, longest) = FRAME_PERIOD_RANGE;
+        self.period = (self.period + (interval - self.period) * FRAME_PERIOD_GAIN).clamp(shortest, longest);
+        self.time += self.period;
+        let error = real - self.time;
+        if error.abs() > self.period * FRAME_SNAP_PERIODS {
+            self.time = real;
+        } else {
+            self.time += error * FRAME_PULL_GAIN;
+        }
+        self.time
+    }
+}
+
 /// A playback in progress.
 #[derive(Debug)]
 pub(super) struct Playback {
     session: Session,
     started: Instant,
     last_step: Instant,
+    /// Smooths the time the 3D view animates by while display frames drive the playback.
+    frame_clock: FrameClock,
     /// Most recent vsync-driven `advance_playback_frame` call, so the 120 Hz timer avoids
     /// redundant off-vsync repaints and double `step_umiguri` updates while the window presents.
     last_vsync: Option<Instant>,
@@ -220,7 +278,7 @@ impl Shell {
         };
         let music = self.music_path();
         let settings = &self.settings;
-        let engine = self.engine.get_or_insert_with(|| Engine::open(&settings::app_dir(), volumes(settings)));
+        let engine = self.engine.get_or_insert_with(|| Engine::open(volumes(settings)));
         let length = engine.load_music(music.as_deref());
         let rules = Rules::for_chart(&self.chart, settings.force_fixed_judgment);
         let mut schedule = Schedule::new(&self.chart, Tick(start), rules, length.map(|length| Music { length }));
@@ -237,6 +295,7 @@ impl Shell {
             session,
             started: now,
             last_step: now,
+            frame_clock: FrameClock::new(0.0),
             last_vsync: None,
             start_secs,
             rate,
@@ -266,7 +325,7 @@ impl Shell {
                 .as_ref()
                 .and_then(|p| p.last_vsync)
                 .is_some_and(|t| t.elapsed() < Duration::from_millis(25));
-        let repaint = self.step_playback(!vsync_driving);
+        let repaint = self.step_playback(!vsync_driving, false);
         if repaint && (!vsync_driving || self.playback.is_none()) {
             cx.notify();
         }
@@ -282,7 +341,7 @@ impl Shell {
             if let Some(playback) = &mut self.playback {
                 playback.last_vsync = Some(Instant::now());
             }
-            self.step_playback(true);
+            self.step_playback(true, true);
             if self.playback.is_some() {
                 window.request_animation_frame();
             }
@@ -290,26 +349,37 @@ impl Shell {
     }
 
     /// Steps audio cues, the 3D view and the play line to now; returns whether to repaint.
-    fn step_playback(&mut self, update_umiguri: bool) -> bool {
+    ///
+    /// `on_frame` says a display frame callback drives this step, so the 3D view animates by the
+    /// frame clock instead of the callback's own, jittery, arrival time.
+    fn step_playback(&mut self, update_umiguri: bool, on_frame: bool) -> bool {
         let (metronome, high_performance) = (self.metronome, self.settings.play_high_performance);
         let umiguri_open = self.panes.is_shown(PaneKind::Umiguri);
         let (step, dt, visual_time) = {
             let Some(playback) = &mut self.playback else { return false };
             let now = Instant::now();
-            let dt = if update_umiguri {
-                let d = now.duration_since(playback.last_step).as_secs_f64();
-                playback.last_step = now;
-                d
-            } else {
-                0.0
-            };
-            let elapsed_dur = playback.started.elapsed();
+            let elapsed_dur = now.duration_since(playback.started);
             let elapsed = i64::try_from(elapsed_dur.as_millis()).unwrap_or(i64::MAX);
             let step = playback.session.advance(elapsed, metronome, high_performance);
-            // Monotonic `f64` clock free of 1ms / `f32` quantization jitter.
-            let visual_time =
-                (playback.start_secs + elapsed_dur.as_secs_f64() * f64::from(playback.rate)).max(playback.time);
-            playback.time = visual_time;
+            // Audio cues above follow the real clock; the picture follows the frame clock.
+            let real = elapsed_dur.as_secs_f64();
+            // Only the step that feeds the 3D view moves its time: while frames drive, the timer
+            // still runs for the audio cues and must not pull the picture onto the real clock.
+            let (dt, visual_time) = if update_umiguri {
+                let shown = if on_frame { playback.frame_clock.tick(real) } else { real };
+                // Monotonic `f64` clock free of 1ms / `f32` quantization jitter.
+                let visual_time = (playback.start_secs + shown * f64::from(playback.rate)).max(playback.time);
+                let dt = if on_frame {
+                    (visual_time - playback.time) / f64::from(playback.rate)
+                } else {
+                    now.duration_since(playback.last_step).as_secs_f64()
+                };
+                playback.last_step = now;
+                playback.time = visual_time;
+                (dt, visual_time)
+            } else {
+                (0.0, playback.time)
+            };
             (step, dt, visual_time)
         };
         if let Some(engine) = &self.engine {
@@ -378,7 +448,7 @@ impl Shell {
     /// Plays a one-shot preview of the hitsound (Note SE) at the current volume.
     pub(super) fn preview_tap(&mut self) {
         let vols = volumes(&self.settings);
-        let engine = self.engine.get_or_insert_with(|| Engine::open(&settings::app_dir(), vols));
+        let engine = self.engine.get_or_insert_with(|| Engine::open(vols));
         engine.set_volumes(vols);
         engine.tap();
     }
@@ -386,7 +456,7 @@ impl Shell {
     /// Plays a one-shot preview of the metronome sound at the current volume.
     pub(super) fn preview_metronome(&mut self) {
         let vols = volumes(&self.settings);
-        let engine = self.engine.get_or_insert_with(|| Engine::open(&settings::app_dir(), vols));
+        let engine = self.engine.get_or_insert_with(|| Engine::open(vols));
         engine.set_volumes(vols);
         engine.metronome_beat(true);
     }
@@ -396,7 +466,9 @@ impl Shell {
 mod tests {
     use std::path::Path;
 
-    use super::{MAX_PLAYBACK_GAIN, SPEED_DEFAULT, resolve_music_path, scroll_keeping, speed_position, volumes};
+    use super::{
+        FrameClock, MAX_PLAYBACK_GAIN, SPEED_DEFAULT, resolve_music_path, scroll_keeping, speed_position, volumes,
+    };
     use crate::settings::Settings;
 
     #[test]
@@ -465,5 +537,41 @@ mod tests {
         let mut sched_audio = Schedule::new(&chart, Tick(0), Rules::Current, Some(Music { length: 2.0 }));
         sched_audio.end = playback_end_secs(&chart, Tick(0), sched_audio.end, Some(2.0));
         assert!(sched_audio.end >= 6.5);
+    }
+    /// Frame callbacks alternately late and early, as measured on a 120 Hz display, must not
+    /// show in the animation time: every step stays within a small fraction of a refresh period.
+    #[test]
+    fn frame_clock_evens_out_callback_jitter() {
+        let period = 1.0 / 120.0;
+        let mut clock = FrameClock::new(0.0);
+        let mut previous = 0.0;
+        let mut worst: f64 = 0.0;
+        for frame in 1..=600 {
+            // Every eighth callback comes 5 ms late; the one after it is on time again.
+            let late = if frame % 8 == 0 { 0.005 } else { 0.0 };
+            let real = f64::from(frame) * period + late;
+            let time = clock.tick(real);
+            if frame > 120 {
+                worst = worst.max((time - previous - period).abs());
+                assert!((real - time).abs() < period, "the clock strays from the real one at frame {frame}");
+            }
+            previous = time;
+        }
+        assert!(worst < period * 0.05, "steps vary by {worst} s");
+    }
+
+    #[test]
+    fn frame_clock_learns_the_refresh_rate_and_restarts_after_a_gap() {
+        let period = 1.0 / 60.0;
+        let mut clock = FrameClock::new(0.0);
+        let mut real = 0.0;
+        for _ in 0..600 {
+            real += period;
+            clock.tick(real);
+        }
+        assert!((clock.period - period).abs() < period * 0.01);
+        assert!((clock.time - real).abs() < period * 0.1);
+        real += 2.0;
+        assert!((clock.tick(real) - real).abs() < f64::EPSILON);
     }
 }

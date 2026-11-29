@@ -1,0 +1,12 @@
+#Licenses
+## tap.wav
+Original name: TAMBOURINE.wav
+Author: phwguitar
+Original URL: https://freesound.org/people/phwguitar/sounds/69490/
+License: CC BY 3.0 https://creativecommons.org/licenses/by/3.0/
+
+## met2.wav
+Original name: metronome 2 16bitmono.wav
+Author: pushkin
+Original URL: https://freesound.org/people/pushkin/sounds/445370/
+License: CC0 1.0 https://creativecommons.org/publicdomain/zero/1.0/
