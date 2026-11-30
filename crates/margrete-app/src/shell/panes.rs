@@ -35,7 +35,7 @@ use margrete_model::{Chart, MAX_AIR_HEIGHT, Tick};
 use super::{Command, ICON, Shell};
 use crate::front_view::{self, FrontView};
 use crate::i18n;
-use crate::kit::{TypeScale as _, radius, size, ui};
+use crate::kit::{ScrollGutter as _, TypeScale as _, radius, size, ui};
 use crate::note_filter::{self, NoteFilter};
 use crate::overview::{self, Overview};
 use crate::palette;
@@ -719,6 +719,7 @@ impl Shell {
                 .size_full()
                 .flex()
                 .flex_col()
+                .scroll_gutter()
                 .children(rows)
                 .track_scroll(&self.panes.list_scroll)
                 .overflow_y_scrollbar(),

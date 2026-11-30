@@ -50,7 +50,7 @@ use margrete_model::{Chart, ChartMeta, Difficulty, FIELD_LANES, Note};
 use super::playback::resolve_music_path;
 use super::{Shell, apply_tags_to_meta, stored_bgm_path, update_default_bpm_event};
 use crate::i18n;
-use crate::kit::{self, ActionButton as _, TypeScale as _, radius, size, ui};
+use crate::kit::{self, ActionButton as _, ScrollGutter as _, TypeScale as _, radius, size, ui};
 use crate::palette;
 
 /// Dialog title (string 126, "Edit chart property").
@@ -1119,8 +1119,8 @@ impl PropertyDialog {
             .underline()
             .small()
             .selected_index(self.tab as usize)
-            .child(KitTab::new().label(i18n::dialog(106, "Basic Info")))
-            .child(KitTab::new().label(i18n::dialog(320, "Comments")))
+            .child(KitTab::new().label(i18n::dialog(106, "Basic Info")).cursor_pointer())
+            .child(KitTab::new().label(i18n::dialog(320, "Comments")).cursor_pointer())
             .on_click(cx.listener(|this, index: &usize, window, cx| {
                 this.tab = if *index == 0 { Tab::BasicInfo } else { Tab::Comments };
                 let handle = match this.tab {
@@ -1342,14 +1342,17 @@ impl Focusable for PropertyDialog {
 impl Render for PropertyDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match self.tab {
-            Tab::BasicInfo => v_flex()
-                .id("prop-body")
-                .flex_1()
-                .min_h_0()
-                .py_6()
-                .child(self.render_basic_info(cx))
-                .overflow_y_scrollbar()
-                .into_any_element(),
+            Tab::BasicInfo => kit::dialog_scroll(
+                v_flex()
+                    .id("prop-body")
+                    .flex_1()
+                    .min_h_0()
+                    .py_6()
+                    .scroll_gutter()
+                    .child(self.render_basic_info(cx))
+                    .overflow_y_scrollbar(),
+            )
+            .into_any_element(),
             Tab::Comments => {
                 v_flex().flex_1().min_h_0().py_6().child(Textarea::new(&self.comment).h_full()).into_any_element()
             }

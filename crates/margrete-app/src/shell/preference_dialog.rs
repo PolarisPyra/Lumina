@@ -30,7 +30,7 @@ use umiguri::{FieldInfo, FieldLines, JudgeDetail, JudgePos, JudgeSeCond, Umiguri
 use super::Shell;
 use super::playback::{VOLUME_RANGE, volume_position};
 use crate::i18n::{self, Language};
-use crate::kit::{ActionButton as _, TypeScale as _, size, ui};
+use crate::kit::{self, ActionButton as _, ScrollGutter as _, TypeScale as _, size, ui};
 use crate::settings::Settings;
 
 /// OK button string (542) and Convert options (strings 569..571).
@@ -453,9 +453,9 @@ impl PreferenceDialog {
             .small()
             .selected_index(self.tab.index())
             .children([
-                TabItem::new().label(i18n::dialog(330, "General")),
-                TabItem::new().label(i18n::dialog(331, "Play")),
-                TabItem::new().label("UMIGURI"),
+                TabItem::new().label(i18n::dialog(330, "General")).cursor_pointer(),
+                TabItem::new().label(i18n::dialog(331, "Play")).cursor_pointer(),
+                TabItem::new().label("UMIGURI").cursor_pointer(),
             ])
             .on_click(cx.listener(|this, ix: &usize, _, cx| {
                 if let Some(&tab) = Tab::ORDER.get(*ix) {
@@ -838,7 +838,9 @@ impl Render for PreferenceDialog {
             Tab::General => self.render_general_tab(cx).into_any_element(),
             Tab::Umiguri => self.render_umiguri_tab(cx).into_any_element(),
         };
-        let body = v_flex().id("pref-body").flex_1().min_h_0().py_6().child(content).overflow_y_scrollbar();
+        let body = kit::dialog_scroll(
+            v_flex().id("pref-body").flex_1().min_h_0().py_6().scroll_gutter().child(content).overflow_y_scrollbar(),
+        );
         v_flex()
             .id("preference-dialog")
             .flex_1()

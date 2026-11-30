@@ -39,7 +39,7 @@ use margrete_script::{
 
 use super::Shell;
 use crate::i18n;
-use crate::kit::{ActionButton as _, TypeScale as _, radius, size as sizes, ui};
+use crate::kit::{ActionButton as _, ScrollGutter as _, TypeScale as _, radius, size as sizes, ui};
 use crate::settings;
 
 /// Title of the dialog (template 514).
@@ -681,7 +681,7 @@ impl ScriptDialog {
             .border_color(ui().border)
             .bg(ui().raised)
             .overflow_y_scrollbar()
-            .child(v_flex().p_2().gap_1().children(rows));
+            .child(v_flex().p_2().scroll_gutter().gap_1().children(rows));
         let settings = v_flex()
             .flex_1()
             .min_w_0()

@@ -72,6 +72,13 @@ pub(crate) mod size {
     pub(crate) const PANEL_H: f32 = 600.0;
     /// Room a panel dialog leaves around its body: the window margins, the title and padding.
     pub(crate) const PANEL_CHROME_H: f32 = 140.0;
+    /// Width of a scrollbar's track; the thumb is a 4px pill inside it, 6px while dragged.
+    pub(crate) const SCROLLBAR: f32 = 14.0;
+    /// Room kept clear beside scrolling content for the scrollbar: the thumb sits at its far
+    /// edge, leaving about 15px between it and the content.
+    pub(crate) const SCROLL_GUTTER: f32 = 24.0;
+    /// The kit dialog's own side padding, which a dialog's scrollbar sits in.
+    pub(crate) const DIALOG_PADDING: f32 = 16.0;
 }
 
 /// Corner radii, in pixels.
@@ -458,6 +465,27 @@ pub(crate) fn apply_theme(cx: &mut App) {
         c.scrollbar_thumb = ui.border_strong;
         c.scrollbar_thumb_hover = ui.text_muted;
     });
+    slim_scrollbars(cx);
+}
+
+/// Narrows every scrollbar to [`size::SCROLLBAR`] with a pill thumb.
+///
+/// The scrollbar paints from the kit's base theme, which [`Theme::update`] rebuilds from the kit
+/// theme with a 16px track, so this runs after it and edits the rebuilt copy.
+fn slim_scrollbars(cx: &mut App) {
+    let track = px(size::SCROLLBAR);
+    let base = gpui::base::Theme::global_mut(cx);
+    let styles = base
+        .scrollbar
+        .styles()
+        .clone()
+        .track(|style| style.width(track))
+        .track_hover(|style| style.width(track))
+        .track_active(|style| style.width(track))
+        .thumb(|style| style.width(px(4.0)).inset(px(5.0)).radius(px(2.0)))
+        .thumb_hover(|style| style.width(px(4.0)).inset(px(5.0)).radius(px(2.0)))
+        .thumb_active(|style| style.width(px(6.0)).inset(px(4.0)).radius(px(3.0)));
+    base.scrollbar = base.scrollbar.clone().with_styles(styles);
 }
 
 /// Opens a window whose root is the kit's [`Root`] around the view `build` makes, focuses that
@@ -524,6 +552,27 @@ impl ActionButton for Button {
     fn action(self) -> Self {
         self.large().px_4().min_w(px(size::ACTION_MIN_W))
     }
+}
+
+/// A scrolling area whose content keeps clear of its scrollbar.
+pub(crate) trait ScrollGutter {
+    /// Pads the content's trailing edge by [`size::SCROLL_GUTTER`], so the overlaid scrollbar
+    /// sits beside the content instead of over it.
+    #[must_use]
+    fn scroll_gutter(self) -> Self;
+}
+
+impl<E: Styled> ScrollGutter for E {
+    fn scroll_gutter(self) -> Self {
+        self.pr(px(size::SCROLL_GUTTER))
+    }
+}
+
+/// Wraps a dialog's scrolling body so it reaches across the dialog's right padding
+/// ([`size::DIALOG_PADDING`]): the scrollbar sits out in that padding, clear of the content. Give
+/// the body [`ScrollGutter::scroll_gutter`] too.
+pub(crate) fn dialog_scroll(body: impl IntoElement) -> gpui::Div {
+    div().flex_1().min_h_0().flex().flex_col().mr(-px(size::DIALOG_PADDING)).child(body)
 }
 
 /// Opens `view` in `window` as a centred kit dialog, sized as `spec` describes.
