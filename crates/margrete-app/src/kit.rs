@@ -66,6 +66,9 @@ pub(crate) mod size {
     pub(crate) const DIALOG_MD: f32 = 480.0;
     /// Width of a large dialog.
     pub(crate) const DIALOG_LG: f32 = 640.0;
+    /// Height of every dialog form field (text, number, dropdown: the kit's medium size), of a
+    /// dialog action button and of a form row, so switches line up with the fields around them.
+    pub(crate) const FIELD: f32 = 32.0;
     /// Narrowest a dialog action button gets, so OK, Cancel and their neighbours match.
     pub(crate) const ACTION_MIN_W: f32 = 88.0;
     /// Body height of a panel dialog (tabbed forms and previews); a shorter window shrinks it.
@@ -550,7 +553,7 @@ pub(crate) trait ActionButton {
 
 impl ActionButton for Button {
     fn action(self) -> Self {
-        self.large().px_4().min_w(px(size::ACTION_MIN_W))
+        self.large().h(px(size::FIELD)).px_4().min_w(px(size::ACTION_MIN_W))
     }
 }
 

@@ -209,9 +209,12 @@ fn section(title: &'static str) -> Div {
 }
 
 /// A setting: its label, and optionally a description, on the left and its control on the right.
+/// Every row is at least a field tall ([`size::FIELD`]) with its control centred, so a switch
+/// sits on the same line as the fields in the rows around it.
 fn setting_row(label: &str, description: Option<&'static str>, control: impl IntoElement) -> Div {
     h_flex()
         .w_full()
+        .min_h(px(size::FIELD))
         .gap_4()
         .justify_between()
         .child(
@@ -554,12 +557,12 @@ impl PreferenceDialog {
                     .child(setting_row(
                         i18n::dialog(330, "Show the number of &recent files:"),
                         None,
-                        Input::new(&self.mru_input).small().w(px(NUMBER_WIDTH)).tabular(),
+                        Input::new(&self.mru_input).w(px(NUMBER_WIDTH)).tabular(),
                     ))
                     .child(setting_row(
                         i18n::dialog(330, "&Convert to UMIGURI NEXT format:"),
                         None,
-                        Select::new(&self.convert_select).small().w(px(VALUE_WIDTH)),
+                        Select::new(&self.convert_select).w(px(VALUE_WIDTH)),
                     ))
                     .child(Self::switch_row(
                         "pref-pretty",
@@ -575,7 +578,7 @@ impl PreferenceDialog {
                     .child(setting_row(
                         i18n::dialog(330, "&Default chart designer name:"),
                         None,
-                        Input::new(&self.designer_input).small().w(px(NAME_WIDTH)),
+                        Input::new(&self.designer_input).w(px(NAME_WIDTH)),
                     ))
                     .child(Self::switch_row(
                         "pref-ghost",
@@ -631,7 +634,7 @@ impl PreferenceDialog {
     /// The UMIGURI list option at `ix` of [`umiguri_choices`] as a select row.
     fn choice_row(&self, ix: usize) -> Option<Div> {
         let (choice, select) = self.choice_selects.get(ix)?;
-        Some(setting_row(choice.label, None, Select::new(select).id(choice.id).small().w(px(VALUE_WIDTH))))
+        Some(setting_row(choice.label, None, Select::new(select).id(choice.id).w(px(VALUE_WIDTH))))
     }
 
     #[expect(clippy::too_many_lines, reason = "lays out every UMIGURI preference row")]
@@ -797,7 +800,7 @@ impl PreferenceDialog {
                 h_flex()
                     .w_full()
                     .gap_2()
-                    .child(Input::new(&self.keymap_input).small().flex_1().type_mono())
+                    .child(Input::new(&self.keymap_input).flex_1().type_mono())
                     .child(reset_keymap),
             )
             .children(error.map(crate::kit::field_error))

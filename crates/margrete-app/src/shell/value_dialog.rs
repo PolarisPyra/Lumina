@@ -24,7 +24,7 @@ use std::fmt;
 use gpui::component::button::{Button, ButtonVariants as _};
 use gpui::component::dialog::DialogFooter;
 use gpui::component::input::{InputEvent, InputState, NumberInput, NumberInputEvent, StepAction};
-use gpui::component::{Sizable as _, v_flex};
+use gpui::component::v_flex;
 use gpui::{
     App, Entity, FocusHandle, Focusable, KeyDownEvent, SharedString, Subscription, WeakEntity, Window, div, prelude::*,
 };
@@ -280,7 +280,7 @@ impl Render for ValueDialog {
         let field = v_flex()
             .gap_2()
             .child(div().type_meta().child(self.kind.prompt()))
-            .child(NumberInput::new(&self.field).small().tabular())
+            .child(NumberInput::new(&self.field).tabular())
             .children(self.error.clone().map(crate::kit::field_error));
         let footer = DialogFooter::new()
             .child(

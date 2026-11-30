@@ -1170,7 +1170,12 @@ impl PropertyDialog {
     }
 
     /// A labelled row of the form: the name on the left, the control filling the rest.
+    ///
+    /// The label is centred on the row's first line, a field's height ([`size::FIELD`]), and
+    /// wraps inside its column instead of running under the control; a shorter control, such as a
+    /// switch, is centred on that line too.
     fn field_row(label: &'static str, control: impl IntoElement) -> Div {
+        let line = px(size::FIELD);
         h_flex()
             .w_full()
             .gap_4()
@@ -1179,14 +1184,14 @@ impl PropertyDialog {
                 div()
                     .w(px(LABEL_WIDTH))
                     .flex_shrink_0()
-                    .min_h(px(size::CONTROL))
+                    .min_h(line)
                     .flex()
                     .items_center()
                     .type_body()
                     .text_color(ui().text_secondary)
-                    .child(label),
+                    .child(div().flex_1().min_w_0().child(label)),
             )
-            .child(v_flex().flex_1().min_w_0().gap_1().child(control))
+            .child(v_flex().flex_1().min_w_0().min_h(line).justify_center().gap_1().child(control))
     }
 
     fn render_row(&self, row: Row, cx: &mut Context<Self>) -> AnyElement {
@@ -1219,7 +1224,7 @@ impl PropertyDialog {
                 .min_w_0()
                 .gap_2()
                 .child(div().type_meta().child(prop.label()))
-                .children(self.input(prop).map(|state| Input::new(state).small().flex_1()))
+                .children(self.input(prop).map(|state| Input::new(state).flex_1()))
         };
         Self::field_row(
             Row::BgmPreviewRange.label(),
@@ -1262,14 +1267,13 @@ impl PropertyDialog {
                 }))
                 .into_any_element(),
             EditorKind::StrictCombo if prop == Prop::Difficulty => {
-                Select::new(&self.difficulty).small().w_full().into_any_element()
+                Select::new(&self.difficulty).w_full().into_any_element()
             }
-            EditorKind::StrictCombo => Select::new(&self.field_color).small().w_full().into_any_element(),
+            EditorKind::StrictCombo => Select::new(&self.field_color).w_full().into_any_element(),
             EditorKind::Text | EditorKind::Int | EditorKind::Float | EditorKind::EditableCombo | EditorKind::File => {
                 let Some(state) = self.input(prop) else { return div().into_any_element() };
                 let is_file = prop.editor() == EditorKind::File;
                 let input = Input::new(state)
-                    .small()
                     .flex_1()
                     .cleanable(is_file)
                     .when_some(self.render_options_button(prop, cx), Input::suffix);

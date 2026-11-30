@@ -325,9 +325,9 @@ impl BpmDialog {
                     .w_full()
                     .gap_2()
                     .child(row_label(i18n::ui("Range", "範囲")))
-                    .child(Input::new(&self.min_input).small().tabular().w(px(RANGE_INPUT_WIDTH)))
+                    .child(Input::new(&self.min_input).tabular().w(px(RANGE_INPUT_WIDTH)))
                     .child(div().type_meta().child("–"))
-                    .child(Input::new(&self.max_input).small().tabular().w(px(RANGE_INPUT_WIDTH)))
+                    .child(Input::new(&self.max_input).tabular().w(px(RANGE_INPUT_WIDTH)))
                     .child(div().flex_1().type_caption().child("BPM"))
                     .child(
                         Button::new("bpm-reanalyze")

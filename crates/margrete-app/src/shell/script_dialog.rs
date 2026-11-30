@@ -603,17 +603,11 @@ impl ScriptDialog {
             Control::Beat { measures, numerator, divisions, .. } => {
                 let mark = |text: &'static str| div().flex_shrink_0().text_color(ui().text_muted).child(text);
                 line.child(row_label())
-                    .child(NumberInput::new(&measures.field).flex_1().small().tabular())
+                    .child(NumberInput::new(&measures.field).flex_1().tabular())
                     .child(mark(":"))
-                    .child(NumberInput::new(&numerator.field).flex_1().small().tabular())
+                    .child(NumberInput::new(&numerator.field).flex_1().tabular())
                     .child(mark("/"))
-                    .child(
-                        Select::new(divisions)
-                            .id(("script-division", row))
-                            .flex_1()
-                            .small()
-                            .menu_max_h(px(MENU_HEIGHT)),
-                    )
+                    .child(Select::new(divisions).id(("script-division", row)).flex_1().menu_max_h(px(MENU_HEIGHT)))
                     .into_any_element()
             }
         }
@@ -687,7 +681,7 @@ impl ScriptDialog {
             .min_w_0()
             .gap_2()
             .child(label(i18n::dialog(514, "&Script:")))
-            .child(Select::new(&self.script_box).id("script-select").small().menu_max_h(px(MENU_HEIGHT)))
+            .child(Select::new(&self.script_box).id("script-select").menu_max_h(px(MENU_HEIGHT)))
             .child(panel);
         let preview = v_flex().gap_2().child(label(i18n::dialog(514, "Preview:"))).child(self.render_preview(cx));
         h_flex().items_stretch().gap_4().child(settings).child(preview).into_any_element()

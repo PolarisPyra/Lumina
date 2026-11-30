@@ -471,7 +471,7 @@ impl FractionDialog {
                 Self::show_entry(&down_field, entry, window, cx);
                 cx.stop_propagation();
             })
-            .child(Input::new(field).small().disabled(!enabled).suffix(drop_down))
+            .child(Input::new(field).disabled(!enabled).suffix(drop_down))
     }
 
     /// The numerator and the denominator on one line, with a slash between them.
@@ -484,7 +484,7 @@ impl FractionDialog {
             Denominator::List(list) => div()
                 .flex_1()
                 .min_w_0()
-                .child(Select::new(list).small().w_full().menu_max_h(px(LIST_MAX_HEIGHT)).disabled(!self.combos))
+                .child(Select::new(list).w_full().menu_max_h(px(LIST_MAX_HEIGHT)).disabled(!self.combos))
                 .into_any_element(),
         };
         h_flex()

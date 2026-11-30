@@ -22,7 +22,7 @@ use gpui::component::button::{Button, ButtonVariants as _};
 use gpui::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui::component::dialog::DialogFooter;
 use gpui::component::input::{Input, InputEvent, InputState};
-use gpui::component::{Sizable as _, h_flex, v_flex};
+use gpui::component::{h_flex, v_flex};
 use gpui::{
     App, Entity, FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton, Subscription, Window, div, prelude::*, px,
     rgb,
@@ -329,8 +329,8 @@ impl Render for BookmarkDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let fields = v_flex()
             .gap_4()
-            .child(labeled(LABELS[0], div().tabular().child(Input::new(&self.position).small().readonly(true))))
-            .child(labeled(LABELS[1], Input::new(&self.name).small()))
+            .child(labeled(LABELS[0], div().tabular().child(Input::new(&self.position).readonly(true))))
+            .child(labeled(LABELS[1], Input::new(&self.name)))
             .child(labeled(LABELS[2], self.render_swatches(window, cx)));
         let confirm = match self.mode {
             Mode::Insert => i18n::dialog(536, "Insert"),

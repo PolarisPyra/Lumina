@@ -20,7 +20,7 @@ use gpui::component::button::{Button, ButtonVariants as _};
 use gpui::component::dialog::DialogFooter;
 use gpui::component::input::{Input, InputEvent, InputState, NumberInput, NumberInputEvent, StepAction};
 use gpui::component::select::{SearchableVec, Select, SelectEvent, SelectState};
-use gpui::component::{IndexPath, Sizable as _, h_flex, v_flex};
+use gpui::component::{IndexPath, h_flex, v_flex};
 use gpui::{
     AnyElement, App, Bounds, ContentMask, DispatchPhase, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, Subscription, WeakEntity, Window, canvas,
@@ -506,16 +506,15 @@ impl CurveDialog {
     /// The edit field with `index` in [`Self::edits`], or an empty half row for `None`.
     fn render_edit(&self, index: Option<usize>) -> impl IntoElement + use<> {
         div().flex_1().min_w_0().children(index.map(|index| match index {
-            DIVISION => NumberInput::new(&self.edits[index]).small().tabular().into_any_element(),
-            index => Input::new(&self.edits[index]).small().tabular().into_any_element(),
+            DIVISION => NumberInput::new(&self.edits[index]).tabular().into_any_element(),
+            index => Input::new(&self.edits[index]).tabular().into_any_element(),
         }))
     }
 
     /// The column of the Template list and the edit fields.
     fn render_fields(&self) -> impl IntoElement + use<> {
         let edits = [[Some(0), None], [Some(1), Some(2)], [Some(3), Some(4)], [Some(5), None], [Some(DIVISION), None]];
-        let template =
-            Self::render_row(LABELS[0], vec![Select::new(&self.template).small().w_full().into_any_element()]);
+        let template = Self::render_row(LABELS[0], vec![Select::new(&self.template).w_full().into_any_element()]);
         let rows = LABELS[1..].iter().zip(edits).map(|(&label, [left, right])| {
             Self::render_row(
                 label,
