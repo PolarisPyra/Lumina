@@ -41,7 +41,7 @@ use crate::note_filter::NoteFilter;
 use crate::patterns;
 use crate::pen::{self, Grip, NoteType, Pen};
 use crate::reference_images;
-use crate::scrollbar::{self, Part, ScrollBar};
+use crate::scrollbar::{self, Part, ScrollSteps};
 use crate::settings::{self, Settings};
 use crate::single_instance;
 use crate::slide_presets;
@@ -57,6 +57,7 @@ mod bookmarks_dialog;
 mod bpm_dialog;
 mod compat_dialog;
 mod curve_dialog;
+mod customize_dialog;
 mod extension_dialog;
 mod extensions;
 mod image_dialog;
@@ -126,10 +127,6 @@ const SNAPS: [i32; 17] = [640, 480, 320, 240, 160, 120, 80, 60, 40, 30, 20, 15, 
 const EDGE_INTERVAL: Duration = Duration::from_millis(16);
 /// Minimum interval between idle hover hit-tests (~60 FPS) so 1000 Hz mice don't saturate CPU.
 const HOVER_INTERVAL: Duration = Duration::from_millis(16);
-/// How often a held scroll bar button is looked at again (timer `0x6002`, 60 ms).
-const REPEAT_INTERVAL: Duration = Duration::from_millis(60);
-/// Intervals a scroll bar button is held for before it repeats.
-const REPEAT_DELAY: u32 = 5;
 
 /// Width and height of one image of a toolbar bitmap.
 const ICON: (f32, f32) = (16.0, 15.0);
@@ -256,9 +253,7 @@ impl Stretch {
 
     /// Lane edge held fixed during horizontal scaling.
     fn anchor_lane(&self) -> f64 {
-        let Some((left, right)) = self.lane_span else {
-            return 0.0;
-        };
+        let Some((left, right)) = self.lane_span else { return 0.0 };
         if self.handle.left() { f64::from(right) } else { f64::from(left) }
     }
 
@@ -375,17 +370,6 @@ struct ImageDrag {
     offset: i32,
 }
 
-/// A drag of the scroll bar thumb (`CMouseActionScrollVert`).
-#[derive(Debug, Clone, Copy)]
-struct ThumbDrag {
-    /// Horizontal pixel of the press.
-    press_x: i32,
-    /// How far below the top of the thumb it was pressed.
-    grab: i32,
-    /// Scroll position before the press.
-    saved: i32,
-}
-
 /// The commands of the main menu that are implemented.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Command {
@@ -397,7 +381,7 @@ enum Command {
     ImportMusic,
     Save,
     SaveAs,
-    /// File > Chart Property (`P`, 32776): opens the Basic Info / Comments sheet.
+    /// File > Chart Property (`P`, 32776): opens the Basic Info / Comments dialog.
     ChartProperty,
     /// Tools > Preference (32904): opens the General / Play preferences dialog.
     Preferences,
@@ -565,6 +549,16 @@ enum Command {
     NextPane,
     /// View > Toolbars and Docking Windows: shows or hides a docking pane.
     TogglePane(panes::PaneKind),
+    /// View > Toolbars and Docking Windows: shows or hides one of the four toolbars.
+    ToggleToolbar(toolbar::ToolbarId),
+    /// View > Lock Toolbars: keeps the toolbars where they are, so they cannot be hidden or
+    /// rearranged (`LockToolbars`).
+    ToggleLockToolbars,
+    /// View > Toolbars and Docking Windows > Customize…: the dialog that shows and hides the
+    /// toolbars and panes.
+    CustomizeToolbars,
+    /// View > Theme: the dark or the light colour scheme (`Theme`).
+    SetTheme(crate::kit::Mode),
     /// An entry of the open attribute popup, by its id in menu 509.
     Attribute(u16),
     /// Tools > BPM Analyze: estimates the BGM's tempo using `open-bpm`.
@@ -647,7 +641,7 @@ impl Command {
 
 /// The open dialog of the main window, which the editor waits on.
 ///
-/// Dialogs are modals or sheets of gpui-kit inside the main window (`crate::kit::open_dialog`).
+/// Dialogs are centred gpui-kit modals or panels inside the main window (`crate::kit::open_dialog`).
 /// The kit's dialog layer owns the view while it is open, so it is held weakly here and is
 /// released, which clears [`Shell::dialog`], when the dialog closes.
 #[derive(Clone)]
@@ -718,17 +712,17 @@ pub struct Shell {
     export_path: Option<PathBuf>,
     zoom: i32,
     scroll: i32,
-    /// Part of the scroll bar under the pointer.
-    bar_part: Option<Part>,
-    thumb: Option<ThumbDrag>,
-    /// Repeats the click of a held scroll bar button; dropping it stops the repeats.
-    repeat: Option<Task<()>>,
     /// Scrolls the view while a drag is outside it; dropping it stops the scrolling.
     edge_scroll: Option<Task<()>>,
     /// Wheel units not acted on yet (view `+0x3e0`).
     wheel: i32,
     /// Whether Tab is held, which Margrete reads with `GetKeyState` when the wheel turns.
     tab_held: bool,
+    /// Whether Shift is held, as of the last pointer move or modifier change; the Waveform pane
+    /// reads it for its offset mode (string 530).
+    shift_held: bool,
+    /// Whether Alt is held, which shows the menu mnemonics as Windows does.
+    alt_held: bool,
     /// Where the pointer was seen last.
     pointer_at: Point<Pixels>,
     /// Cursor of the active view, from where the pointer was seen last ([`Self::update_hover`]).
@@ -913,6 +907,8 @@ impl Shell {
         cx.observe_window_activation(window, |this, window, _| {
             if !window.is_window_active() {
                 this.tab_held = false;
+                this.shift_held = false;
+                this.alt_held = false;
             }
         })
         .detach();
@@ -949,6 +945,7 @@ impl Shell {
             .detach();
             guard
         });
+        let panes = panes::Panes::from_settings(&settings);
         let mut shell = Self {
             chart: Rc::new(new_chart(&settings.default_notes_designer)),
             selection: Selection::default(),
@@ -961,12 +958,11 @@ impl Shell {
             export_path: None,
             zoom: DEFAULT_ZOOM,
             scroll: 0,
-            bar_part: None,
-            thumb: None,
-            repeat: None,
             edge_scroll: None,
             wheel: 0,
             tab_held: false,
+            shift_held: false,
+            alt_held: false,
             pointer_at: Point::default(),
             hover: ViewCursor::Arrow,
             last_hover_check: Instant::now(),
@@ -1041,7 +1037,7 @@ impl Shell {
             notice: None,
             volume_drag: None,
             volume_track_x: Rc::default(),
-            panes: panes::Panes::default(),
+            panes,
             note_filter: NoteFilter::default(),
             languages,
             chosen_language: i18n::code().to_owned(),
@@ -1071,9 +1067,7 @@ impl Shell {
     /// writes its code to `conf` and tells that it takes effect at the next start. Margrete
     /// does not check the write; the port tells on standard error when it fails.
     fn choose_language(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(language) = self.languages.get(index) else {
-            return;
-        };
+        let Some(language) = self.languages.get(index) else { return };
         if language.code == self.chosen_language {
             return;
         }
@@ -1090,6 +1084,7 @@ impl Shell {
     fn save_settings(&mut self) {
         self.settings.snap_tick = self.snap;
         self.settings.brush = self.brush;
+        self.panes.save_into(&mut self.settings);
         if let Err(error) = self.settings.save(&self.settings_dir) {
             eprintln!("Cannot write the preferences in {}: {error}", self.settings_dir.display());
         }
@@ -1105,8 +1100,6 @@ impl Shell {
         self.path = path;
         self.export_path = None;
         self.scroll = 0;
-        self.thumb = None;
-        self.repeat = None;
         // Where the cursor was when the chart was saved (`FUN_1400dc440`).
         self.cursor = self.chart.meta.ctck;
         // Each view of the frame gets the new chart the same way.
@@ -1251,9 +1244,7 @@ impl Shell {
     /// name when it has none, or when the file is gone or read-only. Resolves to whether the
     /// chart was saved.
     async fn file_save(this: WeakEntity<Self>, cx: &mut AsyncWindowContext) -> bool {
-        let Ok(path) = this.read_with(cx, |this, _| this.path.clone()) else {
-            return false;
-        };
+        let Ok(path) = this.read_with(cx, |this, _| this.path.clone()) else { return false };
         let writable = path.filter(|path| fs::metadata(path).is_ok_and(|meta| !meta.permissions().readonly()));
         Self::save(this, cx, writable).await
     }
@@ -1271,9 +1262,7 @@ impl Shell {
             }) else {
                 return false;
             };
-            let Ok(Ok(Some(path))) = chosen.await else {
-                return false;
-            };
+            let Ok(Ok(Some(path))) = chosen.await else { return false };
             with_chart_extension(path)
         };
         let saved = this.update_in(cx, |this, window, cx| {
@@ -1334,9 +1323,7 @@ impl Shell {
             }) else {
                 return;
             };
-            let Ok(Ok(Some(path))) = chosen.await else {
-                return;
-            };
+            let Ok(Ok(Some(path))) = chosen.await else { return };
             with_extension(path, UGC_EXTENSION)
         };
         this.update_in(cx, |this, window, cx| {
@@ -1396,12 +1383,17 @@ impl Shell {
         let options = PathPromptOptions { files: true, directories: false, multiple: false, prompt: None };
         let chosen = cx.prompt_for_paths(options);
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = chosen.await else {
+            let Ok(Ok(Some(paths))) = chosen.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            if !has_extension(&path, &MUSIC_FILES) {
+                let message = wrong_type(&path, &MUSIC_FILES);
+                this.update(cx, |this, cx| {
+                    this.message = message.into();
+                    cx.notify();
+                })
+                .ok();
                 return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
+            }
             this.update(cx, |this, cx| {
                 this.import_music_file(&path, cx);
                 cx.notify();
@@ -1430,12 +1422,17 @@ impl Shell {
         let options = PathPromptOptions { files: true, directories: false, multiple: false, prompt: None };
         let chosen = cx.prompt_for_paths(options);
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = chosen.await else {
+            let Ok(Ok(Some(paths))) = chosen.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            if !has_extension(&path, &CHART_FILES) {
+                let message = wrong_type(&path, &CHART_FILES);
+                this.update(cx, |this, cx| {
+                    this.message = message.into();
+                    cx.notify();
+                })
+                .ok();
                 return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
+            }
             Self::close_and_load(this, cx, open, &path).await;
         })
         .detach();
@@ -1444,9 +1441,7 @@ impl Shell {
     /// Opens the recent file at `index` of File > Open Recent. A file that cannot be read leaves
     /// the list (MFC's `CWinApp::OnOpenRecentFile`).
     fn open_recent(&self, index: usize, window: &Window, cx: &Context<Self>) {
-        let Some(path) = self.settings.recent_files.get(index).map(PathBuf::from) else {
-            return;
-        };
+        let Some(path) = self.settings.recent_files.get(index).map(PathBuf::from) else { return };
         cx.spawn_in(window, async move |this, cx| {
             if Self::close_and_load(this.clone(), cx, true, &path).await == Some(false) {
                 this.update(cx, |this, cx| {
@@ -1640,6 +1635,18 @@ impl Shell {
             Command::ToggleFixCursor => self.fix_cursor = !self.fix_cursor,
             Command::ToggleDivisionSnap => self.division_snap = !self.division_snap,
             Command::TogglePane(pane) => self.panes.toggle(pane),
+            Command::ToggleToolbar(toolbar) => {
+                let index = toolbar.index();
+                self.settings.toolbars_shown[index] ^= true;
+            }
+            Command::ToggleLockToolbars => self.settings.lock_toolbars ^= true,
+            Command::CustomizeToolbars => self.open_customize_dialog(window, cx),
+            Command::SetTheme(mode) => {
+                self.settings.theme = mode.setting();
+                crate::kit::set_mode(mode);
+                crate::kit::apply_theme(cx);
+                cx.notify();
+            }
             Command::ToggleSplit => self.toggle_split(window),
             // `CView::OnNextPaneCmd` (`0x14016f1a0`) has the splitter activate its next or previous
             // pane; of two columns, both are the other one, and an unsplit view stays active.
@@ -1726,9 +1733,7 @@ impl Shell {
 
     /// Opens the attribute popup of the note at `clicked` at `at` (`FUN_1400e2a10`).
     fn open_attribute_menu(&mut self, clicked: NotePath, at: Point<Pixels>) {
-        let Some(note) = clicked.get(&self.chart.notes) else {
-            return;
-        };
+        let Some(note) = clicked.get(&self.chart.notes) else { return };
         self.attribute_menu = Some(menubar::AttributeMenu {
             at,
             popup: attributes::Popup::of(note),
@@ -1741,9 +1746,7 @@ impl Shell {
     /// Acts on the entry `id` of the open attribute popup (`FUN_1400e4090`): AIR-CRUSH interval
     /// asks for the interval, every other entry changes the notes in one undo step.
     fn run_attribute(&mut self, id: u16, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(menu) = self.attribute_menu.take() else {
-            return;
-        };
+        let Some(menu) = self.attribute_menu.take() else { return };
         if id == attributes::CRUSH_INTERVAL {
             let interval = menu.clicked.get(&self.chart.notes).map_or(0, |note| note.crush_interval);
             self.open_crush_interval_dialog(interval, menu.targets, window, cx);
@@ -1764,12 +1767,17 @@ impl Shell {
         let options = PathPromptOptions { files: true, directories: false, multiple: false, prompt: None };
         let chosen = cx.prompt_for_paths(options);
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = chosen.await else {
+            let Ok(Ok(Some(paths))) = chosen.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            if !has_extension(&path, &IMAGE_FILES) {
+                let message = wrong_type(&path, &IMAGE_FILES);
+                this.update(cx, |this, cx| {
+                    this.message = message.into();
+                    cx.notify();
+                })
+                .ok();
                 return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
+            }
             this.update(cx, |this, cx| {
                 if let Some(text) = path.to_str() {
                     let tick = Tick(this.cursor);
@@ -1804,12 +1812,8 @@ impl Shell {
     /// Text that is not an `MGCF0` chart is ignored, as Margrete ignores other formats. The
     /// selection keeps naming the same objects.
     fn paste(&mut self, flipped: bool, preserve_timelines: bool, cx: &mut Context<Self>) {
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            return;
-        };
-        let Ok(clip) = clipboard::parse(&text) else {
-            return;
-        };
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else { return };
+        let Ok(clip) = clipboard::parse(&text) else { return };
         let (cursor, timeline) = (Tick(self.cursor), self.timeline);
         let mut inserted = Vec::new();
         record(&mut self.history, &mut self.chart, &mut self.links, |chart| {
@@ -1871,14 +1875,19 @@ impl Shell {
         if event.keystroke.key == TAB {
             self.tab_held = true;
         }
+        if self.dialog.is_some() || self.bpm_dialog.is_some() {
+            return;
+        }
+        // Alt with a letter marks a menu or an entry of the open menu, as Windows does.
+        if self.mnemonic_key(&event.keystroke, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         if self.menus_open() {
             if event.keystroke.key == "escape" {
                 self.close_menus();
                 cx.notify();
             }
-            return;
-        }
-        if self.dialog.is_some() || self.bpm_dialog.is_some() {
             return;
         }
         // `F8` shows/hides the UMIGURI quick-controls strip while the 3D view is open.
@@ -1944,9 +1953,7 @@ impl Shell {
     /// `S` sub-cell center, `F` field center, `D` 2D/3D, `[`/`]` scale, `M` horizontal mirror,
     /// `Enter` place at cursor, `Esc` cancel.
     fn preset_placer_key(&mut self, keystroke: &Keystroke) -> bool {
-        let Some(mut placer) = self.preset_placer.clone() else {
-            return false;
-        };
+        let Some(mut placer) = self.preset_placer.clone() else { return false };
         let m = keystroke.modifiers;
         if m.control || m.alt || m.platform {
             return false;
@@ -2107,7 +2114,7 @@ impl Shell {
         };
         let held = keystroke.modifiers;
         match (held.control, held.shift || held.alt) {
-            (false, false) => self.click_bar(if up { Part::Up } else { Part::Down }),
+            (false, false) => self.step_scroll(if up { Part::Up } else { Part::Down }),
             (true, false) => self.move_cursor(up),
             _ => {}
         }
@@ -2132,14 +2139,10 @@ impl Shell {
     /// Esc while a mouse button is held: drops the drag in progress (`FUN_1400e63f0`).
     ///
     /// Margrete rolls back the undo transaction the press opened, so the chart returns to how it
-    /// was before the press and no undo step is added. A thumb drag puts the view back
-    /// (`FUN_1400abfe0`). The button is still down, but the rest of the drag does nothing.
+    /// was before the press and no undo step is added. The button is still down, but the rest of
+    /// the drag does nothing.
     fn cancel_drag(&mut self) {
-        self.repeat = None;
         self.edge_scroll = None;
-        if let Some(thumb) = self.thumb.take() {
-            self.scroll_to(thumb.saved);
-        }
         self.stroke = None;
         self.event_drag = None;
         self.event_click = None;
@@ -2175,6 +2178,9 @@ impl Shell {
             Command::ToggleFixCursor => self.fix_cursor,
             Command::ToggleDivisionSnap => self.division_snap,
             Command::TogglePane(pane) => self.panes.is_shown(pane),
+            Command::ToggleToolbar(toolbar) => self.settings.toolbars_shown[toolbar.index()],
+            Command::ToggleLockToolbars => self.settings.lock_toolbars,
+            Command::SetTheme(mode) => crate::kit::mode() == mode,
             // `0x1400eabe0`: checked while the splitter has two columns.
             Command::ToggleSplit => self.split.is_some(),
             Command::Tool(tool) => self.tool == tool,
@@ -2199,10 +2205,9 @@ impl Shell {
         })
     }
 
-    /// The scroll bar of the chart view as it was last painted.
-    fn scroll_bar(&self) -> ScrollBar {
-        let width = f32::from(self.view_bounds.get().size.width) as i32;
-        ScrollBar::new(width, &self.layout(), self.scroll, self.scroll_range(self.cursor))
+    /// The scroll steps of the chart view as it was last painted.
+    fn scroll_steps(&self) -> ScrollSteps {
+        ScrollSteps::new(&self.layout(), self.scroll, self.scroll_range(self.cursor))
     }
 
     /// Ticks the scroll bar reaches above the start of the chart with the cursor at `cursor`.
@@ -2217,24 +2222,6 @@ impl Shell {
     fn scroll_to(&mut self, scroll: i32) {
         let furthest = scrollbar::furthest(self.scroll_range(self.cursor), &self.layout());
         self.scroll = scroll.clamp(0, furthest);
-    }
-
-    /// Left button pressed on `part` of the scroll bar (`FUN_1400aba80`, `FUN_1400abc00`).
-    ///
-    /// A held arrow button or track repeats its click (`FUN_1400ddf60`).
-    fn press_bar(&mut self, part: Part, (x, y): (i32, i32), cx: &mut Context<Self>) {
-        if part == Part::Thumb {
-            self.thumb = Some(ThumbDrag { press_x: x, grab: y - self.scroll_bar().thumb.1, saved: self.scroll });
-            return;
-        }
-        self.click_bar(part);
-        let mut held = 0;
-        self.repeat = Some(Self::every(REPEAT_INTERVAL, cx, move |shell, cx| {
-            held += 1;
-            if held > REPEAT_DELAY {
-                shell.repeat_bar(part, cx);
-            }
-        }));
     }
 
     /// Calls `tick` every `interval` until the returned task is dropped.
@@ -2267,12 +2254,10 @@ impl Shell {
     fn scroll_at_edge(&mut self, cx: &mut Context<Self>) {
         let (_, y) = self.view_pixel(self.pointer_at);
         let height = self.layout().height;
-        let Some(part) = scrollbar::edge_part(y, height) else {
-            return;
-        };
+        let Some(part) = scrollbar::edge_part(y, height) else { return };
         let overshoot = if y < 0 { -y } else { y - height };
         let speed = 1.0 + (overshoot as f32 / 48.0).min(2.5);
-        let base = (self.scroll_bar().stepped(Part::Up).unwrap_or(self.scroll) - self.scroll).abs().max(1);
+        let base = (self.scroll_steps().stepped(Part::Up) - self.scroll).abs().max(1);
         let step = ((base as f32 / 9.0) * speed).round().max(1.0) as i32;
         let next = match part {
             Part::Up => self.scroll + step,
@@ -2296,26 +2281,9 @@ impl Shell {
         cx.notify();
     }
 
-    /// Scrolls by a line for an arrow button and by a view for the track.
-    fn click_bar(&mut self, part: Part) {
-        if let Some(scroll) = self.scroll_bar().stepped(part) {
-            self.scroll_to(scroll);
-        }
-    }
-
-    /// Clicks the held `part` again; the track only while the thumb has not reached the pointer.
-    fn repeat_bar(&mut self, part: Part, cx: &mut Context<Self>) {
-        let (x, y) = self.view_pixel(self.pointer_at);
-        if matches!(part, Part::Up | Part::Down) || self.scroll_bar().part_at(x, y) == Some(part) {
-            self.click_bar(part);
-            cx.notify();
-        }
-    }
-
-    /// Moves the view with the dragged thumb (`FUN_1400abc90`).
-    fn drag_thumb(&mut self, thumb: ThumbDrag, position: Point<Pixels>) {
-        let (x, y) = self.view_pixel(position);
-        self.scroll = self.scroll_bar().dragged(thumb.press_x, thumb.grab, x, y).unwrap_or(thumb.saved).max(0);
+    /// Scrolls by a line or by a view, as the original scroll bar's arrows and track do.
+    fn step_scroll(&mut self, part: Part) {
+        self.scroll_to(self.scroll_steps().stepped(part));
     }
 
     /// Pixel of the chart view under `position`.
@@ -2366,17 +2334,11 @@ impl Shell {
     #[expect(clippy::too_many_lines, reason = "dispatches Margrete's mouse-action priority chain")]
     fn on_view_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.pointer_at = event.position;
-        // `FUN_1400b07f0` sets it before asking the mouse actions, the scroll bar among them.
+        // `FUN_1400b07f0` sets it before asking the mouse actions.
         self.pen_or_select_held = matches!(self.tool, Tool::Pen | Tool::Select);
         let (x, y) = self.view_pixel(event.position);
-        // ScrollVert comes first; it leaves the bar outside its buttons and track to the others.
-        if let Some(part) = self.scroll_bar().part_at(x, y).filter(|&part| part != Part::Bar) {
-            self.press_bar(part, (x, y), cx);
-            cx.notify();
-            return;
-        }
-        // While playing, the view takes only the scroll bar; which of Margrete's mouse actions
-        // stay usable then is not known.
+        // While playing, the view takes no presses; which of Margrete's mouse actions stay usable
+        // then is not known.
         if self.playing() {
             return;
         }
@@ -2613,9 +2575,7 @@ impl Shell {
         else {
             return;
         };
-        let (begin, Some(end)) = (slide.tick.0, slide.children.last()) else {
-            return;
-        };
+        let (begin, Some(end)) = (slide.tick.0, slide.children.last()) else { return };
         if slide.kind != NoteKind::Slide {
             return;
         }
@@ -2636,9 +2596,7 @@ impl Shell {
         }
         record(&mut self.history, &mut self.chart, &mut self.links, |chart| {
             for &tick in &ticks {
-                let Some((left, width)) = curved_slide::slide_span_at(&slide, tick) else {
-                    continue;
-                };
+                let Some((left, width)) = curved_slide::slide_span_at(&slide, tick) else { continue };
                 let width = (width.round() as i32).clamp(1, FIELD_LANES);
                 let pen = Pen { note_type, width, snap, timeline };
                 #[expect(clippy::cast_precision_loss, reason = "widths are small")]
@@ -2669,18 +2627,14 @@ impl Shell {
         let dir = patterns::dir(&self.settings_dir);
         match command {
             Command::SavePattern => {
-                let Some(text) = clipboard::copy(&self.chart, &self.selection, None) else {
-                    return;
-                };
+                let Some(text) = clipboard::copy(&self.chart, &self.selection, None) else { return };
                 if let Err(error) = fs::create_dir_all(&dir) {
                     self.message = format!("Cannot make {}: {error}", dir.display()).into();
                     return;
                 }
                 let chosen = cx.prompt_for_new_path(&dir, Some("Pattern"));
                 cx.spawn_in(window, async move |this, cx| {
-                    let Ok(Ok(Some(path))) = chosen.await else {
-                        return;
-                    };
+                    let Ok(Ok(Some(path))) = chosen.await else { return };
                     let path = patterns::with_extension(path);
                     this.update(cx, |this, cx| {
                         this.message = match fs::write(&path, text) {
@@ -2696,9 +2650,7 @@ impl Shell {
             }
             Command::StampPattern(index) => {
                 let (mirrored, percent) = self.stamp;
-                let Some(name) = self.patterns.get(index).cloned() else {
-                    return;
-                };
+                let Some(name) = self.patterns.get(index).cloned() else { return };
                 let mut clip = match patterns::load(&dir, &name) {
                     Ok(clip) => clip,
                     Err(error) => {
@@ -2932,12 +2884,17 @@ impl Shell {
         let options = PathPromptOptions { files: true, directories: false, multiple: false, prompt: None };
         let chosen = cx.prompt_for_paths(options);
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = chosen.await else {
+            let Ok(Ok(Some(paths))) = chosen.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            if !has_extension(&path, &OUTLINE_FILES) {
+                let message = wrong_type(&path, &OUTLINE_FILES);
+                this.update(cx, |this, cx| {
+                    this.message = message.into();
+                    cx.notify();
+                })
+                .ok();
                 return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
+            }
             this.update(cx, |this, cx| {
                 match air_shapes::ImportedArt::load(&path) {
                     Ok(art) => {
@@ -3004,9 +2961,7 @@ impl Shell {
 
     /// Moves the note brush's end to `position`; returns whether it changed.
     fn drag_brush(&mut self, position: Point<Pixels>) -> bool {
-        let Some(drag) = self.brushing else {
-            return false;
-        };
+        let Some(drag) = self.brushing else { return false };
         let to = self.pointer(position);
         #[expect(clippy::float_cmp, reason = "exact change detection on pointer position")]
         let moved = to.0 != drag.to.0 || to.1 != drag.to.1;
@@ -3021,9 +2976,7 @@ impl Shell {
     /// Redraws the note brush's notes as ghosts over the chart as it was at the press, works out
     /// the chart its release leaves, and tells its settings and keys in the status bar.
     fn paint_brush(&mut self) {
-        let (Some(drag), Some(before)) = (self.brushing, self.pressed.clone()) else {
-            return;
-        };
+        let (Some(drag), Some(before)) = (self.brushing, self.pressed.clone()) else { return };
         if drag.erase {
             self.paint_erase_brush(drag, &before);
             return;
@@ -3261,9 +3214,7 @@ impl Shell {
     /// The stroke of an Alt+drag on the AIR-SLIDE or AIR-CRUSH node `found` hits at row `y`,
     /// which sets its height (port only); Shift held leaves the height unsnapped.
     fn height_stroke(&self, found: Option<&Hit>, y: i32, modifiers: Modifiers) -> Option<Stroke> {
-        let Some(Hit::Note(path)) = found.filter(|_| modifiers.alt) else {
-            return None;
-        };
+        let Some(Hit::Note(path)) = found.filter(|_| modifiers.alt) else { return None };
         let note = path.get(&self.chart.notes)?;
         let grip = Grip::Height { from: (y, note.height), free: modifiers.shift };
         matches!(note.kind, NoteKind::AirSlide | NoteKind::AirCrush).then(|| Stroke { note: path.clone(), grip })
@@ -3322,9 +3273,7 @@ impl Shell {
         ex_attr: margrete_model::ExAttr,
         end_attachments: Vec<Note>,
     ) -> Option<Note> {
-        let [first, rest @ .., last] = points else {
-            return None;
-        };
+        let [first, rest @ .., last] = points else { return None };
         let make = |pt: &SampledPoint, long_attr| {
             let mut n = Note::new(kind, long_attr, Tick(pt.tick), pt.x, pt.width);
             n.height = pt.height;
@@ -3469,9 +3418,7 @@ impl Shell {
     #[expect(clippy::cast_precision_loss, reason = "ticks and lanes fit in f32")]
     fn transform_group(group: &[CurvedSlide], index: usize, handle: Handle, p: &Pointer) -> Vec<CurvedSlide> {
         let mut slides = group.to_vec();
-        let Some(origin) = group.get(index) else {
-            return slides;
-        };
+        let Some(origin) = group.get(index) else { return slides };
         let (first, last) = (&origin.anchors[0], &origin.anchors[origin.anchors.len() - 1]);
         if handle == Handle::Anchor(0) {
             let dx = (p.lane.ceil() as i32).clamp(0, FIELD_LANES - first.width) - first.x;
@@ -3556,9 +3503,7 @@ impl Shell {
     ///
     /// A double-clicked event label opens its dialog instead, see [`Self::open_event_dialog`].
     fn switch_note(&mut self, found: Option<&Hit>) -> bool {
-        let Some(Hit::Note(note)) = found else {
-            return false;
-        };
+        let Some(Hit::Note(note)) = found else { return false };
         let snap = self.snap;
         let switched = ops::switch(Rc::make_mut(&mut self.chart), note, snap);
         if switched {
@@ -3579,21 +3524,15 @@ impl Shell {
         let at = |tick| Target { tick, timeline: self.timeline };
         let (kind, target, value) = match *object {
             Object::Bpm(index) => {
-                let Some(event) = list.bpm_changes.get(index) else {
-                    return;
-                };
+                let Some(event) = list.bpm_changes.get(index) else { return };
                 (Kind::Bpm, at(event.tick), event.bpm)
             }
             Object::ScrollSpeed(index) => {
-                let Some(event) = list.scroll_speeds.get(index) else {
-                    return;
-                };
+                let Some(event) = list.scroll_speeds.get(index) else { return };
                 (Kind::ScrollSpeed, Target { tick: event.tick, timeline: event.timeline }, event.speed)
             }
             Object::NoteSpeed(index) => {
-                let Some(event) = list.note_speeds.get(index) else {
-                    return;
-                };
+                let Some(event) = list.note_speeds.get(index) else { return };
                 (Kind::NoteSpeed, at(event.tick), event.speed)
             }
             Object::TimeSignature(index) => {
@@ -3610,9 +3549,7 @@ impl Shell {
 
     /// Whether `found` is the body of an AIR-CRUSH.
     fn on_air_crush(&self, found: Option<&Hit>) -> bool {
-        let Some(Hit::Body(begin)) = found else {
-            return false;
-        };
+        let Some(Hit::Body(begin)) = found else { return false };
         begin.get(&self.chart.notes).is_some_and(|note| note.kind == NoteKind::AirCrush)
     }
 
@@ -3687,9 +3624,7 @@ impl Shell {
         if !matches!(self.note_type, NoteType::Tap | NoteType::ExTap | NoteType::Flick | NoteType::Damage) {
             return None;
         }
-        let Some(Hit::Body(path)) = found else {
-            return None;
-        };
+        let Some(Hit::Body(path)) = found else { return None };
         let note = self.slide_begin(path)?.get(&self.chart.notes)?;
         if note.kind != NoteKind::Slide {
             return None;
@@ -3747,9 +3682,7 @@ impl Shell {
     fn drag_note(&mut self, position: Point<Pixels>) -> bool {
         let layout = self.layout();
         let (x, y) = self.view_pixel(position);
-        let Some(stroke) = &mut self.stroke else {
-            return false;
-        };
+        let Some(stroke) = &mut self.stroke else { return false };
         let Some(dragged) = pen::drag(
             Rc::make_mut(&mut self.chart),
             &layout,
@@ -3887,13 +3820,7 @@ impl Shell {
         if was_dragging_layout {
             cx.notify();
         }
-        self.repeat = None;
         self.edge_scroll = None;
-        if self.thumb.take().is_some() {
-            // `FUN_1400abfa0`.
-            self.scroll_to(self.scroll);
-            cx.notify();
-        }
         // The edits of the press and the drag become one undo step; those of the release below
         // each make their own.
         self.stroke = None;
@@ -3927,9 +3854,7 @@ impl Shell {
     /// Removes the reference image the Eraser was pressed on if it is released there too
     /// (`FUN_1400ab7d0`), without an undo step, as Margrete does.
     fn erase_image(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        let Some(pressed) = self.erased_image.take() else {
-            return;
-        };
+        let Some(pressed) = self.erased_image.take() else { return };
         if self.hit_at(position, false) == Some(Hit::ImageBody(pressed)) {
             events::delete_reference_image(Rc::make_mut(&mut self.chart), pressed);
             self.bump_chart();
@@ -3941,9 +3866,7 @@ impl Shell {
     /// Deletes the event label the Eraser was pressed on if it is released there too
     /// (`FUN_1400ab0b0`).
     fn erase_event(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        let Some(pressed) = self.erased_event.take() else {
-            return;
-        };
+        let Some(pressed) = self.erased_event.take() else { return };
         if self.hit_at(position, false).as_ref().and_then(Hit::object).as_ref() != Some(&pressed) {
             return;
         }
@@ -3958,9 +3881,7 @@ impl Shell {
     ///
     /// Margrete beeps when the move would break a long note; the port only leaves the chart alone.
     fn finish_carry(&mut self, cx: &mut Context<Self>) {
-        let Some(carry) = self.carry.take() else {
-            return;
-        };
+        let Some(carry) = self.carry.take() else { return };
         let selection = self.selection.clone();
         let mut moved = None;
         record(&mut self.history, &mut self.chart, &mut self.links, |chart| {
@@ -3972,12 +3893,10 @@ impl Shell {
         cx.notify();
     }
 
-    /// Follows the pointer at `position` over the scroll bar and the reference images of the
-    /// active view; `true` if what is under it changed.
+    /// Follows the pointer at `position` over the notes and the reference images of the active
+    /// view; `true` if what is under it changed.
     fn hover_view(&mut self, position: Point<Pixels>) -> bool {
-        let (x, y) = self.view_pixel(position);
         let inside = self.in_active_view(position);
-        let part = self.scroll_bar().part_at(x, y).filter(|_| inside);
         let found = self.hit_at(position, false);
         let hot = match found {
             Some(Hit::ImageBody(index)) => Some((index, None)),
@@ -3990,9 +3909,8 @@ impl Shell {
             _ => None,
         }
         .filter(|_| inside && self.panes.is_shown(panes::PaneKind::FrontView));
-        let changed = part != self.bar_part || hot != self.hot_image || note != self.hover_note;
+        let changed = hot != self.hot_image || note != self.hover_note;
         self.hover_note = note;
-        self.bar_part = part;
         self.hot_image = hot;
         changed
     }
@@ -4029,11 +3947,10 @@ impl Shell {
             return if drag.end.is_some() { ViewCursor::SizeNs } else { ViewCursor::SizeAll };
         }
         let (x, y) = self.view_pixel(position);
-        let on_bar = self.scroll_bar().part_at(x, y).is_some_and(|part| part != Part::Bar);
-        if self.thumb.is_some() || self.marquee.is_some() || self.curved_drag.is_some() {
+        if self.marquee.is_some() || self.curved_drag.is_some() {
             return self.hover;
         }
-        if on_bar || self.preset_placer.is_some() {
+        if self.preset_placer.is_some() {
             return ViewCursor::Arrow;
         }
         let attribute = self.tool == Tool::Attribute;
@@ -4090,7 +4007,6 @@ impl Shell {
     fn any_drag_active(&self) -> bool {
         self.pen_or_select_held
             || self.volume_drag.is_some()
-            || self.thumb.is_some()
             || self.carry.is_some()
             || self.stretch.is_some()
             || self.stroke.is_some()
@@ -4139,12 +4055,6 @@ impl Shell {
         } else if let Some(press) = self.volume_drag {
             self.drag_volume(press, event.position);
             cx.notify();
-        } else if let Some(thumb) = self.thumb {
-            let before = self.scroll;
-            self.drag_thumb(thumb, event.position);
-            if self.scroll != before {
-                cx.notify();
-            }
         } else if let Some(carry) = self.carry {
             let next = self.carry_to(carry, event.position);
             if next.by != carry.by {
@@ -4208,10 +4118,17 @@ impl Shell {
             || self.carry.is_some()
             || self.stretch.is_some()
             || self.image_drag.is_some()
-            || self.thumb.is_some()
             || self.marquee.is_some()
             || self.curved_drag.is_some();
         let mut changed = false;
+        if self.shift_held != modifiers.shift {
+            self.shift_held = modifiers.shift;
+            changed = true;
+        }
+        if self.alt_held != modifiers.alt {
+            self.alt_held = modifiers.alt;
+            changed = true;
+        }
         if dragging {
             let active = self.hover_cursor(position, modifiers);
             self.each_view(|this| {
@@ -4277,9 +4194,7 @@ impl Shell {
     /// The Eraser then deletes the selection, or with nothing selected the note under the
     /// pointer (`FUN_1400aaa00`).
     fn finish_marquee(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        let Some(marquee) = self.marquee.take() else {
-            return;
-        };
+        let Some(marquee) = self.marquee.take() else { return };
         self.selection_by_toggle = false;
         if let Some(region) = marquee.region() {
             let inside = select_marquee_notes(&self.chart, self.note_filter, region, marquee.each);
@@ -4328,6 +4243,12 @@ impl Shell {
             } else if control && !shift {
                 if !self.resize_dragged_note_width(up) {
                     self.zoom_about(event.position, up);
+                    // A box the Select tool is dragging out follows the pointer at the new
+                    // zoom, so it keeps covering what it covered.
+                    if self.marquee.is_some() {
+                        let at = self.pointer(self.pointer_at);
+                        self.marquee = self.marquee.map(|marquee| Marquee { end: at, ..marquee });
+                    }
                 }
             } else if !control && shift {
                 self.snap = snap_stepped(self.snap, up);
@@ -4343,9 +4264,7 @@ impl Shell {
     /// `Ctrl + Mouse Wheel` while dragging a note (`FUN_1400e3060` lines 335-452): resizes the
     /// dragged note's width by +/-1 lane. Returns `true` if a note drag handled the wheel event.
     fn resize_dragged_note_width(&mut self, wider: bool) -> bool {
-        let Some(stroke) = &mut self.stroke else {
-            return false;
-        };
+        let Some(stroke) = &mut self.stroke else { return false };
         let Some((cur_x, cur_width, is_slide_begin)) = stroke.note.get(&self.chart.notes).map(|n| {
             (
                 n.x,
@@ -4459,23 +4378,9 @@ impl Shell {
     fn render_view(&self, inactive: Option<&split_view::Pane>, window: &Window, cx: &mut Context<Self>) -> Div {
         let chart = Rc::clone(&self.chart);
         let active = inactive.is_none();
-        let (selection, zoom, scroll, scroll_range, cursor, view_bounds) = match inactive {
-            None => (
-                &self.selection,
-                self.zoom,
-                self.scroll,
-                self.scroll_range(self.cursor),
-                self.line_tick(),
-                &self.view_bounds,
-            ),
-            Some(pane) => (
-                &pane.selection,
-                pane.zoom,
-                pane.scroll,
-                self.scroll_range(pane.cursor),
-                self.line_tick_at(pane.cursor),
-                &pane.view_bounds,
-            ),
+        let (selection, zoom, scroll, cursor, view_bounds) = match inactive {
+            None => (&self.selection, self.zoom, self.scroll, self.line_tick(), &self.view_bounds),
+            Some(pane) => (&pane.selection, pane.zoom, pane.scroll, self.line_tick_at(pane.cursor), &pane.view_bounds),
         };
         let selection = selection.clone();
         let marquee = self.marquee.filter(|m| active && m.region().is_some()).map(|m| [m.start, m.end]);
@@ -4493,16 +4398,12 @@ impl Shell {
             ghost_note: active.then_some(self.ghost_note).flatten(),
             marquee,
             drag,
-            scroll: (scroll, scroll_range),
-            bar_part: match inactive {
-                None => self.bar_part.or(self.thumb.map(|_| Part::Thumb)),
-                Some(pane) => pane.bar_part,
-            },
             hot_image: inactive.map_or(self.hot_image, |pane| pane.hot_image),
             filter: self.note_filter,
             linked: (self.panes.front_hover.as_ref()).and_then(|path| {
                 timeline::object_rect(&self.chart, &layout, &Object::Note(path.clone()), Drag::default())
             }),
+            antialias: self.settings.enable_antialias,
         };
         let image_cache = Rc::clone(&self.image_cache);
         let icons = self.render_curved_slide_icons(&layout);
@@ -4547,13 +4448,9 @@ impl Shell {
                 );
             },
         );
-        // While playing, only ScrollVert asks for a cursor; elsewhere the view shows `IDC_NO`.
-        let on_bar = active && self.bar_part.is_some_and(|part| part != Part::Bar);
-        let cursor = match self.playing() {
-            true if !on_bar => ViewCursor::NotAllowed,
-            true => ViewCursor::Arrow,
-            false => inactive.map_or(self.hover, |pane| pane.hover),
-        };
+        // While playing the view takes no presses, so it shows `IDC_NO`.
+        let cursor =
+            if self.playing() { ViewCursor::NotAllowed } else { inactive.map_or(self.hover, |pane| pane.hover) };
         // Only the view under the pointer shows its cursor, so only its cursor fades.
         let mut fade = self.cursor_fade.borrow_mut();
         let style = if bounds.contains(&self.pointer_at) {
@@ -5012,6 +4909,30 @@ impl Icon {
     }
 }
 
+/// The extensions each of the program's file prompts accepts, as the type filters of the
+/// original's `CFileDialog`s: a chart to open or import, music, a reference image, and an
+/// outline to trace.
+const CHART_FILES: [&str; 4] = ["mgxc", "mgcf", "ugc", "sus"];
+const MUSIC_FILES: [&str; 5] = ["wav", "mp3", "ogg", "m4a", "flac"];
+const IMAGE_FILES: [&str; 7] = ["bmp", "jpg", "jpeg", "gif", "png", "tif", "tiff"];
+const OUTLINE_FILES: [&str; 4] = ["svg", "png", "jpg", "bmp"];
+
+/// Whether `path` carries one of `extensions`, in either case.
+fn has_extension(path: &Path, extensions: &[&str]) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extensions.iter().any(|accepted| extension.eq_ignore_ascii_case(accepted)))
+}
+
+/// What the status bar says about a file the prompt should not have offered.
+///
+/// GPUI's path prompt takes no type filter, where the original's dialog lists only the types it
+/// accepts (`docs/rendering.md`, Differences), so a file of another type is turned away here.
+fn wrong_type(path: &Path, extensions: &[&str]) -> String {
+    let accepted: Vec<String> = extensions.iter().map(|extension| format!(".{extension}")).collect();
+    format!("Cannot read {}: choose a {} file.", path.display(), accepted.join(", "))
+}
+
 /// The wheel turn of `delta` in `WHEEL_DELTA` units, up positive; `sideways` reads its
 /// horizontal part.
 fn wheel_units(delta: ScrollDelta, sideways: bool) -> f32 {
@@ -5265,8 +5186,8 @@ fn select_all_notes(chart: &Chart, filter: NoteFilter) -> Selection {
     ops::select_all(chart, |kind| filter.shows(kind), false)
 }
 
-/// Drag-select marquee: selects only notes passing `filter` inside `region`, excluding margin
-/// event markers (BPM, TimeSignature, ScrollSpeed/TIL, NoteSpeed).
+/// Drag-select marquee: the notes passing `filter` inside `region`; event labels are never
+/// selected.
 fn select_marquee_notes(chart: &Chart, filter: NoteFilter, region: ops::Region, each: bool) -> Selection {
     ops::select_region(chart, |kind| filter.shows(kind), region, each)
 }
@@ -5822,6 +5743,22 @@ mod tests {
     }
 
     #[test]
+    fn file_prompts_turn_away_the_types_the_original_filters_out() {
+        use std::path::Path;
+        for name in ["chart.mgxc", "chart.MGCF", "chart.ugc", "chart.sus"] {
+            assert!(super::has_extension(Path::new(name), &super::CHART_FILES), "{name}");
+        }
+        for name in ["chart.mgxc.bak", "chart.txt", "chart", "chart.mp3"] {
+            assert!(!super::has_extension(Path::new(name), &super::CHART_FILES), "{name}");
+        }
+        assert!(super::has_extension(Path::new("song.FLAC"), &super::MUSIC_FILES));
+        assert!(super::has_extension(Path::new("art.jpeg"), &super::IMAGE_FILES));
+        assert!(super::has_extension(Path::new("logo.svg"), &super::OUTLINE_FILES));
+        let message = super::wrong_type(Path::new("/charts/a.txt"), &super::CHART_FILES);
+        assert!(message.contains(".mgxc") && message.contains("a.txt"), "{message}");
+    }
+
+    #[test]
     fn dropped_chart_path_picks_mgxc_ugc_or_sus() {
         let paths = vec![
             PathBuf::from("/music/song.flac"),
@@ -5860,10 +5797,10 @@ mod tests {
         assert_eq!(selected.iter().count(), 2, "Ctrl+A must select only notes, never BPM/TimeSig/HiSpeed/TIL");
         assert!(selected.iter().all(|obj| matches!(obj, Object::Note(_))));
 
-        // Drag-select spanning well outside the note highway must also select only notes.
+        // Drag-select spanning well outside the note highway takes only the notes.
         let wide = super::ops::Region { lanes: (-32, 48), ticks: (Tick(0), Tick(4000)) };
         let dragged = super::select_marquee_notes(&chart, filter, wide, false);
-        assert_eq!(dragged.iter().count(), 2, "drag-select must select only notes, never BPM/TimeSig/HiSpeed/TIL");
+        assert_eq!(dragged.iter().count(), 2, "the notes of the region");
         assert!(dragged.iter().all(|obj| matches!(obj, Object::Note(_))));
     }
 

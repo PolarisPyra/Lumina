@@ -4022,6 +4022,7 @@ dependencies = [
 name = "margrete-app"
 version = "0.1.0"
 dependencies = [
+ "embed-resource",
  "gpui-kit",
  "image",
  "margrete-audio",

@@ -95,6 +95,16 @@ pub(crate) struct Settings {
     /// `BrushPattern`, `BrushStep`, `BrushTaper`, `BrushMirrored` and `BrushReplace`: the note
     /// brush's settings (port only).
     pub brush: crate::brush::Brush,
+    /// The docking layout: which panes are shown, their sizes, and which are pinned, in
+    /// [`crate::shell::panes::PaneKind::ALL`] order. Margrete keeps the same layout in MFC's
+    /// `Workspace` key; the port keeps it here.
+    pub dock_shown: [bool; 6],
+    pub dock_sizes: [i32; 6],
+    pub dock_pinned: [bool; 6],
+    /// Which of the four toolbars are shown (`ToolbarsShown`); `LockToolbars` keeps them so.
+    pub toolbars_shown: [bool; 4],
+    /// `Theme`: the colour scheme, 0 for the dark one and 1 for the light one (port only).
+    pub theme: i32,
 }
 
 impl Default for Settings {
@@ -127,6 +137,11 @@ impl Default for Settings {
             custom_snap_denominator: "4".into(),
             snap_tick: 0,
             brush: crate::brush::Brush::default(),
+            dock_shown: [false; 6],
+            dock_sizes: [200, 200, 200, 150, 200, 720],
+            dock_pinned: [true; 6],
+            toolbars_shown: [true; 4],
+            theme: 0,
         }
     }
 }
@@ -163,6 +178,22 @@ impl Settings {
         let int = |key, default| profile.get(SETTINGS, key).and_then(|v| v.trim().parse().ok()).unwrap_or(default);
         let flag = |key, default: bool| int(key, i32::from(default)) != 0;
         let string = |key| profile.get(SETTINGS, key).unwrap_or_default().to_owned();
+        // The docking layout and the toolbars, as comma-separated lists of numbers.
+        let numbers = |key: &str| -> Vec<i32> {
+            profile
+                .get(SETTINGS, key)
+                .map(|text| text.split(',').filter_map(|value| value.trim().parse().ok()).collect())
+                .unwrap_or_default()
+        };
+        let flags = |key: &str, defaults: [bool; 6]| {
+            let list = numbers(key);
+            std::array::from_fn(|index| list.get(index).map_or(defaults[index], |&value| value != 0))
+        };
+        let sizes = |key: &str, defaults: [i32; 6]| {
+            let list = numbers(key);
+            std::array::from_fn(|index| list.get(index).copied().filter(|value| *value > 0).unwrap_or(defaults[index]))
+        };
+        let shown: Vec<i32> = numbers("ToolbarsShown");
         let mru_files = int("MRUFiles", defaults.mru_files);
         // MFC's `CRecentFileList::ReadList` reads `File1` to `FileN`, N being the count at start.
         let recent_files = (1..=mru_files)
@@ -213,6 +244,11 @@ impl Settings {
                 mirrored: flag("BrushMirrored", defaults.brush.mirrored),
                 replace: flag("BrushReplace", defaults.brush.replace),
             },
+            dock_shown: flags("DockShown", defaults.dock_shown),
+            dock_sizes: sizes("DockSizes", defaults.dock_sizes),
+            dock_pinned: flags("DockPinned", defaults.dock_pinned),
+            toolbars_shown: std::array::from_fn(|index| shown.get(index).is_none_or(|&value| value != 0)),
+            theme: int("Theme", defaults.theme),
         }
     }
 
@@ -271,6 +307,16 @@ impl Settings {
         for (key, value) in ints {
             writeln!(text, "{key}={value}").expect("writing to a String cannot fail");
         }
+        let list = |values: &[String]| values.join(",");
+        let shown: Vec<String> = self.dock_shown.iter().map(|shown| i32::from(*shown).to_string()).collect();
+        let pinned: Vec<String> = self.dock_pinned.iter().map(|pinned| i32::from(*pinned).to_string()).collect();
+        let sizes: Vec<String> = self.dock_sizes.iter().map(i32::to_string).collect();
+        let toolbars: Vec<String> = self.toolbars_shown.iter().map(|shown| i32::from(*shown).to_string()).collect();
+        writeln!(text, "DockShown={}", list(&shown)).expect("writing to a String cannot fail");
+        writeln!(text, "DockSizes={}", list(&sizes)).expect("writing to a String cannot fail");
+        writeln!(text, "DockPinned={}", list(&pinned)).expect("writing to a String cannot fail");
+        writeln!(text, "ToolbarsShown={}", list(&toolbars)).expect("writing to a String cannot fail");
+        writeln!(text, "Theme={}", self.theme).expect("writing to a String cannot fail");
         writeln!(text, "\n[{RECENT_FILES}]").expect("writing to a String cannot fail");
         for (n, path) in self.recent_files.iter().enumerate() {
             writeln!(text, "File{}={path}", n + 1).expect("writing to a String cannot fail");
@@ -326,9 +372,7 @@ fn abbreviate(path: &str, max: usize) -> String {
     // The separator after the root, and after the first folder when the file is not in the root.
     let root = (chars.first() == Some(&'/')).then_some(0);
     let volume = root.and_then(|root| if name_at > root + 1 { next_separator(root) } else { Some(root) });
-    let Some(volume) = volume.filter(|&volume| volume + 5 + name.chars().count() <= max) else {
-        return name;
-    };
+    let Some(volume) = volume.filter(|&volume| volume + 5 + name.chars().count() <= max) else { return name };
     let mut rest = volume;
     while volume + 4 + (chars.len() - rest) > max {
         let Some(next) = next_separator(rest) else { return name };
@@ -463,6 +507,11 @@ mod tests {
             plugins: "a.dll;b.dll;".into(),
             hide_unsaved_notice: true,
             recent_files: vec!["/charts/a.mgxc".into(), "/charts/b.mgxc".into()],
+            dock_shown: [true, false, false, true, false, false],
+            dock_sizes: [220, 200, 200, 150, 200, 640],
+            dock_pinned: [true, false, true, true, true, true],
+            toolbars_shown: [true, false, true, true],
+            theme: 1,
             umiguri: umiguri::UmiguriSettings {
                 scroll_speed: 1050,
                 mirror: true,

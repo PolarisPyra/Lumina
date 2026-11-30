@@ -17,7 +17,6 @@ use margrete_model::Chart;
 use super::Shell;
 use crate::hit::ImageEnd;
 use crate::pen;
-use crate::scrollbar::Part;
 use crate::split::{self, Track};
 use crate::view_cursor::ViewCursor;
 
@@ -32,7 +31,6 @@ pub(super) struct Pane {
     pub(super) note_width: i32,
     pub(super) wheel: i32,
     pub(super) view_bounds: Rc<Cell<Bounds<Pixels>>>,
-    pub(super) bar_part: Option<Part>,
     pub(super) hot_image: Option<(usize, Option<ImageEnd>)>,
     pub(super) hover: ViewCursor,
     /// The chart the selection names objects of. Every edit gives the shell a new chart while
@@ -81,7 +79,6 @@ impl Shell {
                 note_width: pen::DEFAULT_WIDTH,
                 wheel: 0,
                 view_bounds: Rc::default(),
-                bar_part: None,
                 hot_image: None,
                 hover: ViewCursor::Arrow,
                 chart: Rc::clone(&self.chart),
@@ -105,7 +102,6 @@ impl Shell {
         mem::swap(&mut self.note_width, &mut other.note_width);
         mem::swap(&mut self.wheel, &mut other.wheel);
         mem::swap(&mut self.view_bounds, &mut other.view_bounds);
-        mem::swap(&mut self.bar_part, &mut other.bar_part);
         mem::swap(&mut self.hot_image, &mut other.hot_image);
         mem::swap(&mut self.hover, &mut other.hover);
         other.chart = Rc::clone(&self.chart);

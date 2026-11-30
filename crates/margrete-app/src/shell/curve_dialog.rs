@@ -32,7 +32,7 @@ use super::Shell;
 use super::snap_dialog::wtoi;
 use super::value_dialog::updown_value;
 use crate::i18n;
-use crate::kit::{DialogSpec, TypeScale as _, radius, ui};
+use crate::kit::{ActionButton as _, DialogSpec, TypeScale as _, radius, ui};
 
 /// The dialog's caption, from template 585.
 fn title() -> &'static str {
@@ -270,9 +270,7 @@ impl CurveDialog {
                 &template,
                 window,
                 |this, _, event: &SelectEvent<SearchableVec<&'static str>>, window, cx| {
-                    let SelectEvent::Confirm(Some(name)) = event else {
-                        return;
-                    };
+                    let SelectEvent::Confirm(Some(name)) = event else { return };
                     let names = std::iter::once("").chain(TEMPLATES.iter().map(|template| template.name));
                     if let Some(index) = names.into_iter().position(|entry| entry == *name) {
                         this.choose_template(index, window, cx);
@@ -425,9 +423,7 @@ impl CurveDialog {
     /// A press on the canvas: starts dragging the control point under it, A before B
     /// (`FUN_14003c400`, `WM_LBUTTONDOWN`).
     fn press_canvas(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
-        let Some(bounds) = self.canvas.get() else {
-            return;
-        };
+        let Some(bounds) = self.canvas.get() else { return };
         let (origin, extent) = canvas_extent(bounds);
         let at = canvas_pixel(event.position, origin);
         let (a, b) = (to_canvas(self.curve.a, extent), to_canvas(self.curve.b, extent));
@@ -446,9 +442,7 @@ impl CurveDialog {
     /// it once the button is released.
     fn drag_to(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         let Some(handle) = self.drag else { return };
-        let Some(bounds) = self.canvas.get() else {
-            return;
-        };
+        let Some(bounds) = self.canvas.get() else { return };
         let (origin, extent) = canvas_extent(bounds);
         let point = from_canvas(canvas_pixel(event.position, origin), extent);
         match handle {
@@ -569,14 +563,14 @@ impl Render for CurveDialog {
         let footer = DialogFooter::new()
             .child(
                 Button::new("curve-cancel")
-                    .small()
+                    .action()
                     .label(i18n::dialog(585, "Cancel"))
                     .on_click(cx.listener(|this, _, window, cx| this.finish(false, window, cx))),
             )
             .child(
                 Button::new("curve-insert")
                     .primary()
-                    .small()
+                    .action()
                     .label(i18n::dialog(585, "Insert"))
                     .on_click(cx.listener(|this, _, window, cx| this.finish(true, window, cx))),
             );

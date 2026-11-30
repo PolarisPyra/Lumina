@@ -25,6 +25,9 @@ use crate::settings::Settings;
 
 /// Playback clock poll interval (~120 Hz for smooth 120 FPS UMIGURI viewport pacing).
 const TIMER_INTERVAL: Duration = Duration::from_micros(8_333);
+/// Period of the regular multimedia timer (64 ticks a second), which `PlayHighResTimer` off
+/// leaves for the clock.
+const TIMER_STEP: f64 = 0.015_625;
 /// The play speed control's range and its position when `PlaybackRate` is outside it
 /// (`CMargreteToolbarSliderButton`).
 pub(super) const SPEED_RANGE: (i32, i32) = (50, 150);
@@ -125,14 +128,26 @@ pub(super) struct Playback {
     time: f64,
     /// The tick the view shows the play line at (`DAT_1404067f0`, view state `+0x2c`).
     tick: i32,
+    /// `PlayHighResTimer`: whether the clock is read in full precision. Off, Margrete reads the
+    /// regular multimedia timer, which only ticks every 15.6 ms.
+    high_res: bool,
     /// Reads the clock; dropping it stops the timer.
     _timer: Task<()>,
 }
 
 impl Playback {
-    /// Live monotonic playback time in `f64` seconds (independent of timer tick quantization).
+    /// Live monotonic playback time in `f64` seconds (independent of timer tick quantization),
+    /// or the time of the last tick of the regular multimedia timer.
     pub(super) fn current_secs(&self) -> f64 {
-        self.start_secs + self.started.elapsed().as_secs_f64() * f64::from(self.rate)
+        let exact = self.start_secs + self.started.elapsed().as_secs_f64() * f64::from(self.rate);
+        if self.high_res { exact } else { (exact / TIMER_STEP).floor() * TIMER_STEP }
+    }
+
+    /// The speed the playback runs at, as a percentage of the normal speed.
+    pub(super) fn rate_percent(&self) -> i32 {
+        #[expect(clippy::cast_possible_truncation, reason = "the rate is between 0.5 and 1.5")]
+        let percent = (self.rate * PERCENT).round() as i32;
+        percent
     }
 
     /// The texts of the status bar's COMBO, BPM and bar panes (`FUN_1400dce10` case 5).
@@ -198,9 +213,7 @@ fn last_note_tick(notes: &[Note]) -> i32 {
 ///   (including `AIR-CRUSH` traces) plus [`NOTE_TAIL_SECS`], and never ends immediately if started
 ///   at or past the end of the audio.
 fn playback_end_secs(chart: &Chart, start: Tick, schedule_end: f64, music_length: Option<f64>) -> f64 {
-    let Some(audio_len) = music_length else {
-        return f64::INFINITY;
-    };
+    let Some(audio_len) = music_length else { return f64::INFINITY };
     let last_note_secs = chart.events.seconds_at(Tick(last_note_tick(&chart.notes).max(0)));
     let start_secs = chart.events.seconds_at(Tick(start.0.max(0)));
     let end = schedule_end.max(audio_len).max(last_note_secs + NOTE_TAIL_SECS);
@@ -301,6 +314,7 @@ impl Shell {
             rate,
             time: start_secs,
             tick: start,
+            high_res: self.settings.play_high_res_timer,
             _timer: timer,
         });
         self.sync_umiguri_seek(start_secs);
@@ -435,6 +449,12 @@ impl Shell {
     pub(super) fn set_bgm_volume(&mut self, volume: i32) {
         self.settings.play_volume_bgm = volume_position(volume);
         self.apply_volumes();
+    }
+
+    /// Sets `PlaybackRate`, the percentage Play > Play at Speed runs at (`FUN_1400ea200`).
+    /// The value is kept within the control's range, since that is the only way it is set.
+    pub(super) fn set_playback_rate(&mut self, rate: i32) {
+        self.settings.playback_rate = rate.clamp(SPEED_RANGE.0, SPEED_RANGE.1);
     }
 
     /// Applies the current BGM, note SE and metronome volume settings to the open audio engine.

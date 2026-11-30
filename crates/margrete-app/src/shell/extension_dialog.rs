@@ -23,7 +23,7 @@ use gpui::{
 
 use super::Shell;
 use crate::i18n;
-use crate::kit::{TypeScale as _, radius, size, ui};
+use crate::kit::{ActionButton as _, TypeScale as _, radius, size, ui};
 
 /// Title of the dialog (template 570).
 fn title() -> &'static str {
@@ -274,14 +274,14 @@ impl Render for ExtensionDialog {
         let footer = DialogFooter::new()
             .child(
                 Button::new("extension-cancel")
-                    .small()
+                    .action()
                     .label(i18n::dialog(570, "Cancel"))
                     .on_click(cx.listener(|this, _, window, cx| this.finish(false, window, cx))),
             )
             .child(
                 Button::new("extension-confirm")
                     .primary()
-                    .small()
+                    .action()
                     .label(i18n::dialog(570, "Confirm"))
                     .on_click(cx.listener(|this, _, window, cx| this.finish(true, window, cx))),
             );

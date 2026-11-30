@@ -11,6 +11,7 @@
 
 use gpui::assets::IconName;
 use gpui::component::button::{Button, ButtonVariants as _};
+use gpui::component::scroll::ScrollableElement as _;
 use gpui::component::spinner::Spinner;
 use gpui::component::{Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui::{
@@ -76,7 +77,7 @@ enum Side {
 
 impl PaneKind {
     /// The panes in the order `FUN_1400e9370` docks them, outermost first.
-    const ALL: [Self; 6] =
+    pub(super) const ALL: [Self; 6] =
         [Self::Proofread, Self::FrontView, Self::Waveform, Self::VisibleNotes, Self::Overview, Self::Umiguri];
 
     /// The caption of the pane and its entry in the View menu (strings 130, 131, 527, 549).
@@ -114,7 +115,7 @@ impl PaneKind {
         }
     }
 
-    fn index(self) -> usize {
+    pub(super) fn index(self) -> usize {
         self as usize
     }
 }
@@ -138,9 +139,7 @@ fn resolve_jacket_path(chart_path: Option<&Path>, jacket: &str) -> Option<PathBu
 /// Content/metadata fingerprint for a jacket file on disk (`0` when absent or unreadable).
 fn jacket_file_key(resolved: Option<&Path>) -> u64 {
     let Some(path) = resolved else { return 0 };
-    let Ok(meta) = fs::metadata(path) else {
-        return 0;
-    };
+    let Ok(meta) = fs::metadata(path) else { return 0 };
     if !meta.is_file() {
         return 0;
     }
@@ -299,14 +298,20 @@ impl UmiguriPane {
     }
 }
 
-/// Which panes are shown, their sizes, and the divider being dragged.
+/// Which panes are shown, their sizes, whether each is pinned, and the divider being dragged.
 ///
-/// Margrete's frame saves the docking layout in the registry through MFC; the port starts
-/// with every pane hidden at its initial size and saves nothing.
+/// Margrete's frame saves the docking layout in the registry through MFC; the port keeps the
+/// same three lists in the profile (`DockShown`, `DockSizes`, `DockPinned`), written when the
+/// window closes.
 #[derive(Debug)]
 pub(super) struct Panes {
     shown: [bool; 6],
     sizes: [f32; 6],
+    /// A pinned pane stays open; an unpinned one collapses to its caption while the pointer is
+    /// away from it, as an auto-hidden pane of MFC collapses to its tab.
+    pinned: [bool; 6],
+    /// The pane the pointer is over, which an unpinned pane shows open.
+    hot: Option<PaneKind>,
     /// The pane whose divider is dragged, the pointer's coordinate across the divider when
     /// it was pressed, and the pane's size then.
     resize: Option<(PaneKind, f32, f32)>,
@@ -355,6 +360,8 @@ impl Default for Panes {
         Self {
             shown: [false; 6],
             sizes: PaneKind::ALL.map(PaneKind::initial_size),
+            pinned: [true; 6],
+            hot: None,
             resize: None,
             list_scroll: ScrollHandle::new(),
             front_view: FrontView::default(),
@@ -380,8 +387,51 @@ impl Default for Panes {
 }
 
 impl Panes {
+    /// The panes with the layout `settings` keeps.
+    pub(super) fn from_settings(settings: &crate::settings::Settings) -> Self {
+        let mut panes = Self { shown: settings.dock_shown, pinned: settings.dock_pinned, ..Self::default() };
+        #[expect(clippy::cast_precision_loss, reason = "pane sizes are a few hundred pixels")]
+        let sizes: [f32; 6] = std::array::from_fn(|index| (settings.dock_sizes[index] as f32).max(size::PANE_HEADER));
+        panes.sizes = sizes;
+        panes
+    }
+
+    /// Writes the layout into `settings`, which the window saves when it closes.
+    pub(super) fn save_into(&self, settings: &mut crate::settings::Settings) {
+        settings.dock_shown = self.shown;
+        #[expect(clippy::cast_possible_truncation, reason = "pane sizes are whole pixels")]
+        let sizes: [i32; 6] = self.sizes.map(|size| size.round() as i32);
+        settings.dock_sizes = sizes;
+        settings.dock_pinned = self.pinned;
+    }
+
     pub(super) fn is_shown(&self, pane: PaneKind) -> bool {
         self.shown[pane.index()]
+    }
+
+    /// Whether the pane is pinned, which keeps it open.
+    pub(super) fn is_pinned(&self, pane: PaneKind) -> bool {
+        self.pinned[pane.index()]
+    }
+
+    /// Pins the pane or unpins it (`CFrameWndEx::OnPaneAutoHide`).
+    pub(super) fn toggle_pinned(&mut self, pane: PaneKind) {
+        self.pinned[pane.index()] ^= true;
+    }
+
+    /// Notes the pane the pointer is over, which an unpinned pane opens for.
+    pub(super) fn set_hot(&mut self, pane: Option<PaneKind>) {
+        self.hot = pane;
+    }
+
+    /// Whether the pane is drawn collapsed to its caption: unpinned, with the pointer away.
+    pub(super) fn is_collapsed(&self, pane: PaneKind) -> bool {
+        self.is_shown(pane) && !self.is_pinned(pane) && self.hot != Some(pane)
+    }
+
+    /// The size the pane takes across its side: its caption alone while it is collapsed.
+    pub(super) fn shown_size(&self, pane: PaneKind) -> f32 {
+        if self.is_collapsed(pane) { size::PANE_HEADER } else { self.sizes[pane.index()] }
     }
 
     /// Shows the pane if it is hidden, else hides it (`CFrameWndEx::OnPaneCheck`).
@@ -400,11 +450,11 @@ impl Panes {
             .iter()
             .filter(|pane| pane.side() == Side::Right && self.is_shown(**pane))
             .map(|pane| {
-                let w = if *pane == PaneKind::Umiguri && !self.umiguri_custom_size {
+                let w = if *pane == PaneKind::Umiguri && !self.umiguri_custom_size && !self.is_collapsed(*pane) {
                     let painted = f32::from(self.umiguri_bounds.get().size.width);
                     if painted > 0.0 { painted } else { self.sizes[pane.index()] }
                 } else {
-                    self.sizes[pane.index()]
+                    self.shown_size(*pane)
                 };
                 w + DIVIDER
             })
@@ -413,9 +463,7 @@ impl Panes {
 
     /// Moves the dragged divider to `position`, within `limit`; `false` if none is dragged.
     pub(super) fn drag(&mut self, position: Point<Pixels>, limit: gpui::Size<Pixels>) -> bool {
-        let Some((pane, from, size)) = self.resize else {
-            return false;
-        };
+        let Some((pane, from, size)) = self.resize else { return false };
         let (at, most) = match pane.side() {
             Side::Bottom => (f32::from(position.y), f32::from(limit.height)),
             Side::Right => (f32::from(position.x), f32::from(limit.width)),
@@ -493,15 +541,23 @@ impl Shell {
     }
 
     /// A docked pane: a raised card with a header over its content.
-    fn render_pane(&self, pane: PaneKind, cx: &mut Context<Self>) -> Div {
-        let extent = px(self.panes.sizes[pane.index()]);
+    fn render_pane(&self, pane: PaneKind, cx: &mut Context<Self>) -> impl IntoElement {
+        let collapsed = self.panes.is_collapsed(pane);
+        let extent = px(self.panes.shown_size(pane));
+        let hover = cx.listener(move |this, hovered: &bool, _, cx| {
+            let hot = hovered.then_some(pane);
+            if this.panes.hot != hot {
+                this.panes.set_hot(hot);
+                cx.notify();
+            }
+        });
         if pane == PaneKind::Umiguri {
-            // Default to a 1:1.6 split (~38% chart editor, ~62% UMIGURI playfield) until the user drags
-            // the divider.
+            // Default to a 1:1.6 split (~38% chart editor, ~62% UMIGURI playfield) until the user
+            // drags the divider; a collapsed pane keeps its caption's width.
             return div()
                 .map(|d| {
-                    if self.panes.umiguri_custom_size {
-                        d.flex_shrink_1().w(extent)
+                    if self.panes.umiguri_custom_size || collapsed {
+                        d.flex_none().w(extent)
                     } else {
                         let mut d = d.flex_1();
                         d.style().flex_grow = Some(1.6);
@@ -515,30 +571,65 @@ impl Shell {
                 .overflow_hidden()
                 .relative()
                 .bg(palette::colorref(palette::BACKGROUND, 1.0))
-                .child(self.render_umiguri(cx))
+                .id(("pane-card", pane.index()))
+                .on_hover(hover)
+                .child(self.render_umiguri_or_caption(pane, collapsed, cx))
                 .children(crate::kit::sheet_corners());
         }
         let frame = div().flex().flex_col().rounded(px(radius::OVERLAY)).overflow_hidden().relative().bg(ui().raised);
+        // A pane keeps its size until the window is too small for the panes shown, when it
+        // shrinks; a collapsed one never grows past its caption.
         let frame = match pane.side() {
-            Side::Bottom => frame.flex_shrink_1().min_h_0().h(extent).w_full(),
-            Side::Right => frame.flex_shrink_1().min_w_0().w(extent).h_full(),
+            Side::Bottom => frame.flex_shrink_1().min_h(px(size::PANE_HEADER)).h(extent).w_full(),
+            Side::Right => frame.flex_shrink_1().min_w(px(size::PANE_HEADER)).w(extent).h_full(),
         };
-        let content = match pane {
-            PaneKind::VisibleNotes => self.render_note_filter(cx),
-            PaneKind::Proofread => render_proofread(),
-            PaneKind::FrontView => self.render_front_view(cx),
-            PaneKind::Waveform => self.render_waveform_pane(cx),
-            PaneKind::Overview => self.render_overview(cx),
-            PaneKind::Umiguri => unreachable!(),
-        };
+        let content = (!collapsed).then(|| {
+            let content = match pane {
+                PaneKind::VisibleNotes => self.render_note_filter(cx),
+                PaneKind::Proofread => render_proofread(),
+                PaneKind::FrontView => self.render_front_view(cx),
+                PaneKind::Waveform => self.render_waveform_pane(cx),
+                PaneKind::Overview => self.render_overview(cx),
+                PaneKind::Umiguri => unreachable!(),
+            };
+            content.flex_1().min_h_0()
+        });
         frame
+            .id(("pane-card", pane.index()))
+            .on_hover(hover)
             .child(self.render_caption(pane, cx))
-            .child(content.flex_1().min_h_0())
+            .children(content)
             .children(crate::kit::sheet_corners())
     }
 
-    /// The header of a pane: its title, the pane's own actions and a close button.
+    /// The UMIGURI view, or the pane's caption alone while it is collapsed.
+    fn render_umiguri_or_caption(&self, pane: PaneKind, collapsed: bool, cx: &mut Context<Self>) -> Div {
+        if collapsed {
+            return v_flex().size_full().child(self.render_caption(pane, cx));
+        }
+        self.render_umiguri(cx)
+    }
+
+    /// The header of a pane: its title, the pane's own actions, an auto-hide pin and a close
+    /// button.
+    ///
+    /// Margrete's caption ends with a ▼ menu holding the pane's docking choices; the port puts
+    /// the two that change the layout, the pin and the close button, next to each other.
     fn render_caption(&self, pane: PaneKind, cx: &mut Context<Self>) -> Div {
+        let pinned = self.panes.is_pinned(pane);
+        let pin = Button::new(("pane-pin", pane.index()))
+            .ghost()
+            .xsmall()
+            .icon(if pinned { IconName::Pin } else { IconName::PinOff })
+            .tooltip(if pinned {
+                i18n::ui("Auto-hide this pane", "このペインを自動的に隠す")
+            } else {
+                i18n::ui("Keep this pane open", "このペインを常に表示する")
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.panes.toggle_pinned(pane);
+                cx.notify();
+            }));
         let close = Button::new(("pane-close", pane.index()))
             .ghost()
             .xsmall()
@@ -570,6 +661,7 @@ impl Shell {
             .border_color(ui().border)
             .child(div().flex_1().min_w_0().truncate().type_section().child(pane.title()))
             .children(reset)
+            .child(pin)
             .child(close)
     }
 
@@ -625,11 +717,11 @@ impl Shell {
             div()
                 .id("visible-notes")
                 .size_full()
-                .overflow_y_scroll()
-                .track_scroll(&self.panes.list_scroll)
                 .flex()
                 .flex_col()
-                .children(rows),
+                .children(rows)
+                .track_scroll(&self.panes.list_scroll)
+                .overflow_y_scrollbar(),
         )
     }
 
@@ -759,7 +851,7 @@ impl Shell {
                     if let Some(tick) =
                         this.panes.overview.bar_at(this.panes.overview_bounds.get(), &scene, event.position)
                     {
-                        this.jump_to(tick);
+                        this.jump_to(tick, cx);
                         cx.notify();
                     }
                 }),
@@ -1205,6 +1297,7 @@ impl Shell {
         let wave_cache = Rc::clone(&self.panes.wave_cache);
         let (zoom, scroll, line_tick, hover) = (self.zoom, self.scroll, self.line_tick(), self.panes.hover);
         let dragging = self.panes.wave_drag.is_some();
+        let shift = self.shift_held;
         let wave_bounds = Rc::clone(&self.panes.wave_bounds);
         let content = canvas(
             move |bounds, _, _| {
@@ -1212,14 +1305,16 @@ impl Shell {
             },
             move |bounds, (), window, cx| {
                 let hover_local = hover.map(|y| f32::from(y - bounds.origin.y));
+                // Strings 528 to 530: the position under the pointer, the offset in the offset
+                // mode, and the name of that mode while it is on.
                 let tooltip = hover.map(|y| {
                     let offset = chart.meta.bgm_offset;
-                    if dragging {
-                        format!("Offset: {offset:+.3} s")
+                    if dragging || shift {
+                        format!("{}\n{}", i18n::string(529).replace("%1", &format!("{offset:+.3}")), i18n::string(530))
                     } else {
                         let tick = waveform::tick_at(bounds, zoom, scroll, chart.meta.extended_field, y);
                         let secs = chart.events.seconds_at(Tick(tick.max(0)));
-                        format!("{secs:.3} s ({offset:+.3} s)")
+                        i18n::string(528).replace("%1", &format!("{secs:.3}"))
                     }
                 });
                 let scene = waveform::Scene {
@@ -1248,17 +1343,21 @@ impl Shell {
                     if this.playing() || this.panes.wave.as_ref().and_then(|(_, w)| w.as_ref()).is_none() {
                         return;
                     }
-                    let bounds = this.panes.wave_bounds.get();
-                    let press_tick = waveform::tick_at(
-                        bounds,
-                        this.zoom,
-                        this.scroll,
-                        this.chart.meta.extended_field,
-                        event.position.y,
-                    );
-                    this.pressed = Some(Rc::clone(&this.chart));
-                    this.panes.wave_drag = Some((press_tick, this.chart.meta.bgm_offset));
+                    // Shift is the offset mode (string 530); otherwise the press only sets the
+                    // pointer, which the tooltip follows.
                     this.panes.hover = Some(event.position.y);
+                    if event.modifiers.shift {
+                        let bounds = this.panes.wave_bounds.get();
+                        let press_tick = waveform::tick_at(
+                            bounds,
+                            this.zoom,
+                            this.scroll,
+                            this.chart.meta.extended_field,
+                            event.position.y,
+                        );
+                        this.pressed = Some(Rc::clone(&this.chart));
+                        this.panes.wave_drag = Some((press_tick, this.chart.meta.bgm_offset));
+                    }
                     cx.stop_propagation();
                     cx.notify();
                 }),
@@ -1291,7 +1390,9 @@ fn render_proofread() -> Div {
             .flex()
             .items_center()
             .map(
-                |column| if index == last { column.flex_1().min_w(px(width)) } else { column.flex_none().w(px(width)) },
+                |column| {
+                    if index == last { column.flex_1().min_w(px(width)) } else { column.flex_none().w(px(width)) }
+                },
             )
             .when(index != last, |column| column.border_r_1().border_color(ui().border))
             .truncate()

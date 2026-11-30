@@ -21,7 +21,7 @@ use margrete_model::EX_VERSION_NEXT;
 
 use super::Shell;
 use crate::i18n;
-use crate::kit::{TypeScale as _, size, ui};
+use crate::kit::{ActionButton as _, TypeScale as _, size, ui};
 
 /// The instruction, its content and the label of the check box (string table).
 const INSTRUCTION: u16 = 565;
@@ -167,7 +167,7 @@ impl Render for CompatDialog {
             .child(check);
         let answer = |id: &'static str, label: &'static str, yes: bool| {
             Button::new(id)
-                .small()
+                .action()
                 .label(label)
                 .on_click(cx.listener(move |this, _, window, cx| this.finish(Some(yes), window, cx)))
         };

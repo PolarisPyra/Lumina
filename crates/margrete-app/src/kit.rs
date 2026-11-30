@@ -12,22 +12,25 @@
 //!   WCAG AA on every surface, one accent and muted semantic colours. The kit theme is built from
 //!   the same values ([`apply_theme`]), so `cx.theme()` and [`ui`] always agree. The colours of
 //!   the chart itself (notes, grid, cursor) are domain colours and live in `crate::palette`.
-//! - **Radius** is [`radius`]: 6px controls, 8px rows and cards, 12px sheets and overlays; small buttons and selectors
-//!   are pills.
+//! - **Radius** is [`radius`]: 6px controls, 8px rows and cards, 12px sheets and overlays; toolbar banks
+//!   and selectors are 8px wells holding 6px buttons.
 //! - **Motion** is the kit's motion tokens, set to 150/200/300ms; entries ease out on the kit's expo curve.
 //! - **Icons** are Lucide at 16px (`crate::icons`).
 
 // Rust guideline compliant 2026-11-28
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use gpui::assets::IconName;
+use gpui::component::button::Button;
+use gpui::component::dialog::DialogEntrance;
 use gpui::component::input::InputState;
 use gpui::component::notification::Notification;
 use gpui::component::theme::{Theme, ThemeMode};
-use gpui::component::{Icon, Root, WindowExt as _, h_flex, v_flex};
+use gpui::component::{Icon, Root, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui::{
     Anchor, AnyElement, AnyWindowHandle, App, AppContext as _, Entity, FocusHandle, Focusable, FontFeatures,
     FontWeight, Hsla, IntoElement, ParentElement as _, Render, SharedString, Styled, Window, WindowOptions, div, px,
@@ -63,6 +66,12 @@ pub(crate) mod size {
     pub(crate) const DIALOG_MD: f32 = 480.0;
     /// Width of a large dialog.
     pub(crate) const DIALOG_LG: f32 = 640.0;
+    /// Narrowest a dialog action button gets, so OK, Cancel and their neighbours match.
+    pub(crate) const ACTION_MIN_W: f32 = 88.0;
+    /// Body height of a panel dialog (tabbed forms and previews); a shorter window shrinks it.
+    pub(crate) const PANEL_H: f32 = 600.0;
+    /// Room a panel dialog leaves around its body: the window margins, the title and padding.
+    pub(crate) const PANEL_CHROME_H: f32 = 140.0;
 }
 
 /// Corner radii, in pixels.
@@ -153,10 +162,54 @@ fn white(alpha: f32) -> Hsla {
     Hsla { h: 0.0, s: 0.0, l: 1.0, a: alpha }
 }
 
+fn black(alpha: f32) -> Hsla {
+    Hsla { h: 0.0, s: 0.0, l: 0.0, a: alpha }
+}
+
+/// The two themes of the port: Margrete's window follows the Windows app theme, and the port's
+/// own design has a dark and a light variant of the same tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Mode {
+    #[default]
+    Dark,
+    Light,
+}
+
+impl Mode {
+    pub(crate) fn from_setting(value: i32) -> Self {
+        if value == 1 { Self::Light } else { Self::Dark }
+    }
+
+    pub(crate) const fn setting(self) -> i32 {
+        match self {
+            Self::Dark => 0,
+            Self::Light => 1,
+        }
+    }
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// The theme in effect. [`ui`] and [`apply_theme`] both read it, so they never disagree.
+static MODE: AtomicUsize = AtomicUsize::new(0);
+
+/// Switches the tokens to `mode`; the caller then applies the theme to the kit with
+/// [`apply_theme`].
+pub(crate) fn set_mode(mode: Mode) {
+    MODE.store(mode.index(), Ordering::Relaxed);
+}
+
+/// The mode in effect.
+pub(crate) fn mode() -> Mode {
+    if MODE.load(Ordering::Relaxed) == 1 { Mode::Light } else { Mode::Dark }
+}
+
 /// The colour tokens, after Antigravity's dark theme: the chrome sits on a light shell and the
 /// content on darker inset sheets. Text tiers measured against the shell (the lightest surface
 /// under text): primary 18.0:1, secondary 9.9:1, muted 5.3:1.
-static UI: LazyLock<Ui> = LazyLock::new(|| Ui {
+static DARK: LazyLock<Ui> = LazyLock::new(|| Ui {
     base: hex(0x18_181b),
     raised: hex(0x10_1011),
     interactive: hex(0x1c_1c20),
@@ -181,9 +234,40 @@ static UI: LazyLock<Ui> = LazyLock::new(|| Ui {
     scrim: Hsla { a: 0.5, ..hex(0x00_0000) },
 });
 
+/// The same tokens in light, after Windows 11's light theme: white inset sheets on a pale
+/// shell. Text tiers measured against the shell: primary 14.5:1, secondary 8.4:1, muted 5.1:1.
+static LIGHT: LazyLock<Ui> = LazyLock::new(|| Ui {
+    base: hex(0xf3_f3f3),
+    raised: hex(0xff_ffff),
+    interactive: hex(0xff_ffff),
+    overlay: hex(0xfa_fafa),
+    hover: black(0.05),
+    pressed: black(0.09),
+    selected: black(0.07),
+    highlight: black(0.12),
+    border: black(0.09),
+    border_strong: black(0.16),
+    text: hex(0x1b_1b1f),
+    text_secondary: hex(0x45_464d),
+    text_muted: hex(0x63_646b),
+    accent: hex(0x2f_71e3),
+    accent_hover: hex(0x45_83ec),
+    accent_pressed: hex(0x28_63c9),
+    accent_subtle: Hsla { a: 0.14, ..hex(0x2f_71e3) },
+    on_accent: hex(0xff_ffff),
+    success: hex(0x2e_7d32),
+    warning: hex(0x8a_6d00),
+    danger: hex(0xc6_2828),
+    scrim: black(0.35),
+});
+
 /// The colour tokens of the chrome.
 pub(crate) fn ui() -> &'static Ui {
-    &UI
+    match mode() {
+        Mode::Dark => &DARK,
+
+        Mode::Light => &LIGHT,
+    }
 }
 
 /// OpenType features that make digits equal width.
@@ -249,7 +333,11 @@ impl<T: Styled> TypeScale for T {}
 pub(crate) fn apply_theme(cx: &mut App) {
     // A mode change reloads the kit's own palette, so it goes first and the tokens over it in a
     // second update, which also carries them into the kit's derived tokens.
-    Theme::change(ThemeMode::Dark, None, cx);
+    let mode = match mode() {
+        Mode::Dark => ThemeMode::Dark,
+        Mode::Light => ThemeMode::Light,
+    };
+    Theme::change(mode, None, cx);
     Theme::update(cx, |theme| {
         let ui = ui();
         theme.font_family = UI_FONT.into();
@@ -396,10 +484,11 @@ pub(crate) fn open_window<V: Render + Focusable>(
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Presentation {
     /// A centred modal this many pixels wide: [`size::DIALOG_SM`], [`size::DIALOG_MD`] or
-    /// [`size::DIALOG_LG`].
+    /// [`size::DIALOG_LG`], as tall as its content.
     Modal(f32),
-    /// A sheet this many pixels wide along the right edge, for long forms.
-    Sheet(f32),
+    /// A centred modal this many pixels wide whose body is [`size::PANEL_H`] tall, for tabbed
+    /// forms and previews that fill their height and scroll inside it.
+    Panel(f32),
 }
 
 /// How a dialog is presented in the main window.
@@ -407,7 +496,7 @@ pub(crate) enum Presentation {
 pub(crate) struct DialogSpec {
     /// Title in the dialog's header.
     pub title: SharedString,
-    /// Modal or sheet, and its width.
+    /// Modal or panel, and its width.
     pub presentation: Presentation,
 }
 
@@ -417,13 +506,27 @@ impl DialogSpec {
         Self { title: title.into(), presentation: Presentation::Modal(width) }
     }
 
-    /// A sheet titled `title`, `width` pixels wide.
-    pub(crate) fn sheet(title: impl Into<SharedString>, width: f32) -> Self {
-        Self { title: title.into(), presentation: Presentation::Sheet(width) }
+    /// A panel titled `title`, `width` pixels wide and [`size::PANEL_H`] tall.
+    pub(crate) fn panel(title: impl Into<SharedString>, width: f32) -> Self {
+        Self { title: title.into(), presentation: Presentation::Panel(width) }
     }
 }
 
-/// Opens `view` in `window` as the kit modal or sheet `spec` describes.
+/// The one size of a labelled dialog button.
+pub(crate) trait ActionButton {
+    /// Sizes the button as a dialog action: the kit's large size (32px tall, base-size text),
+    /// 16px of padding either side and at least [`size::ACTION_MIN_W`] wide.
+    #[must_use]
+    fn action(self) -> Self;
+}
+
+impl ActionButton for Button {
+    fn action(self) -> Self {
+        self.large().px_4().min_w(px(size::ACTION_MIN_W))
+    }
+}
+
+/// Opens `view` in `window` as a centred kit dialog, sized as `spec` describes.
 ///
 /// The view keeps its own keyboard handling, including Escape (its cancel), so the kit's own
 /// Escape and backdrop dismissal are off; the view closes itself with [`close_dialog`].
@@ -439,35 +542,37 @@ pub(crate) fn open_dialog<V: Render>(
     let view = view.clone();
     let focus = Cell::new(Some(initial_focus));
     let title = spec.title;
-    match spec.presentation {
-        Presentation::Modal(width) => window.open_dialog(cx, move |dialog, window, cx| {
-            if let Some(focus) = focus.take() {
-                window.focus(&focus, cx);
-            }
-            dialog
-                .title(title.clone())
-                .w(px(width))
-                .keyboard(false)
-                .overlay_closable(false)
-                .close_button(false)
-                .child(view.clone())
-        }),
-        Presentation::Sheet(width) => window.open_sheet(cx, move |sheet, window, cx| {
-            if let Some(focus) = focus.take() {
-                window.focus(&focus, cx);
-            }
-            sheet.title(title.clone()).size(px(width)).resizable(false).overlay_closable(false).child(view.clone())
-        }),
-    }
+    let (width, panel) = match spec.presentation {
+        Presentation::Modal(width) => (width, false),
+        Presentation::Panel(width) => (width, true),
+    };
+    window.open_dialog(cx, move |dialog, window, cx| {
+        if let Some(focus) = focus.take() {
+            window.focus(&focus, cx);
+        }
+        let dialog = dialog
+            .title(title.clone())
+            .w(px(width))
+            .centered()
+            .entrance(DialogEntrance::FadeSlide)
+            .keyboard(false)
+            .overlay_closable(false)
+            .close_button(false);
+        if panel {
+            // A fixed body height, so views that fill their height (tab bodies, previews) have
+            // one to fill; the kit scrolls nothing itself.
+            let room = f32::from(window.viewport_size().height) - size::PANEL_CHROME_H;
+            let height = size::PANEL_H.min(room).max(size::PANEL_CHROME_H);
+            dialog.child(div().h(px(height)).flex().flex_col().child(view.clone()))
+        } else {
+            dialog.child(view.clone())
+        }
+    });
 }
 
-/// Closes the topmost dialog or sheet of `window`.
+/// Closes the topmost dialog of `window`.
 pub(crate) fn close_dialog(window: &mut Window, cx: &mut App) {
-    if window.has_active_dialog(cx) {
-        window.close_dialog(cx);
-    } else {
-        window.close_sheet(cx);
-    }
+    window.close_dialog(cx);
 }
 
 /// Selects all of `field`'s text once it has been laid out. Selecting from a constructor, before
@@ -554,4 +659,30 @@ pub(crate) fn toast(
         (Tone::Error, None) => Notification::error(title),
     };
     window.push_notification(note, cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Mode, mode, set_mode};
+
+    #[test]
+    fn each_theme_mode_round_trips_through_the_setting() {
+        for expected in [Mode::Dark, Mode::Light] {
+            assert_eq!(Mode::from_setting(expected.setting()), expected);
+        }
+        // A setting out of range reads as the dark scheme, as the profile does for any value.
+        assert_eq!(Mode::from_setting(7), Mode::Dark);
+        assert_eq!(Mode::from_setting(-1), Mode::Dark);
+    }
+
+    #[test]
+    fn switching_the_mode_switches_the_tokens() {
+        set_mode(Mode::Light);
+        assert_eq!(mode(), Mode::Light);
+        // The light sheet is the lighter of the two surfaces the chrome is drawn on.
+        assert!(super::ui().raised.l > super::ui().base.l);
+        set_mode(Mode::Dark);
+        assert_eq!(mode(), Mode::Dark);
+        assert!(super::ui().raised.l < super::ui().base.l);
+    }
 }

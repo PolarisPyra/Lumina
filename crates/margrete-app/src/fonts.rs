@@ -42,3 +42,41 @@ const FACES: [&[u8]; 5] = [
 pub fn load(cx: &App) -> gpui::Result<()> {
     cx.text_system().add_fonts(FACES.iter().map(|&face| Cow::Borrowed(face)).collect())
 }
+
+/// The font the chart image is drawn in.
+///
+/// Margrete draws the labels of a converted chart in Meiryo (`docs/chart-image.md`), which only
+/// Windows ships, so the port reads a Japanese face from the program's `data` folder or from the
+/// system when it can find one, and keeps Inter when it cannot:
+///
+/// 1. the file `$MARGRETE_CHART_FONT` names;
+/// 2. `data/chart-font.ttf`, `.otf` or `.ttc` under the program's folder, which is where the
+///    original's Meiryo can be put on a machine that has it;
+/// 3. Meiryo, Yu Gothic or Noto Sans CJK among the system's fonts;
+/// 4. otherwise [`REGULAR`], Inter.
+pub fn chart_font() -> Cow<'static, [u8]> {
+    let from_env =
+        std::env::var_os("MARGRETE_CHART_FONT").filter(|path| !path.is_empty()).map(std::path::PathBuf::from);
+    let candidates = from_env.into_iter().chain(
+        ["ttf", "otf", "ttc"]
+            .into_iter()
+            .map(|extension| crate::settings::app_dir().join("data").join(format!("chart-font.{extension}"))),
+    );
+    let system = [
+        // Windows: Meiryo, then Yu Gothic.
+        r"C:\Windows\Fonts\meiryo.ttc",
+        r"C:\Windows\Fonts\YuGothM.ttc",
+        // Linux and macOS: Noto Sans CJK, IPA and Takao Gothic, Hiragino.
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/ipafont-gothic/ipag.ttf",
+        "/usr/share/fonts/truetype/takao-gothic/TakaoPGothic.ttf",
+        "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+    ];
+    for path in candidates.chain(system.into_iter().map(std::path::PathBuf::from)) {
+        if let Ok(bytes) = std::fs::read(&path) {
+            return Cow::Owned(bytes);
+        }
+    }
+    Cow::Borrowed(REGULAR)
+}

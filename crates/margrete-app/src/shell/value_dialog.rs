@@ -33,7 +33,7 @@ use margrete_model::Tick;
 
 use super::Shell;
 use crate::i18n;
-use crate::kit::{TypeScale as _, size};
+use crate::kit::{ActionButton as _, TypeScale as _, size};
 
 /// What Confirm shows when the field holds a character it does not accept (string 424).
 const NOT_A_NUMBER: u16 = 424;
@@ -285,14 +285,14 @@ impl Render for ValueDialog {
         let footer = DialogFooter::new()
             .child(
                 Button::new("value-cancel")
-                    .small()
+                    .action()
                     .label(i18n::dialog(template, "Cancel"))
                     .on_click(cx.listener(|this, _, window, cx| this.finish(false, window, cx))),
             )
             .child(
                 Button::new("value-confirm")
                     .primary()
-                    .small()
+                    .action()
                     .label(i18n::dialog(template, "Confirm"))
                     .on_click(cx.listener(|this, _, window, cx| this.finish(true, window, cx))),
             );

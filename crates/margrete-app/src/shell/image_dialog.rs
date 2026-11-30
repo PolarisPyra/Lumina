@@ -1,8 +1,8 @@
 //! File > Convert Chart to Image: dialog 496, which previews the chart drawn by
 //! `margrete-image` and saves it as PNG (`FUN_1400de520`, `FUN_1400237f0`).
 //!
-//! The dialog gets a copy of the chart when it opens and is modal; it is a kit sheet along the
-//! main window's right edge, since the preview wants all the height it can get. Its check boxes
+//! The dialog gets a copy of the chart when it opens and is modal; it is a centred kit panel
+//! dialog with a fixed body height, which the preview fills. Its check boxes
 //! "Display music info" and "Extended Field (48 lanes)" draw the image again; the preview below
 //! them shows it at full size and scrolls, starting at its bottom. Save asks for a file name and
 //! writes the PNG (`FUN_14002c150`) off the main thread, with a spinner in Save meanwhile; the
@@ -31,7 +31,7 @@ use margrete_image::{ChartImage, NoteIcons, Options};
 use margrete_model::Chart;
 
 use super::Shell;
-use crate::kit::{DialogSpec, Tone, TypeScale as _, radius, size, ui};
+use crate::kit::{ActionButton as _, DialogSpec, Tone, TypeScale as _, radius, size, ui};
 use crate::{fonts, i18n};
 
 /// Title of the dialog (template 496).
@@ -118,8 +118,8 @@ impl ImageDialog {
     /// Draws the chart with the current options.
     fn draw(&self) -> Result<Drawn, String> {
         let icons = self.icons.as_ref().map_err(Clone::clone)?;
-        let image =
-            margrete_image::render(&self.chart, self.options, icons, fonts::REGULAR).map_err(|e| e.to_string())?;
+        let image = margrete_image::render(&self.chart, self.options, icons, &fonts::chart_font())
+            .map_err(|e| e.to_string())?;
         Ok(Drawn::new(image))
     }
 
@@ -148,9 +148,7 @@ impl ImageDialog {
         }
         let chosen = cx.prompt_for_new_path(&self.directory, None);
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(path))) = chosen.await else {
-                return;
-            };
+            let Ok(Ok(Some(path))) = chosen.await else { return };
             let path = with_png_extension(path);
             let Ok(image) = this.update(cx, |this, cx| {
                 let image = this.drawn.as_ref().map(|drawn| drawn.image.clone()).map_err(Clone::clone);
@@ -317,14 +315,14 @@ impl Render for ImageDialog {
         let footer = DialogFooter::new()
             .child(
                 Button::new("image-close")
-                    .small()
+                    .action()
                     .label(i18n::dialog(496, "Close"))
                     .on_click(|_, window, cx| crate::kit::close_dialog(window, cx)),
             )
             .child(
                 Button::new("image-save")
                     .primary()
-                    .small()
+                    .action()
                     .label(without_mnemonic(i18n::dialog(496, "&Save")))
                     .loading(self.exporting)
                     .disabled(self.drawn.is_err())
@@ -346,12 +344,12 @@ impl Render for ImageDialog {
 }
 
 impl Shell {
-    /// File > Convert Chart to Image: opens dialog 496 on a copy of the chart as a sheet of
+    /// File > Convert Chart to Image: opens dialog 496 on a copy of the chart as a panel dialog of
     /// `window`, which then waits on it.
     pub(super) fn open_image_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let chart = Rc::clone(&self.chart);
         let (directory, _) = self.save_suggestion();
-        self.open_dialog(DialogSpec::sheet(title(), size::DIALOG_LG), window, cx, |_, cx| {
+        self.open_dialog(DialogSpec::panel(title(), size::DIALOG_LG), window, cx, |_, cx| {
             cx.new(|cx| ImageDialog::new(chart, directory, cx))
         });
     }

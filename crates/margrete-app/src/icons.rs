@@ -46,6 +46,7 @@ icon_assets!(
         Paintbrush,
         Pencil,
         Pin,
+        PinOff,
         Play,
         Plus,
         Puzzle,

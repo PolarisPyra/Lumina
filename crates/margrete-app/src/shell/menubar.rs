@@ -16,18 +16,19 @@ use std::panic::Location;
 use std::sync::Arc;
 
 use gpui::assets::IconName;
-use gpui::component::Icon as KitIcon;
 use gpui::component::menu::{PopupMenu, PopupMenuItem};
+use gpui::component::{Icon as KitIcon, h_flex};
 use gpui::{
     AnyElement, App, Bounds, DismissEvent, Div, ElementId, Entity, FocusHandle, GlobalElementId, InspectorElementId,
-    LayoutId, MouseButton, Pixels, Point, Rgba, SharedString, Style, Subscription, WeakEntity, Window, anchored,
-    deferred, div, prelude::*, px,
+    Keystroke, LayoutId, MouseButton, Pixels, Point, Rgba, SharedString, Style, Subscription, WeakEntity, Window,
+    anchored, deferred, div, prelude::*, px,
 };
 use margrete_edit::NotePath;
 use margrete_edit::attributes::{self, Popup};
 use margrete_model::{NoteKind, ObjectId};
 
 use super::panes::PaneKind;
+use super::toolbar::ToolbarId;
 use super::{Command, Icon, Shell, extensions};
 use crate::i18n;
 use crate::icons;
@@ -181,12 +182,17 @@ impl TopMenu {
 
     fn title(self) -> &'static str {
         let menus = main_menu();
-        match self {
-            Self::File => menus[0].title,
-            Self::Edit => menus[1].title,
-            Self::View => menus[4].title,
-            Self::Tools => menus[5].title,
-        }
+        menus[menu_index(self)].title
+    }
+}
+
+/// Place of `which` in `main_menu()`: the four-menu strip consolidates Margrete's ten menus.
+const fn menu_index(which: TopMenu) -> usize {
+    match which {
+        TopMenu::File => 0,
+        TopMenu::Edit => 1,
+        TopMenu::View => 4,
+        TopMenu::Tools => 5,
     }
 }
 
@@ -196,6 +202,44 @@ impl Shell {
         self.menu = self.menu.opened(None, None);
         self.attribute_menu = None;
         self.context_menu = None;
+    }
+
+    /// Alt with a letter: opens the menu that letter marks, or runs the entry of the open menu
+    /// that it marks, as Windows does with the `&` mnemonics of menu resource 128.
+    ///
+    /// The entries Margrete fills in at run time (recent files, languages, the extensions) and
+    /// the port's own (Repeat Selection, the patterns, the panes) have no mnemonic.
+    pub(super) fn mnemonic_key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let modifiers = keystroke.modifiers;
+        if !modifiers.alt || modifiers.control || modifiers.platform {
+            return false;
+        }
+        let key = keystroke.key.as_str();
+        let mut letters = key.chars();
+        let (Some(first), None) = (letters.next(), letters.next()) else { return false };
+        let marked = |label: &str| crate::menus::mnemonic(label).is_some_and(|c| c.eq_ignore_ascii_case(&first));
+        if let Some(index) = self.menu.open {
+            let which = TopMenu::ALL.get(index).copied().unwrap_or(TopMenu::File);
+            let entries = main_menu().get(menu_index(which)).map_or(&[][..], |menu| menu.items);
+            let command = entries.iter().find_map(|item| match item {
+                Item::Command { label, id, .. } if marked(label) => Some(*id),
+                _ => None,
+            });
+            if let Some(command) = command.and_then(Command::from_id)
+                && self.is_enabled(command)
+            {
+                self.close_menus();
+                self.run(command, window, cx);
+            }
+            return true;
+        }
+        let target = TopMenu::ALL.into_iter().position(|which| marked(which.title()));
+        if let Some(index) = target {
+            self.combo = None;
+            self.menu = self.menu.opened(Some(index), None);
+            cx.notify();
+        }
+        true
     }
 
     /// Whether a menu, the attribute popup, or the context menu is open.
@@ -259,27 +303,71 @@ impl Shell {
         }
     }
 
-    /// Streamlined View menu: replaces MFC's dead toolbar checkboxes with a clean `Panes` submenu
-    /// and omits the non-functional `Lock Toolbars` item.
+    /// View menu rows: menu resource 128 in order, with the toolbars and panes submenu in place
+    /// of MFC's run-time placeholder, Lock Toolbars with its state, and the port's Theme submenu
+    /// at the end.
     fn view_menu_rows(&self, items: &[Item]) -> Vec<Row> {
         let japanese = matches!(i18n::language(), i18n::Language::Japanese);
-        items
+        let mut rows: Vec<Row> = items
             .iter()
-            .filter_map(|item| match *item {
-                Item::Command { id: LOCK_TOOLBARS_ID, .. } => None,
-                Item::Submenu { items: [Item::Command { id: TOOLBARS_PLACEHOLDER, .. }], .. } => {
-                    let label = if japanese { "パネル" } else { "Panes" };
-                    Some(Row::Entry(Entry {
-                        label: label.into(),
-                        shortcut: None,
-                        icon: None,
-                        mark: Mark::None,
-                        enabled: true,
-                        command: None,
-                        nested: Some(self.pane_rows()),
-                    }))
-                }
-                _ => Some(self.row(item)),
+            .map(|item| match *item {
+                Item::Command { label, id: LOCK_TOOLBARS_ID, .. } => Row::Entry(Entry {
+                    label: label.into(),
+                    shortcut: None,
+                    icon: None,
+                    mark: if self.settings.lock_toolbars { Mark::Check } else { Mark::None },
+                    enabled: true,
+                    command: Some(Command::ToggleLockToolbars),
+                    nested: None,
+                }),
+                Item::Submenu { items: [Item::Command { id: TOOLBARS_PLACEHOLDER, .. }], .. } => Row::Entry(Entry {
+                    label: if japanese {
+                        "ツールバーとドッキング ウィンドウ".into()
+                    } else {
+                        "Toolbars and Docking Windows".into()
+                    },
+                    shortcut: None,
+                    icon: None,
+                    mark: Mark::None,
+                    enabled: true,
+                    command: None,
+                    nested: Some(self.toolbars_menu_rows()),
+                }),
+                _ => self.row(item),
+            })
+            .collect();
+        rows.push(Row::Separator);
+        rows.push(Row::Entry(Entry {
+            label: i18n::ui("Theme", "テーマ").into(),
+            shortcut: None,
+            icon: None,
+            mark: Mark::None,
+            enabled: true,
+            command: None,
+            nested: Some(Self::theme_rows()),
+        }));
+        rows
+    }
+
+    /// View > Theme: the two colour schemes of the port, the one in effect marked.
+    ///
+    /// Margrete follows the Windows app theme and has no scheme of its own to choose
+    /// (`docs/rendering.md`, Visual themes); the port's window is custom-drawn, so it offers
+    /// its own dark and light variants.
+    fn theme_rows() -> Vec<Row> {
+        let mode = crate::kit::mode();
+        [(crate::kit::Mode::Dark, i18n::ui("Dark", "ダーク")), (crate::kit::Mode::Light, i18n::ui("Light", "ライト"))]
+            .into_iter()
+            .map(|(choice, label)| {
+                Row::Entry(Entry {
+                    label: label.into(),
+                    shortcut: None,
+                    icon: None,
+                    mark: if mode == choice { Mark::Bullet } else { Mark::None },
+                    enabled: true,
+                    command: Some(Command::SetTheme(choice)),
+                    nested: None,
+                })
             })
             .collect()
     }
@@ -292,6 +380,41 @@ impl Shell {
             .filter(|item| !matches!(item, Item::Submenu { items: [Item::Command { id: CRASH_APP_ID, .. }], .. }))
             .flat_map(|item| self.item_rows(item))
             .collect()
+    }
+
+    /// View > Toolbars and Docking Windows: the four toolbars, then the panes, then Customize….
+    ///
+    /// While `LockToolbars` is on, the toolbars cannot be hidden, as MFC's lock keeps them where
+    /// they are.
+    fn toolbars_menu_rows(&self) -> Vec<Row> {
+        let locked = self.settings.lock_toolbars;
+        let mut rows: Vec<Row> = ToolbarId::ALL
+            .into_iter()
+            .map(|toolbar| {
+                Row::Entry(Entry {
+                    label: toolbar.title().into(),
+                    shortcut: None,
+                    icon: None,
+                    mark: if self.toolbar_shown(toolbar) { Mark::Check } else { Mark::None },
+                    enabled: !locked,
+                    command: Some(Command::ToggleToolbar(toolbar)),
+                    nested: None,
+                })
+            })
+            .collect();
+        rows.push(Row::Separator);
+        rows.extend(self.pane_rows());
+        rows.push(Row::Separator);
+        rows.push(Row::Entry(Entry {
+            label: i18n::ui("Customize…", "カスタマイズ…").into(),
+            shortcut: None,
+            icon: None,
+            mark: Mark::None,
+            enabled: true,
+            command: Some(Command::CustomizeToolbars),
+            nested: None,
+        }));
+        rows
     }
 
     /// The toggleable docking pane rows under View > Panes.
@@ -824,9 +947,7 @@ impl Shell {
                 self.attribute_menu.as_ref().map(|menu| self.attribute_rows(menu)).unwrap_or_default()
             }
             Surface::Context => {
-                let Some(menu) = self.context_menu else {
-                    return Vec::new();
-                };
+                let Some(menu) = self.context_menu else { return Vec::new() };
                 let mut rows = self.rows(context_menu());
                 if let Some(id) = menu.slide {
                     rows.push(Row::Separator);
@@ -963,7 +1084,7 @@ impl Shell {
                 .when(open, |el| el.bg(ui().selected))
                 .when(hot, |el| el.bg(ui().hover))
                 .when(!open, |el| el.active(|el| el.bg(ui().pressed)))
-                .child(which.title())
+                .child(label_with_mnemonic(which.title(), self.alt_held))
                 .on_hover(cx.listener(move |this, &entered, _, cx| {
                     this.hover_title(index, entered);
                     cx.notify();
@@ -1071,19 +1192,23 @@ fn menu_item(
         });
         return PopupMenuItem::submenu(label, submenu).icon(gutter()).disabled(!enabled);
     }
-    PopupMenuItem::element(move |_, _| entry_content(&label, shortcut, icon.clone(), mark, enabled))
-        .icon(gutter())
-        .disabled(!enabled)
-        .when_some(command.filter(|_| enabled), |item, command| {
-            let shell = shell.clone();
-            item.on_click(move |_, window, cx| {
-                drop(shell.update(cx, |this, cx| {
-                    this.run(command, window, cx);
-                    this.close_menus();
-                    cx.notify();
-                }));
-            })
+    let weak = shell.clone();
+    PopupMenuItem::element(move |_, cx| {
+        let underline = weak.upgrade().is_some_and(|shell| shell.read(cx).alt_held);
+        entry_content(&label, shortcut, icon.clone(), mark, enabled, underline)
+    })
+    .icon(gutter())
+    .disabled(!enabled)
+    .when_some(command.filter(|_| enabled), |item, command| {
+        let shell = shell.clone();
+        item.on_click(move |_, window, cx| {
+            drop(shell.update(cx, |this, cx| {
+                this.run(command, window, cx);
+                this.close_menus();
+                cx.notify();
+            }));
         })
+    })
 }
 
 /// The content of a menu row: the 16px icon column (command icon, check or bullet), the label,
@@ -1097,6 +1222,7 @@ fn entry_content(
     icon: Option<Icon>,
     mark: Mark,
     enabled: bool,
+    underline: bool,
 ) -> Div {
     let ink = if enabled { ui().text } else { ui().text_muted };
     let marked = mark != Mark::None && enabled;
@@ -1146,8 +1272,27 @@ fn entry_content(
         .type_body()
         .text_color(ink)
         .child(column)
-        .child(label.clone())
+        .child(label_with_mnemonic(label, underline))
         .when_some(shortcut, |row, shortcut| row.child(div().type_caption().tabular().child(shortcut)))
+}
+
+/// `label`, with the letter its mnemonic marks underlined while `underline` is on: Windows shows
+/// the underlines once Alt is pressed, and the tables drop the `&` that marks them.
+fn label_with_mnemonic(label: &str, underline: bool) -> AnyElement {
+    let marked = underline.then(|| crate::menus::mnemonic(label)).flatten();
+    let Some(marked) = marked else { return div().child(label.to_owned()).into_any_element() };
+    let Some(at) = label.char_indices().find(|&(_, c)| c.eq_ignore_ascii_case(&marked)).map(|(at, _)| at) else {
+        return div().child(label.to_owned()).into_any_element();
+    };
+    let end = at + marked.len_utf8();
+    let (before, rest) = label.split_at(at);
+    let (marked, after) = rest.split_at(end - at);
+    h_flex()
+        .whitespace_nowrap()
+        .children((!before.is_empty()).then(|| div().child(before.to_owned())))
+        .child(div().underline().child(marked.to_owned()))
+        .children((!after.is_empty()).then(|| div().child(after.to_owned())))
+        .into_any_element()
 }
 
 /// Builds the kit menu of one open menu surface once per opening and lays it out every frame.

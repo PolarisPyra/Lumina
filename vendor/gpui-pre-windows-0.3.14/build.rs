@@ -1,8 +1,18 @@
 #![allow(clippy::disallowed_methods, reason = "build scripts are exempt")]
 
 fn main() {
+    println!("cargo::rustc-check-cfg=cfg(gpui_runtime_shaders)");
     #[cfg(not(all(target_os = "windows", not(debug_assertions))))]
     println!("cargo:rerun-if-changed=build.rs");
+    // Cross-compiling a release build for Windows from a non-Windows host: fxc.exe is not
+    // available to precompile the shaders, so embed the HLSL source instead and compile it
+    // at runtime with the system's d3dcompiler_47.dll.
+    #[cfg(not(target_os = "windows"))]
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_none()
+    {
+        embed_shader_source();
+    }
     #[cfg(target_os = "windows")]
     {
         // Compile HLSL shaders
@@ -230,3 +240,17 @@ mod shader_compilation {
 
 #[cfg(all(target_os = "windows", not(debug_assertions)))]
 use shader_compilation::compile_shaders;
+
+#[cfg(not(target_os = "windows"))]
+fn embed_shader_source() {
+    let src = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("src");
+    let main = std::fs::read_to_string(src.join("shaders.hlsl")).unwrap();
+    let alpha = std::fs::read_to_string(src.join("alpha_correction.hlsl")).unwrap();
+    let combined = main.replace("#include \"alpha_correction.hlsl\"", &alpha);
+    assert!(!combined.contains("#include"), "unexpanded #include in shaders.hlsl");
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    std::fs::write(out.join("shaders_combined.hlsl"), combined).unwrap();
+    println!("cargo:rerun-if-changed=src/shaders.hlsl");
+    println!("cargo:rerun-if-changed=src/alpha_correction.hlsl");
+    println!("cargo:rustc-cfg=gpui_runtime_shaders");
+}

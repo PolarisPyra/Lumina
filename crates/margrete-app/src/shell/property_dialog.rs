@@ -1,5 +1,5 @@
-//! File > Chart Property (`P`, command 32776): the chart property sheet (`CDialogChartProperty`,
-//! dialogs 106 "Basic Info" and 320 "Comments"), shown as a kit side sheet with a tab bar, a
+//! File > Chart Property (`P`, command 32776): the chart property dialog (`CDialogChartProperty`,
+//! dialogs 106 "Basic Info" and 320 "Comments"), shown as a centred kit panel dialog with a tab bar, a
 //! scrolling body and a footer that stays in view.
 //!
 //! - **Basic Info** (`CDialogChartProperty_General`, dialog 106, `FUN_140024370`): a form of six
@@ -20,7 +20,7 @@
 //!   chart modified without an undo step, reloading the waveform if the BGM changed. Margrete
 //!   checks for notes outside the 16-lane field when `extended_field` is off (`FUN_1400675e0`)
 //!   and keeps it on with warning string 591; here string 591 shows under the switch as soon as
-//!   it is turned off, and OK stays in the sheet until it is turned back on.
+//!   it is turned off, and OK stays in the dialog until it is turned back on.
 //! - **Help** (`FUN_14002a730`): opens the manual page for chart properties.
 
 // Rust guideline compliant 2026-11-28
@@ -50,10 +50,10 @@ use margrete_model::{Chart, ChartMeta, Difficulty, FIELD_LANES, Note};
 use super::playback::resolve_music_path;
 use super::{Shell, apply_tags_to_meta, stored_bgm_path, update_default_bpm_event};
 use crate::i18n;
-use crate::kit::{self, TypeScale as _, radius, size, ui};
+use crate::kit::{self, ActionButton as _, TypeScale as _, radius, size, ui};
 use crate::palette;
 
-/// Sheet title (string 126, "Edit chart property").
+/// Dialog title (string 126, "Edit chart property").
 const TITLE: u16 = 126;
 /// OK button label (string 542).
 const OK_LABEL: u16 = 542;
@@ -341,12 +341,8 @@ struct FolderFiles {
 
 impl FolderFiles {
     fn scan(dir: Option<&Path>) -> Self {
-        let Some(dir) = dir else {
-            return Self::default();
-        };
-        let Ok(entries) = fs::read_dir(dir) else {
-            return Self::default();
-        };
+        let Some(dir) = dir else { return Self::default() };
+        let Ok(entries) = fs::read_dir(dir) else { return Self::default() };
         let mut files = Self::default();
         for entry in entries.flatten() {
             if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
@@ -778,7 +774,7 @@ type DifficultySelect = SelectState<Vec<&'static str>>;
 /// The select of the `Field dividing line color` property.
 type ColorSelect = SelectState<Vec<ColorOption>>;
 
-/// The Chart Property sheet.
+/// The Chart Property dialog.
 ///
 /// Edit boxes write the draft as they change, so there is no separate commit step; leaving a
 /// field re-shows the value the draft kept.
@@ -851,9 +847,7 @@ impl PropertyDialog {
             &difficulty,
             window,
             |this, _, event: &SelectEvent<Vec<&'static str>>, window, cx| {
-                let SelectEvent::Confirm(Some(label)) = event else {
-                    return;
-                };
+                let SelectEvent::Confirm(Some(label)) = event else { return };
                 this.draft.set_prop(Prop::Difficulty, label);
                 this.after_change(window, cx);
             },
@@ -866,9 +860,7 @@ impl PropertyDialog {
             &field_color,
             window,
             |this, _, event: &SelectEvent<Vec<ColorOption>>, window, cx| {
-                let SelectEvent::Confirm(Some(name)) = event else {
-                    return;
-                };
+                let SelectEvent::Confirm(Some(name)) = event else { return };
                 this.draft.set_prop(Prop::FieldLineColor, name);
                 this.after_change(window, cx);
             },
@@ -1009,12 +1001,8 @@ impl PropertyDialog {
         };
         let chosen = cx.prompt_for_paths(options);
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = chosen.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
+            let Ok(Ok(Some(paths))) = chosen.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
             this.update_in(cx, |this, window, cx| {
                 let stored = stored_bgm_path(this.chart_path.as_deref(), &path);
                 this.pick_option(prop, &stored, window, cx);
@@ -1024,7 +1012,7 @@ impl PropertyDialog {
         .detach();
     }
 
-    /// Ends the sheet: OK commits the draft to the shell (`FUN_140028da0`), Cancel drops it. OK
+    /// Ends the dialog: OK commits the draft to the shell (`FUN_140028da0`), Cancel drops it. OK
     /// with `extended_field` blocked brings the switch and its error into view instead.
     fn finish(&mut self, confirm: bool, window: &mut Window, cx: &mut Context<Self>) {
         if confirm {
@@ -1059,12 +1047,8 @@ impl PropertyDialog {
         let options = PathPromptOptions { files: true, directories: false, multiple: false, prompt: None };
         let chosen = cx.prompt_for_paths(options);
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = chosen.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
+            let Ok(Ok(Some(paths))) = chosen.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
             this.update_in(cx, |this, window, cx| this.apply_scanned_audio(&path, true, window, cx)).ok();
         })
         .detach();
@@ -1099,7 +1083,7 @@ impl PropertyDialog {
         cx.notify();
     }
 
-    /// Escape (the sheet's Cancel action): restores the field being edited, or cancels.
+    /// Escape (the dialog's Cancel action): restores the field being edited, or cancels.
     fn on_cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((prop, original)) = self.editing.take() {
             if let Some(state) = self.input(prop).cloned() {
@@ -1282,9 +1266,7 @@ impl PropertyDialog {
             }
             EditorKind::StrictCombo => Select::new(&self.field_color).small().w_full().into_any_element(),
             EditorKind::Text | EditorKind::Int | EditorKind::Float | EditorKind::EditableCombo | EditorKind::File => {
-                let Some(state) = self.input(prop) else {
-                    return div().into_any_element();
-                };
+                let Some(state) = self.input(prop) else { return div().into_any_element() };
                 let is_file = prop.editor() == EditorKind::File;
                 let input = Input::new(state)
                     .small()
@@ -1298,7 +1280,7 @@ impl PropertyDialog {
                     .when(is_file, |d| {
                         d.child(
                             Button::new(("prop-browse", prop as usize))
-                                .small()
+                                .action()
                                 .icon(IconName::FolderOpen)
                                 .label(i18n::ui("Browse...", "参照..."))
                                 .on_click(cx.listener(move |_, _, window, cx| Self::browse_file(prop, window, cx))),
@@ -1322,7 +1304,7 @@ impl PropertyDialog {
                     .gap_2()
                     .child(
                         Button::new("prop-scan-meta")
-                            .small()
+                            .action()
                             .label(i18n::ui("Fetch Metadata", "メタデータ読込"))
                             .on_click(cx.listener(|this, _, window, cx| this.scan_metadata(window, cx))),
                     )
@@ -1331,20 +1313,20 @@ impl PropertyDialog {
             .child(
                 Button::new("prop-help")
                     .ghost()
-                    .small()
+                    .action()
                     .label(i18n::ui("Help", "ヘルプ"))
                     .on_click(|_, _, cx| cx.open_url(HELP_URL)),
             )
             .child(
                 Button::new("prop-cancel")
-                    .small()
+                    .action()
                     .label(i18n::dialog(329, "Cancel"))
                     .on_click(cx.listener(|this, _, window, cx| this.finish(false, window, cx))),
             )
             .child(
                 Button::new("prop-ok")
                     .primary()
-                    .small()
+                    .action()
                     .label(i18n::string(OK_LABEL))
                     .on_click(cx.listener(|this, _, window, cx| this.finish(true, window, cx))),
             )
@@ -1389,7 +1371,7 @@ impl Render for PropertyDialog {
 
 impl Shell {
     /// File > Chart Property (`P`, `FUN_1400de6f0` / `FUN_1400d0090`): opens the chart property
-    /// sheet over `window`.
+    /// dialog over `window`.
     pub(super) fn open_chart_property(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.dialog.is_some() {
             return;
@@ -1398,7 +1380,7 @@ impl Shell {
         let chart_path = self.path.clone();
         let outside_field = has_notes_outside_field(&self.chart);
         let shell = cx.entity().downgrade();
-        let spec = kit::DialogSpec::sheet(i18n::string(TITLE), size::DIALOG_LG);
+        let spec = kit::DialogSpec::panel(i18n::string(TITLE), size::DIALOG_LG);
         self.open_dialog(spec, window, cx, |window, cx| {
             cx.new(|cx| PropertyDialog::new(shell, meta, chart_path, outside_field, window, cx))
         });
@@ -1406,7 +1388,7 @@ impl Shell {
 
     /// Commits edited chart properties from [`PropertyDialog`] (`FUN_1400d0090`).
     ///
-    /// `extended_field` stays on while notes lie outside the normal 16-lane field; the sheet
+    /// `extended_field` stays on while notes lie outside the normal 16-lane field; the dialog
     /// already refuses OK in that case, so this only guards against a chart changed meanwhile.
     pub(super) fn apply_chart_property(
         &mut self,

@@ -6,7 +6,11 @@
 
 // Rust guideline compliant 2026-10-09
 
+// Release builds are a GUI app on Windows: no console window behind the editor.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod air_shapes;
+mod app_icon;
 mod brush;
 mod command_line;
 mod curved_slide;
@@ -65,6 +69,7 @@ fn main() {
             return;
         }
     }
+    app_icon::integrate();
     let mut ipc = single_instance::bind_default();
     gpui::application().with_assets(icons::Assets).run(move |cx: &mut App| {
         // gpui-kit's components and their theme.
@@ -79,6 +84,9 @@ fn main() {
         if let Err(error) = fonts::load(cx) {
             eprintln!("Cannot load the Inter font: {error}");
         }
+        // The theme the last run was left in, before anything is drawn.
+        let theme = settings::Settings::load(&settings::data_dir()).map_or(0, |settings| settings.theme);
+        kit::set_mode(kit::Mode::from_setting(theme));
         kit::apply_theme(cx);
         cx.set_prompt_builder(shell::prompt::build);
         let mut bounds = Bounds::centered(None, initial_window_size(cx), cx);
@@ -90,7 +98,8 @@ fn main() {
         }
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            app_id: Some("margrete".into()),
+            app_id: Some(app_icon::APP_ID.into()),
+            icon: app_icon::window_icon(),
             ..Default::default()
         };
         let listener = ipc.take();

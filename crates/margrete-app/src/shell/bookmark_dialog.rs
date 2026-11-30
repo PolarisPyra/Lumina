@@ -19,18 +19,20 @@ use std::fmt;
 use std::rc::Rc;
 
 use gpui::component::button::{Button, ButtonVariants as _};
+use gpui::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui::component::dialog::DialogFooter;
 use gpui::component::input::{Input, InputEvent, InputState};
 use gpui::component::{Sizable as _, h_flex, v_flex};
 use gpui::{
-    App, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, Subscription, Window, div, prelude::*, px, rgb,
+    App, Entity, FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton, Subscription, Window, div, prelude::*, px,
+    rgb,
 };
 use margrete_edit::events;
 use margrete_model::{Bookmark, Tick};
 
 use super::Shell;
 use crate::i18n;
-use crate::kit::{DialogSpec, TypeScale as _, radius, size, ui};
+use crate::kit::{ActionButton as _, DialogSpec, TypeScale as _, radius, size, ui};
 
 /// Title of the dialog and label of its Confirm button when it edits a bookmark.
 const EDIT_TITLE: u16 = 541;
@@ -60,6 +62,23 @@ fn swatches(original: u32) -> Vec<u32> {
         colors.push(original);
     }
     colors
+}
+
+/// `color` as the bookmark stores it, `0xRRGGBB`.
+fn colorref(color: Hsla) -> u32 {
+    let rgba = gpui::Rgba::from(color);
+    let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (channel(rgba.r) << 16) | (channel(rgba.g) << 8) | channel(rgba.b)
+}
+
+/// A stored color as the picker shows it.
+fn picker_color(color: u32) -> Hsla {
+    Hsla::from(rgb(color))
+}
+
+/// `colors` as the picker's featured row.
+fn swatches_of(colors: [u32; 12]) -> Vec<Hsla> {
+    colors.into_iter().map(picker_color).collect()
 }
 
 /// The swatch an arrow key moves the choice to from `index`, of `count`: back for Left and Up,
@@ -115,10 +134,12 @@ pub(super) struct BookmarkDialog {
     swatches: Vec<u32>,
     /// Focus of the swatch row.
     color_focus: FocusHandle,
+    /// The color picker behind "Other colors…", which `CMFCColorDialog` stands for.
+    picker: Entity<ColorPickerState>,
     /// Focus of the dialog itself, which a click outside the controls gives it.
     focus: FocusHandle,
     done: Option<Done>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl fmt::Debug for BookmarkDialog {
@@ -148,6 +169,11 @@ impl BookmarkDialog {
         };
         let position = field(position, window, cx);
         let name = field(name, window, cx);
+        let picker = cx.new(|cx| {
+            let mut picker = ColorPickerState::new(window, cx);
+            picker.set_value(picker_color(color), window, cx);
+            picker
+        });
         // The dialog manager gives the first tab stop, Name, the focus and selects its text.
         crate::kit::select_all_on_open(&name, window);
         // Enter in a field confirms, as the default button takes it.
@@ -160,7 +186,20 @@ impl BookmarkDialog {
                 this.finish(true, window, cx);
             }
         };
-        let subscriptions = [cx.subscribe_in(&position, window, on_field), cx.subscribe_in(&name, window, on_field)];
+        let subscriptions = [
+            cx.subscribe_in(&position, window, on_field),
+            cx.subscribe_in(&name, window, on_field),
+            // "Other colors…": the picker's committed color becomes the chosen one, and gets a
+            // swatch of its own when it is not on the palette.
+            cx.subscribe_in(&picker, window, |this, _, event: &ColorPickerEvent, _, cx| {
+                let ColorPickerEvent::Change(Some(color)) = event else { return };
+                this.color = colorref(*color);
+                if !this.swatches.contains(&this.color) {
+                    this.swatches.push(this.color);
+                }
+                cx.notify();
+            }),
+        ];
         Self {
             mode,
             position,
@@ -168,6 +207,7 @@ impl BookmarkDialog {
             color,
             swatches: swatches(color),
             color_focus: cx.focus_handle().tab_stop(true),
+            picker,
             focus: cx.focus_handle(),
             done: Some(done),
             _subscriptions: subscriptions,
@@ -266,6 +306,11 @@ impl BookmarkDialog {
             .track_focus(&self.color_focus)
             .on_key_down(cx.listener(Self::on_swatch_key))
             .children(swatches)
+            .child(
+                ColorPicker::new(&self.picker)
+                    .featured_colors(swatches_of(PALETTE))
+                    .label(i18n::ui("Other colors…", "その他の色…")),
+            )
     }
 }
 
@@ -294,14 +339,14 @@ impl Render for BookmarkDialog {
         let footer = DialogFooter::new()
             .child(
                 Button::new("bookmark-cancel")
-                    .small()
+                    .action()
                     .label(i18n::dialog(536, "Cancel"))
                     .on_click(cx.listener(|this, _, window, cx| this.finish(false, window, cx))),
             )
             .child(
                 Button::new("bookmark-confirm")
                     .primary()
-                    .small()
+                    .action()
                     .label(confirm)
                     .on_click(cx.listener(|this, _, window, cx| this.finish(true, window, cx))),
             );

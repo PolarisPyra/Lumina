@@ -39,7 +39,7 @@ use margrete_script::{
 
 use super::Shell;
 use crate::i18n;
-use crate::kit::{TypeScale as _, radius, size as sizes, ui};
+use crate::kit::{ActionButton as _, TypeScale as _, radius, size as sizes, ui};
 use crate::settings;
 
 /// Title of the dialog (template 514).
@@ -387,12 +387,8 @@ impl ScriptDialog {
                 #[expect(clippy::cast_precision_loss, reason = "trackbar positions are small")]
                 let slider = cx.new(|_| SliderState::new().min(low).max(high).step(1.0).default_value(position as f32));
                 subscriptions.push(cx.subscribe_in(&slider, window, move |this, _, event: &SliderEvent, _, cx| {
-                    let SliderEvent::Change(SliderValue::Single(value)) = event else {
-                        return;
-                    };
-                    let Some(Control::Track { track, .. }) = this.controls.get(row) else {
-                        return;
-                    };
+                    let SliderEvent::Change(SliderValue::Single(value)) = event else { return };
+                    let Some(Control::Track { track, .. }) = this.controls.get(row) else { return };
                     let to = clamp_track(track, value.round() as i64);
                     this.set_track(row, to, cx);
                 }));
@@ -408,9 +404,7 @@ impl ScriptDialog {
                     &divisions,
                     window,
                     move |this, _, event: &SelectEvent<Vec<Choice>>, _, cx| {
-                        let SelectEvent::Confirm(Some(index)) = event else {
-                            return;
-                        };
+                        let SelectEvent::Confirm(Some(index)) = event else { return };
                         if let Some(Control::Beat { division, .. }) = this.controls.get_mut(row)
                             && *division != Some(*index)
                         {
@@ -456,9 +450,7 @@ impl ScriptDialog {
             window,
             move |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
-                    let Some(spin) = this.spin_mut(row, numerator) else {
-                        return;
-                    };
+                    let Some(spin) = this.spin_mut(row, numerator) else { return };
                     if let Some(value) = spin_value(&spin.field.read(cx).value(), spin.max) {
                         spin.position = value;
                     }
@@ -482,9 +474,7 @@ impl ScriptDialog {
     /// Steps a field's up-down control by `by`, writes its position into the field and runs the
     /// script.
     fn step_spin(&mut self, row: usize, numerator: bool, by: i32, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(spin) = self.spin_mut(row, numerator) else {
-            return;
-        };
+        let Some(spin) = self.spin_mut(row, numerator) else { return };
         spin.position = spin_step(&spin.field.read(cx).value(), spin.position, spin.max, by);
         let (field, text) = (spin.field.clone(), spin.position.to_string());
         field.update(cx, |field, cx| field.set_value(text, window, cx));
@@ -494,9 +484,7 @@ impl ScriptDialog {
     /// Runs the script with the controls' values (`FUN_14003d7f0`); a failure is shown in place
     /// of the preview and leaves nothing to insert, but the preview as it was.
     fn run(&mut self, cx: &mut Context<Self>) {
-        let (Some(runner), Some(script)) = (&mut self.runner, self.scripts.get(self.current)) else {
-            return;
-        };
+        let (Some(runner), Some(script)) = (&mut self.runner, self.scripts.get(self.current)) else { return };
         let values: Vec<(&str, i32)> = script
             .header
             .variables
@@ -671,7 +659,7 @@ impl ScriptDialog {
                 .child(
                     div().pt_2().child(
                         Button::new("script-retry")
-                            .small()
+                            .action()
                             .icon(IconName::RotateCw)
                             .label(retry())
                             .on_click(cx.listener(|this, _, _, cx| this.run(cx))),
@@ -796,7 +784,7 @@ impl Render for ScriptDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = if self.scripts.is_empty() {
             let reload = Button::new("script-reload")
-                .small()
+                .action()
                 .icon(IconName::RotateCw)
                 .label(reload())
                 .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx)));
@@ -813,14 +801,14 @@ impl Render for ScriptDialog {
         let footer = DialogFooter::new()
             .child(
                 Button::new("script-close")
-                    .small()
+                    .action()
                     .label(i18n::dialog(514, "Close"))
                     .on_click(cx.listener(|this, _, window, cx| this.finish(false, window, cx))),
             )
             .child(
                 Button::new("script-insert")
                     .primary()
-                    .small()
+                    .action()
                     .label(i18n::dialog(514, "Insert"))
                     .disabled(self.scripts.is_empty())
                     .on_click(cx.listener(|this, _, window, cx| this.finish(true, window, cx))),

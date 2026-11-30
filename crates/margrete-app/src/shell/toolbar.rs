@@ -1,10 +1,15 @@
 //! The toolbar rows under the menu bar, and the status bar.
 //!
-//! The toolbar row holds the quick file, history and chart actions, the editing-tool segmented
-//! control, the Division and Timeline selectors and the zoom buttons. The note row below it holds
-//! the note-type palette (each type's toolbar bitmap) and the transport: Play and the playback
-//! volume. Both rows are [`size::TOOLBAR`] strips on the shell; every button is a 28px pill with
-//! one 16px icon.
+//! The command row holds the quick file, history and chart actions, the editing-tool tray, the
+//! transport (Play and the playback volume), the Division and Timeline selectors and the zoom
+//! buttons. The note row below it holds the note-type palette
+//! (each type's toolbar bitmap). Both rows pack from the left and are [`size::TOOLBAR`] strips
+//! on the shell; every button is a 28px square with one 16px icon and a [`radius::CONTROL`]
+//! corner.
+//!
+//! Grouped controls sit in recessed banks, like the step buttons of a sequencer: a 32px well a
+//! step darker than the shell, edged by a hairline, with one raised tile marking the selection.
+//! The selectors are fields of the same height and corner, so the whole row shares one outline.
 
 // Rust guideline compliant 2026-11-28
 
@@ -31,22 +36,52 @@ use crate::pen::NoteType;
 
 /// Side of every toolbar button.
 const BUTTON: f32 = size::ROW;
-/// Width of a segment of the tool and note trays: wider than tall, so their highlight is a pill.
+/// Width of a segment of the tool and note banks: wider than tall, so the selection reads as a step.
 const SEGMENT_W: f32 = 40.0;
 /// Width of a note-palette button.
 const NOTE_BTN_W: f32 = SEGMENT_W;
-/// Inner padding of the tool tray, around its segments.
+/// Inner padding of a bank, around its segments.
 const TRAY_PAD: f32 = 2.0;
-/// How far the selection pill sits inside its segment, so it floats in the tray rather than
-/// filling it.
-const PILL_INSET: f32 = 2.0;
+/// Height of a bank and of a selector field: a button and the bank's padding.
+const FIELD_H: f32 = BUTTON + 2.0 * TRAY_PAD;
 /// Space between the note-palette groups.
 const NOTE_GROUP_GAP: f32 = 12.0;
 /// Widths of the Division and Timeline selectors, wide enough for their longest entry.
-const DIVISION_W: f32 = 128.0;
-const TIMELINE_W: f32 = 80.0;
+const DIVISION_W: f32 = 96.0;
+const TIMELINE_W: f32 = 96.0;
 /// Narrowest width of a selector's drop-down list.
 const LIST_MIN_W: f32 = 160.0;
+/// One of the four toolbars of the original, in the order MFC docks them.
+///
+/// The port draws their commands on two rows: Standard takes the file, history, chart and zoom
+/// groups, Edit the tool tray and the two selectors, Notes the note palette and Play at Speed
+/// the transport with the speed and volume controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ToolbarId {
+    Standard,
+    Edit,
+    Notes,
+    PlayAtSpeed,
+}
+
+impl ToolbarId {
+    pub(super) const ALL: [Self; 4] = [Self::Standard, Self::Edit, Self::Notes, Self::PlayAtSpeed];
+
+    pub(super) fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The name View > Toolbars and Docking Windows gives it (the toolbar resources' captions).
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            Self::Standard => i18n::ui("Standard", "標準"),
+            Self::Edit => i18n::ui("Edit", "編集"),
+            Self::Notes => i18n::ui("Notes", "ノーツ"),
+            Self::PlayAtSpeed => i18n::ui("Play at Speed", "速度指定再生"),
+        }
+    }
+}
+
 /// The playback volume slider: thumb side, track width and the thumb's travel along it.
 const SLIDER_THUMB: f32 = 12.0;
 const VOLUME_TRACK_W: f32 = 64.0;
@@ -67,7 +102,7 @@ pub(super) enum PopupKey {
 ///
 /// Durations start from the kit's motion tokens: the tool indicator and popups take `duration_fast`,
 /// the note indicator `duration_normal`, and a glide grows longer with its distance. Indicators
-/// stretch toward their target as they glide ([`glide_span`]).
+/// keep their width as they glide ([`glide_span`]).
 /// Animation frames are requested only while a transition runs, so idle rendering costs nothing.
 #[derive(Debug)]
 pub(super) struct UiMotion {
@@ -181,11 +216,10 @@ impl UiMotion {
         glide_span(self.note_from_x, self.note_to_x, self.note_raw_t())
     }
 
-    /// Where a new note glide starts: the middle of the indicator, as a segment's left edge, so an
-    /// interrupted glide carries on from where the pill is.
+    /// Where a new note glide starts: where the indicator is, so an interrupted glide carries on
+    /// from there.
     fn note_indicator_x(&self) -> f32 {
-        let (left, width) = self.note_indicator_span();
-        left + (width - SEGMENT_W) / 2.0
+        self.note_indicator_span().0
     }
 
     /// Left edge and width of the gliding tool indicator.
@@ -195,8 +229,7 @@ impl UiMotion {
 
     /// Where a new tool glide starts, as [`Self::note_indicator_x`].
     fn tool_indicator_x(&self) -> f32 {
-        let (left, width) = self.tool_indicator_span();
-        left + (width - SEGMENT_W) / 2.0
+        self.tool_indicator_span().0
     }
 
     /// Eased `0.0..=1.0` entrance progress for floating menus and combo drop-downs.
@@ -214,11 +247,6 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-fn ease_in_out_cubic(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (2.0 - 2.0 * t).powi(3) / 2.0 }
-}
-
 /// Share of the kit duration a glide to the next segment takes; switching should feel snappy.
 const GLIDE_SCALE: f32 = 0.55;
 /// Speed of a long glide past its base duration, in pixels per second.
@@ -232,15 +260,11 @@ fn glide_duration(base: f32, distance: f32) -> f32 {
     (base + distance.abs() / GLIDE_SPEED).min(base * 2.0)
 }
 
-/// Left edge and width of a segment-wide pill gliding from `from` to `to` at linear progress `t`.
+/// Left edge and width of a segment-wide tile gliding from `from` to `to` at linear progress `t`.
 ///
-/// The leading edge eases out and the trailing edge eases in and out, so the pill stretches
-/// toward its target, reaching across any gap between trays, and contracts as it settles.
+/// The tile keeps its width and eases out, so it moves like a pressed step changing places.
 fn glide_span(from: f32, to: f32, t: f32) -> (f32, f32) {
-    let lead = lerp(from, to, ease_out_cubic(t));
-    let trail = lerp(from, to, ease_in_out_cubic(t));
-    let (left, right) = if to >= from { (trail, lead + SEGMENT_W) } else { (lead, trail + SEGMENT_W) };
-    (left, right - left)
+    (lerp(from, to, ease_out_cubic(t)), SEGMENT_W)
 }
 
 /// Horizontal offset of `tool`'s segment inside the tool tray.
@@ -254,20 +278,30 @@ fn tool_button_x(tool: Tool) -> f32 {
     TRAY_PAD + f32::from(index) * SEGMENT_W
 }
 
-/// The gliding pill under the selected segment of a tray, spanning `width` from `x`: inset from
-/// the segment and raised on a hairline edge and a soft shadow, so it reads as the selection.
+/// The gliding tile under the selected segment of a bank, spanning `width` from `x`: one surface
+/// step up from the well with a hairline edge, so it reads as the pressed step. Its corner is the
+/// bank's less the bank's padding.
 fn selection_pill((x, width): (f32, f32)) -> Div {
     div()
         .absolute()
-        .left(px(x + PILL_INSET))
-        .top(px(TRAY_PAD + PILL_INSET))
-        .w(px(width - 2.0 * PILL_INSET))
-        .h(px(BUTTON - 2.0 * PILL_INSET))
-        .rounded_full()
+        .left(px(x))
+        .top(px(TRAY_PAD))
+        .w(px(width))
+        .h(px(BUTTON))
+        .rounded(px(radius::CONTROL))
         .bg(ui().highlight)
         .border_1()
         .border_color(ui().border_strong)
-        .shadow_sm()
+}
+
+/// A recessed bank: a well a step darker than the shell. Add [`bank_edge`] as its first child.
+fn bank() -> Div {
+    div().relative().flex().items_center().p(px(TRAY_PAD)).rounded(px(radius::CARD)).bg(ui().raised)
+}
+
+/// The hairline edge of a [`bank`], drawn over it so it takes no space in the layout.
+fn bank_edge() -> Div {
+    div().absolute().inset_0().rounded(px(radius::CARD)).border_1().border_color(ui().border)
 }
 
 /// Horizontal offset and width of each note group's tray inside the note palette.
@@ -352,15 +386,17 @@ impl Control {
     }
 }
 
-/// The string table entries of the Division list: "%1 Division" and "Custom".
-const DIVISION: u16 = 346;
+/// The string table entry of the Division list's last entry, "Custom".
 const CUSTOM: u16 = 345;
 
-/// Text of the `index`th entry of `control`'s list (`FUN_1400e8ad0`): "%1 Division" (string
-/// 346) with 1920 / snap for each snap, then "Custom" (string 345); or `TIL n`.
+/// Text of the `index`th entry of `control`'s list (`FUN_1400e8ad0`): the snap as a fraction of a
+/// bar, `1/n` as the status bar shows it, then "Custom" (string 345); or `TIL n`.
+///
+/// Margrete writes the snaps as "%1 Division" (string 346); the fraction says the same in fewer
+/// characters and reads the same in both languages.
 fn entry_text(control: Control, index: usize) -> String {
     match (control, SNAPS.get(index)) {
-        (Control::Division, Some(snap)) => i18n::string(DIVISION).replace("%1", &(TICKS_PER_BAR / snap).to_string()),
+        (Control::Division, Some(snap)) => format!("1/{}", TICKS_PER_BAR / snap),
         (Control::Division, None) => i18n::string(CUSTOM).into(),
         _ => format!("TIL {index}"),
     }
@@ -495,7 +531,7 @@ impl Toolbar {
 }
 
 impl Shell {
-    /// The chrome above the dock: the menu bar, the toolbar row and the note row.
+    /// The chrome above the dock: the menu bar, the command row and, when shown, the note row.
     pub(super) fn render_top_chrome(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex_none()
@@ -503,7 +539,7 @@ impl Shell {
             .flex_col()
             .child(self.render_menu_bar(cx))
             .child(self.render_toolbar_row(cx))
-            .child(self.render_note_row(cx))
+            .children(self.render_note_row(cx))
     }
 
     /// A [`size::TOOLBAR`] strip on the shell; a press on it outside a control
@@ -521,8 +557,9 @@ impl Shell {
         )
     }
 
-    /// The toolbar row: file, history and chart actions, the tool switcher, the Division and
-    /// Timeline selectors and zoom.
+    /// The command row: file, history and chart actions, the tool tray, the transport, the
+    /// Division and Timeline selectors, then zoom. Everything packs from the
+    /// left; hiding a toolbar closes its gap.
     fn render_toolbar_row(&self, cx: &mut Context<Self>) -> Div {
         let mut group = |ids: &[u16]| {
             div().flex().items_center().children(ids.iter().map(|&id| self.render_icon_button(id, false, cx)))
@@ -533,40 +570,52 @@ impl Shell {
         let zoom_group = group(&ZOOM_ACTIONS);
 
         let tool_pill = selection_pill(self.ui_motion.tool_indicator_span());
-        let tool_tray = div()
-            .relative()
-            .flex()
-            .items_center()
-            .p(px(TRAY_PAD))
-            .rounded_full()
-            .bg(ui().interactive)
+        let tool_tray = bank()
+            .flex_none()
+            .child(bank_edge())
             .child(tool_pill)
             .children(TOOL_MODES.into_iter().map(|id| self.render_icon_button(id, true, cx)));
-
-        Self::toolbar_strip(cx)
-            .child(file_group)
-            .child(v_divider())
-            .child(history_group)
-            .child(v_divider())
-            .child(chart_group)
-            .child(v_divider())
-            .child(tool_tray)
-            .child(v_divider())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(self.render_combo(Control::Division, cx))
-                    .child(self.render_combo(Control::Timeline, cx)),
-            )
-            .child(v_divider())
-            .child(zoom_group)
+        let selectors = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(self.render_combo(Control::Division, cx))
+            .child(self.render_combo(Control::Timeline, cx));
+        let mut groups: Vec<Div> = Vec::new();
+        let edit = self.toolbar_shown(ToolbarId::Edit);
+        if self.toolbar_shown(ToolbarId::Standard) {
+            groups.extend([file_group, history_group, chart_group]);
+        }
+        if edit {
+            groups.push(tool_tray);
+        }
+        if self.toolbar_shown(ToolbarId::PlayAtSpeed) {
+            // The transport is a bank like the tool tray: Play, then the volume.
+            groups.push(
+                bank()
+                    .pr_2()
+                    .child(bank_edge())
+                    .child(self.render_play_button(cx))
+                    .child(self.render_volume_control(cx)),
+            );
+        }
+        if edit {
+            groups.push(selectors);
+        }
+        if self.toolbar_shown(ToolbarId::Standard) {
+            groups.push(zoom_group);
+        }
+        groups.into_iter().enumerate().fold(Self::toolbar_strip(cx), |strip, (index, group)| {
+            let strip = if index == 0 { strip } else { strip.child(v_divider()) };
+            strip.child(group)
+        })
     }
 
-    /// The note row: the note-type palette with its gliding indicator, and the transport on the
-    /// right.
-    fn render_note_row(&self, cx: &mut Context<Self>) -> Div {
+    /// The note row: the note-type palette with its gliding indicator. `None` when hidden.
+    fn render_note_row(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.toolbar_shown(ToolbarId::Notes) {
+            return None;
+        }
         let indicator = selection_pill(self.ui_motion.note_indicator_span());
         // The trays are a layer of their own under the indicator, which glides across them.
         let trays = note_tray_spans().map(|(x, width)| {
@@ -575,9 +624,11 @@ impl Shell {
                 .left(px(x))
                 .top_0()
                 .w(px(width))
-                .h(px(BUTTON + 2.0 * TRAY_PAD))
-                .rounded_full()
-                .bg(ui().interactive)
+                .h(px(FIELD_H))
+                .rounded(px(radius::CARD))
+                .bg(ui().raised)
+                .border_1()
+                .border_color(ui().border)
         });
         let groups = NOTE_GROUPS.into_iter().map(|group| {
             div()
@@ -595,13 +646,12 @@ impl Shell {
             .children(trays)
             .child(indicator)
             .children(groups);
+        Some(Self::toolbar_strip(cx).child(palette))
+    }
 
-        Self::toolbar_strip(cx)
-            .child(palette)
-            .child(div().flex_1().min_w_2())
-            .child(self.render_play_button(cx))
-            .child(v_divider())
-            .child(self.render_volume_control(cx))
+    /// Whether the toolbar `id` is shown (`toolbars_shown`, `LockToolbars` notwithstanding).
+    pub(super) fn toolbar_shown(&self, id: ToolbarId) -> bool {
+        self.settings.toolbars_shown[id.index()]
     }
 
     /// A 28px toolbar button with the command `id`'s icon and short title as tooltip.
@@ -653,7 +703,7 @@ impl Shell {
             .flex()
             .items_center()
             .justify_center()
-            .rounded_full()
+            .rounded(px(radius::CONTROL))
             .when(enabled, |button| button.cursor_pointer().hover(|s| s.bg(ui().hover)).active(|s| s.bg(ui().pressed)))
             .tooltip(move |window, cx| Tooltip::new(title).build(window, cx))
             .children(icon)
@@ -679,7 +729,7 @@ impl Shell {
             .flex()
             .items_center()
             .justify_center()
-            .rounded_full()
+            .rounded(px(radius::CONTROL))
             .cursor_pointer()
             .text_color(ui().text_secondary)
             .hover(|s| s.bg(ui().hover))
@@ -775,21 +825,27 @@ impl Shell {
         // does, so the trigger handles the mouse down itself instead of `on_click`.
         let trigger = div()
             .id(("combo", control as usize))
-            .h(px(size::ROW))
+            .h(px(FIELD_H))
             .w(px(width))
-            .pl_2p5()
+            .pl_3()
             .flex()
             .items_center()
             .justify_between()
             .gap_1()
-            .rounded(px(radius::CONTROL))
+            .rounded(px(radius::CARD))
             .border_1()
-            .border_color(if open { ui().accent } else { ui().border_strong })
-            .bg(ui().interactive)
-            .shadow_sm()
+            .border_color(if open { ui().accent } else { ui().border })
+            .bg(ui().raised)
             .text_color(ui().text)
             .cursor_pointer()
             .when(!open, |field| field.hover(|s| s.bg(ui().hover)))
+            .tooltip(move |window, cx| {
+                let name = match control {
+                    Control::Division => i18n::ui("Division", "分割"),
+                    _ => i18n::ui("Timeline", "タイムライン"),
+                };
+                Tooltip::new(name).build(window, cx)
+            })
             .active(|s| s.bg(ui().pressed))
             .child(
                 div()
@@ -802,7 +858,7 @@ impl Shell {
             )
             // The caret sits in a well of its own behind a hairline, like a native drop-down button.
             .child(
-                div().flex_none().h_full().px_1p5().flex().items_center().border_l_1().border_color(ui().border).child(
+                div().flex_none().h_full().px_2().flex().items_center().border_l_1().border_color(ui().border).child(
                     KitIcon::new(if open { IconName::ChevronUp } else { IconName::ChevronDown })
                         .size(px(size::ICON_SM))
                         .text_color(if open { ui().text } else { ui().text_secondary }),
@@ -878,7 +934,7 @@ impl Shell {
             .occlude()
             .absolute()
             .left_0()
-            .top(px(size::ROW + 4.0 - 4.0 * (1.0 - popup_t)))
+            .top(px(FIELD_H + 4.0 - 4.0 * (1.0 - popup_t)))
             .min_w(px(width.max(LIST_MIN_W)))
             .p_1()
             .rounded(px(radius::OVERLAY))
@@ -948,7 +1004,7 @@ impl Shell {
                     .type_caption()
                     .text_color(ui().success)
                     .child(div().size_1p5().rounded_full().bg(ui().success))
-                    .child("LIVE"),
+                    .child(i18n::ui("Live", "再生中")),
             );
             items.extend(texts.into_iter().map(item));
         } else {
@@ -996,7 +1052,7 @@ fn v_divider() -> Div {
     div().flex_none().w(px(1.0)).h_4().mx_1().bg(ui().border)
 }
 
-/// A 28px pill toolbar button for the command `id` showing `icon`, with the command's short
+/// A 28px toolbar button for the command `id` showing `icon`, with the command's short
 /// title as tooltip. Hover and press tint it; a `checked` button shows its icon in the primary
 /// text colour, on the light grey highlight if `tinted`. Never in the Tab order: Tab belongs to the chart view.
 fn icon_button(id: u16, icon: Option<IconName>, enabled: bool, checked: bool, tinted: bool) -> Stateful<Div> {
@@ -1015,7 +1071,7 @@ fn icon_button(id: u16, icon: Option<IconName>, enabled: bool, checked: bool, ti
         .flex()
         .items_center()
         .justify_center()
-        .rounded_full()
+        .rounded(px(radius::CONTROL))
         .text_color(ink)
         .when(checked && tinted, |button| button.bg(ui().highlight))
         .when(enabled, |button| button.cursor_pointer().hover(|s| s.bg(ui().hover)).active(|s| s.bg(ui().pressed)))
@@ -1057,7 +1113,7 @@ fn slider_thumb(id: &'static str, left: f32) -> Stateful<Div> {
         .size(px(SLIDER_THUMB))
         .rounded_full()
         .bg(ui().text)
-        .hover(|s| s.bg(ui().on_accent))
+        .hover(|s| s.bg(ui().text_secondary))
 }
 
 /// Normalized `0.0..=1.0` slider fraction for a pointer click at `click_x`.
@@ -1098,11 +1154,11 @@ mod tests {
         let texts: Vec<_> =
             (0..Control::Division.entries()).map(|index| entry_text(Control::Division, index)).collect();
         assert_eq!(texts.len(), 18);
-        assert_eq!(texts[0], "3 Division");
-        assert_eq!(texts[1], "4 Division");
-        assert_eq!(texts[2], "6 Division");
-        assert_eq!(texts[3], "8 Division");
-        assert_eq!(texts[16], "1920 Division");
+        assert_eq!(texts[0], "1/3");
+        assert_eq!(texts[1], "1/4");
+        assert_eq!(texts[2], "1/6");
+        assert_eq!(texts[3], "1/8");
+        assert_eq!(texts[16], "1/1920");
         assert_eq!(texts[17], "Custom");
     }
 
@@ -1114,18 +1170,18 @@ mod tests {
     }
 
     #[test]
-    fn glide_stretches_toward_its_target_and_settles_one_segment_wide() {
+    fn glide_keeps_one_segment_wide_from_start_to_target() {
         use super::{SEGMENT_W, glide_duration, glide_span};
 
         for (from, to) in [(0.0, 600.0), (600.0, 0.0)] {
-            let (start, start_w) = glide_span(from, to, 0.0);
-            let (end, end_w) = glide_span(from, to, 1.0);
-            assert!((start - from).abs() < 1e-3 && (start_w - SEGMENT_W).abs() < 1e-3);
-            assert!((end - to).abs() < 1e-3 && (end_w - SEGMENT_W).abs() < 1e-3);
-            // Mid-flight the pill reaches across the way it is going.
-            let (_, mid_w) = glide_span(from, to, 0.3);
-            assert!(mid_w > SEGMENT_W * 2.0);
-            // Both edges move without jumps between 120 Hz frames.
+            let (start, _) = glide_span(from, to, 0.0);
+            let (end, _) = glide_span(from, to, 1.0);
+            assert!((start - from).abs() < 1e-3 && (end - to).abs() < 1e-3);
+            for step in 0..=10 {
+                let (_, width) = glide_span(from, to, step as f32 / 10.0);
+                assert!((width - SEGMENT_W).abs() < 1e-3);
+            }
+            // The tile moves without jumps between 120 Hz frames.
             let mut last = glide_span(from, to, 0.0);
             for step in 1..=60 {
                 let now = glide_span(from, to, step as f32 / 60.0);

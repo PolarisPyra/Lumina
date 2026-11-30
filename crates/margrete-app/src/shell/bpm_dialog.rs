@@ -30,7 +30,7 @@ use margrete_model::Tick;
 use super::Shell;
 use super::playback::resolve_music_path;
 use crate::i18n;
-use crate::kit::{Tone, TypeScale as _, radius, size, ui};
+use crate::kit::{ActionButton as _, Tone, TypeScale as _, radius, size, ui};
 
 /// Width of a Min/Max BPM input in pixels.
 const RANGE_INPUT_WIDTH: f32 = 64.0;
@@ -215,9 +215,7 @@ impl BpmDialog {
                 return;
             }
         };
-        let Some(audio) = self.audio.clone() else {
-            return;
-        };
+        let Some(audio) = self.audio.clone() else { return };
         self.generation += 1;
         let generation = self.generation;
         self.state = State::Analyzing;
@@ -248,9 +246,7 @@ impl BpmDialog {
     }
 
     fn apply(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let State::Ready { analysis, bpm } = self.state else {
-            return;
-        };
+        let State::Ready { analysis, bpm } = self.state else { return };
         let apply_offset = self.apply_offset;
         let offset = -analysis.grid_offset;
         self.shell
@@ -313,7 +309,7 @@ impl BpmDialog {
             let selected =
                 current_range.is_some_and(|r| (r.min_bpm - min_bpm).abs() < 0.01 && (r.max_bpm - max_bpm).abs() < 0.01);
             Button::new(("bpm-preset", ix))
-                .small()
+                .large()
                 .flex_1()
                 .child(div().tabular().child(label))
                 .selected(selected)
@@ -335,7 +331,7 @@ impl BpmDialog {
                     .child(div().flex_1().type_caption().child("BPM"))
                     .child(
                         Button::new("bpm-reanalyze")
-                            .small()
+                            .action()
                             .label(i18n::ui("Analyze", "解析"))
                             .disabled(self.audio.is_none())
                             .on_click(cx.listener(|this, _, _, cx| this.reanalyze(cx))),
@@ -367,7 +363,7 @@ impl BpmDialog {
         let adjust =
             |id: &'static str, label: &'static str, f: fn(f64, &BpmAnalysis) -> f64, cx: &mut Context<Self>| {
                 Button::new(id)
-                    .small()
+                    .large()
                     .flex_1()
                     .label(label)
                     .on_click(cx.listener(move |this, _, _, cx| this.adjust_bpm(f, cx)))
@@ -458,14 +454,14 @@ impl Render for BpmDialog {
         let footer = DialogFooter::new()
             .child(
                 Button::new("bpm-cancel")
-                    .small()
+                    .action()
                     .label(i18n::ui("Close", "閉じる"))
                     .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
             )
             .child(
                 Button::new("bpm-apply")
                     .primary()
-                    .small()
+                    .action()
                     .label(i18n::ui("Apply", "適用"))
                     .disabled(!ready)
                     .on_click(cx.listener(|this, _, window, cx| this.apply(window, cx))),

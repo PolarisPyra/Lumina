@@ -1,10 +1,10 @@
-//! Tools > Preference (command 32904): the preferences sheet, with the General (dialog 330),
+//! Tools > Preference (command 32904): the preferences dialog, with the General (dialog 330),
 //! Play (dialog 331, including the BGM, Note SE and Metronome volumes) and UMIGURI tabs.
 //!
 //! Volume sliders update the audio engine live as they move (`Shell::apply_volumes`); Cancel,
-//! Escape or closing the sheet puts the volumes back, and OK commits every change into
-//! `Shell::settings` (persisted on exit to `Margrete2_<lang>.ini`). The sheet is a kit side
-//! sheet: a tab bar, a scrolling body of grouped settings and a footer that stays in view.
+//! Escape or closing the dialog puts the volumes back, and OK commits every change into
+//! `Shell::settings` (persisted on exit to `Margrete2_<lang>.ini`). It is a centred kit panel
+//! dialog: a tab bar, a scrolling body of grouped settings and a footer that stays in view.
 
 // Rust guideline compliant 2026-11-28
 
@@ -30,7 +30,7 @@ use umiguri::{FieldInfo, FieldLines, JudgeDetail, JudgePos, JudgeSeCond, Umiguri
 use super::Shell;
 use super::playback::{VOLUME_RANGE, volume_position};
 use crate::i18n::{self, Language};
-use crate::kit::{TypeScale as _, size, ui};
+use crate::kit::{ActionButton as _, TypeScale as _, size, ui};
 use crate::settings::Settings;
 
 /// OK button string (542) and Convert options (strings 569..571).
@@ -198,7 +198,7 @@ fn commit_fields(draft: &mut Settings, mru: &str, designer: &str, keymap: &str) 
     }
 }
 
-/// The title of the sheet.
+/// The title of the dialog.
 fn title() -> &'static str {
     i18n::ui("Preferences", "環境設定")
 }
@@ -225,7 +225,7 @@ fn setting_row(label: &str, description: Option<&'static str>, control: impl Int
         .child(div().flex_shrink_0().child(control))
 }
 
-/// Three-tab Preferences sheet (General / Play / UMIGURI).
+/// Three-tab Preferences dialog (General / Play / UMIGURI).
 pub(super) struct PreferenceDialog {
     shell: WeakEntity<Shell>,
     tab: Tab,
@@ -345,7 +345,7 @@ impl PreferenceDialog {
             })
             .collect();
 
-        // Closing the sheet any other way than OK or Cancel (its close button) still puts the
+        // Closing the dialog any other way than OK or Cancel (its close button) still puts the
         // previewed volumes back.
         cx.on_release(|this, cx| {
             if !this.finished {
@@ -644,7 +644,7 @@ impl PreferenceDialog {
              value: u8,
              dec: fn(&mut UmiguriSettings),
              inc: fn(&mut UmiguriSettings),
-             cx: &mut Context<Self>| Self::step_row(id, label, format!("{value}"), dec, inc, cx);
+             cx: &mut Context<Self>| { Self::step_row(id, label, format!("{value}"), dec, inc, cx) };
 
         let gameplay = section("Gameplay & Timing")
             .child(Self::step_row(
@@ -774,7 +774,7 @@ impl PreferenceDialog {
     /// while the field does not hold exactly [`umiguri::TOTAL_SENSORS`] keys.
     fn render_keymap(&self, cx: &mut Context<Self>) -> Div {
         let keys = self.keymap_input.read(cx).value().trim().chars().count();
-        let reset_keymap = Button::new("umi-pref-km-reset").small().label(i18n::ui("Reset", "リセット")).on_click(
+        let reset_keymap = Button::new("umi-pref-km-reset").action().label(i18n::ui("Reset", "リセット")).on_click(
             cx.listener(|this, _, window, cx| {
                 this.keymap_input.update(cx, |input, cx| input.set_value(umiguri::DEFAULT_KEYMAP, window, cx));
                 umiguri::DEFAULT_KEYMAP.clone_into(&mut this.draft.umiguri.keymap);
@@ -811,14 +811,14 @@ impl PreferenceDialog {
             .border_color(ui().border)
             .child(
                 Button::new("pref-cancel")
-                    .small()
+                    .action()
                     .label(i18n::dialog(329, "Cancel"))
                     .on_click(cx.listener(|this, _, window, cx| this.finish(false, window, cx))),
             )
             .child(
                 Button::new("pref-ok")
                     .primary()
-                    .small()
+                    .action()
                     .label(i18n::string(OK_LABEL))
                     .on_click(cx.listener(|this, _, window, cx| this.finish(true, window, cx))),
             )
@@ -855,13 +855,13 @@ impl Render for PreferenceDialog {
 }
 
 impl Shell {
-    /// Tools > Preference (32904): opens the General / Play / UMIGURI preferences sheet over
+    /// Tools > Preference (32904): opens the General / Play / UMIGURI preferences dialog over
     /// `window`.
     pub(super) fn open_preference_dialog(&mut self, play_tab: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.open_preference_tab(if play_tab { Tab::Play } else { Tab::General }, window, cx);
     }
 
-    /// Opens the Preferences sheet directly on the UMIGURI in-game settings tab.
+    /// Opens the Preferences dialog directly on the UMIGURI in-game settings tab.
     pub(super) fn open_umiguri_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_preference_tab(Tab::Umiguri, window, cx);
     }
@@ -872,7 +872,7 @@ impl Shell {
         }
         let settings = self.settings.clone();
         let shell = cx.entity().downgrade();
-        self.open_dialog(crate::kit::DialogSpec::sheet(title(), size::DIALOG_LG), window, cx, |window, cx| {
+        self.open_dialog(crate::kit::DialogSpec::panel(title(), size::DIALOG_LG), window, cx, |window, cx| {
             cx.new(|cx| PreferenceDialog::new(shell, settings, tab, window, cx))
         });
     }

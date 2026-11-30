@@ -18,7 +18,7 @@ use gpui::{App, FocusHandle, Focusable, KeyDownEvent, WeakEntity, Window, div, p
 use super::Shell;
 use super::playback::PlayFrom;
 use crate::i18n;
-use crate::kit::{TypeScale as _, size, ui};
+use crate::kit::{ActionButton as _, TypeScale as _, size, ui};
 
 /// The OK button's label, which Windows draws in its own language.
 const OK: &str = "OK";
@@ -87,7 +87,7 @@ impl Render for NoticeDialog {
         let footer = DialogFooter::new().child(
             Button::new("notice-ok")
                 .primary()
-                .small()
+                .action()
                 .label(OK)
                 .on_click(cx.listener(|this, _, window, cx| this.finish(window, cx))),
         );

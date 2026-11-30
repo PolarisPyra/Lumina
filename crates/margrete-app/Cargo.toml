@@ -23,3 +23,6 @@ uuid = { version = "1.29.2", features = ["v4"] }
 
 [lints]
 workspace = true
+
+[build-dependencies]
+embed-resource = "3"

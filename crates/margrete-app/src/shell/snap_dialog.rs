@@ -36,7 +36,7 @@ use margrete_model::{CRUSH_HEAD_ONLY, TICKS_PER_BAR, Tick, TimeSignature};
 
 use super::Shell;
 use crate::i18n;
-use crate::kit::{DialogSpec, TypeScale as _, size, ui};
+use crate::kit::{ActionButton as _, DialogSpec, TypeScale as _, size, ui};
 
 /// What Confirm in dialog 317 shows when either number is below 1: string 425 with its `%1`
 /// filled with "1" (`FUN_14003a110`).
@@ -541,14 +541,14 @@ impl Render for FractionDialog {
         let footer = DialogFooter::new()
             .child(
                 Button::new("snap-cancel")
-                    .small()
+                    .action()
                     .label(cancel)
                     .on_click(cx.listener(|this, _, window, cx| this.finish(false, window, cx))),
             )
             .child(
                 Button::new("snap-confirm")
                     .primary()
-                    .small()
+                    .action()
                     .label(confirm)
                     .on_click(cx.listener(|this, _, window, cx| this.finish(true, window, cx))),
             );

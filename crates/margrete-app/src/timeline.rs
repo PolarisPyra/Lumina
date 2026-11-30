@@ -29,7 +29,6 @@ use crate::hit::ImageEnd;
 use crate::layout::Layout;
 use crate::note_filter::NoteFilter;
 use crate::palette::{self, colorref};
-use crate::scrollbar::{Part, ScrollBar};
 
 /// Font of the bar numbers and time signatures. Margrete uses MS Gothic; the port draws all
 /// its text in Inter (see [`crate::fonts`]).
@@ -133,16 +132,6 @@ const SIDE_MARKER: f32 = 4.0;
 /// Height units per path height unit (`DAT_140398780`).
 const HEIGHT_SCALE: f32 = 16.0;
 
-/// Half the height of a scroll bar arrow (`DAT_1403986f0`).
-const ARROW_HALF_HEIGHT: f32 = 3.0;
-/// Half the width of a scroll bar arrow (`DAT_140398758`).
-const ARROW_HALF_WIDTH: f32 = 5.0;
-/// Corner radius of the scroll bar thumb (`DAT_140398690`).
-const THUMB_RADIUS: f32 = 2.0;
-/// Shortest track the thumb is drawn in while the bar is wide.
-const THUMB_MIN_TRACK: i32 = 20;
-/// What the cursor mark is shorter by on the left next to the thin thumb.
-const THIN_MARK_INSET: i32 = 5;
 /// What a Curved SLIDE's outline is inside its lane edges by (`FUN_1400a1130`).
 const CURVED_INSET: f32 = 1.5;
 /// Half the width of a Curved SLIDE's center line.
@@ -201,10 +190,6 @@ pub struct Options {
     pub marquee: Option<[(f32, i32); 2]>,
     /// How the selection is being dragged; its highlights are drawn where the drag puts them.
     pub drag: Drag,
-    /// Scroll position and scroll range of the view.
-    pub scroll: (i32, i32),
-    /// Part of the scroll bar under the pointer; the bar is thin while there is none.
-    pub bar_part: Option<Part>,
     /// Reference image handle under the pointer, by image index, with the end it is on or
     /// `None` for the middle handle; highlighted while the Pen or the Eraser is active.
     pub hot_image: Option<(usize, Option<ImageEnd>)>,
@@ -212,6 +197,9 @@ pub struct Options {
     pub filter: NoteFilter,
     /// Rectangle of the note under the pointer in the Front View, framed here (port only).
     pub linked: Option<Rect>,
+    /// `EnableAntialias`: whether corners keep their fractional positions (antialiased), or snap
+    /// to whole pixels, which draws the edges crisp as Direct2D's aliased mode did.
+    pub antialias: bool,
 }
 
 /// Interval entry for one root note in [`NoteIndex`].
@@ -426,7 +414,6 @@ pub fn paint(
         painter.selection(chart, selection);
         painter.linked();
         painter.marquee();
-        painter.scroll_bar();
     });
 }
 
@@ -685,7 +672,13 @@ impl Painter<'_> {
     }
 
     fn at(&self, x: f32, y: f32) -> Point<Pixels> {
-        point(self.origin.x + px(x), self.origin.y + px(y))
+        // `EnableAntialias` off: every corner sits on a whole pixel, so the edges of the grid,
+        // the notes and the cursor come out crisp, as Direct2D's aliased mode drew them.
+        if self.options.antialias {
+            point(self.origin.x + px(x), self.origin.y + px(y))
+        } else {
+            point(self.origin.x + px(x.round()), self.origin.y + px(y.round()))
+        }
     }
 
     fn rect(&mut self, left: f32, top: f32, right: f32, bottom: f32, background: impl Into<Background>) {
@@ -859,9 +852,7 @@ impl Painter<'_> {
 
     /// Frame around the note under the pointer in the Front View (port only).
     fn linked(&mut self) {
-        let Some((left, top, right, bottom)) = self.options.linked else {
-            return;
-        };
+        let Some((left, top, right, bottom)) = self.options.linked else { return };
         let m = SELECTED_MARGIN;
         self.framed((left - m, top - m, right + m, bottom + m), SELECTION_FRAME, None, color(palette::SELECTION));
     }
@@ -880,9 +871,7 @@ impl Painter<'_> {
     fn reference_images(&mut self, chart: &Chart, images: &[Option<Arc<RenderImage>>]) {
         let (lanes_left, lanes_right) = (self.layout.lanes.0 as f32, self.layout.lanes.1 as f32);
         for (index, bottom, top) in self.image_rows(chart).collect::<Vec<_>>() {
-            let Some(Some(image)) = images.get(index) else {
-                continue;
-            };
+            let Some(Some(image)) = images.get(index) else { continue };
             let bounds = Bounds::from_corners(self.at(lanes_left, top as f32), self.at(lanes_right, bottom as f32));
             // A bitmap the renderer cannot take is left out, like one that failed to load.
             self.window.paint_image(bounds, bounds, Corners::default(), Arc::clone(image), 0, false).ok();
@@ -1036,9 +1025,7 @@ impl Painter<'_> {
                 );
             }
         }
-        let Some((left, top, right, bottom)) = frame else {
-            return;
-        };
+        let Some((left, top, right, bottom)) = frame else { return };
         let (dark, light) = (color(palette::BOOKMARK_DARK), color(palette::BOOKMARK_LIGHT));
         let corners = [(left, top), (right, top), (right, bottom), (left, bottom)];
         self.polyline(&corners, true, SELECTION_FRAME, dark);
@@ -1057,9 +1044,7 @@ impl Painter<'_> {
 
     /// Rectangle the Select tool drags out (`FUN_1400176e0`).
     fn marquee(&mut self) {
-        let Some([a, b]) = self.options.marquee else {
-            return;
-        };
+        let Some([a, b]) = self.options.marquee else { return };
         let x = |lane: f32| self.layout.x(f64::from(lane) / 16.0) as f32;
         let y = |tick: i32| self.layout.y_exact(f64::from(tick)) as f32;
         let rect = (x(a.0.min(b.0)), y(a.1.max(b.1)), x(a.0.max(b.0)), y(a.1.min(b.1)));
@@ -1074,9 +1059,7 @@ impl Painter<'_> {
             if self.is_hidden(note) {
                 continue;
             }
-            let Some(last) = last_unhidden(&note.children, self.hidden) else {
-                continue;
-            };
+            let Some(last) = last_unhidden(&note.children, self.hidden) else { continue };
             if note.tick.0 > self.layout.top_tick() || last.tick.0 < self.layout.bottom_tick {
                 continue;
             }
@@ -1129,18 +1112,14 @@ impl Painter<'_> {
     /// Margrete fills the outline with a four-stop gradient running from the end of the note
     /// to its begin. GPUI gradients have two stops, so the outline is cut at the middle stops.
     fn body(&mut self, rows: &[(f32, f32, f32)], stops: [u32; 3], opacity: f32) {
-        let (Some(&(begin, ..)), Some(&(end, ..))) = (rows.first(), rows.last()) else {
-            return;
-        };
+        let (Some(&(begin, ..)), Some(&(end, ..))) = (rows.first(), rows.last()) else { return };
         self.body_over(rows, (end, begin), stops, opacity);
     }
 
     /// Fills a body outline like [`Self::body`], with the gradient running from the row
     /// `span.0` to the row `span.1` instead of over the outline.
     fn body_over(&mut self, rows: &[(f32, f32, f32)], (end, begin): (f32, f32), stops: [u32; 3], opacity: f32) {
-        let (Some(&(first, ..)), Some(&(last, ..))) = (rows.first(), rows.last()) else {
-            return;
-        };
+        let (Some(&(first, ..)), Some(&(last, ..))) = (rows.first(), rows.last()) else { return };
         let height = begin - end;
         if height <= 0.0 || first <= last {
             return;
@@ -1180,9 +1159,7 @@ impl Painter<'_> {
                 continue;
             }
             walk_unhidden(note, hidden, &mut |n| {
-                let Some(last) = last_unhidden(&n.children, hidden) else {
-                    return;
-                };
+                let Some(last) = last_unhidden(&n.children, hidden) else { return };
                 if n.long_attr != LongAttr::Begin
                     || n.tick.0 > self.layout.top_tick()
                     || last.tick.0 < self.layout.bottom_tick
@@ -1299,68 +1276,6 @@ impl Painter<'_> {
         if let (Some(from), Some(to)) = (point(from), point(to)) {
             self.polyline(&[from, to], false, AIR_LINE_WIDTH, color);
         }
-    }
-
-    /// Modern slim chart scrollbar: unobtrusive rounded pill thumb at rest, softly expanding into
-    /// a translucent matte rail with subtle arrows under the pointer.
-    fn scroll_bar(&mut self) {
-        let (scroll, range) = self.options.scroll;
-        let bar = ScrollBar::new(self.size.0 as i32, self.layout, scroll, range);
-        let edges =
-            |(left, top, right, bottom): (i32, i32, i32, i32)| (left as f32, top as f32, right as f32, bottom as f32);
-        let (mut mark_left, _, mark_right, _) = bar.track;
-        if let Some(part) = self.options.bar_part {
-            let (left, top, right, bottom) = edges(bar.bar);
-            let rail_bounds = Bounds::from_corners(self.at(left + 1.0, top + 2.0), self.at(right - 1.0, bottom - 2.0));
-            let rail_bg: Hsla = gpui::Rgba { r: 0.086, g: 0.094, b: 0.118, a: 0.88 }.into();
-            self.window.paint_quad(quad(rail_bounds, px(6.0), rail_bg, px(0.0), rail_bg, BorderStyle::default()));
-
-            for (button, own, up) in [(bar.up, Part::Up, 1.0), (bar.down, Part::Down, -1.0)] {
-                let lit = part == own;
-                let (left, top, right, bottom) = edges(button);
-                if lit {
-                    let pill = Bounds::from_corners(self.at(left + 2.0, top + 2.0), self.at(right - 2.0, bottom - 2.0));
-                    let hover_bg: Hsla = gpui::Rgba { r: 0.22, g: 0.24, b: 0.30, a: 0.9 }.into();
-                    self.window.paint_quad(quad(pill, px(4.0), hover_bg, px(0.0), hover_bg, BorderStyle::default()));
-                }
-                let (x, y) = (f32::midpoint(left, right), f32::midpoint(top, bottom));
-                let base = y + ARROW_HALF_HEIGHT * up;
-                let arrow_color: Hsla = if lit {
-                    gpui::Rgba { r: 0.92, g: 0.93, b: 0.96, a: 0.95 }.into()
-                } else {
-                    gpui::Rgba { r: 0.56, g: 0.59, b: 0.67, a: 0.8 }.into()
-                };
-                self.polygon(
-                    &[(x, y - ARROW_HALF_HEIGHT * up), (x - ARROW_HALF_WIDTH, base), (x + ARROW_HALF_WIDTH, base)],
-                    arrow_color,
-                );
-            }
-            if bar.track.3 - bar.track.1 > THUMB_MIN_TRACK {
-                let (left, top, right, bottom) = edges(bar.thumb);
-                let cx = f32::midpoint(left, right);
-                let half_w = 4.0;
-                let thumb = Bounds::from_corners(self.at(cx - half_w, top), self.at(cx + half_w, bottom));
-                let fill: Hsla = if part == Part::Thumb {
-                    gpui::Rgba { r: 0.86, g: 0.88, b: 0.94, a: 0.92 }.into()
-                } else {
-                    gpui::Rgba { r: 0.66, g: 0.69, b: 0.78, a: 0.72 }.into()
-                };
-                self.window.paint_quad(quad(thumb, px(half_w), fill, px(0.0), fill, BorderStyle::default()));
-            }
-        } else {
-            let center = i32::midpoint(bar.track.0, bar.track.2) as f32;
-            let top = bar.thumb.1 as f32;
-            let bottom = bar.thumb.3 as f32;
-            let thumb = Bounds::from_corners(self.at(center + 1.0, top), self.at(center + 5.0, bottom));
-            let fill: Hsla = gpui::Rgba { r: 0.62, g: 0.65, b: 0.74, a: 0.45 }.into();
-            self.window.paint_quad(quad(thumb, px(THUMB_RADIUS), fill, px(0.0), fill, BorderStyle::default()));
-            mark_left += THIN_MARK_INSET;
-        }
-        let y = bar.tick_y(self.options.cursor) as f32;
-        let mark =
-            Bounds::from_corners(self.at(mark_left as f32 + 1.0, y - 1.0), self.at(mark_right as f32 - 1.0, y + 1.0));
-        let mark_color: Hsla = gpui::Rgba { r: 0.96, g: 0.32, b: 0.44, a: 0.85 }.into();
-        self.window.paint_quad(quad(mark, px(1.0), mark_color, px(0.0), mark_color, BorderStyle::default()));
     }
 
     /// A rectangle with a one pixel outline on its edge, as Direct2D strokes it ([`Self::outline`]).
@@ -1490,9 +1405,7 @@ impl Painter<'_> {
 
     /// The square that marks the AIR height of a node in the side view (`FUN_140019920`).
     fn side_marker(&mut self, note: &Note) {
-        let Some(x) = self.layout.side_x(f64::from(note.height) / f64::from(MAX_AIR_HEIGHT)) else {
-            return;
-        };
+        let Some(x) = self.layout.side_x(f64::from(note.height) / f64::from(MAX_AIR_HEIGHT)) else { return };
         let (x, y) = (x as f32, self.layout.y(note.tick.0) as f32);
         let border = colorref(palette::FOREGROUND, self.opacity(note));
         self.framed((x - SIDE_MARKER, y - SIDE_MARKER, x + SIDE_MARKER, y + SIDE_MARKER), 0.0, None, border);
@@ -1577,9 +1490,7 @@ impl Painter<'_> {
             for &idx in visible {
                 let note = &chart.notes[idx];
                 walk_unhidden(note, hidden, &mut |head| {
-                    let Some(last) = last_unhidden(&head.children, hidden) else {
-                        return;
-                    };
+                    let Some(last) = last_unhidden(&head.children, hidden) else { return };
                     if head.kind != kind
                         || head.long_attr != LongAttr::Begin
                         || head.tick.0 > self.layout.top_tick()
@@ -1607,9 +1518,7 @@ impl Painter<'_> {
             if self.is_hidden(head) {
                 continue;
             }
-            let Some(last) = last_unhidden(&head.children, hidden) else {
-                continue;
-            };
+            let Some(last) = last_unhidden(&head.children, hidden) else { continue };
             if head.kind != NoteKind::AirCrush
                 || head.long_attr != LongAttr::Begin
                 || head.tick.0 > self.layout.top_tick()

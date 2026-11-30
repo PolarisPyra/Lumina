@@ -13,13 +13,13 @@
 use gpui::assets::IconName;
 use gpui::component::button::{Button, ButtonVariants as _};
 use gpui::component::dialog::DialogFooter;
-use gpui::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui::component::{ActiveTheme as _, Icon, h_flex, v_flex};
 use gpui::{
     App, AppContext as _, EventEmitter, FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton, PromptButton,
     PromptHandle, PromptLevel, PromptResponse, RenderablePromptHandle, Window, div, prelude::*, px,
 };
 
-use crate::kit::{TypeScale as _, radius, size, ui};
+use crate::kit::{ActionButton as _, TypeScale as _, radius, size, ui};
 
 /// Registers Margrete's prompt renderer with [`App::set_prompt_builder`].
 pub(crate) fn build(
@@ -165,7 +165,7 @@ impl Render for Prompt {
             );
         let buttons = self.order.iter().map(|&ix| {
             let button = Button::new(("prompt-action", ix))
-                .small()
+                .action()
                 .label(self.actions[ix].label().clone())
                 .on_click(cx.listener(move |this, _, _, cx| this.choose(ix, cx)));
             if ix == self.selected { button.primary() } else { button }

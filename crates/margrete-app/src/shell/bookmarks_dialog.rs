@@ -19,18 +19,19 @@ use std::rc::Rc;
 use gpui::assets::IconName;
 use gpui::component::button::{Button, ButtonVariants as _};
 use gpui::component::dialog::DialogFooter;
-use gpui::component::{Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui::component::{Disableable as _, h_flex, v_flex};
 use gpui::{
-    App, ClickEvent, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, PromptLevel, ScrollHandle, WeakEntity,
-    Window, div, prelude::*, px,
+    App, ClickEvent, CursorStyle, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, PromptLevel, ScrollHandle, WeakEntity, Window, div, prelude::*, px,
 };
 use margrete_edit::events;
 use margrete_model::Bookmark;
 
 use super::Shell;
 use super::bookmark_dialog::{BookmarkDialog, Done, Mode, NEW_BOOKMARK_COLOR, without_mnemonic};
+use super::playback::PlayFrom;
 use crate::i18n;
-use crate::kit::{DialogSpec, TypeScale as _, radius, size, ui};
+use crate::kit::{ActionButton as _, DialogSpec, TypeScale as _, radius, size, ui};
 use crate::layout::bottom_margin;
 
 /// Title of the dialog (template 535).
@@ -45,8 +46,12 @@ const ASK_TO_DELETE: u16 = 540;
 /// Answers of the question (`MB_YESNO`).
 const ANSWERS: [&str; 2] = ["Yes", "No"];
 
-/// Width of the Position column, in pixels.
+/// Width of the Position column, in pixels, before the header is dragged.
 const POSITION_WIDTH: f32 = 160.0;
+/// The range the Position column is dragged within.
+const POSITION_RANGE: (f32, f32) = (80.0, 400.0);
+/// Width of the grip between the two columns of the header.
+const COLUMN_GRIP: f32 = 8.0;
 /// Rows the list shows before it scrolls.
 const VISIBLE_ROWS: f32 = 10.0;
 
@@ -112,6 +117,10 @@ pub(super) struct BookmarksDialog {
     /// Focus of each control, by [`Field`].
     focus: [FocusHandle; 5],
     scroll: ScrollHandle,
+    /// Width of the Position column, which the header's grip resizes.
+    position_width: f32,
+    /// The header's grip being dragged: where the pointer was pressed and the width then.
+    column_drag: Option<(f32, f32)>,
     /// Dialog 536 while it is open over this one.
     child: Option<WeakEntity<BookmarkDialog>>,
 }
@@ -126,6 +135,8 @@ impl BookmarksDialog {
             selected: None,
             focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             scroll: ScrollHandle::new(),
+            position_width: POSITION_WIDTH,
+            column_drag: None,
             child: None,
         }
     }
@@ -156,12 +167,10 @@ impl BookmarksDialog {
         self.selected = index;
         let Some(index) = index else { return };
         self.scroll.scroll_to_item(index);
-        let Some(tick) = self.bookmark(index, cx).map(|mark| mark.tick.0) else {
-            return;
-        };
+        let Some(tick) = self.bookmark(index, cx).map(|mark| mark.tick.0) else { return };
         self.shell
             .update(cx, |shell, cx| {
-                shell.jump_to(tick);
+                shell.jump_to(tick, cx);
                 cx.notify();
             })
             .ok();
@@ -191,9 +200,7 @@ impl BookmarksDialog {
 
     /// Insert: dialog 536 for a new bookmark at the cursor (`FUN_140006fd0`).
     fn insert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(shell) = self.shell.upgrade() else {
-            return;
-        };
+        let Some(shell) = self.shell.upgrade() else { return };
         let weak = self.shell.clone();
         let done: Done = Box::new(move |name, color, cx| {
             weak.update(cx, |shell, cx| {
@@ -209,12 +216,8 @@ impl BookmarksDialog {
     /// Edit: dialog 536 for the selected bookmark, which takes its new name and color
     /// (`FUN_1400068c0`).
     fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(shell) = self.shell.upgrade() else {
-            return;
-        };
-        let Some(bookmark) = self.selected.and_then(|index| self.bookmark(index, cx)) else {
-            return;
-        };
+        let Some(shell) = self.shell.upgrade() else { return };
+        let Some(bookmark) = self.selected.and_then(|index| self.bookmark(index, cx)) else { return };
         let position = events::position_text(&shell.read(cx).chart.events, bookmark.tick);
         let (name, color) = (bookmark.name.clone(), bookmark.color);
         let weak = self.shell.clone();
@@ -300,9 +303,7 @@ impl BookmarksDialog {
                 self.press(Field::Close, window, cx);
             }
             (_, false) if on_list => {
-                let Some(index) = row_after_key(key, self.selected, self.count(cx)) else {
-                    return;
-                };
+                let Some(index) = row_after_key(key, self.selected, self.count(cx)) else { return };
                 self.select(Some(index), cx);
             }
             _ => return,
@@ -313,13 +314,14 @@ impl BookmarksDialog {
 
     /// The list: the header and a row for each bookmark, or the empty state when there are
     /// none. Either takes the list's focus.
+    #[expect(clippy::too_many_lines, reason = "one list: the empty state, the header and a row builder, kept together")]
     fn render_list(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let events = self.shell.upgrade().map(|shell| shell.read(cx).chart.events.clone()).unwrap_or_default();
         if events.bookmarks.is_empty() {
             let [heading, description, action] = empty_texts();
             let add = Button::new("bookmarks-add")
                 .primary()
-                .small()
+                .action()
                 .icon(IconName::Plus)
                 .label(action)
                 .on_click(cx.listener(|this, _, window, cx| this.press(Field::Insert, window, cx)));
@@ -348,7 +350,7 @@ impl BookmarksDialog {
                 .child(
                     div()
                         .flex_none()
-                        .w(px(POSITION_WIDTH))
+                        .w(px(self.position_width))
                         .truncate()
                         .tabular()
                         .text_color(ui().text_secondary)
@@ -381,7 +383,26 @@ impl BookmarksDialog {
             .border_b_1()
             .border_color(ui().border)
             .bg(ui().raised)
-            .child(div().flex_none().w(px(POSITION_WIDTH)).type_meta().child(i18n::string(COLUMNS[0])))
+            .child(div().flex_none().w(px(self.position_width)).type_meta().child(i18n::string(COLUMNS[0])))
+            .child(
+                // The grip between the two columns resizes the Position column, as a report
+                // view's header does.
+                div()
+                    .id("bookmarks-column-grip")
+                    .flex_none()
+                    .w(px(COLUMN_GRIP))
+                    .h_full()
+                    .cursor(CursorStyle::ResizeColumn)
+                    .hover(|grip| grip.bg(ui().hover))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            this.column_drag = Some((f32::from(event.position.x), this.position_width));
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    ),
+            )
             .child(div().flex_1().type_meta().child(i18n::string(COLUMNS[1])));
         let body = v_flex()
             .id("bookmark-rows")
@@ -402,12 +423,21 @@ impl BookmarksDialog {
             .into_any_element()
     }
 
+    /// The header's grip was dragged: the Position column follows the pointer, within
+    /// [`POSITION_RANGE`].
+    fn drag_column(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some((press_x, start)) = self.column_drag else { return };
+        let width = start + f32::from(event.position.x) - press_x;
+        self.position_width = width.clamp(POSITION_RANGE.0, POSITION_RANGE.1);
+        cx.notify();
+    }
+
     /// A button of the footer, disabled and out of the tab order while it takes no clicks.
     fn render_button(&self, field: Field, cx: &mut Context<Self>) -> impl IntoElement {
         let (label, icon) = field.button();
         let enabled = self.enabled(field);
         let button = Button::new(("bookmarks-button", field as usize))
-            .small()
+            .action()
             .label(without_mnemonic(label))
             .disabled(!enabled)
             .tab_stop(enabled)
@@ -445,6 +475,15 @@ impl Render for BookmarksDialog {
             .id("bookmarks-dialog")
             .gap_6()
             .type_body()
+            .on_mouse_move(cx.listener(Self::drag_column))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.column_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .on_key_down(cx.listener(Self::on_key_down))
             .child(self.render_list(window, cx))
             .child(footer)
@@ -464,12 +503,18 @@ impl Shell {
     /// Moves the cursor to `tick` and scrolls it into view when it is near an edge
     /// (`FUN_1400e2d10`).
     ///
-    /// Margrete also sets the play position to the time of `tick`; the port has no playback.
-    pub(super) fn jump_to(&mut self, tick: i32) {
+    /// A playback in progress moves to the same position, at the speed it runs at
+    /// (`FUN_1400e2d10` sets the play position too).
+    pub(super) fn jump_to(&mut self, tick: i32, cx: &mut Context<Self>) {
         self.cursor = tick;
         let (layout, margin) = (self.layout(), bottom_margin(self.zoom));
         if tick - margin <= layout.bottom_tick || layout.top_tick() <= tick + margin {
             self.scroll_to(tick - margin);
+        }
+        if let Some(rate) = self.playback.as_ref().map(super::playback::Playback::rate_percent) {
+            let from = if rate == 100 { PlayFrom::Cursor } else { PlayFrom::CursorAtSpeed };
+            self.set_playback_rate(rate);
+            self.start_playback(from, cx);
         }
     }
 
