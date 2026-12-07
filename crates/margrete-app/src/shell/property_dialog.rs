@@ -1,4 +1,4 @@
-//! File > Chart Property (`P`, command 32776): the chart property dialog (`CDialogChartProperty`,
+//! File > Chart Property (command 32776): the chart property dialog (`CDialogChartProperty`,
 //! dialogs 106 "Basic Info" and 320 "Comments"), shown as a centred kit panel dialog with a tab bar, a
 //! scrolling body and a footer that stays in view.
 //!
@@ -1377,7 +1377,7 @@ impl Render for PropertyDialog {
 }
 
 impl Shell {
-    /// File > Chart Property (`P`, `FUN_1400de6f0` / `FUN_1400d0090`): opens the chart property
+    /// File > Chart Property (`FUN_1400de6f0` / `FUN_1400d0090`): opens the chart property
     /// dialog over `window`.
     pub(super) fn open_chart_property(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.dialog.is_some() {

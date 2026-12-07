@@ -399,7 +399,7 @@ enum Command {
     ImportMusic,
     Save,
     SaveAs,
-    /// File > Chart Property (`P`, 32776): opens the Basic Info / Comments dialog.
+    /// File > Chart Property (32776): opens the Basic Info / Comments dialog.
     ChartProperty,
     /// Tools > Preference (32904): opens the General / Play preferences dialog.
     Preferences,
@@ -5584,8 +5584,10 @@ mod tests {
         assert_eq!(accelerator(&keystroke("8", Some("8"), false, false)), Some(32800));
         assert_eq!(accelerator(&keystroke("0", Some("0"), false, false)), Some(32802));
         assert_eq!(accelerator(&keystroke("i", Some("i"), false, false)), Some(32811));
-        // A on its own picks the Select tool, as Ctrl+2 does; Ctrl+A stays Select All.
-        assert_eq!(accelerator(&keystroke("a", Some("a"), false, false)), Some(32791));
+        // P, E and A on their own pick the Pen, Eraser and Attribute tools; Ctrl+A stays Select All.
+        assert_eq!(accelerator(&keystroke("p", Some("p"), false, false)), Some(32790));
+        assert_eq!(accelerator(&keystroke("e", Some("e"), false, false)), Some(32792));
+        assert_eq!(accelerator(&keystroke("a", Some("a"), false, false)), Some(32837));
         assert_eq!(accelerator(&keystroke("2", Some("2"), true, false)), Some(32791));
         assert_eq!(accelerator(&keystroke("a", Some("a"), true, false)), Some(57642));
     }
