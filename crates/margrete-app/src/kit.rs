@@ -33,8 +33,8 @@ use gpui::component::theme::{Theme, ThemeMode};
 use gpui::component::{Icon, Root, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui::{
     Anchor, AnyElement, AnyWindowHandle, App, AppContext as _, Entity, FocusHandle, Focusable, FontFeatures,
-    FontWeight, Hsla, IntoElement, ParentElement as _, Render, SharedString, Styled, Window, WindowOptions, div, px,
-    rgb,
+    FontWeight, Hsla, IntoElement, ParentElement as _, Render, RenderOnce, SharedString, Styled, Window, WindowOptions,
+    div, prelude::FluentBuilder as _, px, rgb,
 };
 
 use crate::fonts::{MONO_FONT, UI_FONT};
@@ -134,8 +134,6 @@ pub(crate) struct Ui {
     pub pressed: Hsla,
     /// A selected row or the active segment of a group.
     pub selected: Hsla,
-    /// The light grey behind a checked toolbar button and the gliding tool and note indicators.
-    pub highlight: Hsla,
     /// The 1px hairline between surfaces.
     pub border: Hsla,
     /// A hairline that has to read on interactive surfaces (inputs, trays).
@@ -227,7 +225,6 @@ static DARK: LazyLock<Ui> = LazyLock::new(|| Ui {
     hover: white(0.075),
     pressed: white(0.12),
     selected: white(0.09),
-    highlight: white(0.16),
     border: white(0.06),
     border_strong: white(0.085),
     text: hex(0xff_ffff),
@@ -254,7 +251,6 @@ static LIGHT: LazyLock<Ui> = LazyLock::new(|| Ui {
     hover: black(0.05),
     pressed: black(0.09),
     selected: black(0.07),
-    highlight: black(0.12),
     border: black(0.09),
     border_strong: black(0.16),
     text: hex(0x1b_1b1f),
@@ -572,10 +568,72 @@ impl<E: Styled> ScrollGutter for E {
 }
 
 /// Wraps a dialog's scrolling body so it reaches across the dialog's right padding
-/// ([`size::DIALOG_PADDING`]): the scrollbar sits out in that padding, clear of the content. Give
-/// the body [`ScrollGutter::scroll_gutter`] too.
+/// ([`size::DIALOG_PADDING`]): the scrollbar sits out in that padding, clear of the content. Pad
+/// the body's right edge by the same [`size::DIALOG_PADDING`], so its content ends where the
+/// tab bar and the footer end.
 pub(crate) fn dialog_scroll(body: impl IntoElement) -> gpui::Div {
     div().flex_1().min_h_0().flex().flex_col().mr(-px(size::DIALOG_PADDING)).child(body)
+}
+
+/// Inset of a [`Section`] row from the edges of its card.
+const SECTION_ROW_INSET: f32 = 16.0;
+/// Space above and below a [`Section`] row's content, so a field-tall row is 56px, seven steps
+/// of the 8px grid.
+const SECTION_ROW_PAD: f32 = 12.0;
+
+/// A group of settings in a dialog: a header over a flat card whose rows are split by hairlines.
+///
+/// Every row is inset [`SECTION_ROW_INSET`] from the card's edges, so the labels of all rows
+/// share one left edge and their controls one right edge. A section without rows (a folded group)
+/// shows its header alone.
+#[derive(IntoElement)]
+pub(crate) struct Section {
+    header: AnyElement,
+    rows: Vec<AnyElement>,
+}
+
+impl Section {
+    /// An empty section under `header`.
+    pub(crate) fn new(header: impl IntoElement) -> Self {
+        Self { header: header.into_any_element(), rows: Vec::new() }
+    }
+
+    /// Adds `row` at the bottom of the card.
+    #[must_use]
+    pub(crate) fn child(mut self, row: impl IntoElement) -> Self {
+        self.rows.push(row.into_any_element());
+        self
+    }
+
+    /// Adds each of `rows` at the bottom of the card, in order.
+    #[must_use]
+    pub(crate) fn children(mut self, rows: impl IntoIterator<Item = impl IntoElement>) -> Self {
+        self.rows.extend(rows.into_iter().map(IntoElement::into_any_element));
+        self
+    }
+}
+
+impl RenderOnce for Section {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let card = (!self.rows.is_empty()).then(|| {
+            let rows = self.rows.into_iter().enumerate().map(|(index, row)| {
+                div()
+                    .px(px(SECTION_ROW_INSET))
+                    .py(px(SECTION_ROW_PAD))
+                    .when(index > 0, |row| row.border_t_1().border_color(ui().border))
+                    .child(row)
+            });
+            div()
+                .flex()
+                .flex_col()
+                .rounded(px(radius::CARD))
+                .border_1()
+                .border_color(ui().border)
+                .bg(ui().raised)
+                .children(rows)
+        });
+        div().flex().flex_col().gap_2().child(self.header).children(card)
+    }
 }
 
 /// Opens `view` in `window` as a centred kit dialog, sized as `spec` describes.

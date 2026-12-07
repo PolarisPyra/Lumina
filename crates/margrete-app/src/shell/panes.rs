@@ -497,7 +497,8 @@ impl Shell {
         for pane in shown(Side::Right) {
             top = top.child(self.render_divider(pane, cx)).child(self.render_pane(pane, cx));
         }
-        let mut dock = div().flex_1().min_h_0().p(px(DOCK_PAD)).flex().flex_col().child(top);
+        // The strip above already leaves half a gap under its banks, so the top takes the other half.
+        let mut dock = div().flex_1().min_h_0().p(px(DOCK_PAD)).pt(px(DOCK_PAD / 2.0)).flex().flex_col().child(top);
         for pane in shown(Side::Bottom) {
             dock = dock.child(self.render_divider(pane, cx)).child(self.render_pane(pane, cx));
         }

@@ -30,7 +30,7 @@ use umiguri::{FieldInfo, FieldLines, JudgeDetail, JudgePos, JudgeSeCond, Umiguri
 use super::Shell;
 use super::playback::{VOLUME_RANGE, volume_position};
 use crate::i18n::{self, Language};
-use crate::kit::{self, ActionButton as _, ScrollGutter as _, TypeScale as _, size, ui};
+use crate::kit::{self, ActionButton as _, Section, TypeScale as _, size, ui};
 use crate::settings::Settings;
 
 /// OK button string (542) and Convert options (strings 569..571).
@@ -203,9 +203,9 @@ fn title() -> &'static str {
     i18n::ui("Preferences", "環境設定")
 }
 
-/// A group of settings under its header.
-fn section(title: &'static str) -> Div {
-    v_flex().gap_4().child(div().type_section().child(title))
+/// A group of settings: `title` over a card of rows.
+fn section(title: &'static str) -> Section {
+    Section::new(div().type_section().child(title))
 }
 
 /// A setting: its label, and optionally a description, on the left and its control on the right.
@@ -508,6 +508,7 @@ impl PreferenceDialog {
         };
         h_flex()
             .w_full()
+            .min_h(px(size::FIELD))
             .gap_2()
             .child(div().w(px(VOLUME_LABEL_WIDTH)).flex_shrink_0().type_body().child(field_label(label)))
             .child(step("dec", IconName::Minus, -1, cx))
@@ -775,7 +776,7 @@ impl PreferenceDialog {
 
     /// The 38-key keymap: the whole map in one field, Reset, and why OK will keep the old map
     /// while the field does not hold exactly [`umiguri::TOTAL_SENSORS`] keys.
-    fn render_keymap(&self, cx: &mut Context<Self>) -> Div {
+    fn render_keymap(&self, cx: &mut Context<Self>) -> Section {
         let keys = self.keymap_input.read(cx).value().trim().chars().count();
         let reset_keymap = Button::new("umi-pref-km-reset").action().label(i18n::ui("Reset", "リセット")).on_click(
             cx.listener(|this, _, window, cx| {
@@ -795,15 +796,18 @@ impl PreferenceDialog {
                 )
             }
         });
-        section("38-Key Keymap")
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .child(Input::new(&self.keymap_input).flex_1().type_mono())
-                    .child(reset_keymap),
-            )
-            .children(error.map(crate::kit::field_error))
+        section("38-Key Keymap").child(
+            v_flex()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .child(Input::new(&self.keymap_input).flex_1().type_mono())
+                        .child(reset_keymap),
+                )
+                .children(error.map(crate::kit::field_error)),
+        )
     }
 
     fn render_footer(cx: &mut Context<Self>) -> DialogFooter {
@@ -842,7 +846,14 @@ impl Render for PreferenceDialog {
             Tab::Umiguri => self.render_umiguri_tab(cx).into_any_element(),
         };
         let body = kit::dialog_scroll(
-            v_flex().id("pref-body").flex_1().min_h_0().py_6().scroll_gutter().child(content).overflow_y_scrollbar(),
+            v_flex()
+                .id("pref-body")
+                .flex_1()
+                .min_h_0()
+                .py_6()
+                .pr(px(size::DIALOG_PADDING))
+                .child(content)
+                .overflow_y_scrollbar(),
         );
         v_flex()
             .id("preference-dialog")

@@ -561,7 +561,7 @@ const MAIN_MENU_EN: &[Menu] = &[
         title: "Tools",
         items: &[
             Item::Command { label: "Pen", id: 32790, shortcut: Some("Ctrl+1") },
-            Item::Command { label: "Select", id: 32791, shortcut: Some("Ctrl+2") },
+            Item::Command { label: "Select", id: 32791, shortcut: Some("A") },
             Item::Command { label: "Eraser", id: 32792, shortcut: Some("Ctrl+3") },
             Item::Command { label: "Attribute Editing Mode", id: 32837, shortcut: Some("Ctrl+4") },
             Item::Separator,
@@ -867,7 +867,7 @@ const MAIN_MENU_JA: &[Menu] = &[
         title: "ツール(T)",
         items: &[
             Item::Command { label: "ペン(P)", id: 32790, shortcut: Some("Ctrl+1") },
-            Item::Command { label: "選択(S)", id: 32791, shortcut: Some("Ctrl+2") },
+            Item::Command { label: "選択(S)", id: 32791, shortcut: Some("A") },
             Item::Command { label: "消しゴム(E)", id: 32792, shortcut: Some("Ctrl+3") },
             Item::Command { label: "属性編集モード(A)", id: 32837, shortcut: Some("Ctrl+4") },
             Item::Separator,
@@ -1108,6 +1108,9 @@ pub const ACCELERATORS: &[Accelerator] = &[
     Accelerator { ctrl: true, shift: false, alt: false, key: Key::Virtual("3"), id: 32792 },
     Accelerator { ctrl: true, shift: false, alt: false, key: Key::Virtual("1"), id: 32790 },
     Accelerator { ctrl: true, shift: false, alt: false, key: Key::Virtual("2"), id: 32791 },
+    // Not in table 128: A on its own also picks the Select tool, a key the left hand reaches
+    // while the right holds the mouse. Ctrl+A (Select All) needs Ctrl, so the two never meet.
+    Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("a"), id: 32791 },
     Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("g"), id: 32941 },
     Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("h"), id: 32843 },
     Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("v"), id: 32844 },
