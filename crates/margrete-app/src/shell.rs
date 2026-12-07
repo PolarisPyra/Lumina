@@ -1950,7 +1950,13 @@ impl Shell {
         if let Some(command) = accelerator(&event.keystroke).and_then(Command::from_id)
             && self.is_enabled(command)
         {
-            self.run(command, window, cx);
+            // The number keys only pick the note type; the tool stays where it is. Menu and
+            // toolbar picks still take up the Pen (`run`).
+            match command {
+                Command::NoteType(note_type) => self.note_type = note_type,
+                _ => self.run(command, window, cx),
+            }
+            cx.notify();
             cx.stop_propagation();
         } else if self.view_key(&event.keystroke) {
             self.update_hover(self.pointer_at, event.keystroke.modifiers, cx);
@@ -5588,6 +5594,7 @@ mod tests {
         assert_eq!(accelerator(&keystroke("p", Some("p"), false, false)), Some(32790));
         assert_eq!(accelerator(&keystroke("e", Some("e"), false, false)), Some(32792));
         assert_eq!(accelerator(&keystroke("a", Some("a"), false, false)), Some(32837));
+        assert_eq!(accelerator(&keystroke("s", Some("s"), false, false)), Some(32791));
         assert_eq!(accelerator(&keystroke("2", Some("2"), true, false)), Some(32791));
         assert_eq!(accelerator(&keystroke("a", Some("a"), true, false)), Some(57642));
     }

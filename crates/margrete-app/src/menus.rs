@@ -561,7 +561,7 @@ const MAIN_MENU_EN: &[Menu] = &[
         title: "Tools",
         items: &[
             Item::Command { label: "Pen", id: 32790, shortcut: Some("P") },
-            Item::Command { label: "Select", id: 32791, shortcut: Some("Ctrl+2") },
+            Item::Command { label: "Select", id: 32791, shortcut: Some("S") },
             Item::Command { label: "Eraser", id: 32792, shortcut: Some("E") },
             Item::Command { label: "Attribute Editing Mode", id: 32837, shortcut: Some("A") },
             Item::Separator,
@@ -867,7 +867,7 @@ const MAIN_MENU_JA: &[Menu] = &[
         title: "ツール(T)",
         items: &[
             Item::Command { label: "ペン(P)", id: 32790, shortcut: Some("P") },
-            Item::Command { label: "選択(S)", id: 32791, shortcut: Some("Ctrl+2") },
+            Item::Command { label: "選択(S)", id: 32791, shortcut: Some("S") },
             Item::Command { label: "消しゴム(E)", id: 32792, shortcut: Some("E") },
             Item::Command { label: "属性編集モード(A)", id: 32837, shortcut: Some("A") },
             Item::Separator,
@@ -1107,10 +1107,11 @@ pub const ACCELERATORS: &[Accelerator] = &[
     Accelerator { ctrl: true, shift: false, alt: false, key: Key::Virtual("3"), id: 32792 },
     Accelerator { ctrl: true, shift: false, alt: false, key: Key::Virtual("1"), id: 32790 },
     Accelerator { ctrl: true, shift: false, alt: false, key: Key::Virtual("2"), id: 32791 },
-    // Not in table 128: P, E and A on their own pick the Pen, Eraser and Attribute tools, keys
-    // the left hand reaches while the right holds the mouse. P used to open Chart Property, which
-    // keeps its menu item. Ctrl+A (Select All) needs Ctrl, so it never meets plain A.
+    // Not in table 128: P, E, S and A on their own pick the Pen, Eraser, Select and Attribute
+    // tools, keys the left hand reaches while the right holds the mouse. P used to open Chart
+    // Property, which keeps its menu item. Ctrl+A (Select All) needs Ctrl, so it never meets plain A.
     Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("p"), id: 32790 },
+    Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("s"), id: 32791 },
     Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("e"), id: 32792 },
     Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("a"), id: 32837 },
     Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("g"), id: 32941 },
