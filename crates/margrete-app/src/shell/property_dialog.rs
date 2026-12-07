@@ -1,4 +1,4 @@
-//! File > Chart Property (`P`, command 32776): the chart property dialog (`CDialogChartProperty`,
+//! File > Chart Property (command 32776): the chart property dialog (`CDialogChartProperty`,
 //! dialogs 106 "Basic Info" and 320 "Comments"), shown as a centred kit panel dialog with a tab bar, a
 //! scrolling body and a footer that stays in view.
 //!
@@ -50,7 +50,7 @@ use margrete_model::{Chart, ChartMeta, Difficulty, FIELD_LANES, Note};
 use super::playback::resolve_music_path;
 use super::{Shell, apply_tags_to_meta, stored_bgm_path, update_default_bpm_event};
 use crate::i18n;
-use crate::kit::{self, ActionButton as _, ScrollGutter as _, TypeScale as _, radius, size, ui};
+use crate::kit::{self, ActionButton as _, Section, TypeScale as _, radius, size, ui};
 use crate::palette;
 
 /// Dialog title (string 126, "Edit chart property").
@@ -1134,10 +1134,10 @@ impl PropertyDialog {
 
     /// The Basic Info form: one section per group, its header folding it.
     fn render_basic_info(&self, cx: &mut Context<Self>) -> Div {
-        let mut sections: Vec<Div> = Vec::new();
+        let mut sections: Vec<Section> = Vec::new();
         for row in self.draft.rows() {
             match row {
-                Row::Group(group) => sections.push(v_flex().gap_4().child(self.render_group_header(group, cx))),
+                Row::Group(group) => sections.push(Section::new(self.render_group_header(group, cx))),
                 Row::BgmPreviewRange | Row::Prop(_) => {
                     if let Some(section) = sections.pop() {
                         sections.push(section.child(self.render_row(row, cx)));
@@ -1352,7 +1352,7 @@ impl Render for PropertyDialog {
                     .flex_1()
                     .min_h_0()
                     .py_6()
-                    .scroll_gutter()
+                    .pr(px(size::DIALOG_PADDING))
                     .child(self.render_basic_info(cx))
                     .overflow_y_scrollbar(),
             )
@@ -1377,7 +1377,7 @@ impl Render for PropertyDialog {
 }
 
 impl Shell {
-    /// File > Chart Property (`P`, `FUN_1400de6f0` / `FUN_1400d0090`): opens the chart property
+    /// File > Chart Property (`FUN_1400de6f0` / `FUN_1400d0090`): opens the chart property
     /// dialog over `window`.
     pub(super) fn open_chart_property(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.dialog.is_some() {

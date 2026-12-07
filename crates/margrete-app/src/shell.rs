@@ -357,6 +357,24 @@ struct Stroke {
     grip: Grip,
 }
 
+/// A Pen press on a note that a click adds to, held until the release or a drag decides.
+///
+/// A release within [`CLICK_SLOP`] of the press adds the AIR or point the click names, as a
+/// press did at once before. A drag past the slop moves what was pressed instead, so dragging
+/// a note to a new place never adds one: a note head follows its [`Stroke`], a long-note body
+/// carries the whole long note.
+#[derive(Debug, Clone)]
+struct PendingInsert {
+    /// What the press landed on.
+    hit: Hit,
+    /// View pixel of the press.
+    at: (i32, i32),
+    /// Window position of the press, to measure the slop from.
+    from: Point<Pixels>,
+    /// `insert_note`'s `point`: asks for a point on a long-note body, with Shift's state.
+    point: Option<bool>,
+}
+
 /// A drag of a reference image with the Pen tool (`CMouseActionReferenceImageMove`,
 /// `CMouseActionReferenceImageResize`).
 #[derive(Debug, Clone, Copy)]
@@ -381,7 +399,7 @@ enum Command {
     ImportMusic,
     Save,
     SaveAs,
-    /// File > Chart Property (`P`, 32776): opens the Basic Info / Comments dialog.
+    /// File > Chart Property (32776): opens the Basic Info / Comments dialog.
     ChartProperty,
     /// Tools > Preference (32904): opens the General / Play preferences dialog.
     Preferences,
@@ -797,6 +815,8 @@ pub struct Shell {
     carry: Option<Carry>,
     stretch: Option<Stretch>,
     stroke: Option<Stroke>,
+    /// A Pen press on a note waiting to become a click or a drag.
+    pending_insert: Option<PendingInsert>,
     /// The chart before the left button was pressed in the view, while the edits of the press
     /// and its drag wait to become one undo step on release (Margrete's open transaction).
     pressed: Option<Rc<Chart>>,
@@ -1012,6 +1032,7 @@ impl Shell {
             carry: None,
             stretch: None,
             stroke: None,
+            pending_insert: None,
             pressed: None,
             pressed_generation: 0,
             pen_or_select_held: false,
@@ -1126,6 +1147,7 @@ impl Shell {
         self.carry = None;
         self.stretch = None;
         self.stroke = None;
+        self.pending_insert = None;
         self.pressed = None;
         self.message = i18n::string(READY).into();
     }
@@ -2144,6 +2166,7 @@ impl Shell {
     fn cancel_drag(&mut self) {
         self.edge_scroll = None;
         self.stroke = None;
+        self.pending_insert = None;
         self.event_drag = None;
         self.event_click = None;
         self.image_drag = None;
@@ -2437,7 +2460,17 @@ impl Shell {
                 (layout.field.0..=layout.field.1).contains(&x),
             );
             let shift = (!applies && matches!(found, Some(Hit::Body(_)))).then_some(event.modifiers.shift);
-            self.insert_note(found.as_ref(), (x, y), shift);
+            if let Some(hit @ (Hit::Note(_) | Hit::Body(_))) = found.as_ref() {
+                // A press on a note adds to it only once released without a drag; until then a
+                // head is held to be moved.
+                if let Some((note, grip)) = self.grip(found.as_ref(), x, y) {
+                    self.stroke = Some(Stroke { note, grip });
+                }
+                self.pending_insert =
+                    Some(PendingInsert { hit: hit.clone(), at: (x, y), from: event.position, point: shift });
+            } else {
+                self.insert_note(found.as_ref(), (x, y), shift);
+            }
         } else if let Some((note, grip)) = (self.tool == Tool::Pen).then(|| self.grip(found.as_ref(), x, y)).flatten() {
             self.selection.clear();
             self.stroke = Some(Stroke { note, grip });
@@ -3682,6 +3715,9 @@ impl Shell {
     fn drag_note(&mut self, position: Point<Pixels>) -> bool {
         let layout = self.layout();
         let (x, y) = self.view_pixel(position);
+        if self.pending_insert.is_some() {
+            return false;
+        }
         let Some(stroke) = &mut self.stroke else { return false };
         let Some(dragged) = pen::drag(
             Rc::make_mut(&mut self.chart),
@@ -3728,16 +3764,10 @@ impl Shell {
 
     /// Selects every note (root and descendants) in `range` so its resize grabbers appear at once.
     fn select_note_range(&mut self, range: std::ops::Range<usize>) {
-        fn add_tree(note: &Note, path: &NotePath, selection: &mut Selection) {
-            selection.insert(Object::Note(path.clone()));
-            for (i, child) in note.children.iter().enumerate() {
-                add_tree(child, &path.child(i), selection);
-            }
-        }
         self.selection.clear();
         for idx in range {
             if let Some(note) = self.chart.notes.get(idx) {
-                add_tree(note, &NotePath::root(idx), &mut self.selection);
+                select_tree(note, &NotePath::root(idx), &mut self.selection);
             }
         }
     }
@@ -3821,6 +3851,11 @@ impl Shell {
             cx.notify();
         }
         self.edge_scroll = None;
+        // A Pen press on a note that never left the slop is a click: it adds to the note now.
+        if let Some(pending) = self.pending_insert.take() {
+            self.stroke = None;
+            self.insert_note(Some(&pending.hit), pending.at, pending.point);
+        }
         // The edits of the press and the drag become one undo step; those of the release below
         // each make their own.
         self.stroke = None;
@@ -4010,6 +4045,7 @@ impl Shell {
             || self.carry.is_some()
             || self.stretch.is_some()
             || self.stroke.is_some()
+            || self.pending_insert.is_some()
             || self.event_drag.is_some()
             || self.image_drag.is_some()
             || self.curved_drag.is_some()
@@ -4044,6 +4080,9 @@ impl Shell {
                 cx.notify();
             }
             self.update_hover(event.position, event.modifiers, cx);
+            return;
+        }
+        if !self.leave_pending_insert(event.position) {
             return;
         }
         if self.drag_bar(event.position, window)
@@ -4106,6 +4145,29 @@ impl Shell {
         if self.stroke.is_some() {
             self.update_hover(event.position, event.modifiers, cx);
         }
+    }
+
+    /// Turns a pending Pen press on a note into a drag once the pointer at `position` leaves the
+    /// slop; `false` while it is still within it, when the drag must not move anything yet.
+    ///
+    /// A head goes on with the [`Stroke`] the press holds; a long-note body selects the long
+    /// note and carries it.
+    fn leave_pending_insert(&mut self, position: Point<Pixels>) -> bool {
+        let Some(pending) = &self.pending_insert else { return true };
+        let (dx, dy) = (f32::from(position.x - pending.from.x), f32::from(position.y - pending.from.y));
+        if dx.hypot(dy) < CLICK_SLOP {
+            return false;
+        }
+        let Some(pending) = self.pending_insert.take() else { return true };
+        if let Hit::Body(begin) = &pending.hit
+            && let Some(note) = begin.get(&self.chart.notes)
+        {
+            self.selection.clear();
+            select_tree(note, begin, &mut self.selection);
+            self.selection_by_toggle = false;
+            self.carry = Some(self.begin_carry(self.raw_pointer(pending.from)));
+        }
+        true
     }
 
     /// Sets the cursor of each view for the pointer at `position` with `modifiers` held.
@@ -5003,6 +5065,14 @@ pub(super) fn record(
     })
 }
 
+/// Adds `note` at `path` and every note under it to `selection`.
+fn select_tree(note: &Note, path: &NotePath, selection: &mut Selection) {
+    selection.insert(Object::Note(path.clone()));
+    for (i, child) in note.children.iter().enumerate() {
+        select_tree(child, &path.child(i), selection);
+    }
+}
+
 fn new_chart(designer: &str) -> Chart {
     let mut chart = Chart::new_default();
     designer.clone_into(&mut chart.meta.designer);
@@ -5514,6 +5584,12 @@ mod tests {
         assert_eq!(accelerator(&keystroke("8", Some("8"), false, false)), Some(32800));
         assert_eq!(accelerator(&keystroke("0", Some("0"), false, false)), Some(32802));
         assert_eq!(accelerator(&keystroke("i", Some("i"), false, false)), Some(32811));
+        // P, E and A on their own pick the Pen, Eraser and Attribute tools; Ctrl+A stays Select All.
+        assert_eq!(accelerator(&keystroke("p", Some("p"), false, false)), Some(32790));
+        assert_eq!(accelerator(&keystroke("e", Some("e"), false, false)), Some(32792));
+        assert_eq!(accelerator(&keystroke("a", Some("a"), false, false)), Some(32837));
+        assert_eq!(accelerator(&keystroke("2", Some("2"), true, false)), Some(32791));
+        assert_eq!(accelerator(&keystroke("a", Some("a"), true, false)), Some(57642));
     }
 
     #[test]

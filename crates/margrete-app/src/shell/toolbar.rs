@@ -4,12 +4,13 @@
 //! transport (Play and the playback volume), the Division and Timeline selectors and the zoom
 //! buttons. The note row below it holds the note-type palette
 //! (each type's toolbar bitmap). Both rows pack from the left and are [`size::TOOLBAR`] strips
-//! on the shell; every button is a 28px square with one 16px icon and a [`radius::CONTROL`]
+//! on the shell; every button is a 40 by 28 segment with one 16px icon and a [`radius::CONTROL`]
 //! corner.
 //!
-//! Grouped controls sit in recessed banks, like the step buttons of a sequencer: a 32px well a
-//! step darker than the shell, edged by a hairline, with one raised tile marking the selection.
-//! The selectors are fields of the same height and corner, so the whole row shares one outline.
+//! Every group sits in a flat bank: a 32px well a step darker than the shell, edged by a
+//! hairline, with one accent tile marking the selection. The selectors are fields of the same
+//! height and corner, and every bank and field sits 8px from its neighbours and from the window
+//! edge, so the two rows, the menu bar and the chart view share one left edge.
 
 // Rust guideline compliant 2026-11-28
 
@@ -44,8 +45,11 @@ const NOTE_BTN_W: f32 = SEGMENT_W;
 const TRAY_PAD: f32 = 2.0;
 /// Height of a bank and of a selector field: a button and the bank's padding.
 const FIELD_H: f32 = BUTTON + 2.0 * TRAY_PAD;
+/// Space between neighbouring banks and fields on a toolbar row, and between the rows' banks:
+/// one step of the shell's 8px grid, so every gap in the chrome is the same.
+const GROUP_GAP: f32 = 8.0;
 /// Space between the note-palette groups.
-const NOTE_GROUP_GAP: f32 = 12.0;
+const NOTE_GROUP_GAP: f32 = GROUP_GAP;
 /// Widths of the Division and Timeline selectors, wide enough for their longest entry.
 const DIVISION_W: f32 = 96.0;
 const TIMELINE_W: f32 = 96.0;
@@ -278,9 +282,9 @@ fn tool_button_x(tool: Tool) -> f32 {
     TRAY_PAD + f32::from(index) * SEGMENT_W
 }
 
-/// The gliding tile under the selected segment of a bank, spanning `width` from `x`: one surface
-/// step up from the well with a hairline edge, so it reads as the pressed step. Its corner is the
-/// bank's less the bank's padding.
+/// The gliding tile under the selected segment of a bank, spanning `width` from `x`: a tint of
+/// the accent with an accent edge, the one colour the chrome keeps for what is selected. Its
+/// corner is the bank's less the bank's padding.
 fn selection_pill((x, width): (f32, f32)) -> Div {
     div()
         .absolute()
@@ -289,9 +293,9 @@ fn selection_pill((x, width): (f32, f32)) -> Div {
         .w(px(width))
         .h(px(BUTTON))
         .rounded(px(radius::CONTROL))
-        .bg(ui().highlight)
+        .bg(ui().accent_subtle)
         .border_1()
-        .border_color(ui().border_strong)
+        .border_color(ui().accent)
 }
 
 /// A recessed bank: a well a step darker than the shell. Add [`bank_edge`] as its first child.
@@ -545,24 +549,33 @@ impl Shell {
     /// A [`size::TOOLBAR`] strip on the shell; a press on it outside a control
     /// closes the open menu or list.
     fn toolbar_strip(cx: &mut Context<Self>) -> Div {
-        div().flex_none().h(px(size::TOOLBAR)).px_2().flex().items_center().gap_1().bg(ui().base).on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
-                if this.menus_open() || this.combo.is_some() {
-                    this.close_menus();
-                    this.combo = None;
-                    cx.notify();
-                }
-            }),
-        )
+        div()
+            .flex_none()
+            .h(px(size::TOOLBAR))
+            .px(px(GROUP_GAP))
+            .flex()
+            .items_center()
+            .gap(px(GROUP_GAP))
+            .bg(ui().base)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.menus_open() || this.combo.is_some() {
+                        this.close_menus();
+                        this.combo = None;
+                        cx.notify();
+                    }
+                }),
+            )
     }
 
     /// The command row: file, history and chart actions, the tool tray, the transport, the
-    /// Division and Timeline selectors, then zoom. Everything packs from the
-    /// left; hiding a toolbar closes its gap.
+    /// Division and Timeline selectors, then zoom. Every group is a [`bank`] of equal segments, the
+    /// same height as the selectors, and the groups sit [`GROUP_GAP`] apart. Everything packs from
+    /// the left; hiding a toolbar closes its gap.
     fn render_toolbar_row(&self, cx: &mut Context<Self>) -> Div {
         let mut group = |ids: &[u16]| {
-            div().flex().items_center().children(ids.iter().map(|&id| self.render_icon_button(id, false, cx)))
+            bank().flex_none().child(bank_edge()).children(ids.iter().map(|&id| self.render_icon_button(id, false, cx)))
         };
         let file_group = group(&FILE_ACTIONS);
         let history_group = group(&HISTORY_ACTIONS);
@@ -575,12 +588,6 @@ impl Shell {
             .child(bank_edge())
             .child(tool_pill)
             .children(TOOL_MODES.into_iter().map(|id| self.render_icon_button(id, true, cx)));
-        let selectors = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(self.render_combo(Control::Division, cx))
-            .child(self.render_combo(Control::Timeline, cx));
         let mut groups: Vec<Div> = Vec::new();
         let edit = self.toolbar_shown(ToolbarId::Edit);
         if self.toolbar_shown(ToolbarId::Standard) {
@@ -593,22 +600,20 @@ impl Shell {
             // The transport is a bank like the tool tray: Play, then the volume.
             groups.push(
                 bank()
-                    .pr_2()
+                    .flex_none()
+                    .pr(px(GROUP_GAP))
                     .child(bank_edge())
                     .child(self.render_play_button(cx))
                     .child(self.render_volume_control(cx)),
             );
         }
         if edit {
-            groups.push(selectors);
+            groups.extend([self.render_combo(Control::Division, cx), self.render_combo(Control::Timeline, cx)]);
         }
         if self.toolbar_shown(ToolbarId::Standard) {
             groups.push(zoom_group);
         }
-        groups.into_iter().enumerate().fold(Self::toolbar_strip(cx), |strip, (index, group)| {
-            let strip = if index == 0 { strip } else { strip.child(v_divider()) };
-            strip.child(group)
-        })
+        Self::toolbar_strip(cx).children(groups)
     }
 
     /// The note row: the note-type palette with its gliding indicator. `None` when hidden.
@@ -654,23 +659,24 @@ impl Shell {
         self.settings.toolbars_shown[id.index()]
     }
 
-    /// A 28px toolbar button with the command `id`'s icon and short title as tooltip.
+    /// A bank segment with the command `id`'s icon and short title as tooltip.
     ///
-    /// A checked command shows its icon in the primary text colour, on the light grey highlight
-    /// unless it is a tool `segment`, whose highlight is the tray's gliding indicator.
+    /// A checked command shows its icon in the primary text colour, on the accent tint unless it
+    /// is a tool `segment`, whose tint is the tray's gliding indicator.
     fn render_icon_button(&self, id: u16, segment: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let command = Command::from_id(id);
         let enabled = command.is_some_and(|c| self.is_enabled(c));
         let checked = enabled && command.is_some_and(|c| self.is_checked(c));
-        icon_button(id, toolbar_icon(id), enabled, checked, !segment)
-            .when(segment, |button| button.w(px(SEGMENT_W)))
-            .when_some(command.filter(|_| enabled), |button, command| {
+        icon_button(id, toolbar_icon(id), enabled, checked, !segment).when_some(
+            command.filter(|_| enabled),
+            |button, command| {
                 button.on_click(cx.listener(move |this, _, window, cx| {
                     this.close_menus();
                     this.combo = None;
                     this.run(command, window, cx);
                 }))
-            })
+            },
+        )
     }
 
     /// Play, highlighted while playing.
@@ -725,7 +731,8 @@ impl Shell {
         let label = div()
             .id("toolbar-vol-label")
             .flex_none()
-            .size(px(BUTTON))
+            .w(px(SEGMENT_W))
+            .h(px(BUTTON))
             .flex()
             .items_center()
             .justify_center()
@@ -1031,7 +1038,8 @@ impl Shell {
             .items_center()
             .gap_4()
             .h(px(size::STATUS_BAR))
-            .px_3()
+            // 16px: the inset of the menu titles' text, so the bar's text lines up with them.
+            .px_4()
             .bg(ui().base)
             .child(
                 div()
@@ -1047,14 +1055,10 @@ impl Shell {
     }
 }
 
-/// A 1px hairline between groups of a toolbar row.
-fn v_divider() -> Div {
-    div().flex_none().w(px(1.0)).h_4().mx_1().bg(ui().border)
-}
-
-/// A 28px toolbar button for the command `id` showing `icon`, with the command's short
-/// title as tooltip. Hover and press tint it; a `checked` button shows its icon in the primary
-/// text colour, on the light grey highlight if `tinted`. Never in the Tab order: Tab belongs to the chart view.
+/// A [`SEGMENT_W`] by [`BUTTON`] bank segment for the command `id` showing `icon`, with the
+/// command's short title as tooltip. Hover and press tint it; a `checked` button shows its icon
+/// in the primary text colour, on the accent tint if `tinted`. Never in the Tab order: Tab
+/// belongs to the chart view.
 fn icon_button(id: u16, icon: Option<IconName>, enabled: bool, checked: bool, tinted: bool) -> Stateful<Div> {
     let ink = if checked {
         ui().text
@@ -1067,13 +1071,14 @@ fn icon_button(id: u16, icon: Option<IconName>, enabled: bool, checked: bool, ti
     div()
         .id(("toolbar-btn", usize::from(id)))
         .flex_none()
-        .size(px(BUTTON))
+        .w(px(SEGMENT_W))
+        .h(px(BUTTON))
         .flex()
         .items_center()
         .justify_center()
         .rounded(px(radius::CONTROL))
         .text_color(ink)
-        .when(checked && tinted, |button| button.bg(ui().highlight))
+        .when(checked && tinted, |button| button.bg(ui().accent_subtle))
         .when(enabled, |button| button.cursor_pointer().hover(|s| s.bg(ui().hover)).active(|s| s.bg(ui().pressed)))
         .tooltip(move |window, cx| Tooltip::new(title).build(window, cx))
         .children(icon.map(|icon| KitIcon::new(icon).size(px(size::ICON))))
@@ -1099,7 +1104,7 @@ fn slider_track(id: &'static str, width: f32, thumb_left: f32, track_x: Rc<std::
             .rounded_full()
             .bg(ui().border_strong)
             .overflow_hidden()
-            .child(div().h_full().w(px(fill_w)).rounded_full().bg(ui().text_secondary)),
+            .child(div().h_full().w(px(fill_w)).rounded_full().bg(ui().accent)),
     )
 }
 

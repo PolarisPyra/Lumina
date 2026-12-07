@@ -466,7 +466,7 @@ const MAIN_MENU_EN: &[Menu] = &[
             Item::Command { label: "Save", id: 57603, shortcut: Some("Ctrl+S") },
             Item::Command { label: "Save As...", id: 57604, shortcut: Some("Ctrl+Shift+S") },
             Item::Separator,
-            Item::Command { label: "Chart Property", id: 32776, shortcut: Some("P") },
+            Item::Command { label: "Chart Property", id: 32776, shortcut: None },
             Item::Command { label: "Export", id: 32783, shortcut: Some("F5") },
             Item::Command { label: "Export As...", id: 32901, shortcut: None },
             Item::Separator,
@@ -560,10 +560,10 @@ const MAIN_MENU_EN: &[Menu] = &[
     Menu {
         title: "Tools",
         items: &[
-            Item::Command { label: "Pen", id: 32790, shortcut: Some("Ctrl+1") },
+            Item::Command { label: "Pen", id: 32790, shortcut: Some("P") },
             Item::Command { label: "Select", id: 32791, shortcut: Some("Ctrl+2") },
-            Item::Command { label: "Eraser", id: 32792, shortcut: Some("Ctrl+3") },
-            Item::Command { label: "Attribute Editing Mode", id: 32837, shortcut: Some("Ctrl+4") },
+            Item::Command { label: "Eraser", id: 32792, shortcut: Some("E") },
+            Item::Command { label: "Attribute Editing Mode", id: 32837, shortcut: Some("A") },
             Item::Separator,
             Item::Command { label: "Proofread", id: 32907, shortcut: Some("F4") },
             Item::Command { label: "Calculate Combo", id: 32938, shortcut: None },
@@ -770,7 +770,7 @@ const MAIN_MENU_JA: &[Menu] = &[
             Item::Command { label: "上書き保存(S)", id: 57603, shortcut: Some("Ctrl+S") },
             Item::Command { label: "名前を付けて保存(A)...", id: 57604, shortcut: Some("Ctrl+Shift+S") },
             Item::Separator,
-            Item::Command { label: "譜面情報の編集(P)", id: 32776, shortcut: Some("P") },
+            Item::Command { label: "譜面情報の編集(P)", id: 32776, shortcut: None },
             Item::Command { label: "譜面出力(E)", id: 32783, shortcut: Some("F5") },
             Item::Command { label: "名前を付けて譜面出力(T)...", id: 32901, shortcut: None },
             Item::Separator,
@@ -866,10 +866,10 @@ const MAIN_MENU_JA: &[Menu] = &[
     Menu {
         title: "ツール(T)",
         items: &[
-            Item::Command { label: "ペン(P)", id: 32790, shortcut: Some("Ctrl+1") },
+            Item::Command { label: "ペン(P)", id: 32790, shortcut: Some("P") },
             Item::Command { label: "選択(S)", id: 32791, shortcut: Some("Ctrl+2") },
-            Item::Command { label: "消しゴム(E)", id: 32792, shortcut: Some("Ctrl+3") },
-            Item::Command { label: "属性編集モード(A)", id: 32837, shortcut: Some("Ctrl+4") },
+            Item::Command { label: "消しゴム(E)", id: 32792, shortcut: Some("E") },
+            Item::Command { label: "属性編集モード(A)", id: 32837, shortcut: Some("A") },
             Item::Separator,
             Item::Command { label: "校閲(F)", id: 32907, shortcut: Some("F4") },
             Item::Command { label: "コンボ数計算(C)", id: 32938, shortcut: None },
@@ -1074,7 +1074,6 @@ pub const ACCELERATORS: &[Accelerator] = &[
     Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("f5"), id: 32783 },
     Accelerator { ctrl: true, shift: false, alt: false, key: Key::Virtual("n"), id: 57600 },
     Accelerator { ctrl: true, shift: false, alt: false, key: Key::Virtual("o"), id: 57601 },
-    Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("p"), id: 32776 },
     Accelerator { ctrl: true, shift: false, alt: false, key: Key::Virtual("s"), id: 57603 },
     Accelerator { ctrl: true, shift: true, alt: false, key: Key::Virtual("s"), id: 57604 },
     Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("f1"), id: 32906 },
@@ -1108,6 +1107,12 @@ pub const ACCELERATORS: &[Accelerator] = &[
     Accelerator { ctrl: true, shift: false, alt: false, key: Key::Virtual("3"), id: 32792 },
     Accelerator { ctrl: true, shift: false, alt: false, key: Key::Virtual("1"), id: 32790 },
     Accelerator { ctrl: true, shift: false, alt: false, key: Key::Virtual("2"), id: 32791 },
+    // Not in table 128: P, E and A on their own pick the Pen, Eraser and Attribute tools, keys
+    // the left hand reaches while the right holds the mouse. P used to open Chart Property, which
+    // keeps its menu item. Ctrl+A (Select All) needs Ctrl, so it never meets plain A.
+    Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("p"), id: 32790 },
+    Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("e"), id: 32792 },
+    Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("a"), id: 32837 },
     Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("g"), id: 32941 },
     Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("h"), id: 32843 },
     Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("v"), id: 32844 },
