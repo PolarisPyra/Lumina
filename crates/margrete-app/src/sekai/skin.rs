@@ -1,17 +1,21 @@
 use gpui::{MeshMip, MeshTexture, RenderImage};
 use margrete_sekai::kinds::{Action, NoteType, Role};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 pub(super) struct Sprite {
     pixels: image::RgbaImage,
     mips: Vec<MeshMip>,
     mesh: OnceLock<Arc<MeshTexture>>,
-    images: [OnceLock<Arc<RenderImage>>; 3],
+    images: Mutex<HashMap<(u8, u32), Arc<RenderImage>>>,
 }
 
 impl Sprite {
     fn decode(bytes: &[u8]) -> Self {
-        let pixels = image::load_from_memory(bytes).expect("embedded SEKAI sprite must decode").into_rgba8();
+        Self::new(image::load_from_memory(bytes).expect("embedded SEKAI sprite must decode").into_rgba8())
+    }
+
+    fn new(pixels: image::RgbaImage) -> Self {
         let (width, height) = pixels.dimensions();
         let mips = (1..=Self::lod_count(width, height))
             .map(|level| {
@@ -19,11 +23,15 @@ impl Sprite {
                 MeshMip { width: mip.width(), height: mip.height(), rgba: mip.into_raw() }
             })
             .collect();
-        Self { pixels, mips, mesh: OnceLock::new(), images: Default::default() }
+        Self { pixels, mips, mesh: OnceLock::new(), images: Mutex::default() }
     }
 
     fn lod_count(width: u32, height: u32) -> u32 {
         width.min(height).ilog2().saturating_sub(3).min(5)
+    }
+
+    pub(super) fn pixels(&self) -> &image::RgbaImage {
+        &self.pixels
     }
 
     pub(super) fn aspect(&self) -> f64 {
@@ -48,16 +56,30 @@ impl Sprite {
         }))
     }
 
-    pub(super) fn image(&self, alpha: f32) -> Arc<RenderImage> {
-        let index = if alpha < 0.5 {
+    /// The sprite at `alpha` as an image to draw `width` device pixels wide: the smallest
+    /// halving of it still that wide, so the GPU never shrinks it more than twofold and the
+    /// pixels it skips are already averaged in.
+    #[expect(clippy::cast_precision_loss, reason = "texture widths are far below 2^24")]
+    pub(super) fn image(&self, alpha: f32, width: f32) -> Arc<RenderImage> {
+        let bucket = if alpha < 0.5 {
             0
         } else if alpha < 1.0 {
             1
         } else {
             2
         };
-        Arc::clone(self.images[index].get_or_init(|| {
-            let mut pixels = self.pixels.clone();
+        let (full_width, full_height) = self.pixels.dimensions();
+        let level = (0..full_width.min(full_height).ilog2())
+            .take_while(|&level| (full_width >> (level + 1)) as f32 >= width)
+            .last()
+            .map_or(0, |level| level + 1);
+        let mut images = self.images.lock().expect("sprite image cache lock is never poisoned");
+        Arc::clone(images.entry((bucket, level)).or_insert_with(|| {
+            let mut pixels = if level == 0 {
+                self.pixels.clone()
+            } else {
+                image::imageops::thumbnail(&self.pixels, full_width >> level, full_height >> level)
+            };
             for pixel in pixels.pixels_mut() {
                 pixel.0.swap(0, 2);
                 pixel[3] = (f32::from(pixel[3]) * alpha).round() as u8;
@@ -73,21 +95,29 @@ macro_rules! sprites {
 
         pub(super) fn preload() {
             $(LazyLock::force(&$id);)*
+            LazyLock::force(&STAGE);
         }
     };
 }
 
 sprites! {
     RING => "tex_tap_texturesheet_1", FLASH => "tex_tap_flare", PERFECT => "judge_perfect",
-    ART => "miku", LOGO => "tex_title_logo_mult_01", FLOOR => "mask_2dmode_floor_grd",
+    ART => "miku", FLOOR => "mask_2dmode_floor_grd",
+    WINDOW => "bg_2dmode_window_nml", WINDOW_MIRROR => "bg_2dmode_window_mirror",
     SCREEN => "tex_2dmode_jacket_nml_main", REFLECTION => "tex_2dmode_jacket_mirror_main",
-    LEFT => "tex_2dmode_jacket_nml_l", RIGHT => "tex_2dmode_jacket_nml_r",
+    SCREEN_MASK => "mask_2dmode_jacket_nml_main", REFLECTION_MASK => "mask_2dmode_jacket_mirror_main",
+    LEFT => "tex_2dmode_jacket_nml_l", LEFT_MIRROR => "tex_2dmode_jacket_mirror_l",
+    RIGHT => "tex_2dmode_jacket_nml_r", RIGHT_MIRROR => "tex_2dmode_jacket_mirror_r",
+    RIGHT_MASK => "mask_2dmode_jacket_nml_r", RIGHT_MIRROR_MASK => "mask_2dmode_jacket_mirror_r",
     BACKGROUND => "bg_sekai", LANE => "lane_base", DIVISIONS => "lane_line", JUDGE => "judgeLine",
     TAP => "notes_normal", FLICK => "notes_flick", CRITICAL => "notes_crtc", HOLD => "notes_long",
     TRACE => "notes_trace_long", TRACE_FLICK => "notes_trace_flick", TRACE_CRITICAL => "notes_trace_long_crtc",
     TICK => "notes_friction_among_long", TICK_CRITICAL => "notes_friction_among_crtcl",
     ARROW => "notes_flick_arrow_06", ARROW_CRITICAL => "notes_flick_arrow_crtcl_06",
 }
+
+/// The stage's windows, composited once from the sprites above.
+pub(super) static STAGE: LazyLock<Sprite> = LazyLock::new(|| Sprite::new(super::stage::bake()));
 
 pub(super) fn body(ty: NoteType) -> Option<&'static Sprite> {
     Some(match ty.action {

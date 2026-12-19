@@ -13,10 +13,11 @@ use std::time::{Duration, Instant};
 use std::{fmt, fs, iter, mem};
 
 use gpui::{
-    AnyWeakEntity, App, AsyncWindowContext, Bounds, ClipboardItem, CursorStyle, Div, Entity, ExternalPaths,
-    FocusHandle, Focusable, Hsla, Image, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point, PromptLevel, Rgba,
-    ScrollDelta, ScrollEvent, SharedString, Task, WeakEntity, Window, canvas, div, img, prelude::*, px, svg,
+    AnyWeakEntity, App, AsyncWindowContext, Bounds, ClipboardItem, CursorStyle, DispatchPhase, Div, Entity,
+    ExternalPaths, FocusHandle, Focusable, Hsla, Image, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point,
+    PromptLevel, Rgba, ScrollDelta, ScrollEvent, SharedString, Task, WeakEntity, Window, canvas, div, img, prelude::*,
+    px, svg,
 };
 use margrete_audio::{Engine, MusicTags};
 use margrete_edit::adjust::{self, Target};
@@ -53,6 +54,7 @@ use crate::view_cursor::{CursorFade, ViewCursor};
 use playback::PlayFrom;
 use toolbar::{ComboList, Toolbar};
 
+mod about_dialog;
 mod bookmark_dialog;
 mod bookmarks_dialog;
 mod bpm_dialog;
@@ -73,6 +75,7 @@ mod property_dialog;
 mod script_dialog;
 mod snap_dialog;
 mod split_view;
+mod titlebar;
 mod toolbar;
 mod value_dialog;
 
@@ -494,6 +497,8 @@ enum Command {
     /// Chooses the language at this place of View > Language (command 8050 + n, `FUN_1400eb1f0`).
     ChooseLanguage(usize),
     Quit,
+    /// Help > About Lumina (57664): opens the About dialog.
+    About,
     ZoomIn,
     ZoomOut,
     ToggleControlNotes,
@@ -682,6 +687,7 @@ impl Command {
             32783 => Some(Self::Export { save_as: false }),
             32901 => Some(Self::Export { save_as: true }),
             QUIT_ID => Some(Self::Quit),
+            57664 => Some(Self::About),
             32786 => Some(Self::ZoomIn),
             32787 => Some(Self::ZoomOut),
             32841 => Some(Self::ToggleControlNotes),
@@ -990,6 +996,8 @@ pub struct Shell {
     chosen_language: String,
     /// Removes the single-instance IPC socket when the primary window closes.
     ipc_guard: Option<single_instance::SocketGuard>,
+    /// Where the updater stands, which the title bar shows.
+    update: titlebar::Update,
 }
 
 impl Shell {
@@ -1155,12 +1163,14 @@ impl Shell {
             languages,
             chosen_language: i18n::code().to_owned(),
             ipc_guard,
+            update: titlebar::Update::default(),
         };
         if let Some(error) = settings_error {
             shell.message = format!("Cannot read the preferences in {}: {error}", shell.settings_dir.display()).into();
         }
         // Margrete loads the enabled plugins as it starts.
         shell.load_extensions();
+        Self::check_for_update(cx);
         if let Some(path) = path.filter(|_| level.is_none()) {
             shell.load(path);
         }
@@ -1690,6 +1700,7 @@ impl Shell {
             | Command::OpenRecent(_)
             | Command::ChooseLanguage(_)
             | Command::Quit
+            | Command::About
             | Command::Preferences
             | Command::ToggleStatusBar
             | Command::ResetLayout
@@ -1737,6 +1748,7 @@ impl Shell {
                 cx.spawn_in(window, async move |this, cx| Self::file_export(this, cx, save_as).await).detach();
             }
             Command::Quit => Self::close_all(window, cx, |_, cx| cx.quit()),
+            Command::About => self.open_about_dialog(window, cx),
             Command::ZoomIn => self.zoom = (self.zoom + 1).min(MAX_ZOOM),
             Command::ZoomOut => self.zoom = (self.zoom - 1).max(0),
             Command::ToggleControlNotes => self.control_notes = !self.control_notes,
@@ -4381,6 +4393,27 @@ impl Shell {
             || self.panes.dragging_layout()
     }
 
+    /// Feeds every move made with the left button held to [`Self::on_drag`], wherever the
+    /// pointer is: an element's own move listener hears only moves over it, so a floating pane
+    /// dragged by its header, which occludes the window under it, would hide the moves that
+    /// carry it.
+    fn render_drag_tracker(cx: &Context<Self>) -> impl IntoElement {
+        let shell = cx.entity().downgrade();
+        gpui::canvas(
+            |_, _, _| {},
+            move |_, (), window, _| {
+                let shell = shell.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble && event.pressed_button == Some(MouseButton::Left) {
+                        shell.update(cx, |shell, cx| shell.on_drag(event, window, cx)).ok();
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_full()
+    }
+
     /// The pointer moved over the window: drives the held gesture, or with no button held
     /// queues the hover update of the next frame.
     fn on_drag(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -5274,8 +5307,14 @@ impl Render for Shell {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_key_up(cx.listener(Self::on_key_up))
-            // On the whole window, so that a drag goes on outside the chart view.
-            .on_mouse_move(cx.listener(Self::on_drag))
+            // Hover follows only moves the window sees here, as a floating pane or a popup
+            // occludes what is under it; a held gesture follows every move through the tracker.
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    this.on_drag(event, window, cx);
+                }
+            }))
+            .child(Self::render_drag_tracker(cx))
             .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
                 this.update_hover(this.pointer_at, event.modifiers, cx);
             }))
@@ -5315,7 +5354,7 @@ impl Render for Shell {
                     .detach();
                 }
             }))
-            .child(self.render_top_chrome(cx))
+            .child(self.render_top_chrome(window, cx))
             .child(self.render_dock(window, cx))
             .when(self.status_bar, |root| root.child(self.render_status_bar(cx)))
             .children(self.render_menu_dismiss(cx))
@@ -5323,6 +5362,7 @@ impl Render for Shell {
             .children(self.render_context_menu(cx))
             .children(self.render_combo_dismiss(cx))
             .children(self.bpm_dialog.clone())
+            .children(Self::render_resize_edges(window))
     }
 }
 

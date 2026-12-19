@@ -558,12 +558,12 @@ impl Toolbar {
 
 impl Shell {
     /// The chrome above the dock: the menu bar, the command row and, when shown, the note row.
-    pub(super) fn render_top_chrome(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_top_chrome(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex_none()
             .flex()
             .flex_col()
-            .child(self.render_menu_bar(cx))
+            .child(self.render_menu_bar(window, cx))
             .child(self.render_toolbar_row(cx))
             .children(self.render_note_row(cx))
             .pb_2()
@@ -807,7 +807,7 @@ impl Shell {
                     .on_click(cx.listener(move |this, _, window, cx| this.set_game(game, window, cx)))
             },
         );
-        bank().flex_none().children(segments)
+        bank().flex_none().gap(px(TRAY_PAD)).children(segments)
     }
 
     /// Whether the toolbar `id` is shown (`toolbars_shown`, `LockToolbars` notwithstanding).

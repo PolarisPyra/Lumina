@@ -55,6 +55,9 @@ const CAMERA_HALF: f64 = 5.0;
 /// Pixels per lane of a toolbar glyph, and the half-width of the note it draws.
 const GLYPH_LANE: f64 = 12.0;
 const GLYPH_SIZE: f64 = 1.0;
+/// How much smaller a toolbar glyph draws than the timeline's note, to sit in a button as
+/// the CHUNITHM note glyphs do.
+const GLYPH_SCALE: f64 = 0.7;
 /// How far a flick's arrow rises above the top of its note.
 const ARROW_RISE: f64 = 14.0;
 const ARROW_WIDTH: f64 = 16.0;
@@ -126,13 +129,15 @@ fn color(rgb: [f32; 3], alpha: f32) -> Hsla {
 /// Pixel geometry helper bound to the timeline's origin.
 struct Painter<'w, 'c> {
     origin: Point<Pixels>,
+    /// Device-independent pixels per painted unit.
+    scale: f64,
     window: &'w mut Window,
     cx: &'c mut App,
 }
 
 impl Painter<'_, '_> {
     fn at(&self, x: f64, y: f64) -> Point<Pixels> {
-        point(self.origin.x + px(x as f32), self.origin.y + px(y as f32))
+        point(self.origin.x + px((x * self.scale) as f32), self.origin.y + px((y * self.scale) as f32))
     }
 
     fn rect(&mut self, x0: f64, y0: f64, x1: f64, y1: f64, c: Hsla) {
@@ -143,7 +148,8 @@ impl Painter<'_, '_> {
     fn sprite(&mut self, sprite: &skin::Sprite, rect: [f64; 4], alpha: f32) {
         let [l, t, r, b] = rect;
         let bounds = Bounds::from_corners(self.at(l, t), self.at(r, b));
-        self.window.paint_image(bounds, bounds, gpui::Corners::default(), sprite.image(alpha), 0, false).ok();
+        let width = f32::from(bounds.size.width) * self.window.scale_factor();
+        self.window.paint_image(bounds, bounds, gpui::Corners::default(), sprite.image(alpha, width), 0, false).ok();
     }
 
     fn note_box(&mut self, x0: f64, y0: f64, x1: f64, y1: f64, c: Hsla, border: Option<Hsla>) {
@@ -195,7 +201,7 @@ pub(crate) fn paint(bounds: Bounds<Pixels>, marks: &Marks, window: &mut Window, 
 fn paint_clipped(bounds: Bounds<Pixels>, marks: &Marks, window: &mut Window, cx: &mut App) {
     let grid = marks.grid;
     let width = f64::from(f32::from(bounds.size.width));
-    let mut p = Painter { origin: bounds.origin, window, cx };
+    let mut p = Painter { origin: bounds.origin, scale: 1.0, window, cx };
     p.rect(0.0, 0.0, width, grid.height, bgr(palette::BACKGROUND));
     let (l, r) = (grid.x(-HALF_LANES), grid.x(HALF_LANES));
     for lane in -6_i32..=6 {
@@ -314,7 +320,8 @@ fn paint_events(p: &mut Painter<'_, '_>, marks: &Marks, r: f64) {
 /// Paints the note `ty` places as a toolbar glyph, centred in `bounds`: drawn as the
 /// timeline draws the note, so the note palette shows what a click places.
 pub(crate) fn paint_glyph(bounds: Bounds<Pixels>, ty: NoteType, window: &mut Window, cx: &mut App) {
-    let (width, height) = (f64::from(f32::from(bounds.size.width)), f64::from(f32::from(bounds.size.height)));
+    let (width, height) =
+        (f64::from(f32::from(bounds.size.width)) / GLYPH_SCALE, f64::from(f32::from(bounds.size.height)) / GLYPH_SCALE);
     // A flick's body sits lower, so the body and its arrow are centred together.
     let rise = if ty.action.is_flick() { arrow_sprite(ty).aspect() * ARROW_WIDTH / 2.0 } else { 0.0 };
     let grid = Grid {
@@ -324,7 +331,7 @@ pub(crate) fn paint_glyph(bounds: Bounds<Pixels>, ty: NoteType, window: &mut Win
         centre: width / 2.0,
         lane_px: GLYPH_LANE,
     };
-    let mut p = Painter { origin: bounds.origin, window, cx };
+    let mut p = Painter { origin: bounds.origin, scale: GLYPH_SCALE, window, cx };
     let style = NoteStyle { alpha: if ty.fake { 0.5 } else { 1.0 }, selected: false, style: None, direction: 0 };
     paint_note(&mut p, &grid, ty, 0.0, 0.0, GLYPH_SIZE, style);
 }

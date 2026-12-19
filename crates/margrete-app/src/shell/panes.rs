@@ -585,8 +585,11 @@ impl Panes {
         let (target, extent) = match pane.side() {
             Side::Right => {
                 let chart = self.layout.chart_stack();
-
-                (dock::Target::Stack(chart, Zone::Right), geometry.rect(chart).map_or(0.0, |rect| rect.w))
+                if self.layout.splits(chart) {
+                    (dock::Target::Stack(chart, Zone::Right), geometry.rect(chart).map_or(0.0, |rect| rect.w))
+                } else {
+                    (dock::Target::Edge(Zone::Right), geometry.dock.w)
+                }
             }
             Side::Bottom => (dock::Target::Edge(Zone::Bottom), geometry.dock.h),
         };
@@ -628,7 +631,7 @@ impl Panes {
                 let target =
                     live.then(|| dock::target_at(geometry.dock, &geometry.hits, None, x, y)).filter(|&target| {
                         match carried {
-                            Carried::Tab(_) => true,
+                            Carried::Tab(item) => self.layout.can_move_item(item, target),
                             Carried::Stack(id) => self.layout.can_move_stack(id, target),
                         }
                     });
@@ -652,9 +655,13 @@ impl Panes {
             DockDrag::Move { id, from, rect, .. } => {
                 let target = ((position - from).magnitude() >= f64::from(DRAG_SLOP))
                     .then(|| dock::target_at(geometry.dock, &geometry.hits, Some(id), x, y))
-                    .filter(|target| !matches!(target, dock::Target::Float(_)));
+                    .filter(|&target| {
+                        !matches!(target, dock::Target::Float(_)) && self.layout.can_move_stack(id, target)
+                    });
                 let preview = target
-                    .and_then(|target| dock::preview(geometry.dock, &geometry.hits, target, dock::EDGE_SHARE))
+                    .and_then(|target| {
+                        dock::preview(geometry.dock, &geometry.hits, target, dock::drop_share(target, false))
+                    })
                     .map(|rect| rect.offset(-geometry.dock.x, -geometry.dock.y));
                 self.dock_drag = Some(DockDrag::Move { id, from, rect, target, preview });
                 let moved = rect.offset(f32::from(position.x - from.x), f32::from(position.y - from.y));
@@ -677,7 +684,7 @@ impl Panes {
     pub(super) fn finish(&mut self) {
         let drag = self.dock_drag.take();
         if let Some(DockDrag::Move { id, target: Some(target), .. }) = drag {
-            self.layout.move_stack(id, target, dock::EDGE_SHARE);
+            self.layout.move_stack(id, target, dock::drop_share(target, false));
         }
         if let Some(DockDrag::Carry { carried, live: true, target: Some(target), .. }) = drag {
             let share = dock::drop_share(target, self.carries_chart(carried));
@@ -722,7 +729,20 @@ fn tab_index(item: Item) -> usize {
     }
 }
 
-/// The title of a tab.
+/// The pill of a header tab: the shown tab's look, which hidden tabs clear.
+fn badge() -> Div {
+    div()
+        .min_w_0()
+        .overflow_hidden()
+        .h(px(size::CONTROL))
+        .px_2()
+        .flex()
+        .items_center()
+        .rounded(px(radius::CONTROL))
+        .type_body()
+        .bg(ui().selected)
+}
+
 fn title(item: Item) -> &'static str {
     match item {
         Item::Chart => i18n::ui("Timeline", "タイムライン"),
@@ -881,15 +901,18 @@ impl Shell {
         let chart = stack.holds_chart();
         let record = recorder(&self.panes.geometry, move |geometry, rect| {
             geometry.nodes.push((id, rect));
-            geometry.hits.push(Hit { id, rect, chart });
+            geometry.hits.push(Hit { id, rect, chart, docked: !floating });
         });
         if chart {
             let view = match self.game {
                 Game::Chunithm => self.render_timeline(window, cx).min_w_0().min_h_0().into_any_element(),
                 Game::Sekai => self.sekai.update(cx, |sekai, cx| sekai.timeline(cx)),
             };
-            let header = Self::render_header(id, cx)
-                .child(div().flex_1().min_w_0().truncate().type_body().child(title(Item::Chart)));
+            let header = Self::render_header(
+                id,
+                cx,
+                div().flex_1().min_w_0().flex().child(badge().child(div().truncate().child(title(Item::Chart)))),
+            );
             return div()
                 .relative()
                 .flex()
@@ -969,21 +992,14 @@ impl Shell {
         muted: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        div()
+        badge()
             .id(("dock-tab", tab_index(item)))
-            .min_w_0()
-            .overflow_hidden()
-            .h(px(size::CONTROL))
-            .px_2()
-            .flex()
-            .items_center()
-            .rounded(px(radius::CONTROL))
             .cursor_pointer()
-            .type_body()
             .when(muted, |tab| {
-                tab.text_color(ui().text_muted).hover(|tab| tab.bg(ui().hover).text_color(ui().text_secondary))
+                tab.bg(gpui::transparent_black())
+                    .text_color(ui().text_muted)
+                    .hover(|tab| tab.bg(ui().hover).text_color(ui().text_secondary))
             })
-            .when(!muted, |tab| tab.bg(ui().selected))
             .when(!muted && !selected, |tab| tab.text_color(ui().text_secondary))
             .child(div().truncate().child(title(item)))
             .on_mouse_down(
@@ -1015,12 +1031,14 @@ impl Shell {
             )
     }
 
-    /// The header bar of stack `id`: a surface of its own over the stack's content, with a grip at its start and the open hand over it.
+    /// The header bar of stack `id`: a surface of its own over the stack's content, with `content`
+    /// filling it from its start and the drag grip at its end, and the open hand over it.
     ///
     /// Pressing the header anywhere a tab or a button does not take the press carries the whole
     /// stack to another place in the workspace, or moves it while it floats.
-    fn render_header(id: NodeId, cx: &mut Context<Self>) -> Div {
-        let grip = gpui::svg().size(px(size::ICON_SM)).path(IconName::GripVertical.path()).text_color(ui().text_muted);
+    fn render_header(id: NodeId, cx: &mut Context<Self>, content: impl IntoElement) -> Div {
+        let grip =
+            gpui::svg().size(px(size::ICON_SM)).path(IconName::DotsSixVertical.path()).text_color(ui().text_muted);
         crate::chrome::row()
             .flex_none()
             .h(px(size::PANE_HEADER))
@@ -1028,6 +1046,7 @@ impl Shell {
             .gap_1()
             .bg(ui().header)
             .cursor(CursorStyle::OpenHand)
+            .child(content)
             .child(div().flex_none().w(px(size::CONTROL)).flex().justify_center().child(grip))
             .on_mouse_down(
                 MouseButton::Left,
@@ -1100,10 +1119,17 @@ impl Shell {
                 }
                 cx.notify();
             }));
-        Self::render_header(id, cx)
-            .child(crate::chrome::row().min_w_0().gap_1().children(tabs))
-            .child(div().flex_1().min_w_0())
-            .child(shield(crate::chrome::row().flex_none().gap_1().child(collapse).child(float).child(close)))
+        Self::render_header(
+            id,
+            cx,
+            crate::chrome::row()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(crate::chrome::row().min_w_0().gap_1().children(tabs))
+                .child(div().flex_1().min_w_0())
+                .child(shield(crate::chrome::row().flex_none().gap_1().child(collapse).child(float).child(close))),
+        )
     }
 
     /// Floats the docked stack `id` where it is, or docks the floating one at the home of the

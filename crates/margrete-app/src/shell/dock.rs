@@ -4,8 +4,8 @@
 //! The tree is plain data. Rendering reads it; the pointer edits it through
 //! [`Layout::move_item`], [`Layout::move_stack`], [`Layout::resize`] and the stack toggles; the
 //! profile keeps it as the text of [`Layout::encode`]. Every edit leaves the tree normalized:
-//! no empty stack, no split with fewer than two children and no split directly inside a split of
-//! the same axis. The chart view is always docked, alone in its stack, and cannot be closed; its
+//! no empty stack and no split with fewer than two children. A drop beside a stack splits it in
+//! half, and the halves split no further, so no section breaks down past two parts. The chart view is always docked, alone in its stack, and cannot be closed; its
 //! stack moves only to another docked place.
 
 // Rust guideline compliant 2026-10-09
@@ -22,6 +22,9 @@ const EDGE_BAND: f32 = 24.0;
 pub(super) const EDGE_SHARE: f32 = 0.25;
 /// Share of a stack a tab dropped beside it takes.
 pub(super) const SIDE_SHARE: f32 = 0.5;
+/// Part of a stack's width or height along each of its sides where a dropped tab docks beside it;
+/// a drop on the middle floats.
+const SIDE_BAND: f32 = 0.3;
 /// Size of a stack floated by a drop, in logical pixels.
 const FLOAT_SIZE: (f32, f32) = (360.0, 280.0);
 /// Offset of a floated stack's corner from the pointer, so its tab strip sits under it.
@@ -281,17 +284,18 @@ pub(super) struct Hit {
     pub(super) rect: Rect,
     /// The chart view's stack, which takes nothing into it.
     pub(super) chart: bool,
+    /// Docked, not floating, so a drop near a side can dock beside it.
+    pub(super) docked: bool,
 }
 
 /// The target under the point `(x, y)` for a tab dragged over a workspace painted at `dock` whose
 /// stacks were painted at `hits`, later ones on top.
 pub(super) fn target_at(dock: Rect, hits: &[Hit], moving: Option<NodeId>, x: f32, y: f32) -> Target {
-    if let Some(hit) = hits.iter().rev().find(|hit| {
-        Some(hit.id) != moving
-            && !hit.chart
-            && hit.rect.contains(x, y)
-            && y - hit.rect.y < crate::design::size::PANE_HEADER
-    }) {
+    let hit = hits.iter().rev().find(|hit| Some(hit.id) != moving && hit.rect.contains(x, y));
+    if let Some(hit) = hit
+        && !hit.chart
+        && y - hit.rect.y < crate::design::size::PANE_HEADER
+    {
         return Target::Stack(hit.id, Zone::Center);
     }
     if dock.contains(x, y) {
@@ -303,6 +307,13 @@ pub(super) fn target_at(dock: Rect, hits: &[Hit], moving: Option<NodeId>, x: f32
         ];
         if let Some(&(_, zone)) = edges.iter().filter(|(gap, _)| *gap < EDGE_BAND).min_by(|a, b| a.0.total_cmp(&b.0)) {
             return Target::Edge(zone);
+        }
+    }
+    if let Some(hit) = hit.filter(|hit| hit.docked) {
+        let (across, down) = ((x - hit.rect.x) / hit.rect.w, (y - hit.rect.y) / hit.rect.h);
+        let sides = [(across, Zone::Left), (1.0 - across, Zone::Right), (down, Zone::Top), (1.0 - down, Zone::Bottom)];
+        if let Some(&(_, zone)) = sides.iter().filter(|(gap, _)| *gap < SIDE_BAND).min_by(|a, b| a.0.total_cmp(&b.0)) {
+            return Target::Stack(hit.id, zone);
         }
     }
     let rect = Rect { x: x - dock.x - FLOAT_GRAB.0, y: y - dock.y - FLOAT_GRAB.1, w: FLOAT_SIZE.0, h: FLOAT_SIZE.1 };
@@ -486,22 +497,22 @@ impl Layout {
         true
     }
 
-    /// Moves `item` to `target`, taking `share` of the space when it docks beside something.
-    ///
-    /// Returns `false` and changes nothing when the move is not allowed or changes nothing: the
-    /// chart view never moves, nothing joins the chart view's stack, and a stack's only tab
-    /// dropped on its own stack stays.
-    pub(super) fn move_item(&mut self, item: Item, target: Target, share: f32) -> bool {
-        let Some(from) = self.stack_of(item).map(|stack| (stack.id, stack.tabs.len())) else {
+    /// Whether `item` can move to `target`: the chart view never moves, nothing joins the chart
+    /// view's stack, a stack's only tab dropped on its own stack stays, and only a whole section
+    /// takes a tab beside it.
+    pub(super) fn can_move_item(&self, item: Item, target: Target) -> bool {
+        let Some(from) = self.stack_of(item) else {
             return false;
         };
-        if item == Item::Chart || !self.accepts(target) {
-            return false;
-        }
-        if let Target::Stack(id, zone) = target
-            && id == from.0
-            && (zone == Zone::Center || from.1 == 1)
-        {
+        let onto_itself = matches!(target, Target::Stack(id, zone)
+            if id == from.id && (zone == Zone::Center || from.tabs.len() == 1));
+        item != Item::Chart && !onto_itself && self.accepts_without(&[item], target)
+    }
+
+    /// Moves `item` to `target`, taking `share` of the space when it docks beside something;
+    /// `false` and no change when [`Self::can_move_item`] refuses it.
+    pub(super) fn move_item(&mut self, item: Item, target: Target, share: f32) -> bool {
+        if !self.can_move_item(item, target) {
             return false;
         }
         self.take(item);
@@ -519,18 +530,29 @@ impl Layout {
         let Some(stack) = self.stack(id) else {
             return false;
         };
-        if matches!(target, Target::Stack(to, _) if to == id) || !self.accepts(target) {
+        if matches!(target, Target::Stack(to, _) if to == id) {
             return false;
         }
-        if !stack.holds_chart() {
-            return true;
-        }
+        let chart_docks = match target {
+            Target::Stack(_, zone) | Target::Edge(zone) => zone != Zone::Center,
+            Target::Float(_) => false,
+        };
         let alone = matches!(self.root, Node::Stack(_));
-        !alone
-            && match target {
-                Target::Stack(_, zone) | Target::Edge(zone) => zone != Zone::Center,
-                Target::Float(_) => false,
-            }
+        (!stack.holds_chart() || (chart_docks && !alone)) && self.accepts_without(&stack.tabs, target)
+    }
+
+    /// Whether the docked stack `id` is a whole section, which a drop beside it splits in half:
+    /// the whole workspace, a part of the top split or a part of a split of three or more. The
+    /// two halves of a split section split no further.
+    pub(super) fn splits(&self, id: NodeId) -> bool {
+        let mut path = Vec::new();
+        if !path_to(&self.root, id, &mut path) {
+            return false;
+        }
+        match path.split_last() {
+            None | Some((_, [])) => true,
+            Some((_, parent)) => !matches!(at(&self.root, parent), Node::Split(split) if split.children.len() == 2),
+        }
     }
 
     /// Moves the whole stack `id` to `target`, keeping its tabs and the one shown; `false` and no
@@ -660,14 +682,22 @@ impl Layout {
         self.floating.iter_mut().map(|floating| &mut floating.stack).find(|stack| stack.id == id)
     }
 
+    /// Whether `target` can take a tab once `tabs` have left their stacks.
+    fn accepts_without(&self, tabs: &[Item], target: Target) -> bool {
+        let mut rest = self.clone();
+        for &tab in tabs {
+            rest.take(tab);
+        }
+        rest.accepts(target)
+    }
+
     /// Whether `target` can take a tab: it names a stack in the layout other than the chart
-    /// view's, or a side of the chart view's stack, or a side of the workspace.
+    /// view's, or a side of a docked stack that [`Self::splits`], or a side of the workspace.
     fn accepts(&self, target: Target) -> bool {
         match target {
-            Target::Stack(id, zone) => self.stack(id).is_some_and(|stack| {
-                let floating = self.floating.iter().any(|floating| floating.stack.id == id);
-                if zone == Zone::Center { !stack.holds_chart() } else { !floating }
-            }),
+            Target::Stack(id, zone) => self
+                .stack(id)
+                .is_some_and(|stack| if zone == Zone::Center { !stack.holds_chart() } else { self.splits(id) }),
             Target::Edge(zone) => zone != Zone::Center,
             Target::Float(rect) => rect.w > 0.0 && rect.h > 0.0,
         }
@@ -701,24 +731,7 @@ impl Layout {
                         return;
                     }
                     let split_id = self.mint();
-                    let node = Node::Stack(stack);
-                    match path.split_last() {
-                        None => wrap(&mut self.root, node, split_id, axis, before, share),
-                        Some((&index, parent_path)) => {
-                            let Node::Split(parent) = at_mut(&mut self.root, parent_path) else {
-                                return;
-                            };
-                            if parent.axis == axis {
-                                let weight = parent.weights[index];
-                                parent.weights[index] = weight * (1.0 - share);
-                                let at = if before { index } else { index + 1 };
-                                parent.children.insert(at, node);
-                                parent.weights.insert(at, weight * share);
-                            } else {
-                                wrap(&mut parent.children[index], node, split_id, axis, before, share);
-                            }
-                        }
-                    }
+                    wrap(at_mut(&mut self.root, &path), Node::Stack(stack), split_id, axis, before, share);
                 }
             },
             Target::Edge(zone) => {
@@ -761,8 +774,8 @@ fn wrap(slot: &mut Node, node: Node, id: NodeId, axis: Axis, before: bool, share
     *slot = Node::Split(Split { id, axis, children, weights });
 }
 
-/// The subtree with empty stacks dropped, lone children lifted into their parent's place and
-/// splits inside splits of the same axis merged; `None` if nothing is left.
+/// The subtree with empty stacks dropped and lone children lifted into their parent's place;
+/// `None` if nothing is left.
 fn normalize(node: Node) -> Option<Node> {
     match node {
         Node::Stack(mut stack) => {
@@ -777,19 +790,9 @@ fn normalize(node: Node) -> Option<Node> {
             let mut kept = Vec::with_capacity(children.len());
             let mut kept_weights = Vec::with_capacity(children.len());
             for (child, weight) in children.into_iter().zip(weights) {
-                match normalize(child) {
-                    None => {}
-                    Some(Node::Split(inner)) if inner.axis == axis => {
-                        let total: f32 = inner.weights.iter().sum();
-                        for (grandchild, inner_weight) in inner.children.into_iter().zip(inner.weights) {
-                            kept.push(grandchild);
-                            kept_weights.push(weight * inner_weight / total);
-                        }
-                    }
-                    Some(child) => {
-                        kept.push(child);
-                        kept_weights.push(weight);
-                    }
+                if let Some(child) = normalize(child) {
+                    kept.push(child);
+                    kept_weights.push(weight);
                 }
             }
             match kept.len() {
@@ -838,6 +841,14 @@ fn path_to(node: &Node, id: NodeId, path: &mut Vec<usize>) -> bool {
 }
 
 /// The node at `path` below `node`.
+fn at<'a>(node: &'a Node, path: &[usize]) -> &'a Node {
+    match (node, path.split_first()) {
+        (Node::Split(split), Some((&index, rest))) => at(&split.children[index], rest),
+        (node, _) => node,
+    }
+}
+
+/// The node at `path` below `node`, to change.
 fn at_mut<'a>(node: &'a mut Node, path: &[usize]) -> &'a mut Node {
     match (node, path.split_first()) {
         (Node::Split(split), Some((&index, rest))) => at_mut(&mut split.children[index], rest),
@@ -1030,11 +1041,11 @@ mod tests {
         let inspector = Item::Pane(PaneKind::SekaiInspector);
         let group = layout.stack_of(inspector).unwrap().id();
         let dock = Rect { x: 8.0, y: 120.0, w: 1000.0, h: 640.0 };
-        let header = Hit { id: group, rect: Rect { x: 800.0, w: 208.0, ..dock }, chart: false };
+        let header = Hit { id: group, rect: Rect { x: 800.0, w: 208.0, ..dock }, chart: false, docked: true };
         let outside = target_at(dock, &[header], None, 500.0, 300.0);
         assert!(layout.move_item(library, outside, SIDE_SHARE));
         let floating = layout.stack_of(library).unwrap().id();
-        let overlay = Hit { id: floating, ..header };
+        let overlay = Hit { id: floating, docked: false, ..header };
         let target = target_at(dock, &[header, overlay], Some(floating), 1000.0, 128.0);
         assert_eq!(target, Target::Stack(group, Zone::Center));
         assert!(layout.move_stack(floating, target, SIDE_SHARE));
@@ -1098,13 +1109,33 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_dropped_beside_a_stack_in_a_split_of_the_same_axis_joins_that_split() {
-        let mut layout = docked();
-        let wave = layout.stack_of(WAVE).map(Stack::id).unwrap();
-        layout.show(NOTES, Target::Stack(wave, Zone::Left), 0.5);
+    fn a_section_splits_in_half_once() {
+        let mut layout = Layout::sekai();
+        let preview = layout.stack_of(Item::Pane(PaneKind::SekaiPreview)).map(Stack::id).unwrap();
+        let library = Item::Pane(PaneKind::SekaiLibrary);
+        assert!(layout.move_item(library, Target::Stack(preview, Zone::Right), SIDE_SHARE));
         assert_eq!(
             layout.encode(),
-            "col(0.7500:row(0.7500:[0:chart],0.1250:[0:notes],0.1250:[0:wave]),0.2500:[0:proofread])"
+            "row(0.3000:[0:chart],0.4800:row(0.5000:[0:preview],0.5000:[0:library]),0.2200:[0:inspector])"
+        );
+        let half = layout.stack_of(library).map(Stack::id).unwrap();
+        let inspector = Item::Pane(PaneKind::SekaiInspector);
+        for target in [Target::Stack(preview, Zone::Bottom), Target::Stack(half, Zone::Left)] {
+            assert!(!layout.can_move_item(inspector, target));
+        }
+        assert!(layout.move_item(inspector, Target::Stack(half, Zone::Center), SIDE_SHARE));
+    }
+
+    #[test]
+    fn a_half_splits_once_its_section_is_whole_again() {
+        let mut layout = docked();
+        let wave = layout.stack_of(WAVE).map(Stack::id).unwrap();
+        layout.show(NOTES, Target::Float(Rect { x: 0.0, y: 0.0, w: 300.0, h: 200.0 }), SIDE_SHARE);
+        assert!(!layout.move_item(NOTES, Target::Stack(wave, Zone::Left), SIDE_SHARE));
+        assert!(layout.move_item(PROOF, Target::Stack(wave, Zone::Left), SIDE_SHARE));
+        assert_eq!(
+            layout.encode(),
+            "row(0.7500:[0:chart],0.2500:row(0.5000:[0:proofread],0.5000:[0:wave]));float(0,0,300,200)[0:notes]"
         );
     }
 
@@ -1115,14 +1146,6 @@ mod tests {
         assert!(layout.move_item(PROOF, Target::Stack(wave, Zone::Center), 0.5));
         assert_eq!(layout.encode(), "row(0.7500:[0:chart],0.2500:[1:wave,proofread])");
         assert!(layout.is_visible(PROOF) && !layout.is_visible(WAVE));
-    }
-
-    #[test]
-    fn moving_a_tab_below_its_split_merges_same_axis_splits() {
-        let mut layout = docked();
-        let wave = layout.stack_of(WAVE).map(Stack::id).unwrap();
-        assert!(layout.move_item(PROOF, Target::Stack(wave, Zone::Bottom), 0.5));
-        assert_eq!(layout.encode(), "row(0.7500:[0:chart],0.2500:col(0.5000:[0:wave],0.5000:[0:proofread]))");
     }
 
     #[test]
@@ -1241,9 +1264,11 @@ mod tests {
     #[test]
     fn targets_follow_the_pointer() {
         let dock = Rect { x: 0.0, y: 0.0, w: 1000.0, h: 800.0 };
-        let chart = Hit { id: NodeId(0), rect: Rect { x: 0.0, y: 0.0, w: 700.0, h: 800.0 }, chart: true };
-        let wave = Hit { id: NodeId(1), rect: Rect { x: 708.0, y: 0.0, w: 292.0, h: 800.0 }, chart: false };
-        let float = Hit { id: NodeId(2), rect: Rect { x: 100.0, y: 100.0, w: 200.0, h: 200.0 }, chart: false };
+        let chart = Hit { id: NodeId(0), rect: Rect { x: 0.0, y: 0.0, w: 700.0, h: 800.0 }, chart: true, docked: true };
+        let wave =
+            Hit { id: NodeId(1), rect: Rect { x: 708.0, y: 0.0, w: 292.0, h: 800.0 }, chart: false, docked: true };
+        let float =
+            Hit { id: NodeId(2), rect: Rect { x: 100.0, y: 100.0, w: 200.0, h: 200.0 }, chart: false, docked: false };
         let hits = [chart, wave, float];
         assert_eq!(target_at(dock, &hits, None, 5.0, 400.0), Target::Edge(Zone::Left));
         assert_eq!(target_at(dock, &hits, None, 150.0, 120.0), Target::Stack(NodeId(2), Zone::Center));
@@ -1252,6 +1277,9 @@ mod tests {
         assert_eq!(target_at(dock, &hits, None, 850.0, 4.0), Target::Stack(NodeId(1), Zone::Center));
         assert_eq!(target_at(dock, &hits, None, 850.0, 798.0), Target::Edge(Zone::Bottom));
         assert!(matches!(target_at(dock, &hits, None, 704.0, 400.0), Target::Float(_)));
+        assert!(matches!(target_at(dock, &hits, None, 120.0, 280.0), Target::Float(_)));
+        assert_eq!(target_at(dock, &hits, None, 750.0, 400.0), Target::Stack(NodeId(1), Zone::Left));
+        assert_eq!(target_at(dock, &hits, None, 350.0, 700.0), Target::Stack(NodeId(0), Zone::Bottom));
         let wave_right = preview(dock, &hits, Target::Stack(NodeId(1), Zone::Right), SIDE_SHARE).unwrap();
         assert_eq!(wave_right, Rect { x: 854.0, y: 0.0, w: 146.0, h: 800.0 });
     }

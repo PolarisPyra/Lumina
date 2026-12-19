@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use super::skin;
+use super::{skin, stage};
 use gpui::{Bounds, ContentMask, MeshBlend, MeshData, MeshDraw, MeshShade, MeshVertex, MeshWrap, Pixels, Window};
 use margrete_sekai::frame::Surface;
 use margrete_sekai::frame::{self, Options};
@@ -47,7 +47,15 @@ pub(crate) fn paint(bounds: Bounds<Pixels>, scene: &Scene, time: f64, speed: f64
             max_lod: sprite.map_or(0, skin::Sprite::max_lod),
         });
     };
-    backdrop(&mut draw);
+    for (sprite, [left, top, right, bottom], tint) in stage::backdrop() {
+        let point = |x: f32, y: f32| [x / aspect as f32, y, 0.0, 1.0];
+        draw(
+            [point(left, bottom), point(right, bottom), point(left, top), point(right, top)],
+            tint,
+            Some(sprite),
+            FULL,
+        );
+    }
     for shape in shapes {
         let quad = shape.quad;
         let sprite: Option<&skin::Sprite> = match shape.surface {
@@ -113,30 +121,4 @@ fn lane_strips([bl, br, tl, tr]: Corners) -> impl Iterator<Item = (Corners, Uvs)
 const FULL: [[f32; 2]; 4] = region(0., 1., 0., 1., 0., 1.);
 const fn region(l: f32, r: f32, tl: f32, tr: f32, t: f32, b: f32) -> [[f32; 2]; 4] {
     [[l, b], [r, b], [tl, t], [tr, t]]
-}
-
-fn backdrop(draw: &mut impl FnMut([[f32; 4]; 4], [f32; 4], Option<&'static skin::Sprite>, [[f32; 2]; 4])) {
-    let mut layer = |rect: [f32; 4], sprite: &'static skin::Sprite, color, uv| {
-        let [l, t, r, b] = rect;
-        let point = |x: f32, y: f32| [2. * x / 739. - 1., 1. - 2. * y / 415., 0., 1.];
-        draw([point(l, b), point(r, b), point(l, t), point(r, t)], color, Some(sprite), uv);
-    };
-    layer([0., 0., 739., 415.], &skin::BACKGROUND, [0.038, 0.066, 0.23, 1.], FULL);
-    let jacket = region(0.176, 0.824, 0.176, 0.824, 0., 1.);
-    for (rect, screen) in [
-        ([96., 78., 199., 134.], &*skin::LEFT),
-        ([450., 12., 554., 85.], &*skin::RIGHT),
-        ([585., 104., 637., 144.], &*skin::RIGHT),
-        ([166., 100., 310., 202.], &*skin::LEFT),
-    ] {
-        layer(rect, &skin::ART, [0.35, 0.38, 0.56, 0.54], jacket);
-        layer(rect, screen, [0.55, 0.48, 0.76, 0.86], FULL);
-    }
-    layer([268., 18., 473., 233.], &skin::SCREEN, [0.55, 0.46, 0.78, 1.], FULL);
-    layer([277., 45., 463., 224.], &skin::ART, [0.82, 0.82, 0.91, 0.91], jacket);
-    layer([292., 177., 451., 211.], &skin::LOGO, [1.; 4], FULL);
-    layer([277., 254., 463., 433.], &skin::ART, [0.64, 0.6, 0.79, 0.72], region(0.176, 0.824, 0.176, 0.824, 1., 0.));
-    layer([292., 267., 451., 301.], &skin::LOGO, [1., 1., 1., 0.42], region(0., 1., 0., 1., 1., 0.));
-    layer([268., 248., 473., 431.], &skin::REFLECTION, [0.6, 0.54, 0.79, 0.65], FULL);
-    layer([-48., 242., 787., 448.], &skin::FLOOR, [1.; 4], FULL);
 }

@@ -1130,14 +1130,15 @@ impl Shell {
             }))
     }
 
-    /// The menu bar: the four top-level menu triggers on a strip on the shell.
+    /// The title bar: the four top-level menu triggers on a strip on the shell, then the title
+    /// and window controls.
     ///
     /// A press on the bar outside a trigger closes the open menu or combo list.
-    pub(super) fn render_menu_bar(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_menu_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         div()
             .flex_none()
             .h(px(size::MENU_BAR))
-            .px_2()
+            .pl_2()
             .flex()
             .items_center()
             .bg(ui().base)
@@ -1152,6 +1153,7 @@ impl Shell {
                 }),
             )
             .child(self.render_menu_triggers(cx))
+            .child(self.render_title_controls(window, cx))
     }
 
     /// The four top-level menu triggers (`File`, `Edit`, `View`, `Tools`).

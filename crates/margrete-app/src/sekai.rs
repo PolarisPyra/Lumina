@@ -14,6 +14,7 @@ mod inspector;
 mod library;
 mod preview;
 mod skin;
+mod stage;
 mod timeline;
 mod workspace;
 

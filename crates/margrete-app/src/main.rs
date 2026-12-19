@@ -47,10 +47,11 @@ mod slider;
 mod split;
 mod timeline;
 mod toggle;
+mod update;
 mod view_cursor;
 mod waveform;
 
-use gpui::{App, AppContext, Bounds, WindowBounds, WindowOptions, point, px, size};
+use gpui::{App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions, point, px, size};
 
 use crate::shell::Shell;
 
@@ -83,6 +84,9 @@ fn main() {
         }
     }
     app_icon::integrate();
+    if let Err(error) = update::clear_previous() {
+        eprintln!("Cannot remove the version the last update replaced: {error}");
+    }
     let mut ipc = single_instance::bind_default();
     gpui_platform::application().with_assets(icons::Assets).run(move |cx: &mut App| {
         cx.on_window_closed(|cx, _| {
@@ -110,6 +114,10 @@ fn main() {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             app_id: Some(app_icon::APP_ID.into()),
             icon: app_icon::window_icon(),
+            // Lumina draws its own title bar, except on macOS, which keeps its native one.
+            titlebar: (!cfg!(target_os = "macos"))
+                .then(|| TitlebarOptions { appears_transparent: true, ..Default::default() }),
+            window_decorations: (!cfg!(target_os = "macos")).then_some(WindowDecorations::Client),
             ..Default::default()
         };
         let listener = ipc.take();

@@ -12,7 +12,7 @@ flate2 = "1"
 gpui = { package = "gpui-pre", version = "=0.3.14" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
 unicode-segmentation = "1"
-rust-embed = "8.14"
+rust-embed = { version = "8.14", features = ["debug-embed"] }
 margrete-sonolus = { path = "crates/margrete-sonolus" }
 margrete-sekai = { path = "crates/margrete-sekai" }
 margrete-model = { path = "crates/margrete-model" }
