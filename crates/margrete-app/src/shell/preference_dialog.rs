@@ -229,6 +229,31 @@ fn labeled_row(label: SharedString, description: Option<SharedString>, control: 
         .child(div().flex_shrink_0().child(control))
 }
 
+/// The name Preferences shows for `channel`.
+fn channel_label(channel: update::Channel) -> &'static str {
+    match channel {
+        update::Channel::Stable => i18n::ui("Stable", "安定版"),
+        update::Channel::Preview => i18n::ui("Preview", "プレビュー"),
+        update::Channel::Nightly => i18n::ui("Nightly", "ナイトリー"),
+    }
+}
+
+/// What following `channel` brings, shown beside its picker.
+fn channel_description(channel: update::Channel) -> &'static str {
+    match channel {
+        update::Channel::Stable => {
+            i18n::ui("Releases that were out as a preview first.", "プレビューを経てから公開されるリリース。")
+        }
+        update::Channel::Preview => {
+            i18n::ui("Early builds of the next release, to try what is coming.", "次のリリースを先に試せるビルド。")
+        }
+        update::Channel::Nightly => i18n::ui(
+            "A build of the newest changes each day; it may break.",
+            "毎日の最新ビルド。不安定な場合があります。",
+        ),
+    }
+}
+
 /// Four-tab Preferences dialog (General / Play / UMIGURI / Updates).
 pub(super) struct PreferenceDialog {
     shell: WeakEntity<Shell>,
@@ -241,6 +266,8 @@ pub(super) struct PreferenceDialog {
     designer_input: Entity<InputState>,
     keymap_input: Entity<InputState>,
     convert_select: LabelSelect,
+    /// The update channel, which applies as soon as it is picked.
+    channel_select: LabelSelect,
     /// Selects for [`umiguri_choices`], in that order.
     choice_selects: Vec<(Choice, LabelSelect)>,
     focus: FocusHandle,
@@ -302,6 +329,23 @@ impl PreferenceDialog {
             },
         ));
 
+        let channel_labels: Vec<&'static str> = update::Channel::ALL.into_iter().map(channel_label).collect();
+        let current_channel = shell.upgrade().map_or_else(update::channel, |entity| entity.read(cx).update_channel);
+        let channel_ix = update::Channel::ALL.iter().position(|&channel| channel == current_channel);
+        let channel_select = cx.new(|cx| SelectState::new(channel_labels, channel_ix, cx));
+        subscriptions.push(cx.subscribe_in(
+            &channel_select,
+            window,
+            |this, _, event: &Selected<&'static str>, _, cx| {
+                let Selected(label) = event;
+                if let Some(channel) =
+                    update::Channel::ALL.into_iter().find(|&channel| channel_label(channel) == *label)
+                {
+                    this.shell.update(cx, |shell, cx| shell.set_update_channel(channel, cx)).ok();
+                }
+            },
+        ));
+
         let choice_selects = umiguri_choices()
             .into_iter()
             .map(|choice| {
@@ -342,6 +386,7 @@ impl PreferenceDialog {
             designer_input,
             keymap_input,
             convert_select,
+            channel_select,
             choice_selects,
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
@@ -867,18 +912,30 @@ impl PreferenceDialog {
             .on_click(cx.listener(|this, _, window, cx| {
                 this.shell.update(cx, |shell, cx| shell.run_update_action(window, cx)).ok();
             }));
+        let (channel, busy) = self.shell.upgrade().map_or((update::channel(), false), |entity| {
+            let shell = entity.read(cx);
+            (shell.update_channel, matches!(shell.update, Update::Installing(_) | Update::Installed(_)))
+        });
+        let channel_row = labeled_row(
+            i18n::ui("Update channel", "アップデートチャンネル").into(),
+            Some(channel_description(channel).into()),
+            div()
+                .w(px(VALUE_WIDTH))
+                .child(Select::new(&self.channel_select, cx).id("pref-update-channel").disabled(busy)),
+        );
         let notes = Button::new("pref-release-notes")
             .icon(IconName::ExternalLink)
             .label(i18n::ui("Open", "開く"))
             .on_click(|_, _, cx| cx.open_url(update::RELEASES));
         crate::chrome::column().gap_6().child(
-            section(i18n::ui("Updates", "アップデート")).child(labeled_row(version, Some(status), action)).child(
-                labeled_row(
+            section(i18n::ui("Updates", "アップデート"))
+                .child(labeled_row(version, Some(status), action))
+                .child(channel_row)
+                .child(labeled_row(
                     i18n::ui("Release notes", "リリースノート").into(),
                     Some(i18n::ui("Every version and what changed in it", "各バージョンと変更点").into()),
                     notes,
-                ),
-            ),
+                )),
         )
     }
 

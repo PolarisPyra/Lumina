@@ -3,7 +3,8 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-# 0.0.0 marks a build from a checkout; the release workflow sets YY.M.N.
+# 0.0.0 marks a build from a checkout; the release workflow sets YY.M.N, or a -pre.K or
+# -nightly.YYYYMMDD.RUN prerelease of it.
 version = "0.0.0"
 edition = "2024"
 license = "MIT"

@@ -64,17 +64,22 @@ impl Update {
 }
 
 impl Shell {
-    /// Looks for a newer release in the background and shows the update button when there is.
-    /// Does nothing while a check or an install is under way.
+    /// Looks for a newer release on the followed channel in the background and shows the update
+    /// button when there is. Does nothing while a check or an install is under way.
     pub(super) fn check_for_update(&mut self, cx: &mut Context<Self>) {
         if !matches!(self.update, Update::Idle | Update::UpToDate | Update::Failed(_)) {
             return;
         }
         self.update = Update::Checking;
         cx.notify();
-        cx.spawn(async |this, cx| {
-            let found = cx.background_spawn(async { update::check() }).await;
+        let channel = self.update_channel;
+        cx.spawn(async move |this, cx| {
+            let found = cx.background_spawn(async move { update::check(channel) }).await;
             this.update(cx, |this, cx| {
+                // A switch of channel while this check ran started a check of its own.
+                if this.update_channel != channel {
+                    return;
+                }
                 this.update = match found {
                     Ok(Some(release)) => Update::Available(release),
                     Ok(None) => Update::UpToDate,
@@ -88,6 +93,20 @@ impl Shell {
             .ok();
         })
         .detach();
+    }
+
+    /// Follows `channel` from now on, saving it for the next start, and looks for its newest
+    /// release. Does nothing while an update downloads or waits for a restart.
+    pub(super) fn set_update_channel(&mut self, channel: update::Channel, cx: &mut Context<Self>) {
+        if channel == self.update_channel || matches!(self.update, Update::Installing(_) | Update::Installed(_)) {
+            return;
+        }
+        if let Err(error) = update::set_channel(channel) {
+            eprintln!("Cannot save the update channel: {error}");
+        }
+        self.update_channel = channel;
+        self.update = Update::Idle;
+        self.check_for_update(cx);
     }
 
     /// What the update button of Preferences does: checks for a release, installs the one

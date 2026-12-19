@@ -1,37 +1,127 @@
 name: Release
-on:
-  push:
-    branches: [main]
-  workflow_dispatch:
 
+# Lumina ships on three channels, steadiest first. Pushes to main publish nothing.
+#
+# - Stable, YY.M.N: the weekly run promotes the newest preview at least 48 hours old, and skips
+#   when there is none or its commit already shipped. A manual run (mode=stable) promotes the
+#   newest preview, or builds main as it is with source=branch.
+# - Preview, YY.M.N-pre.K: a manual run (mode=preview) builds main as its own prerelease. It
+#   skips when the newest preview already has main's commit.
+# - Nightly, YY.M.N-nightly.YYYYMMDD.RUN: the daily run, or a manual one (mode=nightly), builds
+#   main and replaces the files of the `nightly` prerelease, whose title names the version. It
+#   skips when the `nightly` tag already points at main.
+#
+# YY.M.N is the next Stable version: this month's next number, or .0 in a new month. A preview or
+# nightly is a semver prerelease of it, so it sorts below that release and above the one before.
+# update.rs reads the channels the same way.
+on:
+  schedule:
+    - cron: "27 5 * * *"
+    - cron: "0 16 * * 2"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "What to publish"
+        type: choice
+        default: preview
+        options:
+          - preview
+          - stable
+          - nightly
+      source:
+        description: "What a stable release builds: the newest preview's commit, or main as it is"
+        type: choice
+        default: preview
+        options:
+          - preview
+          - branch
+
+# One run per channel at a time; a run in progress is never cancelled.
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: true
+  group: release-${{ github.event.schedule == '27 5 * * *' && 'nightly' || github.event.schedule && 'stable' || inputs.mode }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
-  # The next version, YY.M.N: this month's next number, or .0 in a new month.
+  # The channel, version and commit to build, or skip=true when there is nothing new to publish.
   version:
-    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
+      channel: ${{ steps.next.outputs.channel }}
       version: ${{ steps.next.outputs.version }}
+      sha: ${{ steps.next.outputs.sha }}
+      skip: ${{ steps.next.outputs.skip }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
       - id: next
         env:
           GH_TOKEN: ${{ github.token }}
+          SCHEDULE: ${{ github.event.schedule }}
+          MODE: ${{ inputs.mode }}
+          SOURCE: ${{ inputs.source || 'preview' }}
         run: |
+          skip() { echo "$1" | tee -a "$GITHUB_STEP_SUMMARY"; echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0; }
+          weekly=false
+          case "$SCHEDULE" in
+            "27 5 * * *") channel=nightly ;;
+            "0 16 * * 2") channel=stable; weekly=true ;;
+            *) channel="$MODE" ;;
+          esac
           ym=$(date -u +%y.%-m)
-          latest=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$ym." --jq '.[].ref | sub("refs/tags/"; "")' \
-            | grep -E "^$ym\.[0-9]+$" | sort -V | tail -n 1 || true)
+          latest=$(git tag -l "$ym.*" | grep -E "^$ym\.[0-9]+$" | sort -V | tail -n 1 || true)
           if [ -n "$latest" ]; then next="$ym.$(( ${latest##*.} + 1 ))"; else next="$ym.0"; fi
-          echo "version=$next" >> "$GITHUB_OUTPUT"
-          echo "Version $next" >> "$GITHUB_STEP_SUMMARY"
+          main=$(git rev-parse HEAD)
+          case "$channel" in
+            nightly)
+              tagged=$(git rev-parse -q --verify 'refs/tags/nightly^{commit}' || true)
+              [ "$tagged" = "$main" ] && skip "The nightly tag already points at $main, so there is nothing new to build."
+              sha=$main
+              version="$next-nightly.$(date -u +%Y%m%d).$GITHUB_RUN_NUMBER" ;;
+            preview)
+              last=$(git tag -l "$next-pre.*" | grep -E "^$next-pre\.[0-9]+$" | sort -V | tail -n 1 || true)
+              if [ -n "$last" ] && [ "$(git rev-parse "$last^{commit}")" = "$main" ]; then
+                skip "$last is already a preview of $main."
+              fi
+              k=${last##*-pre.}
+              sha=$main
+              version="$next-pre.$(( ${k:-0} + 1 ))" ;;
+            stable)
+              if [ "$SOURCE" = branch ] && [ "$weekly" = false ]; then
+                sha=$main
+              else
+                # The newest preview; the weekly run takes only one out for 48 hours.
+                cutoff=$(( $(date -u +%s) - 48 * 3600 ))
+                [ "$weekly" = true ] || cutoff=$(date -u +%s)
+                preview=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,createdAt,isPrerelease \
+                  --jq '[.[] | select(.isPrerelease and (.tagName | contains("-pre.")) and ((.createdAt | fromdateiso8601) <= '"$cutoff"'))] | sort_by(.createdAt) | last | .tagName // empty')
+                if [ -z "$preview" ]; then
+                  [ "$weekly" = true ] && skip "No preview has been out for 48 hours, so there is no release this week."
+                  echo "::error::There is no preview to release"; exit 1
+                fi
+                git fetch -q origin "refs/tags/$preview:refs/tags/$preview"
+                sha=$(git rev-parse "$preview^{commit}")
+                echo "Promoting $preview" >> "$GITHUB_STEP_SUMMARY"
+              fi
+              shipped=$(git tag --points-at "$sha" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)
+              [ -n "$shipped" ] && skip "$sha already shipped as $shipped."
+              version=$next ;;
+            *) echo "::error::Unknown channel $channel"; exit 1 ;;
+          esac
+          {
+            echo "channel=$channel"
+            echo "version=$version"
+            echo "sha=$sha"
+          } >> "$GITHUB_OUTPUT"
+          echo "$channel $version from $sha" >> "$GITHUB_STEP_SUMMARY"
 
   build:
     needs: version
+    if: needs.version.outputs.skip != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -51,6 +141,8 @@ jobs:
       CMAKE_POLICY_VERSION_MINIMUM: "3.5"
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.sha }}
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
@@ -104,8 +196,26 @@ jobs:
           merge-multiple: true
       - env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CHANNEL: ${{ needs.version.outputs.channel }}
           VERSION: ${{ needs.version.outputs.version }}
+          SHA: ${{ needs.version.outputs.sha }}
         run: |
-          gh release create "$VERSION" dist/* \
-            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
-            --title "Lumina $VERSION" --generate-notes
+          case "$CHANNEL" in
+            stable)
+              gh release create "$VERSION" dist/* --target "$SHA" --latest \
+                --title "Lumina $VERSION" --generate-notes ;;
+            preview)
+              gh release create "$VERSION" dist/* --target "$SHA" --prerelease --latest=false \
+                --title "Lumina $VERSION" --generate-notes ;;
+            nightly)
+              notes="Nightly build of $SHA. It replaces the files of the one before; the title names its version."
+              if gh release view nightly > /dev/null 2>&1; then
+                gh api -X PATCH "repos/$GH_REPO/git/refs/tags/nightly" -f sha="$SHA" -F force=true > /dev/null
+                gh release upload nightly dist/* --clobber
+                gh release edit nightly --title "Lumina $VERSION" --notes "$notes" --prerelease --latest=false
+              else
+                gh release create nightly dist/* --target "$SHA" --prerelease --latest=false \
+                  --title "Lumina $VERSION" --notes "$notes"
+              fi ;;
+          esac

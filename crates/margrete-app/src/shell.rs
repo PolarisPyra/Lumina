@@ -1000,6 +1000,8 @@ pub struct Shell {
     ipc_guard: Option<single_instance::SocketGuard>,
     /// Where the updater stands, which the title bar shows.
     update: titlebar::Update,
+    /// The release channel the updater follows, which Preferences > Updates picks.
+    update_channel: crate::update::Channel,
 }
 
 impl Shell {
@@ -1167,6 +1169,7 @@ impl Shell {
             chosen_language: i18n::code().to_owned(),
             ipc_guard,
             update: titlebar::Update::default(),
+            update_channel: crate::update::channel(),
         };
         if let Some(error) = settings_error {
             shell.message = format!("Cannot read the preferences in {}: {error}", shell.settings_dir.display()).into();
