@@ -197,7 +197,7 @@ impl Shell {
                         bar_button("title-about", IconName::Question, "About Lumina")
                             .on_click(cx.listener(|this, _, window, cx| this.open_about_dialog(window, cx))),
                     )
-                    .child(self.render_update_slot(cx)),
+                    .children(self.render_update_button(cx)),
             )
             .when(frame, |bar| {
                 bar.child(div().flex_none().w(px(1.0)).h(px(DIVIDER_H)).mx_2().bg(ui().border))
@@ -230,15 +230,8 @@ impl Shell {
             })
     }
 
-    /// The update button's slot, kept while the button is hidden so the buttons beside it never
-    /// shift as updates come and go. The button shows while a newer release is out, downloading
-    /// or installed: a download arrow, spinning while it downloads.
-    fn render_update_slot(&self, cx: &mut Context<Self>) -> Div {
-        div().flex_none().size(px(BUTTON_W)).children(self.render_update_button(cx))
-    }
-
-    /// The update button, while there is a release to install, as [`Self::render_update_slot`]
-    /// describes.
+    /// The update button, shown only while a newer release is out, downloading or installed: a
+    /// download arrow, spinning while it downloads. Without one the About button sits at the end.
     fn render_update_button(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let (icon, tip) = match &self.update {
             Update::Idle | Update::Checking | Update::UpToDate | Update::Failed(_) => return None,
