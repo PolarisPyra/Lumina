@@ -1170,10 +1170,7 @@ impl Shell {
         }
         // Margrete loads the enabled plugins as it starts.
         shell.load_extensions();
-        // A build from a checkout looks for updates only when Preferences > Updates asks.
-        if !crate::update::is_development() {
-            shell.check_for_update(cx);
-        }
+        shell.check_for_update(cx);
         if let Some(path) = path.filter(|_| level.is_none()) {
             shell.load(path);
         }

@@ -807,15 +807,6 @@ impl PreferenceDialog {
             let Some(shell) = self.shell.upgrade() else { return crate::chrome::column() };
             let state = &shell.read(cx).update;
             match state {
-                Update::Idle if update::is_development() => (
-                    i18n::ui(
-                        "Builds from source look for updates only when you ask.",
-                        "ソースからのビルドは、確認したときだけアップデートを探します。",
-                    )
-                    .into(),
-                    check,
-                    true,
-                ),
                 Update::Idle => (
                     i18n::ui("Lumina looks for updates as it starts.", "Lumina は起動時にアップデートを確認します。")
                         .into(),

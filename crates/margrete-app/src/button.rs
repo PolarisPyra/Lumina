@@ -23,6 +23,8 @@ pub(crate) struct Button {
     variant: Variant,
     selected: bool,
     disabled: bool,
+    /// Whether a size already gave the button its side padding, as [`Button::action`] does.
+    padded: bool,
     click: Option<Box<Handler>>,
 }
 
@@ -45,12 +47,14 @@ impl Button {
             variant: Variant::Regular,
             selected: false,
             disabled: false,
+            padded: false,
             click: None,
         }
     }
 
     pub(crate) fn action(mut self) -> Self {
         self.body = self.body.h(px(size::FIELD)).min_w(px(size::ACTION_MIN_W)).px_4();
+        self.padded = true;
         self
     }
     pub(crate) fn large(mut self) -> Self {
@@ -122,6 +126,9 @@ impl RenderOnce for Button {
             .when(primary, |s| s.bg(ui().accent))
             .when(self.variant == Variant::Regular, |s| s.bg(ui().interactive))
             .when(self.selected, |s| s.bg(ui().selected))
+            // A label never runs into the button's sides; an icon alone stays square.
+            .when(self.label.is_some() && !self.padded, Styled::px_3)
+            .when(self.label.is_none(), Styled::px_1)
             .children(self.icon.map(|icon| svg().path(icon.path()).text_color(ink).size(px(size::ICON)).flex_none()))
             .children(self.label);
         if self.disabled {

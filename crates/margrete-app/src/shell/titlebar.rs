@@ -15,7 +15,7 @@ use gpui::{
 };
 
 use super::Shell;
-use crate::design::{Tone, TypeScale as _, radius, size, ui};
+use crate::design::{Tone, radius, size, ui};
 use crate::icons::IconName;
 use crate::update;
 
@@ -185,7 +185,7 @@ impl Shell {
                 bar_button("title-about", IconName::CircleQuestionMark, "About Lumina")
                     .on_click(cx.listener(|this, _, window, cx| this.open_about_dialog(window, cx))),
             )
-            .children(self.render_update_button(cx))
+            .child(self.render_update_slot(cx))
             .when(frame, |bar| bar.child(div().w(px(8.0))).children(Self::render_window_buttons(window, cx)))
     }
 
@@ -214,20 +214,23 @@ impl Shell {
             })
     }
 
-    /// The update button, while there is a release to install: it downloads and installs it in
-    /// one go, spinning meanwhile.
+    /// The update button's slot, kept while the button is hidden so the buttons beside it never
+    /// shift as updates come and go. The button shows while a newer release is out, downloading
+    /// or installed: a download arrow, spinning while it downloads.
+    fn render_update_slot(&self, cx: &mut Context<Self>) -> Div {
+        div().flex_none().w(px(BUTTON_W)).h(px(size::CONTROL)).children(self.render_update_button(cx))
+    }
+
+    /// The update button, while there is a release to install, as [`Self::render_update_slot`]
+    /// describes.
     fn render_update_button(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        let (icon, tip, version) = match &self.update {
+        let (icon, tip) = match &self.update {
             Update::Idle | Update::Checking | Update::UpToDate | Update::Failed(_) => return None,
-            Update::Available(release) => {
-                (IconName::Download, "Download and install the update", Some(format!("v{}", release.version)))
-            }
-            Update::Installing(percent) => {
-                (IconName::LoaderCircle, "Installing the update", Some(format!("{}%", percent.load(Ordering::Relaxed))))
-            }
-            Update::Installed(_) => (IconName::Download, "Restart to finish the update", None),
+            Update::Available(_) => (IconName::Download, "Download and install the update"),
+            Update::Installing(_) => (IconName::LoaderCircle, "Downloading the update"),
+            Update::Installed(_) => (IconName::Download, "Restart to update"),
         };
-        let glyph = gpui::svg().path(icon.path()).size(px(size::ICON)).text_color(ui().accent);
+        let glyph = gpui::svg().path(icon.path()).size(px(size::ICON)).text_color(ui().success);
         let glyph = if matches!(self.update, Update::Installing(_)) {
             glyph
                 .with_animation(
@@ -239,19 +242,19 @@ impl Shell {
         } else {
             glyph.into_any_element()
         };
-        Some(
-            bar_slot("title-update", tip)
-                .min_w(px(BUTTON_W))
-                .px_2()
-                .gap_1p5()
-                .rounded(px(radius::CONTROL))
+        let button = bar_slot("title-update", tip)
+            .w(px(BUTTON_W))
+            .rounded(px(radius::CONTROL))
+            .hover(|s| s.bg(ui().hover))
+            .child(glyph);
+        Some(if matches!(self.update, Update::Installing(_)) {
+            button
+        } else {
+            button
                 .cursor_pointer()
-                .hover(|s| s.bg(ui().hover))
                 .active(|s| s.bg(ui().pressed))
-                .child(glyph)
-                .children(version.map(|version| div().type_meta().text_color(ui().accent).child(version)))
-                .on_click(cx.listener(|this, _, window, cx| this.install_update(window, cx))),
-        )
+                .on_click(cx.listener(|this, _, window, cx| this.install_update(window, cx)))
+        })
     }
 
     /// Minimize, maximize or restore, and close. Windows handles them as caption buttons; other

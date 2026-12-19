@@ -7,8 +7,8 @@
 //! checks it against the SHA-256 digest GitHub lists for it, and swaps it in next to the running
 //! program, which moves aside until the next start removes it.
 //!
-//! A development build, version `0.0.0`, does not look for updates as it starts; Preferences >
-//! Updates still checks when asked.
+//! A development build, version `0.0.0`, treats every release as newer, so it offers the newest
+//! release like any other build.
 
 // Rust guideline compliant 2026-10-09
 
