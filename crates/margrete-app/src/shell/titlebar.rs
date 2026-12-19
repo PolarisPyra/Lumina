@@ -19,10 +19,14 @@ use crate::design::{Tone, radius, size, ui};
 use crate::icons::IconName;
 use crate::update;
 
-/// Width of a window button, as wide as Windows draws its caption buttons.
-const CAPTION_W: f32 = 46.0;
-/// Width of an About or update button.
-const BUTTON_W: f32 = 32.0;
+/// Width of a window button: square with the bar, as Patchwork draws them.
+const CAPTION_W: f32 = size::MENU_BAR;
+/// Side of the square About and update buttons, as Patchwork's title bar buttons.
+const BUTTON_W: f32 = 28.0;
+/// Size of an About or update button's icon.
+const BAR_ICON: f32 = 18.0;
+/// Height of the rule between the title bar's buttons and the window buttons.
+const DIVIDER_H: f32 = 20.0;
 /// Width of the band along a client-drawn frame's edges that resizes the window.
 const RESIZE_BAND: f32 = 6.0;
 /// How often the window redraws while an update downloads, to show its progress.
@@ -182,11 +186,21 @@ impl Shell {
             .when(!frame, Styled::pr_2)
             .child(self.render_title_strip(frame))
             .child(
-                bar_button("title-about", IconName::CircleQuestionMark, "About Lumina")
-                    .on_click(cx.listener(|this, _, window, cx| this.open_about_dialog(window, cx))),
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(self.render_update_slot(cx))
+                    .child(
+                        bar_button("title-about", IconName::Question, "About Lumina")
+                            .on_click(cx.listener(|this, _, window, cx| this.open_about_dialog(window, cx))),
+                    ),
             )
-            .child(self.render_update_slot(cx))
-            .when(frame, |bar| bar.child(div().w(px(8.0))).children(Self::render_window_buttons(window, cx)))
+            .when(frame, |bar| {
+                bar.child(div().flex_none().w(px(1.0)).h(px(DIVIDER_H)).mx_2().bg(ui().border))
+                    .children(Self::render_window_buttons(window, cx))
+            })
     }
 
     /// The window's title, centred on the strip that moves the window.
@@ -218,7 +232,7 @@ impl Shell {
     /// shift as updates come and go. The button shows while a newer release is out, downloading
     /// or installed: a download arrow, spinning while it downloads.
     fn render_update_slot(&self, cx: &mut Context<Self>) -> Div {
-        div().flex_none().w(px(BUTTON_W)).h(px(size::CONTROL)).children(self.render_update_button(cx))
+        div().flex_none().size(px(BUTTON_W)).children(self.render_update_button(cx))
     }
 
     /// The update button, while there is a release to install, as [`Self::render_update_slot`]
@@ -226,11 +240,11 @@ impl Shell {
     fn render_update_button(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let (icon, tip) = match &self.update {
             Update::Idle | Update::Checking | Update::UpToDate | Update::Failed(_) => return None,
-            Update::Available(_) => (IconName::Download, "Download and install the update"),
-            Update::Installing(_) => (IconName::LoaderCircle, "Downloading the update"),
-            Update::Installed(_) => (IconName::Download, "Restart to update"),
+            Update::Available(_) => (IconName::DownloadSimple, "Download and install the update"),
+            Update::Installing(_) => (IconName::CircleNotch, "Downloading the update"),
+            Update::Installed(_) => (IconName::DownloadSimple, "Restart to update"),
         };
-        let glyph = gpui::svg().path(icon.path()).size(px(size::ICON)).text_color(ui().success);
+        let glyph = gpui::svg().path(icon.path()).size(px(BAR_ICON)).text_color(ui().success);
         let glyph = if matches!(self.update, Update::Installing(_)) {
             glyph
                 .with_animation(
@@ -274,7 +288,7 @@ impl Shell {
                     gpui::svg()
                         .path(icon.path())
                         .size(px(size::ICON_SM))
-                        .text_color(ui().text_secondary)
+                        .text_color(ui().text)
                         .when(area == WindowControlArea::Close, |svg| {
                             svg.group_hover(id, |s| s.text_color(ui().on_accent))
                         }),
@@ -346,7 +360,7 @@ fn bar_slot(id: &'static str, tip: &'static str) -> Stateful<Div> {
     div()
         .id(id)
         .flex_none()
-        .h(px(size::CONTROL))
+        .h(px(BUTTON_W))
         .flex()
         .items_center()
         .justify_center()
@@ -361,5 +375,12 @@ fn bar_button(id: &'static str, icon: IconName, tip: &'static str) -> Stateful<D
         .cursor_pointer()
         .hover(|s| s.bg(ui().hover))
         .active(|s| s.bg(ui().pressed))
-        .child(gpui::svg().path(icon.path()).size(px(size::ICON)).text_color(ui().text_secondary))
+        .group(id)
+        .child(
+            gpui::svg()
+                .path(icon.path())
+                .size(px(BAR_ICON))
+                .text_color(ui().text_muted)
+                .group_hover(id, |s| s.text_color(ui().text)),
+        )
 }

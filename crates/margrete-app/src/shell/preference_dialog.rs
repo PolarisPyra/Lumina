@@ -857,7 +857,7 @@ impl PreferenceDialog {
         };
         let action = Button::new("pref-update-action")
             .primary()
-            .icon(IconName::Download)
+            .icon(IconName::DownloadSimple)
             .label(label)
             .disabled(!enabled)
             .on_click(cx.listener(|this, _, window, cx| {
