@@ -28,6 +28,7 @@ umiguri.workspace = true
 uuid = { version = "1.29.2", features = ["v4"] }
 ureq = "3"
 serde_json = "1"
+sha2 = "0.10"
 
 [lints]
 workspace = true

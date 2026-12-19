@@ -3,7 +3,8 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+# 0.0.0 marks a build from a checkout; the release workflow sets YY.M.N.
+version = "0.0.0"
 edition = "2024"
 license = "MIT"
 

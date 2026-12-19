@@ -3115,7 +3115,7 @@ dependencies = [
 
 [[package]]
 name = "margrete-app"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "embed-resource",
  "flate2",
@@ -3134,6 +3134,7 @@ dependencies = [
  "resvg 0.45.1",
  "rust-embed",
  "serde_json",
+ "sha2 0.10.9",
  "umiguri",
  "unicode-segmentation",
  "ureq",
@@ -3142,7 +3143,7 @@ dependencies = [
 
 [[package]]
 name = "margrete-audio"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "margrete-edit",
  "margrete-model",
@@ -3153,7 +3154,7 @@ dependencies = [
 
 [[package]]
 name = "margrete-edit"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "margrete-format",
  "margrete-model",
@@ -3161,7 +3162,7 @@ dependencies = [
 
 [[package]]
 name = "margrete-extension"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "margrete-edit",
  "margrete-model",
@@ -3170,14 +3171,14 @@ dependencies = [
 
 [[package]]
 name = "margrete-format"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "margrete-model",
 ]
 
 [[package]]
 name = "margrete-image"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "margrete-format",
  "margrete-model",
@@ -3187,25 +3188,25 @@ dependencies = [
 
 [[package]]
 name = "margrete-model"
-version = "0.1.0"
+version = "0.0.0"
 
 [[package]]
 name = "margrete-script"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "mlua",
 ]
 
 [[package]]
 name = "margrete-sekai"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "margrete-sonolus",
 ]
 
 [[package]]
 name = "margrete-sonolus"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "flate2",
 ]
@@ -5970,7 +5971,7 @@ dependencies = [
 
 [[package]]
 name = "umiguri"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "gpui-pre",
  "margrete-edit",

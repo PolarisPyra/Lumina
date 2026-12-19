@@ -5,10 +5,13 @@
 // Rust guideline compliant 2026-12-19
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt as _, CursorStyle, Decorations, Div, MouseButton, ResizeEdge, Stateful, Transformation,
-    Window, WindowControlArea, div, percentage, prelude::*, px,
+    SharedString, Window, WindowControlArea, div, percentage, prelude::*, px,
 };
 
 use super::Shell;
@@ -22,47 +25,107 @@ const CAPTION_W: f32 = 46.0;
 const BUTTON_W: f32 = 32.0;
 /// Width of the band along a client-drawn frame's edges that resizes the window.
 const RESIZE_BAND: f32 = 6.0;
+/// How often the window redraws while an update downloads, to show its progress.
+const PROGRESS_TICK: Duration = Duration::from_millis(150);
 
 /// Where the updater stands.
 #[derive(Debug, Default)]
 pub(super) enum Update {
-    /// No newer release was found, or the check has not finished.
+    /// No check has run yet.
     #[default]
-    Current,
+    Idle,
+    /// Asking GitHub for the newest release.
+    Checking,
+    /// The running program is the newest release.
+    UpToDate,
+    /// The last check failed, for the reason given.
+    Failed(SharedString),
     /// A newer release is waiting; its button installs it.
     Available(update::Release),
-    /// The release is being downloaded and swapped in.
-    Installing,
+    /// The release is being downloaded and swapped in; the percent of it that has arrived.
+    Installing(Arc<AtomicU8>),
     /// The release is installed at this path and starts once the window closes; closing was
     /// cancelled at a save prompt, so its button asks again.
     Installed(PathBuf),
 }
 
+impl Update {
+    /// The percent of the download that has arrived, while installing.
+    pub(super) fn progress(&self) -> Option<u8> {
+        match self {
+            Self::Installing(percent) => Some(percent.load(Ordering::Relaxed)),
+            _ => None,
+        }
+    }
+}
+
 impl Shell {
     /// Looks for a newer release in the background and shows the update button when there is.
-    pub(super) fn check_for_update(cx: &mut Context<Self>) {
-        cx.spawn(async |this, cx| match cx.background_spawn(async { update::check() }).await {
-            Ok(Some(release)) => {
-                this.update(cx, |this, cx| {
-                    this.update = Update::Available(release);
-                    cx.notify();
-                })
-                .ok();
-            }
-            Ok(None) => {}
-            Err(error) => eprintln!("Cannot look for updates: {error}"),
+    /// Does nothing while a check or an install is under way.
+    pub(super) fn check_for_update(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.update, Update::Idle | Update::UpToDate | Update::Failed(_)) {
+            return;
+        }
+        self.update = Update::Checking;
+        cx.notify();
+        cx.spawn(async |this, cx| {
+            let found = cx.background_spawn(async { update::check() }).await;
+            this.update(cx, |this, cx| {
+                this.update = match found {
+                    Ok(Some(release)) => Update::Available(release),
+                    Ok(None) => Update::UpToDate,
+                    Err(error) => {
+                        eprintln!("Cannot look for updates: {error}");
+                        Update::Failed(format!("Cannot look for updates: {error}").into())
+                    }
+                };
+                cx.notify();
+            })
+            .ok();
         })
         .detach();
+    }
+
+    /// What the update button of Preferences does: checks for a release, installs the one
+    /// found, or restarts into the installed one.
+    pub(super) fn run_update_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.update {
+            Update::Idle | Update::UpToDate | Update::Failed(_) => self.check_for_update(cx),
+            Update::Available(_) | Update::Installed(_) => self.install_update(window, cx),
+            Update::Checking | Update::Installing(_) => {}
+        }
     }
 
     /// Downloads and installs the waiting release, then closes the window, once its charts are
     /// saved or their changes dismissed, and starts the new version.
     fn install_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match std::mem::replace(&mut self.update, Update::Installing) {
+        let percent = Arc::new(AtomicU8::new(0));
+        match std::mem::replace(&mut self.update, Update::Installing(Arc::clone(&percent))) {
             Update::Available(release) => {
+                // Redraws while the download runs, so the progress moves.
+                cx.spawn(async |this, cx| loop {
+                    cx.background_executor().timer(PROGRESS_TICK).await;
+                    let installing = this
+                        .update(cx, |this, cx| {
+                            cx.notify();
+                            matches!(this.update, Update::Installing(_))
+                        })
+                        .unwrap_or(false);
+                    if !installing {
+                        break;
+                    }
+                })
+                .detach();
                 cx.spawn_in(window, async move |this, cx| {
                     let staged = release.clone();
-                    let installed = cx.background_spawn(async move { update::install(&staged) }).await;
+                    let installed = cx
+                        .background_spawn(async move {
+                            update::install(&staged, |received, total| {
+                                let done = u8::try_from(received.saturating_mul(100) / total.max(1)).unwrap_or(100);
+                                percent.store(done.min(100), Ordering::Relaxed);
+                            })
+                        })
+                        .await;
                     this.update_in(cx, |this, window, cx| {
                         match installed {
                             Ok(program) => this.restart(program, window, cx),
@@ -155,15 +218,17 @@ impl Shell {
     /// one go, spinning meanwhile.
     fn render_update_button(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let (icon, tip, version) = match &self.update {
-            Update::Current => return None,
+            Update::Idle | Update::Checking | Update::UpToDate | Update::Failed(_) => return None,
             Update::Available(release) => {
                 (IconName::Download, "Download and install the update", Some(format!("v{}", release.version)))
             }
-            Update::Installing => (IconName::LoaderCircle, "Installing the update", None),
+            Update::Installing(percent) => {
+                (IconName::LoaderCircle, "Installing the update", Some(format!("{}%", percent.load(Ordering::Relaxed))))
+            }
             Update::Installed(_) => (IconName::Download, "Restart to finish the update", None),
         };
         let glyph = gpui::svg().path(icon.path()).size(px(size::ICON)).text_color(ui().accent);
-        let glyph = if matches!(self.update, Update::Installing) {
+        let glyph = if matches!(self.update, Update::Installing(_)) {
             glyph
                 .with_animation(
                     "update-spin",

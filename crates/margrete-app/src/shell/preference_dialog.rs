@@ -1,5 +1,7 @@
 //! Tools > Preference (command 32904): the preferences dialog, with the General (dialog 330),
-//! Play (dialog 331, including the BGM, Note SE and Metronome volumes) and UMIGURI tabs.
+//! Play (dialog 331, including the BGM, Note SE and Metronome volumes), UMIGURI and Updates tabs.
+//! The Updates tab is Lumina's own: the running version and the button that checks for, downloads
+//! and installs a newer release (see `crate::update`).
 //!
 //! Volume sliders update the audio engine live as they move (`Shell::apply_volumes`); Cancel,
 //! Escape or closing the dialog puts the volumes back, and OK commits every change into
@@ -16,6 +18,7 @@ use crate::input::{Input, InputEvent, InputState};
 use crate::select::{Select, SelectState, Selected};
 use crate::slider::Slider;
 use crate::toggle::Toggle;
+use crate::update;
 use gpui::{
     AnyElement, App, Div, Entity, FocusHandle, Focusable, KeyDownEvent, SharedString, Subscription, WeakEntity, Window,
     div, prelude::*, px,
@@ -24,6 +27,7 @@ use umiguri::{FieldInfo, FieldLines, JudgeDetail, JudgePos, JudgeSeCond, Umiguri
 
 use super::Shell;
 use super::playback::{VOLUME_RANGE, volume_position};
+use super::titlebar::Update;
 use crate::design::{self, Section, TypeScale as _, size, ui};
 use crate::i18n::{self, Language};
 use crate::settings::Settings;
@@ -47,11 +51,12 @@ enum Tab {
     Play,
     General,
     Umiguri,
+    Updates,
 }
 
 impl Tab {
     /// The tabs in the order the tab bar shows them.
-    const ORDER: [Self; 3] = [Self::General, Self::Play, Self::Umiguri];
+    const ORDER: [Self; 4] = [Self::General, Self::Play, Self::Umiguri, Self::Updates];
 
     /// Position of the tab in the tab bar.
     fn index(self) -> usize {
@@ -203,6 +208,11 @@ fn section(title: &'static str) -> Section {
 /// Every row is at least a field tall ([`size::FIELD`]) with its control centred, so a switch
 /// sits on the same line as the fields in the rows around it.
 fn setting_row(label: &str, description: Option<&'static str>, control: impl IntoElement) -> Div {
+    labeled_row(field_label(label), description.map(SharedString::from), control)
+}
+
+/// A setting row whose label and description are given as they show.
+fn labeled_row(label: SharedString, description: Option<SharedString>, control: impl IntoElement) -> Div {
     crate::chrome::row()
         .w_full()
         .min_h(px(size::FIELD))
@@ -213,13 +223,13 @@ fn setting_row(label: &str, description: Option<&'static str>, control: impl Int
                 .flex_1()
                 .min_w_0()
                 .gap_1()
-                .child(div().type_body().child(field_label(label)))
+                .child(div().type_body().child(label))
                 .children(description.map(|text| div().type_meta().child(text))),
         )
         .child(div().flex_shrink_0().child(control))
 }
 
-/// Three-tab Preferences dialog (General / Play / UMIGURI).
+/// Four-tab Preferences dialog (General / Play / UMIGURI / Updates).
 pub(super) struct PreferenceDialog {
     shell: WeakEntity<Shell>,
     tab: Tab,
@@ -272,6 +282,10 @@ impl PreferenceDialog {
                 cx.notify();
             }
         })];
+        // The Updates tab follows the shell's updater as it checks and downloads.
+        if let Some(entity) = shell.upgrade() {
+            subscriptions.push(cx.observe(&entity, |_, _, cx| cx.notify()));
+        }
 
         let convert_labels: Vec<&'static str> = CONVERT_OPTIONS.iter().map(|&id| i18n::string(id)).collect();
         let convert_ix = usize::try_from(settings.convert_next_chart).unwrap_or(0).min(CONVERT_OPTIONS.len() - 1);
@@ -414,7 +428,7 @@ impl PreferenceDialog {
     fn render_tabs(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         crate::chrome::tabs(
             "pref-tabs",
-            &[i18n::dialog(330, "General"), i18n::dialog(331, "Play"), "UMIGURI"],
+            &[i18n::dialog(330, "General"), i18n::dialog(331, "Play"), "UMIGURI", i18n::ui("Updates", "アップデート")],
             self.tab.index(),
             cx.listener(|this, ix: &usize, _, cx| {
                 if let Some(&tab) = Tab::ORDER.get(*ix) {
@@ -784,6 +798,95 @@ impl PreferenceDialog {
         )
     }
 
+    /// The running version with the button that checks for, installs or restarts into a newer
+    /// release, and the link to every release's notes.
+    fn render_updates_tab(&self, cx: &mut Context<Self>) -> Div {
+        let english = matches!(i18n::language(), Language::English);
+        let check: SharedString = i18n::ui("Check for updates", "アップデートを確認").into();
+        let (status, label, enabled): (SharedString, SharedString, bool) = {
+            let Some(shell) = self.shell.upgrade() else { return crate::chrome::column() };
+            let state = &shell.read(cx).update;
+            match state {
+                Update::Idle if update::is_development() => (
+                    i18n::ui(
+                        "Builds from source look for updates only when you ask.",
+                        "ソースからのビルドは、確認したときだけアップデートを探します。",
+                    )
+                    .into(),
+                    check,
+                    true,
+                ),
+                Update::Idle => (
+                    i18n::ui("Lumina looks for updates as it starts.", "Lumina は起動時にアップデートを確認します。")
+                        .into(),
+                    check,
+                    true,
+                ),
+                Update::Checking => (
+                    i18n::ui("Checking for updates…", "アップデートを確認中…").into(),
+                    i18n::ui("Checking…", "確認中…").into(),
+                    false,
+                ),
+                Update::UpToDate => (i18n::ui("Lumina is up to date.", "Lumina は最新です。").into(), check, true),
+                Update::Failed(message) => (message.clone(), check, true),
+                Update::Available(release) => (
+                    if english {
+                        format!("Lumina {} is available.", release.version)
+                    } else {
+                        format!("Lumina {} が利用できます。", release.version)
+                    }
+                    .into(),
+                    i18n::ui("Download and install", "ダウンロードしてインストール").into(),
+                    true,
+                ),
+                Update::Installing(_) => {
+                    let percent = state.progress().unwrap_or(0);
+                    (
+                        i18n::ui(
+                            "Downloading the update; Lumina restarts once it is installed.",
+                            "アップデートをダウンロード中です。インストール後に Lumina が再起動します。",
+                        )
+                        .into(),
+                        if english { format!("Downloading {percent}%") } else { format!("ダウンロード中 {percent}%") }
+                            .into(),
+                        false,
+                    )
+                }
+                Update::Installed(_) => (
+                    i18n::ui("The update is installed.", "アップデートはインストールされました。").into(),
+                    i18n::ui("Restart to update", "再起動して更新").into(),
+                    true,
+                ),
+            }
+        };
+        let version: SharedString = if update::is_development() {
+            i18n::ui("Development build", "開発ビルド").into()
+        } else {
+            format!("Lumina {}", update::VERSION).into()
+        };
+        let action = Button::new("pref-update-action")
+            .primary()
+            .icon(IconName::Download)
+            .label(label)
+            .disabled(!enabled)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.shell.update(cx, |shell, cx| shell.run_update_action(window, cx)).ok();
+            }));
+        let notes = Button::new("pref-release-notes")
+            .icon(IconName::ExternalLink)
+            .label(i18n::ui("Open", "開く"))
+            .on_click(|_, _, cx| cx.open_url(update::RELEASES));
+        crate::chrome::column().gap_6().child(
+            section(i18n::ui("Updates", "アップデート"))
+                .child(labeled_row(version, Some(status), action))
+                .child(labeled_row(
+                    i18n::ui("Release notes", "リリースノート").into(),
+                    Some(i18n::ui("Every version and what changed in it", "各バージョンと変更点").into()),
+                    notes,
+                )),
+        )
+    }
+
     fn render_footer(cx: &mut Context<Self>) -> gpui::Div {
         crate::chrome::footer()
             .flex_shrink_0()
@@ -818,6 +921,7 @@ impl Render for PreferenceDialog {
             Tab::Play => self.render_play_tab(cx).into_any_element(),
             Tab::General => self.render_general_tab(cx).into_any_element(),
             Tab::Umiguri => self.render_umiguri_tab(cx).into_any_element(),
+            Tab::Updates => self.render_updates_tab(cx).into_any_element(),
         };
         let body = design::dialog_scroll(crate::scroll_frame::ScrollFrame::new(
             "pref-body-scroll",
@@ -888,8 +992,8 @@ mod tests {
     use umiguri::{JudgeDetail, UmiguriSettings};
 
     #[test]
-    fn the_tab_bar_lists_general_play_and_umiguri() {
-        assert_eq!(Tab::ORDER.map(Tab::index), [0, 1, 2]);
+    fn the_tab_bar_lists_general_play_umiguri_and_updates() {
+        assert_eq!(Tab::ORDER.map(Tab::index), [0, 1, 2, 3]);
         assert_eq!(Tab::Play.index(), 1);
     }
 
