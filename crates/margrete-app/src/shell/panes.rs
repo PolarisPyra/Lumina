@@ -5,7 +5,8 @@
 //! Margrete's frame creates the four `CDockablePane`s in `FUN_1400e9370`: Proofread and Front
 //! View along the bottom, Waveform and Visible Notes at the right. The port docks a pane shown
 //! from View > Toolbars and Docking Windows at the same home, and from there it can be dragged
-//! by its tab into another tab strip, to an edge of the workspace or out to float; see
+//! by its tab into another tab strip, beside another stack or to an edge of the workspace. A drag
+//! only snaps into the dock; a stack floats only by its float button. See
 //! [`super::dock`] for the layout and "Docking panes" in `docs/rendering.md`.
 
 // Rust guideline compliant 2026-11-28
@@ -629,11 +630,13 @@ impl Panes {
             DockDrag::Carry { carried, from, live, .. } => {
                 let live = live || (position - from).magnitude() >= f64::from(DRAG_SLOP);
                 let target =
+                    // A carried tab or stack only snaps into the dock; it never drops loose to float.
                     live.then(|| dock::target_at(geometry.dock, &geometry.hits, None, x, y)).filter(|&target| {
-                        match carried {
-                            Carried::Tab(item) => self.layout.can_move_item(item, target),
-                            Carried::Stack(id) => self.layout.can_move_stack(id, target),
-                        }
+                        !matches!(target, dock::Target::Float(_))
+                            && match carried {
+                                Carried::Tab(item) => self.layout.can_move_item(item, target),
+                                Carried::Stack(id) => self.layout.can_move_stack(id, target),
+                            }
                     });
                 let chart = self.carries_chart(carried);
                 let preview = target
@@ -1082,7 +1085,7 @@ impl Shell {
     /// and close buttons.
     ///
     /// Pressing a tab shows it; dragging it carries it to another stack, beside one, to an edge
-    /// of the workspace or out to float. Dragging the rest of the header carries the whole stack
+    /// of the workspace; nowhere else takes it. Dragging the rest of the header carries the whole stack
     /// ([`Self::render_header`]).
     fn render_tab_strip(&self, stack: &Stack, floating: bool, cx: &mut Context<Self>) -> Div {
         let id = stack.id();

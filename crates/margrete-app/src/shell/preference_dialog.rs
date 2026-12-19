@@ -838,8 +838,12 @@ impl PreferenceDialog {
                             "アップデートをダウンロード中です。インストール後に Lumina が再起動します。",
                         )
                         .into(),
-                        if english { format!("Downloading {percent}%") } else { format!("ダウンロード中 {percent}%") }
-                            .into(),
+                        if english {
+                            format!("Downloading {percent}%")
+                        } else {
+                            format!("ダウンロード中 {percent}%")
+                        }
+                        .into(),
                         false,
                     )
                 }
@@ -868,13 +872,13 @@ impl PreferenceDialog {
             .label(i18n::ui("Open", "開く"))
             .on_click(|_, _, cx| cx.open_url(update::RELEASES));
         crate::chrome::column().gap_6().child(
-            section(i18n::ui("Updates", "アップデート"))
-                .child(labeled_row(version, Some(status), action))
-                .child(labeled_row(
+            section(i18n::ui("Updates", "アップデート")).child(labeled_row(version, Some(status), action)).child(
+                labeled_row(
                     i18n::ui("Release notes", "リリースノート").into(),
                     Some(i18n::ui("Every version and what changed in it", "各バージョンと変更点").into()),
                     notes,
-                )),
+                ),
+            ),
         )
     }
 

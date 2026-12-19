@@ -25,8 +25,6 @@ pub(crate) const REM: f32 = 16.0;
 pub(crate) mod size {
     /// Height of the application menu bar.
     pub(crate) const MENU_BAR: f32 = 32.0;
-    /// Height of the main toolbar.
-    pub(crate) const TOOLBAR: f32 = 40.0;
     /// Height of the status bar.
     pub(crate) const STATUS_BAR: f32 = 32.0;
     /// Height of a pane's header.

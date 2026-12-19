@@ -986,6 +986,8 @@ pub struct Shell {
     panes: panes::Panes,
     /// The game the chart view edits.
     game: Game,
+    /// The game the editor switch is sliding to, which the chart view shows once it lands.
+    game_pending: Option<Game>,
     /// The Project SEKAI editor, shown in the chart view while [`Game::Sekai`] is picked.
     sekai: Entity<crate::sekai::Workspace>,
     /// View > Visible Notes: which note kinds the chart view lets the user reach; not saved.
@@ -1115,7 +1117,7 @@ impl Shell {
             cursor: 0,
             snap: if settings.snap_tick > 0 { settings.snap_tick } else { DEFAULT_SNAP },
             timeline: 0,
-            ui_motion: toolbar::UiMotion::new(NoteType::Tap, Tool::Pen),
+            ui_motion: toolbar::UiMotion::new(NoteType::Tap, Tool::Pen, game),
             combo: None,
             dialog: None,
             bpm_dialog: None,
@@ -1158,6 +1160,7 @@ impl Shell {
             speed_track_x: Rc::default(),
             panes,
             game,
+            game_pending: None,
             sekai,
             note_filter: NoteFilter::default(),
             languages,
@@ -1180,6 +1183,7 @@ impl Shell {
     /// Makes the chart view edit `game`: stops the playback of the game it leaves, closes the
     /// menus, shows the panes of `game` and gives its view the keyboard.
     fn set_game(&mut self, game: Game, window: &mut Window, cx: &mut Context<Self>) {
+        self.game_pending = None;
         if game == self.game {
             return;
         }
@@ -5277,7 +5281,7 @@ impl Render for Shell {
         } else {
             None
         };
-        self.ui_motion.sync(self.note_type, self.tool, popup_key, window);
+        self.ui_motion.sync(self.note_type, self.tool, self.shown_game(), popup_key, window);
         if self.game == Game::Sekai {
             self.sekai.update(cx, |sekai, cx| sekai.prepare(window, cx));
         }

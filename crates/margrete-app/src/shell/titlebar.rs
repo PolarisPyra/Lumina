@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt as _, CursorStyle, Decorations, Div, MouseButton, ResizeEdge, Stateful, Transformation,
-    SharedString, Window, WindowControlArea, div, percentage, prelude::*, px,
+    Animation, AnimationExt as _, CursorStyle, Decorations, Div, MouseButton, ResizeEdge, SharedString, Stateful,
+    Transformation, Window, WindowControlArea, div, percentage, prelude::*, px,
 };
 
 use super::Shell;
@@ -107,16 +107,18 @@ impl Shell {
         match std::mem::replace(&mut self.update, Update::Installing(Arc::clone(&percent))) {
             Update::Available(release) => {
                 // Redraws while the download runs, so the progress moves.
-                cx.spawn(async |this, cx| loop {
-                    cx.background_executor().timer(PROGRESS_TICK).await;
-                    let installing = this
-                        .update(cx, |this, cx| {
-                            cx.notify();
-                            matches!(this.update, Update::Installing(_))
-                        })
-                        .unwrap_or(false);
-                    if !installing {
-                        break;
+                cx.spawn(async |this, cx| {
+                    loop {
+                        cx.background_executor().timer(PROGRESS_TICK).await;
+                        let installing = this
+                            .update(cx, |this, cx| {
+                                cx.notify();
+                                matches!(this.update, Update::Installing(_))
+                            })
+                            .unwrap_or(false);
+                        if !installing {
+                            break;
+                        }
                     }
                 })
                 .detach();
@@ -191,11 +193,11 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(self.render_update_slot(cx))
                     .child(
                         bar_button("title-about", IconName::Question, "About Lumina")
                             .on_click(cx.listener(|this, _, window, cx| this.open_about_dialog(window, cx))),
-                    ),
+                    )
+                    .child(self.render_update_slot(cx)),
             )
             .when(frame, |bar| {
                 bar.child(div().flex_none().w(px(1.0)).h(px(DIVIDER_H)).mx_2().bg(ui().border))
@@ -244,7 +246,7 @@ impl Shell {
             Update::Installing(_) => (IconName::CircleNotch, "Downloading the update"),
             Update::Installed(_) => (IconName::DownloadSimple, "Restart to update"),
         };
-        let glyph = gpui::svg().path(icon.path()).size(px(BAR_ICON)).text_color(ui().success);
+        let glyph = gpui::svg().path(icon.path()).size(px(BAR_ICON)).text_color(update_ink());
         let glyph = if matches!(self.update, Update::Installing(_)) {
             glyph
                 .with_animation(
@@ -282,7 +284,9 @@ impl Shell {
         let caption = |id: &'static str, icon: IconName, tip: &'static str, area: WindowControlArea| {
             bar_slot(id, tip)
                 .w(px(CAPTION_W))
-                .h_full()
+                // Full bar height, up through the bar's top inset.
+                .h(px(size::MENU_BAR))
+                .mt(px(-super::menubar::BAR_INSET))
                 .group(id)
                 .child(
                     gpui::svg()
@@ -353,6 +357,12 @@ impl Shell {
         })
         .collect()
     }
+}
+
+/// The update button's green: brighter than the theme's success green on a dark shell, where
+/// that one reads as muddy at icon size.
+fn update_ink() -> gpui::Hsla {
+    if ui().base.l < 0.5 { gpui::rgb(0x4a_de80).into() } else { ui().success }
 }
 
 /// A slot of the title bar with the tooltip `tip`, its content centred.

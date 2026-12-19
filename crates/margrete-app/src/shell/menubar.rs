@@ -26,6 +26,9 @@ use crate::settings;
 /// Height of the menu bar, where the four menu triggers live; the menus' dismiss cover starts
 /// below it.
 pub(super) const BAR_HEIGHT: f32 = size::MENU_BAR;
+/// Space above the menu bar's content: its triggers sit low, so the menu text is as far above
+/// the first toolbar's banks as the toolbars are apart, with room under the window's top edge.
+pub(super) const BAR_INSET: f32 = 6.0;
 
 // --- Floating menu geometry ---
 
@@ -1138,6 +1141,7 @@ impl Shell {
         div()
             .flex_none()
             .h(px(size::MENU_BAR))
+            .pt(px(BAR_INSET))
             .pl_2()
             .flex()
             .items_center()
@@ -1152,6 +1156,7 @@ impl Shell {
                     }
                 }),
             )
+            .child(app_mark())
             .child(self.render_menu_triggers(cx))
             .child(self.render_title_controls(window, cx))
     }
@@ -1233,6 +1238,29 @@ impl Shell {
             deferred(cover).with_priority(0)
         })
     }
+}
+
+/// Side of the application icon at the left of the title bar.
+const APP_MARK: f32 = 18.0;
+
+/// The application icon, decoded once.
+static APP_ICON: std::sync::LazyLock<Arc<gpui::Image>> = std::sync::LazyLock::new(|| {
+    Arc::new(gpui::Image::from_bytes(
+        gpui::ImageFormat::Png,
+        include_bytes!("../../assets/icon/lumina-64.png").to_vec(),
+    ))
+});
+
+/// The application icon before the menu triggers, centred in a trigger-high slot.
+fn app_mark() -> Div {
+    div()
+        .flex_none()
+        .h(px(size::CONTROL))
+        .px_1()
+        .mr_1()
+        .flex()
+        .items_center()
+        .child(gpui::img(Arc::clone(&APP_ICON)).size(px(APP_MARK)))
 }
 
 /// `menu` drawn above the window with its top left corner at `at`.

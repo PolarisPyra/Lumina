@@ -5,14 +5,14 @@
 //! shown the command row holds its file and history actions, the Pen and Select tray, its
 //! transport (Play, the music file and the preview's note speed slider), the Division and Width
 //! selectors and zoom; the note row holds its note palette, each note drawn as the timeline draws
-//! it, and the Critical and Fake modes. The switch is a bank of two segments in the chart view's
-//! header.
+//! it, and the Critical and Fake modes. The switch is a bank of two segments at the far right of
+//! the note row, or of the command row while the note row is hidden.
 //!
 //! The command row holds the quick file, history and chart actions, the editing-tool tray, the
 //! transport (Play and the playback volume), the Division and Timeline selectors and the zoom
 //! buttons. The note row below it holds the note-type palette
-//! (each type's toolbar bitmap). Both rows pack from the left and are [`size::TOOLBAR`] strips
-//! on the shell; every button is a 40 by 28 segment with one 16px icon and a [`radius::CONTROL`]
+//! (each type's toolbar bitmap). Both rows pack from the left and are strips as high as their
+//! banks, 8px apart and 8px under the menu bar's triggers; every button is a 40 by 28 segment with one 16px icon and a [`radius::CONTROL`]
 //! corner.
 //!
 //! Every group sits in a flat bank: a 32px well a step darker than the shell, edged by a
@@ -134,6 +134,11 @@ pub(super) struct UiMotion {
     tool_started: Instant,
     tool_duration: f32,
 
+    last_game: Game,
+    game_from_x: f32,
+    game_to_x: f32,
+    game_started: Instant,
+
     popup_key: Option<PopupKey>,
     popup_started: Option<Instant>,
     now: Instant,
@@ -143,7 +148,7 @@ pub(super) struct UiMotion {
 }
 
 impl UiMotion {
-    pub(super) fn new(note: NoteType, tool: Tool) -> Self {
+    pub(super) fn new(note: NoteType, tool: Tool, game: Game) -> Self {
         let now = Instant::now();
         let note_x = note_button_x(note);
         let tool_x = tool_button_x(tool);
@@ -159,6 +164,10 @@ impl UiMotion {
             tool_to_x: tool_x,
             tool_started: now,
             tool_duration: 0.15,
+            last_game: game,
+            game_from_x: game_thumb_x(game),
+            game_to_x: game_thumb_x(game),
+            game_started: now,
             popup_key: None,
             popup_started: None,
             now,
@@ -169,7 +178,14 @@ impl UiMotion {
 
     /// Synchronizes transitions with the current shell state and schedules the next frame if any
     /// animation is still in flight.
-    pub(super) fn sync(&mut self, note: NoteType, tool: Tool, popup: Option<PopupKey>, window: &mut Window) {
+    pub(super) fn sync(
+        &mut self,
+        note: NoteType,
+        tool: Tool,
+        game: Game,
+        popup: Option<PopupKey>,
+        window: &mut Window,
+    ) {
         let now = Instant::now();
         self.now = now;
 
@@ -190,6 +206,13 @@ impl UiMotion {
             self.last_tool = tool;
         }
 
+        if game != self.last_game {
+            self.game_from_x = self.game_thumb_left();
+            self.game_to_x = game_thumb_x(game);
+            self.game_started = now;
+            self.last_game = game;
+        }
+
         if popup != self.popup_key {
             self.popup_key = popup;
             self.popup_started = popup.map(|_| now);
@@ -198,7 +221,8 @@ impl UiMotion {
         let note_active = self.note_switched && self.note_raw_t() < 1.0;
         let tool_active = self.tool_raw_t() < 1.0 && (self.tool_from_x - self.tool_to_x).abs() > 0.01;
         let popup_active = self.popup_started.is_some() && self.popup_progress() < 1.0;
-        if note_active || tool_active || popup_active {
+        let game_active = self.game_raw_t() < 1.0 && (self.game_from_x - self.game_to_x).abs() > 0.01;
+        if note_active || tool_active || popup_active || game_active {
             window.request_animation_frame();
         }
     }
@@ -217,6 +241,15 @@ impl UiMotion {
 
     fn tool_raw_t(&self) -> f32 {
         self.raw_t(self.tool_started, self.tool_duration)
+    }
+
+    fn game_raw_t(&self) -> f32 {
+        self.raw_t(self.game_started, GAME_GLIDE)
+    }
+
+    /// Left edge of the editor switch's sliding thumb.
+    fn game_thumb_left(&self) -> f32 {
+        lerp(self.game_from_x, self.game_to_x, ease_out_cubic(self.game_raw_t()))
     }
 
     /// Left edge and width of the gliding note-type indicator.
@@ -276,6 +309,24 @@ fn glide_duration(base: f32, distance: f32) -> f32 {
 /// The tile keeps its width and eases out, so it moves like a pressed step changing places.
 fn glide_span(from: f32, to: f32, t: f32) -> (f32, f32) {
     (lerp(from, to, ease_out_cubic(t)), SEGMENT_W)
+}
+
+/// Width of each segment of the editor switch, wide enough for "Project Sekai" with room to spare.
+const GAME_SEGMENT_W: f32 = 120.0;
+/// Inner padding of the editor switch, around its thumb.
+const GAME_PAD: f32 = 4.0;
+/// Space between the editor switch's two segments.
+const GAME_GAP: f32 = 8.0;
+/// Length of the thumb's slide from one editor to the other, in seconds. The editor swaps once
+/// the slide lands, so the swap's heavy first frame never interrupts it.
+pub(super) const GAME_GLIDE: f32 = 0.18;
+
+/// Left edge of the editor switch's thumb on `game`'s segment.
+fn game_thumb_x(game: Game) -> f32 {
+    match game {
+        Game::Chunithm => GAME_PAD,
+        Game::Sekai => GAME_PAD + GAME_SEGMENT_W + GAME_GAP,
+    }
 }
 
 /// Horizontal offset of `tool`'s segment inside the tool tray.
@@ -520,8 +571,6 @@ const SEKAI_FILE_ACTIONS: [u16; 3] = [0xe100, 0xe101, 0xe103]; // New, Open, Sav
 /// The Pen and Select tools, whose icons and titles the Project SEKAI tool tray shows.
 const PEN_TOOL_ID: u16 = 0x8016;
 const SELECT_TOOL_ID: u16 = 0x8017;
-/// Horizontal padding of a text segment.
-const SEGMENT_PAD: f32 = 16.0;
 
 /// Row 2 note-palette groups, each on a tray like the tool switcher's.
 const NOTE_GROUPS: [&[u16]; 5] = [
@@ -564,17 +613,23 @@ impl Shell {
             .flex()
             .flex_col()
             .child(self.render_menu_bar(window, cx))
-            .child(self.render_toolbar_row(cx))
-            .children(self.render_note_row(cx))
-            .pb_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(GROUP_GAP))
+                    .child(self.render_toolbar_row(cx))
+                    .children(self.render_note_row(cx)),
+            )
+            .pb(px(GROUP_GAP))
     }
 
-    /// A [`size::TOOLBAR`] strip on the shell; a press on it outside a control
+    /// A strip as high as its banks, [`GROUP_GAP`] from the next; a press on it outside a control
     /// closes the open menu or list.
     fn toolbar_strip(cx: &mut Context<Self>) -> Div {
         div()
             .flex_none()
-            .h(px(size::TOOLBAR))
+            .h(px(FIELD_H))
             .px(px(GROUP_GAP))
             .flex()
             .items_center()
@@ -602,7 +657,14 @@ impl Shell {
             .gap(px(GROUP_GAP))
             .overflow_x_scroll()
             .children(groups);
-        Self::toolbar_strip(cx).child(commands).child(self.render_game_switch(cx))
+        let strip = Self::toolbar_strip(cx).child(commands);
+        // The editor switch sits at the right of the note row, or here when that row is hidden.
+        if self.toolbar_shown(ToolbarId::Notes) { strip } else { strip.child(self.render_game_switch(cx)) }
+    }
+
+    /// The note row's strip: `content` from the left, the editor switch at the far right.
+    fn note_strip(&self, content: Vec<Div>, cx: &mut Context<Self>) -> Div {
+        Self::toolbar_strip(cx).children(content).child(div().flex_1()).child(self.render_game_switch(cx))
     }
 
     /// The command row: file, history and chart actions, the tool tray, the transport, the
@@ -693,7 +755,7 @@ impl Shell {
             .children(trays)
             .child(indicator)
             .children(groups);
-        Some(Self::toolbar_strip(cx).child(palette))
+        Some(self.note_strip(vec![palette], cx))
     }
 
     /// The Project SEKAI command row, shaped as the CHUNITHM one: file and history actions, the
@@ -793,21 +855,97 @@ impl Shell {
                 },
             ))
         });
-        Self::toolbar_strip(cx)
-            .child(bank().flex_none().child(bank_edge()).children(notes))
-            .child(bank().flex_none().child(bank_edge()).children(modes))
+        self.note_strip(
+            vec![
+                bank().flex_none().child(bank_edge()).children(notes),
+                bank().flex_none().child(bank_edge()).children(modes),
+            ],
+            cx,
+        )
     }
 
-    /// The switch between the CHUNITHM and Project SEKAI editors, a bank of two segments sized to
-    /// sit at the right of the command row.
+    /// The switch between the CHUNITHM and Project SEKAI editors: a track with two equal segments
+    /// and a thumb that starts sliding on the press; the editor swaps once it lands.
     fn render_game_switch(&self, cx: &mut Context<Self>) -> Div {
+        let thumb = div()
+            .absolute()
+            .left(px(self.ui_motion.game_thumb_left()))
+            .top(px(GAME_PAD))
+            .w(px(GAME_SEGMENT_W))
+            .h(px(FIELD_H - 2.0 * GAME_PAD))
+            .rounded(px(radius::CONTROL))
+            .bg(ui().focus)
+            .border_1()
+            .border_color(ui().border_strong);
+        let shown = self.shown_game();
         let segments = [(Game::Chunithm, "Chunithm"), (Game::Sekai, "Project Sekai")].into_iter().enumerate().map(
             |(index, (game, label))| {
-                text_segment(("game-switch", index), label.into(), game == self.game, true)
-                    .on_click(cx.listener(move |this, _, window, cx| this.set_game(game, window, cx)))
+                let picked = game == shown;
+                div()
+                    .id(("game-switch", index))
+                    .relative()
+                    .flex_none()
+                    .w(px(GAME_SEGMENT_W))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(radius::CONTROL))
+                    .type_body()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(if picked { ui().text } else { ui().text_muted })
+                    .when(!picked, |segment| segment.cursor_pointer().hover(|s| s.text_color(ui().text_secondary)))
+                    .child(label)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.request_game(game, window, cx);
+                        }),
+                    )
             },
         );
-        bank().flex_none().gap(px(TRAY_PAD)).children(segments)
+        div()
+            .relative()
+            .flex_none()
+            .h(px(FIELD_H))
+            .p(px(GAME_PAD))
+            .flex()
+            .items_center()
+            .gap(px(GAME_GAP))
+            .rounded(px(radius::CARD))
+            .bg(ui().interactive)
+            .border_1()
+            .border_color(ui().border)
+            .child(thumb)
+            .children(segments)
+    }
+
+    /// The editor the switch shows as picked: the one it is sliding to, or the one shown.
+    pub(super) fn shown_game(&self) -> Game {
+        self.game_pending.unwrap_or(self.game)
+    }
+
+    /// Slides the editor switch to `game` at once and swaps the editor when the slide lands.
+    fn request_game(&mut self, game: Game, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_menus();
+        self.combo = None;
+        if game == self.shown_game() {
+            return;
+        }
+        self.game_pending = Some(game);
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_secs_f32(GAME_GLIDE)).await;
+            this.update_in(cx, |this, window, cx| {
+                if this.game_pending == Some(game) {
+                    this.game_pending = None;
+                    this.set_game(game, window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Whether the toolbar `id` is shown (`toolbars_shown`, `LockToolbars` notwithstanding).
@@ -1316,33 +1454,6 @@ impl Shell {
         }
         items
     }
-}
-
-/// A [`BUTTON`] high bank segment with a text `label`, on the selected fill when `selected`.
-/// Long labels end in an ellipsis.
-fn text_segment(id: (&'static str, usize), label: gpui::SharedString, selected: bool, enabled: bool) -> Stateful<Div> {
-    let ink = if selected {
-        ui().text
-    } else if enabled {
-        ui().text_secondary
-    } else {
-        ui().text_muted
-    };
-    div()
-        .id(id)
-        .flex_none()
-        .min_w_0()
-        .h(px(BUTTON))
-        .px(px(SEGMENT_PAD))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(radius::CONTROL))
-        .type_meta()
-        .text_color(ink)
-        .when(selected, |segment| segment.bg(ui().selected))
-        .when(enabled, |segment| segment.cursor_pointer().hover(|s| s.bg(ui().hover)).active(|s| s.bg(ui().pressed)))
-        .child(div().min_w_0().truncate().child(label))
 }
 
 /// A [`SEGMENT_W`] by [`BUTTON`] bank segment showing `glyph`, with `tip` as tooltip, on the
