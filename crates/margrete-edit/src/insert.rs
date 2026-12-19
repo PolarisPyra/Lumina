@@ -86,23 +86,22 @@ pub fn insert(chart: &mut Chart, new: &NewNote, parent: Option<&NotePath>) -> Op
     if matches!(new.long_attr, LongAttr::End | LongAttr::EndNoAction) {
         return None;
     }
-    let (min, max) = if chart.meta.extended_field { (-FIELD_LANES, 2 * FIELD_LANES) } else { (0, FIELD_LANES) };
-    let width = new.width.clamp(1, FIELD_LANES);
-    let mut note = Note::new(new.kind, new.long_attr, new.tick, new.x.max(min).min(max - width), width);
+    let fit = footprint(chart, new, parent)?;
+    let mut note = Note::new(new.kind, new.long_attr, fit.tick, fit.x, fit.width);
     note.direction = new.direction;
     note.height = new.height;
     note.timeline = new.timeline;
     note.crush_interval = new.crush_interval;
-
     let begin = new.long_attr == LongAttr::Begin;
-    let attached = match new.kind {
-        NoteKind::Air | NoteKind::AirHold | NoteKind::AirSlide => true,
-        NoteKind::Slide | NoteKind::AirCrush => !begin,
-        _ => false,
-    };
-    let owner = if attached {
+    let owner = if is_attached(new) {
         let path = parent?;
-        adopt(&mut note, path.get(&chart.notes)?)?;
+        let owner = path.get(&chart.notes)?;
+        if note.kind == NoteKind::Air || begin {
+            note.timeline = owner.timeline;
+        }
+        if note.kind == NoteKind::AirHold && !begin {
+            note.height = owner.height;
+        }
         Some(path)
     } else {
         None
@@ -134,6 +133,69 @@ pub fn insert(chart: &mut Chart, new: &NewNote, parent: Option<&NotePath>) -> Op
     Some(if with_end { path.child(0) } else { path })
 }
 
+/// Where [`insert`] would put `new`: its leftmost lane, width and tick.
+///
+/// The footprint is the note after it is moved into the field and fitted to its owner, so a
+/// preview drawn from it lands exactly where the note goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Footprint {
+    /// Leftmost lane.
+    pub x: i32,
+    /// Width in lanes.
+    pub width: i32,
+    /// Position on the timeline.
+    pub tick: Tick,
+}
+
+/// Returns where [`insert`] would put `new` under `parent`, without changing `chart`.
+///
+/// Returns `None` exactly when [`insert`] would, for the reasons listed there.
+///
+/// # Examples
+///
+/// ```
+/// use margrete_edit::insert::{self, Footprint, NewNote};
+/// use margrete_model::{Chart, Direction, LongAttr, NoteKind, Tick};
+///
+/// let chart = Chart::new_default();
+/// let tap = NewNote {
+///     kind: NoteKind::Tap,
+///     long_attr: LongAttr::None,
+///     direction: Direction::None,
+///     x: 15,
+///     width: 4,
+///     tick: Tick(480),
+///     timeline: 0,
+///     length: 0,
+///     crush_interval: 0,
+///     height: insert::DEFAULT_HEIGHT,
+/// };
+/// assert_eq!(insert::footprint(&chart, &tap, None), Some(Footprint { x: 12, width: 4, tick: Tick(480) }));
+/// ```
+#[must_use]
+pub fn footprint(chart: &Chart, new: &NewNote, parent: Option<&NotePath>) -> Option<Footprint> {
+    if matches!(new.long_attr, LongAttr::End | LongAttr::EndNoAction) {
+        return None;
+    }
+    let (min, max) = if chart.meta.extended_field { (-FIELD_LANES, 2 * FIELD_LANES) } else { (0, FIELD_LANES) };
+    let width = new.width.clamp(1, FIELD_LANES);
+    let fit = Footprint { x: new.x.max(min).min(max - width), width, tick: new.tick };
+    if !is_attached(new) {
+        return Some(fit);
+    }
+    let owner = parent?.get(&chart.notes)?;
+    adopt(new.kind, new.long_attr, fit, owner)
+}
+
+/// Whether `new` hangs under an owner note rather than standing at the top level.
+fn is_attached(new: &NewNote) -> bool {
+    match new.kind {
+        NoteKind::Air | NoteKind::AirHold | NoteKind::AirSlide => true,
+        NoteKind::Slide | NoteKind::AirCrush => new.long_attr != LongAttr::Begin,
+        _ => false,
+    }
+}
+
 /// Whether notes of `kind` come as a begin with an end (`0x1760` in `FUN_1400c5250`).
 fn is_long(kind: NoteKind) -> bool {
     matches!(
@@ -142,10 +204,11 @@ fn is_long(kind: NoteKind) -> bool {
     )
 }
 
-/// Checks that `note` may be attached to `owner` and fits it to `owner`.
-fn adopt(note: &mut Note, owner: &Note) -> Option<()> {
-    let begin = note.long_attr == LongAttr::Begin;
-    match note.kind {
+/// Checks that a note of `kind` and `long_attr` may be attached to `owner` and returns `fit`
+/// fitted to `owner`.
+fn adopt(kind: NoteKind, long_attr: LongAttr, mut fit: Footprint, owner: &Note) -> Option<Footprint> {
+    let begin = long_attr == LongAttr::Begin;
+    match kind {
         NoteKind::Air => {
             let ground = matches!(owner.kind, NoteKind::Tap | NoteKind::ExTap | NoteKind::Flick | NoteKind::Damage)
                 || (matches!(owner.kind, NoteKind::Hold | NoteKind::Slide)
@@ -163,25 +226,21 @@ fn adopt(note: &mut Note, owner: &Note) -> Option<()> {
         }
         _ => {}
     }
-    if is_long(note.kind) && !begin {
+    if is_long(kind) && !begin {
         let last = owner.children.last()?.tick;
-        let inside = owner.kind == note.kind && owner.tick < note.tick && note.tick < last;
-        if !inside || owner.children.iter().any(|child| child.tick == note.tick) {
+        let inside = owner.kind == kind && owner.tick < fit.tick && fit.tick < last;
+        if !inside || owner.children.iter().any(|child| child.tick == fit.tick) {
             return None;
         }
     }
-    if matches!(note.kind, NoteKind::Air | NoteKind::AirHold) || (note.kind == NoteKind::AirSlide && begin) {
-        note.x = owner.x;
-        note.width = owner.width;
+    if matches!(kind, NoteKind::Air | NoteKind::AirHold) || (kind == NoteKind::AirSlide && begin) {
+        fit.x = owner.x;
+        fit.width = owner.width;
     }
-    if note.kind == NoteKind::Air || begin {
-        note.tick = owner.tick;
-        note.timeline = owner.timeline;
+    if kind == NoteKind::Air || begin {
+        fit.tick = owner.tick;
     }
-    if note.kind == NoteKind::AirHold && !begin {
-        note.height = owner.height;
-    }
-    Some(())
+    Some(fit)
 }
 
 /// One point of a SLIDE built by [`insert_slide_points`].

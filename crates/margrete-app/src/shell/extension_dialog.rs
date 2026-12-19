@@ -5,25 +5,22 @@
 //! (`FUN_14003f280`). Choosing one shows its title, developer and description
 //! (`FUN_14003f1c0`). Confirm takes the checks and loads the newly enabled extensions at once
 //! (`FUN_14003f440`, `FUN_1400ee160`); unchecking one only takes it out of the menu, as
-//! Margrete never unloads a plugin. The dialog is a kit modal in the main window; with no
+//! Margrete never unloads a plugin. The dialog is a modal in the main window; with no
 //! extensions in the folder it shows an empty state instead of the list.
 
 // Rust guideline compliant 2026-11-28
 
-use gpui::assets::IconName;
-use gpui::component::button::{Button, ButtonVariants as _};
-use gpui::component::checkbox::Checkbox;
-use gpui::component::dialog::DialogFooter;
-use gpui::component::scroll::ScrollableElement as _;
-use gpui::component::{Sizable as _, h_flex, v_flex};
+use crate::button::Button;
+use crate::icons::IconName;
+use crate::toggle::Toggle;
 use gpui::{
     App, FocusHandle, Focusable, KeyDownEvent, MouseButton, ScrollHandle, SharedString, WeakEntity, Window, div,
     prelude::*, px,
 };
 
 use super::Shell;
+use crate::design::{TypeScale as _, radius, size, ui};
 use crate::i18n;
-use crate::kit::{ActionButton as _, TypeScale as _, radius, size, ui};
 
 /// Title of the dialog (template 570).
 fn title() -> &'static str {
@@ -69,11 +66,11 @@ fn chosen_after(key: &str, chosen: Option<usize>, count: usize) -> Option<usize>
     }
 }
 
-/// The dialog, a kit modal over the main window, which waits on it.
+/// The dialog, a modal over the main window, which waits on it.
 ///
-/// The list is a focusable panel of rows with gpui-kit [`Checkbox`]es that the arrow keys, Home
-/// and End move the choice through and Space checks; the buttons are kit [`Button`]s. The kit's
-/// [`Root`](gpui::component::Root) moves the focus with Tab and Shift+Tab.
+/// The list is a focusable panel of rows with native checkboxes that the arrow keys, Home
+/// and End move the choice through and Space checks; the buttons are [`Button`]s. The
+/// overlay host moves the focus with Tab and Shift+Tab.
 #[derive(Debug)]
 pub(super) struct ExtensionDialog {
     shell: WeakEntity<Shell>,
@@ -114,7 +111,7 @@ impl ExtensionDialog {
                 })
                 .ok();
         }
-        crate::kit::close_dialog(window, cx);
+        crate::design::close_dialog(window, cx);
     }
 
     /// Flips the check of the row at `index`.
@@ -153,7 +150,7 @@ impl ExtensionDialog {
     /// One row of the list: a check box and the file name, highlighted while chosen.
     fn render_row(&self, index: usize, row: &Row, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let chosen = self.chosen == Some(index);
-        h_flex()
+        crate::chrome::row()
             .id(("extension-row", index))
             .flex_shrink_0()
             .h(px(size::ROW))
@@ -164,7 +161,7 @@ impl ExtensionDialog {
             .cursor_pointer()
             .when(chosen, |row| row.bg(ui().selected))
             .when(!chosen, |row| row.hover(|row| row.bg(ui().hover)))
-            .child(Checkbox::new(("extension-check", index)).checked(row.checked).small().tab_stop(false).on_click(
+            .child(Toggle::checkbox(("extension-check", index)).checked(row.checked).tab_stop(false).on_click(
                 cx.listener(move |this, checked: &bool, window, cx| {
                     if let Some(row) = this.rows.get_mut(index) {
                         row.checked = *checked;
@@ -185,7 +182,7 @@ impl ExtensionDialog {
             )
     }
 
-    /// The list of extensions, with a ring while it has the focus.
+    /// The list of extensions, a step lighter while it has the focus.
     fn render_list(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let rows: Vec<_> = self.rows.iter().enumerate().map(|(index, row)| self.render_row(index, row, cx)).collect();
         let focused = self.list_focus.is_focused(window);
@@ -193,21 +190,18 @@ impl ExtensionDialog {
             .relative()
             .h(px(size::ROW * VISIBLE_ROWS + 8.0))
             .rounded(px(radius::CARD))
-            .bg(ui().raised)
+            .bg(if focused { ui().focus } else { ui().raised })
             .border_1()
-            .border_color(if focused { ui().accent } else { ui().border })
+            .border_color(ui().border)
             .track_focus(&self.list_focus)
             .on_key_down(cx.listener(Self::on_list_key_down))
             .child(
-                v_flex()
-                    .id("extension-list")
-                    .size_full()
-                    .p_1()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .children(rows),
+                crate::scroll_frame::ScrollFrame::new(
+                    "extension-list-scroll",
+                    crate::chrome::column().id("extension-list").size_full().p_1().children(rows),
+                )
+                .track(&self.scroll),
             )
-            .vertical_scrollbar(&self.scroll)
     }
 
     /// The chosen extension's title, developer and description; empty while none is chosen,
@@ -216,18 +210,18 @@ impl ExtensionDialog {
         let shown = self.chosen.and_then(|index| self.rows.get(index));
         let field = |pick: fn(&Row) -> &SharedString| shown.map(|row| pick(row).clone()).unwrap_or_default();
         let labelled = |label: &'static str, text: SharedString| {
-            h_flex()
+            crate::chrome::row()
                 .h(px(size::CONTROL))
                 .gap_2()
                 .child(div().w(px(LABEL_WIDTH)).flex_shrink_0().type_meta().child(label.replace('&', "")))
                 .child(div().flex_1().min_w_0().truncate().child(text))
         };
-        v_flex()
+        crate::chrome::column()
             .gap_1()
             .child(labelled(i18n::dialog(570, "&Name:"), field(|row| &row.title)))
             .child(labelled(i18n::dialog(570, "&Developer:"), field(|row| &row.developer)))
             .child(
-                v_flex()
+                crate::chrome::column()
                     .gap_1()
                     .child(div().type_meta().child(i18n::dialog(570, "D&escription:").replace('&', "")))
                     .child(
@@ -258,12 +252,12 @@ impl Focusable for ExtensionDialog {
 impl Render for ExtensionDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = if self.rows.is_empty() {
-            crate::kit::empty_state(IconName::Puzzle, empty_title(), empty_description(), None).into_any_element()
+            crate::design::empty_state(IconName::Puzzle, empty_title(), empty_description(), None).into_any_element()
         } else {
-            v_flex()
+            crate::chrome::column()
                 .gap_4()
                 .child(
-                    v_flex()
+                    crate::chrome::column()
                         .gap_2()
                         .child(div().type_meta().child(i18n::dialog(570, "&Available extentions:").replace('&', "")))
                         .child(self.render_list(window, cx)),
@@ -271,7 +265,7 @@ impl Render for ExtensionDialog {
                 .child(self.render_details())
                 .into_any_element()
         };
-        let footer = DialogFooter::new()
+        let footer = crate::chrome::footer()
             .child(
                 Button::new("extension-cancel")
                     .action()
@@ -285,7 +279,7 @@ impl Render for ExtensionDialog {
                     .label(i18n::dialog(570, "Confirm"))
                     .on_click(cx.listener(|this, _, window, cx| this.finish(true, window, cx))),
             );
-        v_flex()
+        crate::chrome::column()
             .id("extension-dialog")
             .gap_6()
             .type_body()
@@ -316,7 +310,7 @@ impl Shell {
             })
             .collect();
         let shell = cx.entity().downgrade();
-        let spec = crate::kit::DialogSpec::modal(title(), size::DIALOG_MD);
+        let spec = crate::design::DialogSpec::modal(title(), size::DIALOG_MD);
         self.open_dialog(spec, window, cx, |_, cx| cx.new(|cx| ExtensionDialog::new(shell, rows, cx)));
     }
 }

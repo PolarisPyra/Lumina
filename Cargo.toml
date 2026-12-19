@@ -8,9 +8,13 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
-# GPUI through gpui-kit: GPUI itself (`gpui-pre`) plus its base and component layers.
-# `use gpui::...` resolves to gpui-kit, which re-exports GPUI.
-gpui = { package = "gpui-kit", version = "0.11" }
+flate2 = "1"
+gpui = { package = "gpui-pre", version = "=0.3.14" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
+unicode-segmentation = "1"
+rust-embed = "8.14"
+margrete-sonolus = { path = "crates/margrete-sonolus" }
+margrete-sekai = { path = "crates/margrete-sekai" }
 margrete-model = { path = "crates/margrete-model" }
 margrete-format = { path = "crates/margrete-format" }
 margrete-edit = { path = "crates/margrete-edit" }
@@ -62,7 +66,7 @@ module_name_repetitions = "allow"
 # Docs use the game's own note names (ExTAP, AIR-SLIDE), which are not code identifiers.
 doc_markdown = "allow"
 
-# GPUI (gpui-pre 0.3.14, under gpui-kit) with three additions GPUI has no other way to do:
+# GPUI (gpui-pre 0.3.14) with three additions GPUI has no other way to do:
 # `invert_background()` (the splitter tracker inverts what is under it, GDI's PATINVERT),
 # `register_cursor_image()` (custom cursor pixels), and `Window::paint_mesh()` (the UMIGURI
 # preview's triangle meshes). Each platform crate handles the new variants. See vendor/README.md.

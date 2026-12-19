@@ -76,10 +76,21 @@ pub fn main_menu() -> &'static [Menu] {
     }
 }
 
+pub fn shortcut(id: u16) -> Option<&'static str> {
+    fn find(items: &'static [Item], id: u16) -> Option<&'static str> {
+        items.iter().find_map(|item| match *item {
+            Item::Command { id: found, shortcut, .. } if found == id => shortcut,
+            Item::Submenu { items, .. } => find(items, id),
+            _ => None,
+        })
+    }
+    main_menu().iter().find_map(|menu| find(menu.items, id)).or_else(|| find(context_menu(), id))
+}
+
 /// The mnemonic of each menu label: the letter Windows underlines while Alt is held, which
 /// the labels of the tables above drop (they keep only the text Windows shows). Sorted by
 /// label, so the menu bar can look one up.
-pub const MNEMONICS: [(&str, char); 265] = [
+pub const MNEMONICS: [(&str, char); 264] = [
     ("(0) Normal", '0'),
     ("(0) 通常", '0'),
     ("(1) Red", '1'),
@@ -169,7 +180,7 @@ pub const MNEMONICS: [(&str, char); 265] = [
     ("AIR-CRUSH 分割(P)", 'P'),
     ("AIR-CRUSH 結合(R)", 'R'),
     ("AIR-SLIDE を SLIDE に変換(D)", 'D'),
-    ("About Margrete...", 'A'),
+    ("About Lumina...", 'A'),
     ("Attribute Editing Mode", 'A'),
     ("BPM Analyze", 'n'),
     ("BPM Change Event", 'B'),
@@ -211,9 +222,8 @@ pub const MNEMONICS: [(&str, char); 265] = [
     ("Insert Bookmark at Cursor Position", 'o'),
     ("Language", 'L'),
     ("Lock Toolbars", 'k'),
+    ("Lumina について(A)...", 'A'),
     ("Manage Extentions", 'M'),
-    ("Margrete について(A)...", 'A'),
-    ("Margreteについて(A)...", 'A'),
     ("Merge AIR-CRUSH", 'r'),
     ("Merge SLIDE - Control", 'C'),
     ("Merge SLIDE - Step", 'M'),
@@ -501,7 +511,7 @@ const MAIN_MENU_EN: &[Menu] = &[
             Item::Command { label: "BPM Change Event", id: 32852, shortcut: Some("B") },
             Item::Command { label: "Scroll speed change event", id: 32856, shortcut: Some("N") },
             Item::Command { label: "Curved scroll speed change event", id: 33058, shortcut: None },
-            Item::Command { label: "Note Speed Change Event", id: 32999, shortcut: Some("D") },
+            Item::Command { label: "Note Speed Change Event", id: 32999, shortcut: None },
             Item::Command { label: "Time Signature Event", id: 32858, shortcut: Some("M") },
             Item::Separator,
             Item::Command { label: "Curved SLIDE", id: 32860, shortcut: Some("R") },
@@ -560,9 +570,9 @@ const MAIN_MENU_EN: &[Menu] = &[
     Menu {
         title: "Tools",
         items: &[
-            Item::Command { label: "Pen", id: 32790, shortcut: Some("P") },
+            Item::Command { label: "Pen", id: 32790, shortcut: Some("E") },
             Item::Command { label: "Select", id: 32791, shortcut: Some("S") },
-            Item::Command { label: "Eraser", id: 32792, shortcut: Some("E") },
+            Item::Command { label: "Eraser", id: 32792, shortcut: Some("D") },
             Item::Command { label: "Attribute Editing Mode", id: 32837, shortcut: Some("A") },
             Item::Separator,
             Item::Command { label: "Proofread", id: 32907, shortcut: Some("F4") },
@@ -605,7 +615,7 @@ const MAIN_MENU_EN: &[Menu] = &[
         items: &[
             Item::Command { label: "Help Index", id: 32906, shortcut: Some("F1") },
             Item::Separator,
-            Item::Command { label: "About Margrete...", id: 57664, shortcut: None },
+            Item::Command { label: "About Lumina...", id: 57664, shortcut: None },
             Item::Submenu {
                 label: "DEBUG",
                 items: &[Item::Command { label: "CRASH APP (ref nullptr)", id: 33056, shortcut: None }],
@@ -807,7 +817,7 @@ const MAIN_MENU_JA: &[Menu] = &[
             Item::Command { label: "BPM 変更イベント(B)", id: 32852, shortcut: Some("B") },
             Item::Command { label: "譜面速度変更イベント(S)", id: 32856, shortcut: Some("N") },
             Item::Command { label: "曲線譜面速度変更イベント(P)", id: 33058, shortcut: None },
-            Item::Command { label: "ノーツ速度変更イベント(N)", id: 32999, shortcut: Some("D") },
+            Item::Command { label: "ノーツ速度変更イベント(N)", id: 32999, shortcut: None },
             Item::Command { label: "拍子変更イベント(T)", id: 32858, shortcut: Some("M") },
             Item::Separator,
             Item::Command { label: "曲線 SLIDE(C)", id: 32860, shortcut: Some("R") },
@@ -866,9 +876,9 @@ const MAIN_MENU_JA: &[Menu] = &[
     Menu {
         title: "ツール(T)",
         items: &[
-            Item::Command { label: "ペン(P)", id: 32790, shortcut: Some("P") },
+            Item::Command { label: "ペン(P)", id: 32790, shortcut: Some("E") },
             Item::Command { label: "選択(S)", id: 32791, shortcut: Some("S") },
-            Item::Command { label: "消しゴム(E)", id: 32792, shortcut: Some("E") },
+            Item::Command { label: "消しゴム(E)", id: 32792, shortcut: Some("D") },
             Item::Command { label: "属性編集モード(A)", id: 32837, shortcut: Some("A") },
             Item::Separator,
             Item::Command { label: "校閲(F)", id: 32907, shortcut: Some("F4") },
@@ -911,7 +921,7 @@ const MAIN_MENU_JA: &[Menu] = &[
         items: &[
             Item::Command { label: "使い方(I)", id: 32906, shortcut: Some("F1") },
             Item::Separator,
-            Item::Command { label: "Margrete について(A)...", id: 57664, shortcut: None },
+            Item::Command { label: "Lumina について(A)...", id: 57664, shortcut: None },
         ],
     },
 ];
@@ -1094,7 +1104,6 @@ pub const ACCELERATORS: &[Accelerator] = &[
     Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("6"), id: 32796 },
     Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("4"), id: 32797 },
     Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("5"), id: 32798 },
-    Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("d"), id: 32999 },
     Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("1"), id: 32793 },
     Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("n"), id: 32856 },
     Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("z"), id: 32944 },
@@ -1107,12 +1116,14 @@ pub const ACCELERATORS: &[Accelerator] = &[
     Accelerator { ctrl: true, shift: false, alt: false, key: Key::Virtual("3"), id: 32792 },
     Accelerator { ctrl: true, shift: false, alt: false, key: Key::Virtual("1"), id: 32790 },
     Accelerator { ctrl: true, shift: false, alt: false, key: Key::Virtual("2"), id: 32791 },
-    // Not in table 128: P, E, S and A on their own pick the Pen, Eraser, Select and Attribute
-    // tools, keys the left hand reaches while the right holds the mouse. P used to open Chart
-    // Property, which keeps its menu item. Ctrl+A (Select All) needs Ctrl, so it never meets plain A.
+    // Not in table 128: E (Edit), S, D (Delete) and A on their own pick the Pen, Select, Eraser
+    // and Attribute tools, keys the left hand reaches while the right holds the mouse; P still
+    // picks the Pen too. P used to open Chart Property and D to insert a Note Speed Change Event,
+    // which keep their menu items. Ctrl+A (Select All) needs Ctrl, so it never meets plain A.
     Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("p"), id: 32790 },
+    Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("e"), id: 32790 },
+    Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("d"), id: 32792 },
     Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("s"), id: 32791 },
-    Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("e"), id: 32792 },
     Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("a"), id: 32837 },
     Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("g"), id: 32941 },
     Accelerator { ctrl: false, shift: false, alt: false, key: Key::Virtual("h"), id: 32843 },

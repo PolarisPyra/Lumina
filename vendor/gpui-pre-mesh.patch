@@ -409,6 +409,19 @@ index 775021f..ff007a0 100644
      /// Removes an image from the sprite atlas.
      pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
          for frame_index in 0..data.frame_count() {
+diff --git a/gpui-pre-apple-0.3.14/src/metal_renderer.rs b/gpui-pre-apple-0.3.14/src/metal_renderer.rs
+index 33c5299..5b20ec6 100644
+--- a/gpui-pre-apple-0.3.14/src/metal_renderer.rs
++++ b/gpui-pre-apple-0.3.14/src/metal_renderer.rs
+@@ -874,6 +874,8 @@ impl MetalRenderer {
+                 PrimitiveBatch::NativeViews(range) => {
+                     self.draw_native_views(range, instance_bindings, &command_encoder)
+                 }
++                // Retained meshes are only drawn by the wgpu renderer.
++                PrimitiveBatch::Meshes(_) => {}
+                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
+             }
+         }
 diff --git a/gpui-pre-wgpu-0.3.14/src/mesh.wgsl b/gpui-pre-wgpu-0.3.14/src/mesh.wgsl
 new file mode 100644
 index 0000000..57cec5d
@@ -600,7 +613,7 @@ index 0000000..57cec5d
 +    return color;
 +}
 diff --git a/gpui-pre-wgpu-0.3.14/src/wgpu_renderer.rs b/gpui-pre-wgpu-0.3.14/src/wgpu_renderer.rs
-index 41be0d3..470fdd7 100644
+index 41be0d3..c710218 100644
 --- a/gpui-pre-wgpu-0.3.14/src/wgpu_renderer.rs
 +++ b/gpui-pre-wgpu-0.3.14/src/wgpu_renderer.rs
 @@ -4,8 +4,9 @@ use anyhow::{Context as _, Result};
@@ -615,22 +628,19 @@ index 41be0d3..470fdd7 100644
  };
  use log::warn;
  #[cfg(not(target_family = "wasm"))]
-@@ -45,6 +46,14 @@ const SUBPIXEL_SHADERS: &str = concat!(
+@@ -45,6 +46,11 @@ const SUBPIXEL_SHADERS: &str = concat!(
      include_str!("shaders_subpixel.wgsl"),
  );
  
 +/// Retained-mesh shader (margrete mesh patch). Its own module, the same for every backend.
 +const MESH_SHADER: &str = include_str!("mesh.wgsl");
 +
-+/// Mesh textures not drawn for this long are freed (margrete mesh patch).
-+const MESH_TEXTURE_IDLE_SECONDS: f64 = 5.0;
-+
 +const _: () = assert!(std::mem::size_of::<MeshVertex>() == 80);
 +
  fn least_common_multiple(left: u64, right: u64) -> u64 {
      let mut first = left;
      let mut second = right;
-@@ -108,6 +117,175 @@ struct GammaParams {
+@@ -108,6 +114,160 @@ struct GammaParams {
      _pad: u32,
  }
  
@@ -654,7 +664,7 @@ index 41be0d3..470fdd7 100644
 +    width: u32,
 +    height: u32,
 +    levels: u32,
-+    last_used: f64,
++    owner: std::sync::Weak<MeshTexture>,
 +    /// Texture and sampler bind groups, one per sampler this texture is drawn with.
 +    bind_groups: FxHashMap<MeshSamplerKey, wgpu::BindGroup>,
 +}
@@ -694,29 +704,14 @@ index 41be0d3..470fdd7 100644
 +    calls: Vec<MeshCall>,
 +}
 +
-+/// Seconds on a monotonic clock, for mesh texture idle times.
-+fn mesh_clock_seconds() -> f64 {
-+    #[cfg(target_family = "wasm")]
-+    {
-+        js_sys::Date::now() / 1000.0
-+    }
-+    #[cfg(not(target_family = "wasm"))]
-+    {
-+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-+        START
-+            .get_or_init(std::time::Instant::now)
-+            .elapsed()
-+            .as_secs_f64()
-+    }
-+}
-+
 +/// Creates a texture from `levels` (level 0 first) and queues the uploads of its pixels.
-+/// Levels whose size or byte length does not match the halving chain are dropped.
++/// Levels whose size or byte length does not match the halving chain are dropped. The texture
++/// stays resident while `owner` is alive.
 +fn create_mesh_texture(
 +    device: &wgpu::Device,
 +    queue: &wgpu::Queue,
 +    levels: &[MeshMip],
-+    now: f64,
++    owner: std::sync::Weak<MeshTexture>,
 +) -> Option<MeshTextureEntry> {
 +    let base = levels.first()?;
 +    let max_size = device.limits().max_texture_dimension_2d;
@@ -779,7 +774,7 @@ index 41be0d3..470fdd7 100644
 +        width: base.width,
 +        height: base.height,
 +        levels: count as u32,
-+        last_used: now,
++        owner,
 +        bind_groups: FxHashMap::default(),
 +    })
 +}
@@ -806,7 +801,7 @@ index 41be0d3..470fdd7 100644
  pub struct WgpuSurfaceConfig {
      pub size: Size<DevicePixels>,
      pub transparent: bool,
-@@ -122,6 +300,10 @@ pub struct WgpuSurfaceConfig {
+@@ -122,6 +282,10 @@ pub struct WgpuSurfaceConfig {
  
  struct WgpuPipelines {
      quads: wgpu::RenderPipeline,
@@ -817,7 +812,7 @@ index 41be0d3..470fdd7 100644
      opaque_quads: wgpu::RenderPipeline,
      shadows: wgpu::RenderPipeline,
      path_tiles: wgpu::RenderPipeline,
-@@ -174,6 +356,8 @@ struct WgpuBindGroupLayouts {
+@@ -174,6 +338,8 @@ struct WgpuBindGroupLayouts {
      path_tiles: wgpu::BindGroupLayout,
      texture: wgpu::BindGroupLayout,
      surfaces: wgpu::BindGroupLayout,
@@ -826,7 +821,7 @@ index 41be0d3..470fdd7 100644
  }
  
  /// Shared GPU context reference, used to coordinate device recovery across multiple windows.
-@@ -202,6 +386,7 @@ struct WgpuResources {
+@@ -202,6 +368,7 @@ struct WgpuResources {
      globals_buffer: wgpu::Buffer,
      globals_bind_group: wgpu::BindGroup,
      instance_data: InstanceData,
@@ -834,7 +829,7 @@ index 41be0d3..470fdd7 100644
  }
  
  struct CachedTextureBindGroup {
-@@ -674,12 +859,27 @@ impl WgpuRendererCore {
+@@ -674,12 +841,27 @@ impl WgpuRendererCore {
              ],
          });
  
@@ -862,7 +857,7 @@ index 41be0d3..470fdd7 100644
          }
      }
  
-@@ -981,8 +1181,88 @@ impl WgpuRendererCore {
+@@ -981,8 +1163,88 @@ impl WgpuRendererCore {
              &shader_module,
          );
  
@@ -951,7 +946,7 @@ index 41be0d3..470fdd7 100644
              opaque_quads,
              shadows,
              path_tiles,
-@@ -1280,6 +1560,7 @@ impl WgpuRendererCore {
+@@ -1280,6 +1542,7 @@ impl WgpuRendererCore {
                  globals_buffer,
                  globals_bind_group,
                  instance_data,
@@ -959,7 +954,7 @@ index 41be0d3..470fdd7 100644
              },
              atlas,
              gamma_offset,
-@@ -1403,6 +1684,7 @@ impl WgpuRendererCore {
+@@ -1403,6 +1666,7 @@ impl WgpuRendererCore {
              bytemuck::bytes_of(&globals),
          );
          self.prepare_texture_bind_groups(scene);
@@ -967,7 +962,7 @@ index 41be0d3..470fdd7 100644
          self.ensure_depth_texture(size);
          let depth_view = &self
              .depth_texture
-@@ -1541,6 +1823,9 @@ impl WgpuRendererCore {
+@@ -1541,6 +1805,9 @@ impl WgpuRendererCore {
                              &mut pass,
                          )?;
                      }
@@ -977,29 +972,29 @@ index 41be0d3..470fdd7 100644
                      // Surfaces are macOS-only for video playback and are not
                      // implemented by the WGPU renderer.
                      PrimitiveBatch::Surfaces(_surfaces) => {}
-@@ -1702,6 +1987,286 @@ impl WgpuRendererCore {
+@@ -1702,6 +1969,286 @@ impl WgpuRendererCore {
          }
      }
  
-+    /// Frees idle mesh textures, uploads the textures the scene's meshes reference for the
-+    /// first time, and writes this frame's mesh vertices and per-draw parameters.
++    /// Frees the textures of dropped [`MeshTexture`]s, uploads the textures the scene's meshes
++    /// reference for the first time, and writes this frame's mesh vertices and per-draw
++    /// parameters.
 +    fn prepare_meshes(&mut self, scene: &Scene, size: Size<DevicePixels>) -> MeshFrame {
-+        let now = mesh_clock_seconds();
 +        let resources = &mut self.resources;
 +        let meshes = &mut resources.meshes;
 +        let mut missing: Vec<&Arc<MeshTexture>> = Vec::new();
 +        for mesh in &scene.meshes {
 +            for texture in mesh.data.draws.iter().filter_map(|draw| draw.texture.as_ref()) {
-+                if let Some(entry) = meshes.textures.get_mut(&texture.id()) {
-+                    entry.last_used = now;
-+                } else if !missing.iter().any(|other| other.id() == texture.id()) {
++                if !meshes.textures.contains_key(&texture.id())
++                    && !missing.iter().any(|other| other.id() == texture.id())
++                {
 +                    missing.push(texture);
 +                }
 +            }
 +        }
 +        meshes
 +            .textures
-+            .retain(|_, entry| now - entry.last_used < MESH_TEXTURE_IDLE_SECONDS);
++            .retain(|_, entry| entry.owner.strong_count() > 0);
 +
 +        let mut frame = MeshFrame::default();
 +        if scene.meshes.is_empty() {
@@ -1013,10 +1008,10 @@ index 41be0d3..470fdd7 100644
 +                height: 1,
 +                rgba: vec![255; 4],
 +            }];
-+            meshes.white = create_mesh_texture(device, queue, &white, now);
++            meshes.white = create_mesh_texture(device, queue, &white, std::sync::Weak::new());
 +        }
 +        for texture in missing {
-+            match create_mesh_texture(device, queue, &texture.load(), now) {
++            match create_mesh_texture(device, queue, &texture.load(), Arc::downgrade(texture)) {
 +                Some(entry) => {
 +                    meshes.textures.insert(texture.id(), entry);
 +                }
@@ -1264,7 +1259,7 @@ index 41be0d3..470fdd7 100644
      fn draw_instances(
          &self,
          instances: &InstanceBinding,
-@@ -2742,6 +3307,18 @@ mod tests {
+@@ -2742,6 +3289,18 @@ mod tests {
          validate_wgsl(STORAGE_BUFFER_SHADERS, naga::valid::Capabilities::empty());
      }
  
@@ -1284,7 +1279,7 @@ index 41be0d3..470fdd7 100644
      fn subpixel_shader_is_valid_wgsl() {
          validate_wgsl(
 diff --git a/gpui-pre-windows-0.3.14/src/directx_renderer.rs b/gpui-pre-windows-0.3.14/src/directx_renderer.rs
-index 5ab9167..9c6c302 100644
+index 1dafca1..3060725 100644
 --- a/gpui-pre-windows-0.3.14/src/directx_renderer.rs
 +++ b/gpui-pre-windows-0.3.14/src/directx_renderer.rs
 @@ -440,6 +440,8 @@ impl DirectXRenderer {
@@ -1296,16 +1291,3 @@ index 5ab9167..9c6c302 100644
              }
              .with_context(|| {
                  format!(
-diff --git a/gpui-pre-apple-0.3.14/src/metal_renderer.rs b/gpui-pre-apple-0.3.14/src/metal_renderer.rs
-index 33c5299..5b20ec6 100644
---- a/gpui-pre-apple-0.3.14/src/metal_renderer.rs
-+++ b/gpui-pre-apple-0.3.14/src/metal_renderer.rs
-@@ -874,6 +874,8 @@ impl MetalRenderer {
-                 PrimitiveBatch::NativeViews(range) => {
-                     self.draw_native_views(range, instance_bindings, &command_encoder)
-                 }
-+                // Retained meshes are only drawn by the wgpu renderer.
-+                PrimitiveBatch::Meshes(_) => {}
-                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
-             }
-         }

@@ -8,7 +8,7 @@
 //!
 //! The list is a report-view list control with full-row selection whose rows Margrete gives on
 //! request (`LVS_OWNERDATA`, `FUN_1400065d0`), so it keeps the selected row by its index when
-//! the bookmarks change. The dialog is a kit modal; dialog 536 stacks over it as a second modal
+//! the bookmarks change. The dialog is a modal; dialog 536 stacks over it as a second modal
 //! and the list stays open under it. With no bookmarks the list shows an empty state whose
 //! button inserts one.
 
@@ -16,10 +16,8 @@
 
 use std::rc::Rc;
 
-use gpui::assets::IconName;
-use gpui::component::button::{Button, ButtonVariants as _};
-use gpui::component::dialog::DialogFooter;
-use gpui::component::{Disableable as _, h_flex, v_flex};
+use crate::button::Button;
+use crate::icons::IconName;
 use gpui::{
     App, ClickEvent, CursorStyle, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, PromptLevel, ScrollHandle, WeakEntity, Window, div, prelude::*, px,
@@ -30,8 +28,8 @@ use margrete_model::Bookmark;
 use super::Shell;
 use super::bookmark_dialog::{BookmarkDialog, Done, Mode, NEW_BOOKMARK_COLOR, without_mnemonic};
 use super::playback::PlayFrom;
+use crate::design::{DialogSpec, TypeScale as _, radius, size, ui};
 use crate::i18n;
-use crate::kit::{ActionButton as _, DialogSpec, TypeScale as _, radius, size, ui};
 use crate::layout::bottom_margin;
 
 /// Title of the dialog (template 535).
@@ -104,9 +102,9 @@ impl Field {
     }
 }
 
-/// The dialog, a kit modal over the main window.
+/// The dialog, a modal over the main window.
 ///
-/// The buttons are gpui-kit's, and the kit's [`Root`](gpui::component::Root) moves the focus
+/// The buttons are native, and the overlay host moves the focus
 /// with Tab and Shift+Tab, skipping disabled buttons. The list stays Margrete's own: its
 /// selection is a row index that the arrow keys, Home and End move, and that follows the
 /// bookmarks as they change; Enter on it edits the selected bookmark and Delete deletes it.
@@ -177,7 +175,7 @@ impl BookmarksDialog {
     }
 
     /// Opens dialog 536 of `mode` over this one, stacked as a second modal. When it closes the
-    /// kit gives the focus back to the control that had it here, and the list, which follows
+    /// overlay host returns focus back to the control that had it here, and the list, which follows
     /// the bookmarks, shows the change.
     fn open_child(
         &mut self,
@@ -194,7 +192,7 @@ impl BookmarksDialog {
         })
         .detach();
         let focus = child.focus_handle(cx);
-        crate::kit::open_dialog(window, cx, mode.spec(), &child, focus);
+        crate::design::open_dialog(window, cx, mode.spec(), &child, &focus);
         self.child = Some(child.downgrade());
     }
 
@@ -273,7 +271,7 @@ impl BookmarksDialog {
             return;
         }
         match field {
-            Field::Close => crate::kit::close_dialog(window, cx),
+            Field::Close => crate::design::close_dialog(window, cx),
             Field::Insert => self.insert(window, cx),
             Field::Edit => self.edit(window, cx),
             Field::Delete => self.delete(window, cx),
@@ -332,20 +330,25 @@ impl BookmarksDialog {
                 .border_1()
                 .border_color(ui().border)
                 .track_focus(self.focus_of(Field::List))
-                .child(crate::kit::empty_state(IconName::Bookmark, heading, description, Some(add.into_any_element())))
+                .child(crate::design::empty_state(
+                    IconName::Bookmark,
+                    heading,
+                    description,
+                    Some(add.into_any_element()),
+                ))
                 .into_any_element();
         }
         let focused = self.focus_of(Field::List).is_focused(window);
         let rows = events.bookmarks.iter().enumerate().map(|(index, mark)| {
             let selected = self.selected == Some(index);
-            h_flex()
+            crate::chrome::row()
                 .id(("bookmark-row", index))
                 .flex_none()
                 .h(px(size::ROW))
                 .px_3()
                 .gap_3()
                 .cursor_pointer()
-                .when(selected, |row| row.bg(if focused { ui().accent_subtle } else { ui().selected }))
+                .when(selected, |row| row.bg(if focused { ui().pressed } else { ui().selected }))
                 .when(!selected, |row| row.hover(|row| row.bg(ui().hover)).active(|row| row.bg(ui().pressed)))
                 .child(
                     div()
@@ -375,7 +378,7 @@ impl BookmarksDialog {
                     }
                 }))
         });
-        let header = h_flex()
+        let header = crate::chrome::row()
             .flex_none()
             .h(px(size::ROW))
             .px_3()
@@ -404,17 +407,17 @@ impl BookmarksDialog {
                     ),
             )
             .child(div().flex_1().type_meta().child(i18n::string(COLUMNS[1])));
-        let body = v_flex()
+        let body = crate::chrome::column()
             .id("bookmark-rows")
             .max_h(px(size::ROW * VISIBLE_ROWS))
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .children(rows);
-        v_flex()
+        crate::chrome::column()
             .id("bookmark-list")
             .rounded(px(radius::CARD))
             .border_1()
-            .border_color(if focused { ui().accent } else { ui().border })
+            .border_color(ui().border)
             .bg(ui().interactive)
             .overflow_hidden()
             .track_focus(self.focus_of(Field::List))
@@ -465,13 +468,14 @@ impl Render for BookmarksDialog {
         if self.selected.is_some_and(|index| index >= self.count(cx)) {
             self.selected = None;
         }
-        let actions = h_flex()
+        let actions = crate::chrome::row()
             .gap_1()
             .child(self.render_button(Field::Insert, cx))
             .child(self.render_button(Field::Edit, cx))
             .child(self.render_button(Field::Delete, cx));
-        let footer = DialogFooter::new().justify_between().child(actions).child(self.render_button(Field::Close, cx));
-        v_flex()
+        let footer =
+            crate::chrome::footer().justify_between().child(actions).child(self.render_button(Field::Close, cx));
+        crate::chrome::column()
             .id("bookmarks-dialog")
             .gap_6()
             .type_body()

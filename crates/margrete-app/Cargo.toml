@@ -4,11 +4,14 @@ version.workspace = true
 edition.workspace = true
 
 [[bin]]
-name = "margrete"
+name = "lumina"
 path = "src/main.rs"
 
 [dependencies]
 gpui.workspace = true
+gpui_platform.workspace = true
+unicode-segmentation.workspace = true
+rust-embed.workspace = true
 image = "0.25"
 resvg = { version = "0.45", default-features = false }
 margrete-audio.workspace = true
@@ -18,6 +21,9 @@ margrete-format.workspace = true
 margrete-image.workspace = true
 margrete-model.workspace = true
 margrete-script.workspace = true
+margrete-sekai.workspace = true
+margrete-sonolus.workspace = true
+flate2.workspace = true
 umiguri.workspace = true
 uuid = { version = "1.29.2", features = ["v4"] }
 

@@ -11,7 +11,7 @@
 //!   asks for the interval of an AIR-CRUSH's judgments: the fraction of dialog 319 under the
 //!   radio button Custom, or Head only, or No puts (`FUN_140004ed0`, `FUN_140005220`).
 //!
-//! Each is a kit modal in the main window; the fraction reads numerator / denominator on one
+//! Each is a modal in the main window; the fraction reads numerator / denominator on one
 //! line. A time signature below 1 shows as an inline error under the fraction instead of a
 //! message box.
 
@@ -19,14 +19,10 @@
 
 use std::fmt;
 
-use gpui::assets::IconName;
-use gpui::component::button::{Button, ButtonVariants as _};
-use gpui::component::dialog::DialogFooter;
-use gpui::component::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
-use gpui::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui::component::radio::Radio;
-use gpui::component::select::{SearchableVec, Select, SelectState};
-use gpui::component::{Disableable as _, IndexPath, Sizable as _, h_flex, v_flex};
+use crate::button::Button;
+use crate::input::{Input, InputEvent, InputState};
+use crate::select::{Select, SelectState};
+use crate::toggle::Toggle;
 use gpui::{
     App, Entity, FocusHandle, Focusable, KeyDownEvent, SharedString, Subscription, WeakEntity, Window, div, prelude::*,
     px,
@@ -35,8 +31,8 @@ use margrete_edit::{NotePath, attributes, events};
 use margrete_model::{CRUSH_HEAD_ONLY, TICKS_PER_BAR, Tick, TimeSignature};
 
 use super::Shell;
+use crate::design::{DialogSpec, TypeScale as _, size, ui};
 use crate::i18n;
-use crate::kit::{ActionButton as _, DialogSpec, TypeScale as _, size, ui};
 
 /// What Confirm in dialog 317 shows when either number is below 1: string 425 with its `%1`
 /// filled with "1" (`FUN_14003a110`).
@@ -222,8 +218,8 @@ enum Choice {
     NoPuts,
 }
 
-/// The kit's select that holds dialog 571's denominator.
-type DenominatorList = SelectState<SearchableVec<&'static str>>;
+/// The select that holds dialog 571's denominator.
+type DenominatorList = SelectState<&'static str>;
 
 /// The denominator's combo box: an edit field with a drop-down list, or in dialog 571 a
 /// drop-down list only.
@@ -232,12 +228,12 @@ enum Denominator {
     List(Entity<DenominatorList>),
 }
 
-/// The dialog, a kit modal over the main window.
+/// The dialog, a modal over the main window.
 ///
-/// An editable combo box is gpui-kit's [`Input`] with a button that drops its list down as a
-/// [`PopupMenu`](gpui::component::menu::PopupMenu); Up and Down in it show the entry before or
+/// An editable combo box is native [`Input`] with a button that drops its list down as a
+/// menu; Up and Down in it show the entry before or
 /// after its text. Dialog 571's denominator is a [`Select`], its choices [`Radio`] buttons.
-/// The kit's [`Root`](gpui::component::Root) moves the focus with Tab and Shift+Tab.
+/// The overlay host moves the focus with Tab and Shift+Tab.
 pub(super) struct FractionDialog {
     shell: WeakEntity<Shell>,
     pub(super) kind: Kind,
@@ -324,7 +320,7 @@ impl FractionDialog {
             })
         };
         let numerator_field = field(numerator, window, cx);
-        crate::kit::select_all_on_open(&numerator_field, window);
+        crate::design::select_all_on_open(&numerator_field, window);
         let mut subscriptions = vec![Self::subscribe_field(&numerator_field, window, cx)];
         let denominator = if kind.denominator_editable() {
             let edit = field(denominator, window, cx);
@@ -332,8 +328,8 @@ impl FractionDialog {
             Denominator::Edit(edit)
         } else {
             let entries = kind.denominators();
-            let selected = entries.iter().position(|&entry| entry == denominator).map(IndexPath::new);
-            Denominator::List(cx.new(|cx| SelectState::new(SearchableVec::new(entries.to_vec()), selected, window, cx)))
+            let selected = entries.iter().position(|&entry| entry == denominator);
+            Denominator::List(cx.new(|cx| SelectState::new(entries.to_vec(), selected, cx)))
         };
         Self {
             shell,
@@ -352,7 +348,7 @@ impl FractionDialog {
     /// Makes Enter in `field` press Confirm, and a change in it clear the error.
     fn subscribe_field(field: &Entity<InputState>, window: &mut Window, cx: &mut Context<Self>) -> Subscription {
         cx.subscribe_in(field, window, |this, _, event: &InputEvent, window, cx| match event {
-            InputEvent::PressEnter { .. } => this.finish(true, window, cx),
+            InputEvent::PressEnter => this.finish(true, window, cx),
             InputEvent::Change if this.error.is_some() => {
                 this.error = None;
                 cx.notify();
@@ -421,7 +417,7 @@ impl FractionDialog {
                 }
             }
         }
-        crate::kit::close_dialog(window, cx);
+        crate::design::close_dialog(window, cx);
     }
 
     /// Shows `entry` in `field`, all selected, as picking it from the list does.
@@ -439,55 +435,47 @@ impl FractionDialog {
         id: &'static str,
         field: &Entity<InputState>,
         entries: &'static [&'static str],
+        cx: &App,
     ) -> impl IntoElement + use<> {
         let enabled = self.combos;
         let menu_field = field.clone();
-        let drop_down = Button::new(id).ghost().xsmall().icon(IconName::ChevronDown).disabled(!enabled).dropdown_menu(
-            move |menu, _, cx| {
-                let shown = menu_field.read(cx).value();
-                let menu = menu.min_w(px(LIST_MIN_WIDTH)).max_h(px(LIST_MAX_HEIGHT)).scrollable(true);
-                entries.iter().fold(menu, |menu, &entry| {
-                    let field = menu_field.clone();
-                    menu.item(PopupMenuItem::new(entry).checked(shown.as_ref() == entry).on_click(
-                        move |_, window, cx| {
-                            field.update(cx, |field, cx| field.focus(window, cx));
-                            Self::show_entry(&field, entry, window, cx);
-                        },
-                    ))
-                })
-            },
-        );
-        let (up_field, down_field) = (field.clone(), field.clone());
+        let labels = entries.iter().copied().map(Into::into).collect();
+        let drop_down = Select::dropdown(id, labels, &field.read(cx).value(), move |i, window, cx| {
+            menu_field.update(cx, |field, cx| field.focus(window, cx));
+            Self::show_entry(&menu_field, entries[i], window, cx);
+        })
+        .menu_min_w(px(LIST_MIN_WIDTH))
+        .menu_max_h(px(LIST_MAX_HEIGHT))
+        .disabled(!enabled);
+        let edit = field.clone();
         div()
             .flex_1()
             .min_w_0()
-            .capture_action(move |_: &MoveUp, window, cx| {
-                let entry = stepped_entry(entries, &up_field.read(cx).value(), true);
-                Self::show_entry(&up_field, entry, window, cx);
-                cx.stop_propagation();
-            })
-            .capture_action(move |_: &MoveDown, window, cx| {
-                let entry = stepped_entry(entries, &down_field.read(cx).value(), false);
-                Self::show_entry(&down_field, entry, window, cx);
-                cx.stop_propagation();
+            .on_key_down(move |event, window, cx| {
+                let key = event.keystroke.key.as_str();
+                if enabled && matches!(key, "up" | "down") {
+                    let entry = stepped_entry(entries, &edit.read(cx).value(), key == "up");
+                    Self::show_entry(&edit, entry, window, cx);
+                    cx.stop_propagation();
+                }
             })
             .child(Input::new(field).disabled(!enabled).suffix(drop_down))
     }
 
     /// The numerator and the denominator on one line, with a slash between them.
-    fn render_fraction(&self) -> impl IntoElement + use<> {
-        let numerator = self.render_combo("snap-numerator-list", &self.numerator, &NUMERATORS);
+    fn render_fraction(&self, cx: &App) -> impl IntoElement + use<> {
+        let numerator = self.render_combo("snap-numerator-list", &self.numerator, &NUMERATORS, cx);
         let denominator = match &self.denominator {
             Denominator::Edit(field) => {
-                self.render_combo("snap-denominator-list", field, self.kind.denominators()).into_any_element()
+                self.render_combo("snap-denominator-list", field, self.kind.denominators(), cx).into_any_element()
             }
             Denominator::List(list) => div()
                 .flex_1()
                 .min_w_0()
-                .child(Select::new(list).w_full().menu_max_h(px(LIST_MAX_HEIGHT)).disabled(!self.combos))
+                .child(Select::new(list, cx).menu_max_h(px(LIST_MAX_HEIGHT)).disabled(!self.combos))
                 .into_any_element(),
         };
-        h_flex()
+        crate::chrome::row()
             .w_full()
             .gap_2()
             .tabular()
@@ -498,8 +486,8 @@ impl FractionDialog {
 
     /// A radio button of dialog 571. A click checks it and enables the combo boxes only for
     /// Custom (`FUN_140004e70`).
-    fn render_radio(&self, choice: Choice, label: &'static str, cx: &mut Context<Self>) -> Radio {
-        Radio::new(("crush-radio", choice as usize))
+    fn render_radio(&self, choice: Choice, label: &'static str, cx: &mut Context<Self>) -> Toggle {
+        Toggle::radio(("crush-radio", choice as usize))
             .label(label.replace('&', ""))
             .checked(self.choice == choice)
             .on_click(cx.listener(move |this, _: &bool, _, cx| {
@@ -513,18 +501,23 @@ impl FractionDialog {
     /// takes, or in dialog 571 the radio button Custom over the fraction and the other two
     /// under them.
     fn render_body(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let fraction = self.render_fraction();
+        let fraction = self.render_fraction(cx);
         if let Some(prompt) = self.kind.prompt() {
-            v_flex()
+            crate::chrome::column()
                 .gap_2()
                 .child(div().type_meta().child(prompt))
                 .child(fraction)
                 .when(self.kind == Kind::TimeSignature, |body| {
-                    body.child(div().min_h_4().children(self.error.clone().map(crate::kit::field_error)))
+                    body.child(div().min_h_4().children(self.error.clone().map(crate::design::field_error)))
                 })
         } else {
             let [custom, head_only, no_puts] = RADIOS.map(|(choice, label)| self.render_radio(choice, label(), cx));
-            v_flex().gap_3().child(custom).child(div().pl_6().child(fraction)).child(head_only).child(no_puts)
+            crate::chrome::column()
+                .gap_3()
+                .child(custom)
+                .child(div().pl_6().child(fraction))
+                .child(head_only)
+                .child(no_puts)
         }
     }
 }
@@ -538,7 +531,7 @@ impl Focusable for FractionDialog {
 impl Render for FractionDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let [confirm, cancel] = self.kind.button_labels();
-        let footer = DialogFooter::new()
+        let footer = crate::chrome::footer()
             .child(
                 Button::new("snap-cancel")
                     .action()
@@ -552,7 +545,7 @@ impl Render for FractionDialog {
                     .label(confirm)
                     .on_click(cx.listener(|this, _, window, cx| this.finish(true, window, cx))),
             );
-        v_flex()
+        crate::chrome::column()
             .id("snap-dialog")
             .gap_6()
             .type_body()

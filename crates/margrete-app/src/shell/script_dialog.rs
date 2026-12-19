@@ -5,7 +5,7 @@
 //! control changes (`FUN_14003d7f0`). The preview draws the SLIDE the last successful run gave
 //! (`FUN_1400b8320`); Insert adds it at the cursor (`FUN_1400e05c0`, `FUN_1400c5a30`). The
 //! preview's drawing was measured on the original running under Wine (`docs/rendering.md` §8,
-//! Script SLIDE dialog); the dialog around it is a kit modal with gpui-kit controls.
+//! Script SLIDE dialog); the dialog around it is a modal with native controls.
 //!
 //! Margrete shows a message box instead of the dialog when the folder has no scripts
 //! (`FUN_14003df50`), and one for every failed run. Here the dialog opens either way: an empty
@@ -17,15 +17,12 @@
 use std::fmt;
 use std::rc::Rc;
 
-use gpui::assets::IconName;
-use gpui::component::button::{Button, ButtonVariants as _};
-use gpui::component::checkbox::Checkbox;
-use gpui::component::dialog::DialogFooter;
-use gpui::component::input::{InputEvent, InputState, NumberInput, NumberInputEvent, StepAction};
-use gpui::component::scroll::ScrollableElement as _;
-use gpui::component::select::{Select, SelectEvent, SelectItem, SelectState};
-use gpui::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
-use gpui::component::{Disableable as _, Icon, IndexPath, Sizable as _, h_flex, v_flex};
+use crate::button::Button;
+use crate::icons::IconName;
+use crate::input::{Input, InputEvent, InputState, Step};
+use crate::select::{Select, SelectItem, SelectState, Selected};
+use crate::slider::Slider;
+use crate::toggle::Toggle;
 use gpui::{
     AnyElement, App, Bounds, ContentMask, Entity, FocusHandle, Focusable, KeyDownEvent, Pixels, Rgba, SharedString,
     Subscription, WeakEntity, Window, canvas, div, fill, point, prelude::*, px, quad, rgb, rgba, size,
@@ -38,8 +35,8 @@ use margrete_script::{
 };
 
 use super::Shell;
+use crate::design::{ScrollGutter as _, TypeScale as _, radius, size as sizes, ui};
 use crate::i18n;
-use crate::kit::{ActionButton as _, ScrollGutter as _, TypeScale as _, radius, size as sizes, ui};
 use crate::settings;
 
 /// Title of the dialog (template 514).
@@ -204,9 +201,9 @@ fn choices(titles: impl IntoIterator<Item = impl Into<SharedString>>) -> Vec<Cho
 }
 
 /// A combo box of the dialog.
-type ComboBox = Entity<SelectState<Vec<Choice>>>;
+type ComboBox = Entity<SelectState<Choice>>;
 
-/// A numeric field with an up-down control: the kit's field and the position the control holds.
+/// A numeric field with an up-down control: the field and the position the control holds.
 struct Spin {
     field: Entity<InputState>,
     position: i32,
@@ -215,7 +212,7 @@ struct Spin {
 
 /// One row of the variables panel, from a `variable` entry of the script's header.
 enum Control {
-    Track { track: Track, position: i32, slider: Entity<SliderState> },
+    Track { track: Track, position: i32 },
     Check { checked: bool },
     Beat { measures: Spin, numerator: Spin, division: Option<usize>, divisions: ComboBox },
 }
@@ -240,11 +237,11 @@ struct RunFailure {
     message: SharedString,
 }
 
-/// The dialog, a kit modal over the main window, which waits on it.
+/// The dialog, a modal over the main window, which waits on it.
 ///
-/// The script and division combo boxes are gpui-kit [`Select`]s, the trackbars [`Slider`]s, the
-/// check boxes [`Checkbox`]es and the measures and numerator fields [`NumberInput`]s whose
-/// steppers move their up-down controls. The kit's [`Root`](gpui::component::Root) moves the
+/// The script and division combo boxes are native [`Select`]s, the trackbars [`Slider`]s, the
+/// check boxes checkboxes and the measures and numerator fields numeric inputs whose
+/// steppers move their up-down controls. The overlay host moves the
 /// focus with Tab and Shift+Tab; Enter in a field inserts, Alt+S focuses the script combo box
 /// and Escape closes (an open list closes first).
 pub(super) struct ScriptDialog {
@@ -315,14 +312,12 @@ impl ScriptDialog {
         cx: &mut Context<Self>,
     ) -> (ComboBox, Subscription) {
         let titles = choices(scripts.iter().map(|script| script.title.clone()));
-        let chosen = (current < scripts.len()).then_some(IndexPath::new(current));
-        let script_box = cx.new(|cx| SelectState::new(titles, chosen, window, cx));
-        let subscription =
-            cx.subscribe_in(&script_box, window, |this, _, event: &SelectEvent<Vec<Choice>>, window, cx| {
-                if let SelectEvent::Confirm(Some(index)) = event {
-                    this.select_script(*index, window, cx);
-                }
-            });
+        let chosen = (current < scripts.len()).then_some(current);
+        let script_box = cx.new(|cx| SelectState::new(titles, chosen, cx));
+        let subscription = cx.subscribe_in(&script_box, window, |this, _, event: &Selected<usize>, window, cx| {
+            let Selected(index) = event;
+            this.select_script(*index, window, cx);
+        });
         (script_box, subscription)
     }
 
@@ -382,29 +377,17 @@ impl ScriptDialog {
         match kind {
             VariableKind::Track(track) => {
                 let position = clamp_track(&track, i64::from(track.default));
-                #[expect(clippy::cast_precision_loss, reason = "trackbar positions are small")]
-                let (low, high) = (track.min.min(track.max) as f32, track.max.max(track.min) as f32);
-                #[expect(clippy::cast_precision_loss, reason = "trackbar positions are small")]
-                let slider = cx.new(|_| SliderState::new().min(low).max(high).step(1.0).default_value(position as f32));
-                subscriptions.push(cx.subscribe_in(&slider, window, move |this, _, event: &SliderEvent, _, cx| {
-                    let SliderEvent::Change(SliderValue::Single(value)) = event else { return };
-                    let Some(Control::Track { track, .. }) = this.controls.get(row) else { return };
-                    let to = clamp_track(track, value.round() as i64);
-                    this.set_track(row, to, cx);
-                }));
-                Control::Track { track, position, slider }
+                Control::Track { track, position }
             }
             VariableKind::Check { default } => Control::Check { checked: default },
             VariableKind::Beat(beat) => {
                 let division = beat.initial_division_index();
-                let divisions = cx.new(|cx| {
-                    SelectState::new(choices(BEAT_DIVISIONS.iter().copied()), division.map(IndexPath::new), window, cx)
-                });
+                let divisions = cx.new(|cx| SelectState::new(choices(BEAT_DIVISIONS.iter().copied()), division, cx));
                 subscriptions.push(cx.subscribe_in(
                     &divisions,
                     window,
-                    move |this, _, event: &SelectEvent<Vec<Choice>>, _, cx| {
-                        let SelectEvent::Confirm(Some(index)) = event else { return };
+                    move |this, _, event: &Selected<usize>, _, cx| {
+                        let Selected(index) = event;
                         if let Some(Control::Beat { division, .. }) = this.controls.get_mut(row)
                             && *division != Some(*index)
                         {
@@ -436,14 +419,12 @@ impl ScriptDialog {
     ) -> Spin {
         let position = position.clamp(0, max);
         let field = cx.new(|cx| {
-            let mut field =
-                InputState::new(window, cx).validate(|text, _| text.bytes().all(|byte| byte.is_ascii_digit()));
+            let mut field = InputState::new(window, cx).validate(|text| text.bytes().all(|byte| byte.is_ascii_digit()));
             field.set_value(position.to_string(), window, cx);
             field
         });
-        subscriptions.push(cx.subscribe_in(&field, window, move |this, _, event: &NumberInputEvent, window, cx| {
-            let NumberInputEvent::Step(action) = event;
-            this.step_spin(row, numerator, if *action == StepAction::Increment { 1 } else { -1 }, window, cx);
+        subscriptions.push(cx.subscribe_in(&field, window, move |this, _, action: &Step, window, cx| {
+            this.step_spin(row, numerator, if matches!(action, Step::Up) { 1 } else { -1 }, window, cx);
         }));
         subscriptions.push(cx.subscribe_in(
             &field,
@@ -456,7 +437,7 @@ impl ScriptDialog {
                     }
                     this.run(cx);
                 }
-                InputEvent::PressEnter { .. } => this.finish(true, window, cx),
+                InputEvent::PressEnter => this.finish(true, window, cx),
                 _ => {}
             },
         ));
@@ -530,7 +511,7 @@ impl ScriptDialog {
                 })
                 .ok();
         }
-        crate::kit::close_dialog(window, cx);
+        crate::design::close_dialog(window, cx);
     }
 
     /// Moves the `row`th row's trackbar to `to`, running the script if it moved.
@@ -577,11 +558,17 @@ impl ScriptDialog {
     fn render_row(&self, row: usize, cx: &mut Context<Self>) -> AnyElement {
         let label: SharedString = self.scripts[self.current].header.variables[row].label.clone().into();
         let row_label = || div().w(px(LABEL_WIDTH)).flex_shrink_0().type_meta().truncate().child(label.clone());
-        let line = h_flex().w_full().min_h(px(sizes::ROW)).gap_2().items_center();
+        let line = crate::chrome::row().w_full().min_h(px(sizes::ROW)).gap_2().items_center();
         match &self.controls[row] {
-            Control::Track { track, position, slider } => line
+            Control::Track { track, position } => line
                 .child(row_label())
-                .child(Slider::new(slider).flex_1().accessibility_label(label.clone()))
+                .child(Slider::new(
+                    ("script-track", row),
+                    label.clone(),
+                    (track.min, track.max),
+                    *position,
+                    cx.listener(move |this, value: &i32, _, cx| this.set_track(row, *value, cx)),
+                ))
                 .child(
                     div()
                         .w(px(VALUE_WIDTH))
@@ -593,21 +580,24 @@ impl ScriptDialog {
                 .into_any_element(),
             Control::Check { checked } => line
                 .child(
-                    Checkbox::new(("script-check", row))
+                    Toggle::checkbox(("script-check", row))
                         .label(label.clone())
                         .checked(*checked)
-                        .small()
                         .on_click(cx.listener(move |this, checked: &bool, _, cx| this.set_check(row, *checked, cx))),
                 )
                 .into_any_element(),
             Control::Beat { measures, numerator, divisions, .. } => {
                 let mark = |text: &'static str| div().flex_shrink_0().text_color(ui().text_muted).child(text);
                 line.child(row_label())
-                    .child(NumberInput::new(&measures.field).flex_1().tabular())
+                    .child(Input::number(&measures.field).flex_1().tabular())
                     .child(mark(":"))
-                    .child(NumberInput::new(&numerator.field).flex_1().tabular())
+                    .child(Input::number(&numerator.field).flex_1().tabular())
                     .child(mark("/"))
-                    .child(Select::new(divisions).id(("script-division", row)).flex_1().menu_max_h(px(MENU_HEIGHT)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Select::new(divisions, cx).id(("script-division", row)).menu_max_h(px(MENU_HEIGHT))),
+                    )
                     .into_any_element()
             }
         }
@@ -631,14 +621,14 @@ impl ScriptDialog {
             );
         };
         frame.bg(ui().raised).child(
-            v_flex()
+            crate::chrome::column()
                 .size_full()
                 .items_center()
                 .justify_center()
                 .gap_2()
                 .p_6()
                 .text_center()
-                .child(Icon::new(IconName::CircleAlert).size(px(sizes::ICON)).text_color(ui().danger))
+                .child(gpui::svg().path(IconName::CircleAlert.path()).size(px(sizes::ICON)).text_color(ui().danger))
                 .child(div().type_section().child(failure.status.clone()))
                 .child(
                     div()
@@ -666,25 +656,28 @@ impl ScriptDialog {
     fn render_body(&self, cx: &mut Context<Self>) -> AnyElement {
         let rows = (0..self.controls.len()).map(|row| self.render_row(row, cx)).collect::<Vec<_>>();
         // A new panel for each script, so that it starts scrolled to the top.
-        let panel = div()
-            .id(("script-panel", self.current))
-            .flex_1()
-            .min_h_0()
-            .rounded(px(radius::CARD))
-            .border_1()
-            .border_color(ui().border)
-            .bg(ui().raised)
-            .overflow_y_scrollbar()
-            .child(v_flex().p_2().scroll_gutter().gap_1().children(rows));
-        let settings = v_flex()
+        let panel = crate::scroll_frame::ScrollFrame::new(
+            ("script-scroll", self.current),
+            div()
+                .id(("script-panel", self.current))
+                .flex_1()
+                .min_h_0()
+                .rounded(px(radius::CARD))
+                .border_1()
+                .border_color(ui().border)
+                .bg(ui().raised)
+                .child(crate::chrome::column().p_2().scroll_gutter().gap_1().children(rows)),
+        );
+        let settings = crate::chrome::column()
             .flex_1()
             .min_w_0()
             .gap_2()
             .child(label(i18n::dialog(514, "&Script:")))
-            .child(Select::new(&self.script_box).id("script-select").menu_max_h(px(MENU_HEIGHT)))
+            .child(Select::new(&self.script_box, cx).id("script-select").menu_max_h(px(MENU_HEIGHT)))
             .child(panel);
-        let preview = v_flex().gap_2().child(label(i18n::dialog(514, "Preview:"))).child(self.render_preview(cx));
-        h_flex().items_stretch().gap_4().child(settings).child(preview).into_any_element()
+        let preview =
+            crate::chrome::column().gap_2().child(label(i18n::dialog(514, "Preview:"))).child(self.render_preview(cx));
+        crate::chrome::row().items_stretch().gap_4().child(settings).child(preview).into_any_element()
     }
 }
 
@@ -782,7 +775,7 @@ impl Render for ScriptDialog {
                 .icon(IconName::RotateCw)
                 .label(reload())
                 .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx)));
-            crate::kit::empty_state(
+            crate::design::empty_state(
                 IconName::ScrollText,
                 NO_SCRIPTS,
                 no_scripts_description(),
@@ -792,7 +785,7 @@ impl Render for ScriptDialog {
         } else {
             self.render_body(cx)
         };
-        let footer = DialogFooter::new()
+        let footer = crate::chrome::footer()
             .child(
                 Button::new("script-close")
                     .action()
@@ -807,12 +800,12 @@ impl Render for ScriptDialog {
                     .disabled(self.scripts.is_empty())
                     .on_click(cx.listener(|this, _, window, cx| this.finish(true, window, cx))),
             );
-        v_flex()
+        crate::chrome::column()
             .id("script-dialog")
             .gap_6()
             .type_body()
             .track_focus(&self.focus)
-            .capture_key_down(cx.listener(Self::on_key_down))
+            .on_key_down(cx.listener(Self::on_key_down))
             .child(body)
             .child(footer)
     }
@@ -829,7 +822,7 @@ impl Shell {
     ) {
         let shell = cx.entity().downgrade();
         let scripts = Rc::clone(&self.scripts);
-        self.open_dialog(crate::kit::DialogSpec::modal(caption(), sizes::DIALOG_LG), window, cx, |window, cx| {
+        self.open_dialog(crate::design::DialogSpec::modal(caption(), sizes::DIALOG_LG), window, cx, |window, cx| {
             cx.new(|cx| ScriptDialog::new(shell, scripts, initial, window, cx))
         });
     }

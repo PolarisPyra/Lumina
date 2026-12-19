@@ -16,15 +16,13 @@
 //! (`FUN_14003ac50`, `FUN_14003d0c0`, `FUN_1400430d0`); the main window then sets the event at
 //! the cursor (`FUN_1400df9f0`) or scales the selected notes (`FUN_1400e0ac0`). The up-down
 //! control steps a whole-number position of its own, as `msctls_updown32` with `UDS_SETBUDDYINT`
-//! does. The dialog is a kit modal in the main window; a rejected value shows
+//! does. The dialog is a modal in the main window; a rejected value shows
 //! as an inline error under the field instead of a message box.
 
 use std::fmt;
 
-use gpui::component::button::{Button, ButtonVariants as _};
-use gpui::component::dialog::DialogFooter;
-use gpui::component::input::{InputEvent, InputState, NumberInput, NumberInputEvent, StepAction};
-use gpui::component::v_flex;
+use crate::button::Button;
+use crate::input::{Input, InputEvent, InputState, Step};
 use gpui::{
     App, Entity, FocusHandle, Focusable, KeyDownEvent, SharedString, Subscription, WeakEntity, Window, div, prelude::*,
 };
@@ -32,8 +30,8 @@ use margrete_edit::{events, transform};
 use margrete_model::Tick;
 
 use super::Shell;
+use crate::design::{TypeScale as _, size};
 use crate::i18n;
-use crate::kit::{ActionButton as _, TypeScale as _, size};
 
 /// What Confirm shows when the field holds a character it does not accept (string 424).
 const NOT_A_NUMBER: u16 = 424;
@@ -167,11 +165,11 @@ fn shown(value: f32) -> String {
     format!("{:.2}", f64::from(value))
 }
 
-/// The dialog, a kit modal over the main window.
+/// The dialog, a modal over the main window.
 ///
-/// The field is gpui-kit's [`NumberInput`]: its stepper and the Up and Down keys step the
+/// The field is native numeric input: its stepper and the Up and Down keys step the
 /// whole-number position of the up-down control (`UDS_SETBUDDYINT`), and Enter in it confirms.
-/// The kit's [`Root`](gpui::component::Root) moves the focus with Tab and Shift+Tab.
+/// The overlay host moves the focus with Tab and Shift+Tab.
 pub(super) struct ValueDialog {
     shell: WeakEntity<Shell>,
     kind: Kind,
@@ -207,14 +205,13 @@ impl ValueDialog {
             field.set_value(shown(value), window, cx);
             field
         });
-        crate::kit::select_all_on_open(&field, window);
+        crate::design::select_all_on_open(&field, window);
         let subscriptions = [
-            cx.subscribe_in(&field, window, |this, _, event: &NumberInputEvent, window, cx| {
-                let NumberInputEvent::Step(action) = event;
-                this.step(if *action == StepAction::Increment { 1 } else { -1 }, window, cx);
+            cx.subscribe_in(&field, window, |this, _, action: &Step, window, cx| {
+                this.step(if matches!(action, Step::Up) { 1 } else { -1 }, window, cx);
             }),
             cx.subscribe_in(&field, window, |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::PressEnter { .. } => this.finish(true, window, cx),
+                InputEvent::PressEnter => this.finish(true, window, cx),
                 InputEvent::Change if this.error.is_some() => {
                     this.error = None;
                     cx.notify();
@@ -264,7 +261,7 @@ impl ValueDialog {
                 })
                 .ok();
         }
-        crate::kit::close_dialog(window, cx);
+        crate::design::close_dialog(window, cx);
     }
 }
 
@@ -277,12 +274,12 @@ impl Focusable for ValueDialog {
 impl Render for ValueDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let template = self.kind.template();
-        let field = v_flex()
+        let field = crate::chrome::column()
             .gap_2()
             .child(div().type_meta().child(self.kind.prompt()))
-            .child(NumberInput::new(&self.field).tabular())
-            .children(self.error.clone().map(crate::kit::field_error));
-        let footer = DialogFooter::new()
+            .child(Input::number(&self.field).tabular())
+            .children(self.error.clone().map(crate::design::field_error));
+        let footer = crate::chrome::footer()
             .child(
                 Button::new("value-cancel")
                     .action()
@@ -296,7 +293,7 @@ impl Render for ValueDialog {
                     .label(i18n::dialog(template, "Confirm"))
                     .on_click(cx.listener(|this, _, window, cx| this.finish(true, window, cx))),
             );
-        v_flex()
+        crate::chrome::column()
             .id("value-dialog")
             .gap_6()
             .type_body()
@@ -339,7 +336,7 @@ impl Shell {
         #[expect(clippy::cast_possible_truncation, reason = "the dialog holds the value as a float, as Margrete does")]
         let value = value as f32;
         let shell = cx.entity().downgrade();
-        self.open_dialog(crate::kit::DialogSpec::modal(kind.title(), size::DIALOG_SM), window, cx, |window, cx| {
+        self.open_dialog(crate::design::DialogSpec::modal(kind.title(), size::DIALOG_SM), window, cx, |window, cx| {
             cx.new(|cx| ValueDialog::new(shell, kind, target, value, window, cx))
         });
     }

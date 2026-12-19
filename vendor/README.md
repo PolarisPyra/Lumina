@@ -1,7 +1,7 @@
 # Vendored crates
 
-GPUI comes through gpui-kit 0.11, which builds on gpui-pre 0.3.14. Seven gpui-pre crates are
-vendored here with three patches applied, and all seven are patched in through
+Margrete uses gpui-pre 0.3.14 directly. Seven gpui-pre crates are
+vendored here with four patches applied, and all seven are patched in through
 `[patch.crates-io]` in the workspace `Cargo.toml`:
 
 - `gpui-pre-0.3.14`: GPUI itself. The new types, the `Mesh` primitive and `paint_mesh`.
@@ -22,8 +22,9 @@ rasterizing it on the CPU. `Window::paint_mesh(bounds, Arc<MeshData>)` paints cl
 vertices into `bounds`; each `MeshDraw` picks a shade (solid, textured nearest or bilinear, and
 the viewer's anti-aliased field lines and horizontal lines), alpha or additive blending, wrap
 modes and a mip cap. A `MeshTexture` holds a loader closure instead of pixels: the renderer runs
-it on first use, uploads the levels and drops the decoded copy, and frees the GPU texture after
-5 s without a draw.
+it on first use, uploads the levels and drops the decoded copy, and frees the GPU texture once
+the last `Arc<MeshTexture>` is dropped, so a texture that is only hidden for a while is not
+uploaded again.
 
 - `gpui-pre-0.3.14/src/mesh.rs`: `MeshVertex`, `MeshDraw`, `MeshData`, `MeshTexture`, `MeshMip`
   and the enums.
@@ -85,6 +86,15 @@ Wayland buffer scale requires.
 - `gpui-pre-macos-0.3.14/src/window.rs`, `gpui-pre-web-0.3.14/src/platform.rs`: an image shows
   the arrow. Windows already falls back to the arrow for styles it does not know.
 
+## `gpui-pre-text-focus.patch`
+
+Adds `Window::is_text_input_focused()`, whether the focused element took text input in the last
+drawn frame. The editor's single-key shortcuts and Tab stand aside only while a text field has
+the keyboard, whichever other element holds the focus.
+
+- `gpui-pre-0.3.14/src/window.rs`: the method, read from the `focused_text_input` the window
+  already tracks for the platform's text services.
+
 ## Regenerating
 
 Copy the published crates and apply the patches in order:
@@ -96,7 +106,7 @@ for c in gpui-pre gpui-pre-wgpu gpui-pre-linux gpui-pre-macos gpui-pre-windows g
   cp -r ~/.cargo/registry/src/index.crates.io-*/$c-0.3.14 .
   rm -f $c-0.3.14/.cargo-ok
 done
-for p in mesh invert cursor-image; do patch -p1 < gpui-pre-$p.patch; done
+for p in mesh invert cursor-image text-focus; do patch -p1 < gpui-pre-$p.patch; done
 ```
 
 (`cargo fetch` with the patch lines commented out puts the crates in the registry first.)

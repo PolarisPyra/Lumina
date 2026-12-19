@@ -32,9 +32,10 @@ use crate::air_shapes;
 use crate::brush;
 use crate::command_line;
 use crate::curved_slide::{self, CurvePreset, CurvedSlide, CurvedSlides, Handle, Pointer, Recipes, SampledPoint};
+use crate::design::TypeScale as _;
+use crate::gap_fill;
 use crate::hit::{self, Hit, ImageEnd};
 use crate::i18n;
-use crate::kit::TypeScale as _;
 use crate::layout::{Layout, MAX_ZOOM, ViewState, bottom_margin, zoom_divisor};
 use crate::menus::{ACCELERATORS, Key};
 use crate::note_filter::NoteFilter;
@@ -58,6 +59,7 @@ mod bpm_dialog;
 mod compat_dialog;
 mod curve_dialog;
 mod customize_dialog;
+mod dock;
 mod extension_dialog;
 mod extensions;
 mod image_dialog;
@@ -75,7 +77,7 @@ mod toolbar;
 mod value_dialog;
 
 /// The end of the window title (`FUN_1400e89a0`).
-const APP_TITLE: &str = "Margrete 1.9.3";
+const APP_TITLE: &str = "Lumina";
 /// Name of a chart that has no file yet (MFC's string 61443).
 const UNTITLED: u16 = 61443;
 /// Extension Save As adds to a name without one (string 128, the document template).
@@ -125,8 +127,6 @@ const WHEEL_PIXEL: f32 = 2.5;
 const SNAPS: [i32; 17] = [640, 480, 320, 240, 160, 120, 80, 60, 40, 30, 20, 15, 10, 5, 4, 2, 1];
 /// How often a drag outside the view scrolls it (60 FPS smooth scrolling).
 const EDGE_INTERVAL: Duration = Duration::from_millis(16);
-/// Minimum interval between idle hover hit-tests (~60 FPS) so 1000 Hz mice don't saturate CPU.
-const HOVER_INTERVAL: Duration = Duration::from_millis(16);
 
 /// Width and height of one image of a toolbar bitmap.
 const ICON: (f32, f32) = (16.0, 15.0);
@@ -350,7 +350,7 @@ impl Stretch {
 }
 
 /// A drag of one note with the Pen tool (`CMouseActionResizeNote`, `CMouseActionMoveNote`).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Stroke {
     /// The note being dragged.
     note: NotePath,
@@ -386,6 +386,86 @@ struct ImageDrag {
     /// Pixels between the pointer and the row of the dragged edge when the drag began; the
     /// bottom edge for the middle handle.
     offset: i32,
+}
+
+/// The note brush drag under way: the drag, the points its pointer went through as
+/// fractional lane and snapped tick, and the chart its release leaves with the notes drawn as
+/// ghosts meanwhile (each with whether it is marked: it lands on a note, or the erase brush
+/// removes it).
+#[derive(Debug)]
+struct Brushing {
+    drag: BrushDrag,
+    path: Vec<(f32, i32)>,
+    preview: Option<(Rc<Chart>, BrushGhosts)>,
+}
+
+/// A drag of a Curved SLIDE handle (`CMouseActionCurvedSlideHandle`).
+#[derive(Debug)]
+struct CurvedDrag {
+    /// Index of the Curved SLIDE.
+    index: usize,
+    handle: Handle,
+    /// Where in the handle it was pressed.
+    offset: (i32, i32),
+    /// The active Curved SLIDEs as they were when a `Ctrl` drag of a begin or end anchor
+    /// started moving or stretching them together.
+    group: Option<Vec<CurvedSlide>>,
+}
+
+/// What the left button held over the window's editing surfaces is doing.
+///
+/// A press picks exactly one gesture and the release, Esc, or a press that finds the last
+/// release missing returns it to [`Gesture::Idle`]. Being one value, two drags can never run
+/// at once, a press can never place a note while it also selects or drags, and nothing a
+/// gesture held outlives it.
+#[derive(Debug, Default)]
+enum Gesture {
+    /// No button is held.
+    #[default]
+    Idle,
+    /// The button is down, but the press already did all it does; the release does nothing.
+    Held,
+    /// A Pen press on a note, a click or a drag until the pointer leaves [`CLICK_SLOP`].
+    Pending {
+        insert: PendingInsert,
+        /// The note head a drag would move.
+        stroke: Option<Stroke>,
+    },
+    /// The Pen tool drags one note.
+    Note(Stroke),
+    /// The selection is dragged by its frame.
+    Carry(Carry),
+    /// A grabber of the selection frame scales the selection.
+    Stretch(Box<Stretch>),
+    /// The Select tool or the Eraser drags out a rectangle.
+    Marquee(Marquee),
+    /// The note brush or the erase brush paints.
+    Brush(Box<Brushing>),
+    /// An event label is pressed; `click` is where, until the pointer leaves the slop and the
+    /// press becomes a drag of the label.
+    Event { object: Object, click: Option<Point<Pixels>> },
+    /// The Eraser was pressed on an event label (`CMouseActionEraseEvent`).
+    EraseEvent(Object),
+    /// The Eraser was pressed on a reference image (`CMouseActionReferenceImageErase`).
+    EraseImage(usize),
+    /// A reference image is moved or resized.
+    Image(ImageDrag),
+    /// A Curved SLIDE handle is dragged.
+    Curved(Box<CurvedDrag>),
+    /// The playback volume thumb is dragged: where it was pressed and its level then.
+    Volume { from: f32, level: i32 },
+    /// The Project SEKAI note speed thumb is dragged: where it was pressed and the speed then.
+    Speed { from: f32, speed: f64 },
+}
+
+/// The open transaction of a press: the chart before the button went down, while the edits of
+/// the press and its drag wait to become one undo step on release.
+#[derive(Debug)]
+struct Press {
+    before: Rc<Chart>,
+    /// [`History::generation`] at the press. A step recorded since (an AIR trace placed, say)
+    /// makes the snapshot stale: restoring it would drop that step's notes.
+    generation: u64,
 }
 
 /// The commands of the main menu that are implemented.
@@ -534,6 +614,9 @@ enum Command {
     /// Slide Presets in the chart context menu: SLIDEs of a shape at the right-click
     /// ([`slide_presets`]).
     SlidePreset(slide_presets::Preset),
+    /// Fill Area with Slide in the chart context menu: SLIDEs over the lanes of the last
+    /// Select-tool drag that no HOLD or SLIDE covers ([`gap_fill`]).
+    FillArea,
     /// AIR Shapes > shape in the chart context menu: AIR-CRUSH art at the right-click
     /// ([`air_shapes`]).
     AirShape(air_shapes::Shape),
@@ -567,6 +650,9 @@ enum Command {
     NextPane,
     /// View > Toolbars and Docking Windows: shows or hides a docking pane.
     TogglePane(panes::PaneKind),
+    /// View > Toolbars and Docking Windows > Reset Layout: restores the layout of a new profile,
+    /// the panes docked around the chart view.
+    ResetLayout,
     /// View > Toolbars and Docking Windows: shows or hides one of the four toolbars.
     ToggleToolbar(toolbar::ToolbarId),
     /// View > Lock Toolbars: keeps the toolbars where they are, so they cannot be hidden or
@@ -576,7 +662,7 @@ enum Command {
     /// toolbars and panes.
     CustomizeToolbars,
     /// View > Theme: the dark or the light colour scheme (`Theme`).
-    SetTheme(crate::kit::Mode),
+    SetTheme(crate::design::Mode),
     /// An entry of the open attribute popup, by its id in menu 509.
     Attribute(u16),
     /// Tools > BPM Analyze: estimates the BGM's tempo using `open-bpm`.
@@ -659,8 +745,8 @@ impl Command {
 
 /// The open dialog of the main window, which the editor waits on.
 ///
-/// Dialogs are centred gpui-kit modals or panels inside the main window (`crate::kit::open_dialog`).
-/// The kit's dialog layer owns the view while it is open, so it is held weakly here and is
+/// Dialogs are centred native modals or panels inside the main window (`crate::design::open_dialog`).
+/// The dialog layer owns the view while it is open, so it is held weakly here and is
 /// released, which clears [`Shell::dialog`], when the dialog closes.
 #[derive(Clone)]
 struct OpenDialog {
@@ -689,14 +775,14 @@ impl Shell {
     /// editor waits on until it closes.
     fn open_dialog<V: Render + Focusable>(
         &mut self,
-        spec: crate::kit::DialogSpec,
+        spec: crate::design::DialogSpec,
         window: &mut Window,
         cx: &mut Context<Self>,
         build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
     ) -> Entity<V> {
         let view = build(window, cx);
         let focus = view.focus_handle(cx);
-        crate::kit::open_dialog(window, cx, spec, &view, focus);
+        crate::design::open_dialog(window, cx, spec, &view, &focus);
         self.track_dialog(&view, cx);
         view
     }
@@ -713,6 +799,30 @@ impl Shell {
         .detach();
         self.dialog = Some(OpenDialog::new(view));
         cx.notify();
+    }
+}
+
+/// The game the chart view edits; the switch at the top right of the view picks it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Game {
+    /// CHUNITHM charts (`.mgxc`, `.ugc`, `.sus`), edited by the Margrete port.
+    Chunithm,
+    /// Project SEKAI levels (`.json` level data), edited by [`crate::sekai::Workspace`].
+    Sekai,
+}
+
+impl Game {
+    /// The game the `EditorGame` preference names; an unknown value means CHUNITHM.
+    const fn from_setting(value: i32) -> Self {
+        if value == 1 { Self::Sekai } else { Self::Chunithm }
+    }
+
+    /// The value of the `EditorGame` preference for the game.
+    const fn setting(self) -> i32 {
+        match self {
+            Self::Chunithm => 0,
+            Self::Sekai => 1,
+        }
     }
 }
 
@@ -736,6 +846,7 @@ pub struct Shell {
     wheel: i32,
     /// Whether Tab is held, which Margrete reads with `GetKeyState` when the wheel turns.
     tab_held: bool,
+    tab_switch_pending: bool,
     /// Whether Shift is held, as of the last pointer move or modifier change; the Waveform pane
     /// reads it for its offset mode (string 530).
     shift_held: bool,
@@ -745,8 +856,11 @@ pub struct Shell {
     pointer_at: Point<Pixels>,
     /// Cursor of the active view, from where the pointer was seen last ([`Self::update_hover`]).
     hover: ViewCursor,
-    /// When idle hover hit-testing last ran, to cap it at ~60 Hz on high-polling mice.
-    last_hover_check: Instant,
+    /// Whether a hover update waits for the next frame; pointer moves between frames fold into
+    /// it, and it always reads the latest position ([`Self::queue_hover`]).
+    hover_queued: bool,
+    /// Modifiers held at the last pointer move, for the queued hover update.
+    hover_modifiers: Modifiers,
     /// The note under the pointer in the chart view while the Front View is shown, whose
     /// nodes the Front View frames (port only).
     hover_note: Option<NotePath>,
@@ -794,7 +908,7 @@ pub struct Shell {
     /// The extensions of the `plugins` folder, read when the window opens.
     extensions: Vec<extensions::Record>,
     /// Toasts to show once the window is drawn: their tone, title and detail.
-    alerts: Vec<(crate::kit::Tone, String, Option<String>)>,
+    alerts: Vec<(crate::design::Tone, String, Option<String>)>,
     /// The preferences, read when the window opens and written when it goes away.
     settings: Settings,
     /// The folder of the preferences.
@@ -802,53 +916,23 @@ pub struct Shell {
     /// How many recent files File > Open Recent keeps: `MRUFiles` as it was when the program
     /// started, as MFC sizes its `CRecentFileList` once.
     recent_count: usize,
-    marquee: Option<Marquee>,
+    /// The area of the last Select-tool drag, which Fill Area with Slide fills ([`gap_fill`]).
+    fill_area: Option<ops::Region>,
     /// Settings of the note brush.
     brush: brush::Brush,
-    /// The note brush drag under way.
-    brushing: Option<BrushDrag>,
-    /// The points the note brush's pointer went through, as fractional lane and snapped tick.
-    brush_path: Vec<(f32, i32)>,
-    /// The chart the note brush's release will leave, and its notes drawn as ghosts meanwhile,
-    /// each with whether it is marked (it lands on a note, or the erase brush removes it).
-    brush_preview: Option<(Rc<Chart>, BrushGhosts)>,
-    carry: Option<Carry>,
-    stretch: Option<Stretch>,
-    stroke: Option<Stroke>,
-    /// A Pen press on a note waiting to become a click or a drag.
-    pending_insert: Option<PendingInsert>,
-    /// The chart before the left button was pressed in the view, while the edits of the press
-    /// and its drag wait to become one undo step on release (Margrete's open transaction).
-    pressed: Option<Rc<Chart>>,
-    /// [`History::generation`] when `pressed` was taken. A step recorded since (an AIR trace
-    /// placed, say) makes the snapshot stale: restoring it would drop that step's notes.
-    pressed_generation: u64,
-    /// The left button went down in the view with the Pen or the Select tool and is still down
-    /// (view state `+0x138`); the edit commands are greyed meanwhile.
-    pen_or_select_held: bool,
+    /// What the held left button is doing; the only drag state there is.
+    gesture: Gesture,
+    /// The open transaction of the press (Margrete's), if the press edits the chart.
+    press: Option<Press>,
+    /// The last press created a note, so a double click it starts does not act on that note.
+    placed_by_press: bool,
     /// The selection was last built by Ctrl-click rather than by a drag or Select All (view
     /// state `+0x11c`). Copy then leaves the cursor out of the copy origin.
     selection_by_toggle: bool,
-    /// The event label the Eraser was pressed on (`CMouseActionEraseEvent`).
-    erased_event: Option<Object>,
-    /// The event label being dragged vertically to a new tick (`MargreteViewMouseActionMoveEvent`).
-    event_drag: Option<Object>,
-    /// The event label pressed and not yet dragged past [`CLICK_SLOP`], with where it was pressed;
-    /// releasing it there opens the label's dialog.
-    event_click: Option<(Object, Point<Pixels>)>,
-    /// The reference image the Eraser was pressed on (`CMouseActionReferenceImageErase`).
-    erased_image: Option<usize>,
-    image_drag: Option<ImageDrag>,
     /// Curved SLIDEs not committed yet (document `+0x200`).
     curved_slides: CurvedSlides,
     /// How the Curved SLIDEs committed this session were built, to lift them again exactly.
     recipes: Recipes,
-    /// The Curved SLIDE handle being dragged (`CMouseActionCurvedSlideHandle`): the object's
-    /// index, the handle and where in the handle it was pressed.
-    curved_drag: Option<(usize, Handle, (i32, i32))>,
-    /// The active Curved SLIDEs as they were when a `Ctrl` drag of a begin or end anchor started
-    /// moving or stretching them together.
-    curved_group: Option<Vec<CurvedSlide>>,
     /// The reference image handle under the pointer while no button is held.
     hot_image: Option<(usize, Option<ImageEnd>)>,
     /// Bitmaps of the reference images, filled while the view is painted.
@@ -888,12 +972,16 @@ pub struct Shell {
     /// The play command to run once the window is drawn, after the notice that an unsaved
     /// chart plays without music.
     notice: Option<PlayFrom>,
-    /// The playback volume control's thumb being dragged: where it was pressed and its level then.
-    volume_drag: Option<(f32, i32)>,
     /// Left edge of the playback volume slider track in window coordinates, for track clicks.
     volume_track_x: Rc<Cell<f32>>,
+    /// Left of the Project SEKAI note speed track, for click-to-seek.
+    speed_track_x: Rc<Cell<f32>>,
     /// The docking panes.
     panes: panes::Panes,
+    /// The game the chart view edits.
+    game: Game,
+    /// The Project SEKAI editor, shown in the chart view while [`Game::Sekai`] is picked.
+    sekai: Entity<crate::sekai::Workspace>,
     /// View > Visible Notes: which note kinds the chart view lets the user reach; not saved.
     note_filter: NoteFilter,
     /// The languages of View > Language.
@@ -906,9 +994,13 @@ pub struct Shell {
 
 impl Shell {
     /// Creates the window content, showing the chart at `path` or a new chart.
+    ///
+    /// A Project SEKAI level at `path`, or `sekai`, starts in the Project SEKAI editor; another
+    /// `path` starts in the CHUNITHM editor; with neither, the editor of the last session opens.
     #[expect(clippy::too_many_lines, reason = "initializes all shell state fields")]
     pub fn new(
         path: Option<&Path>,
+        sekai: bool,
         ipc: Option<single_instance::Listener>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -927,6 +1019,7 @@ impl Shell {
         cx.observe_window_activation(window, |this, window, _| {
             if !window.is_window_active() {
                 this.tab_held = false;
+                this.tab_switch_pending = false;
                 this.shift_held = false;
                 this.alt_held = false;
             }
@@ -965,7 +1058,16 @@ impl Shell {
             .detach();
             guard
         });
-        let panes = panes::Panes::from_settings(&settings);
+        let level = path.filter(|path| crate::sekai::is_level(path));
+        let game = match (level, path) {
+            (Some(_), _) => Game::Sekai,
+            (None, Some(_)) => Game::Chunithm,
+            (None, None) if sekai => Game::Sekai,
+            (None, None) => Game::from_setting(settings.editor_game),
+        };
+        let panes = panes::Panes::from_settings(&settings, game);
+        let sekai = cx.new(|cx| crate::sekai::Workspace::new(level, cx));
+        cx.observe(&sekai, |_, _, cx| cx.notify()).detach();
         let mut shell = Self {
             chart: Rc::new(new_chart(&settings.default_notes_designer)),
             selection: Selection::default(),
@@ -981,11 +1083,13 @@ impl Shell {
             edge_scroll: None,
             wheel: 0,
             tab_held: false,
+            tab_switch_pending: false,
             shift_held: false,
             alt_held: false,
             pointer_at: Point::default(),
             hover: ViewCursor::Arrow,
-            last_hover_check: Instant::now(),
+            hover_queued: false,
+            hover_modifiers: Modifiers::default(),
             hover_note: None,
             cursor_fade: RefCell::default(),
             control_notes: true,
@@ -1014,28 +1118,14 @@ impl Shell {
             brush: settings.brush,
             settings,
             settings_dir,
-            marquee: None,
-            brushing: None,
-            brush_path: Vec::new(),
-            brush_preview: None,
-            erased_event: None,
-            event_drag: None,
-            event_click: None,
-            erased_image: None,
-            image_drag: None,
+            fill_area: None,
+            gesture: Gesture::Idle,
+            press: None,
+            placed_by_press: false,
             curved_slides: CurvedSlides::default(),
             recipes: Recipes::default(),
-            curved_drag: None,
-            curved_group: None,
             hot_image: None,
             image_cache: Rc::default(),
-            carry: None,
-            stretch: None,
-            stroke: None,
-            pending_insert: None,
-            pressed: None,
-            pressed_generation: 0,
-            pen_or_select_held: false,
             selection_by_toggle: false,
             view_bounds: Rc::default(),
             split: None,
@@ -1056,9 +1146,11 @@ impl Shell {
             fix_cursor: false,
             division_snap: true,
             notice: None,
-            volume_drag: None,
             volume_track_x: Rc::default(),
+            speed_track_x: Rc::default(),
             panes,
+            game,
+            sekai,
             note_filter: NoteFilter::default(),
             languages,
             chosen_language: i18n::code().to_owned(),
@@ -1069,10 +1161,48 @@ impl Shell {
         }
         // Margrete loads the enabled plugins as it starts.
         shell.load_extensions();
-        if let Some(path) = path {
+        if let Some(path) = path.filter(|_| level.is_none()) {
             shell.load(path);
         }
         shell
+    }
+
+    /// Makes the chart view edit `game`: stops the playback of the game it leaves, closes the
+    /// menus, shows the panes of `game` and gives its view the keyboard.
+    fn set_game(&mut self, game: Game, window: &mut Window, cx: &mut Context<Self>) {
+        if game == self.game {
+            return;
+        }
+        match self.game {
+            Game::Chunithm => self.stop_playback(),
+            Game::Sekai => self.sekai.update(cx, crate::sekai::Workspace::stop),
+        }
+        self.close_menus();
+        self.combo = None;
+        self.context_menu = None;
+        self.attribute_menu = None;
+        self.tab_switch_pending = false;
+        self.panes.switch_game();
+        self.game = game;
+        match game {
+            Game::Chunithm => window.focus(&self.focus, cx),
+            Game::Sekai => window.focus(&self.sekai.focus_handle(cx), cx),
+        }
+        cx.notify();
+    }
+
+    /// Opens the Project SEKAI level at `path` in the Project SEKAI editor, once the level it
+    /// shows is saved or its changes dismissed.
+    fn open_level(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_game(Game::Sekai, window, cx);
+        self.sekai.update(cx, |sekai, cx| sekai.settle(window, cx, move |sekai, _, cx| sekai.load(&path, cx)));
+    }
+
+    /// Runs `then` once both editors' documents are saved or their changes dismissed.
+    fn close_all(window: &Window, cx: &Context<Self>, then: impl FnOnce(&mut Window, &mut App) + 'static) {
+        Self::close_document(window, cx, move |this, window, cx| {
+            this.sekai.update(cx, |sekai, cx| sekai.settle(window, cx, move |_, window, cx| then(window, cx)));
+        });
     }
 
     fn init_toolbars() -> [Toolbar; 4] {
@@ -1097,7 +1227,7 @@ impl Shell {
             eprintln!("Cannot write the language to {}: {error}", self.settings_dir.join(i18n::CONF_FILE).display());
         }
         let (title, detail) = LANGUAGE_CHANGED.split_once('\n').unwrap_or((LANGUAGE_CHANGED, ""));
-        crate::kit::toast(window, cx, crate::kit::Tone::Info, title, Some(detail.into()));
+        crate::design::toast(window, cx, crate::design::Tone::Info, title, Some(detail.into()));
     }
 
     /// Writes the preferences, telling on standard error when that fails, as the window is gone
@@ -1105,7 +1235,8 @@ impl Shell {
     fn save_settings(&mut self) {
         self.settings.snap_tick = self.snap;
         self.settings.brush = self.brush;
-        self.panes.save_into(&mut self.settings);
+        self.settings.editor_game = self.game.setting();
+        self.panes.save_into(&mut self.settings, self.game);
         if let Err(error) = self.settings.save(&self.settings_dir) {
             eprintln!("Cannot write the preferences in {}: {error}", self.settings_dir.display());
         }
@@ -1130,25 +1261,15 @@ impl Shell {
             split.other.cursor = self.chart.meta.ctck;
             split.other.hot_image = None;
         }
-        self.marquee = None;
+        self.gesture = Gesture::Idle;
+        self.press = None;
+        self.edge_scroll = None;
+        self.fill_area = None;
         self.preset_placer = None;
-        self.brushing = None;
-        self.brush_path.clear();
-        self.brush_preview = None;
-        self.erased_event = None;
-        self.erased_image = None;
-        self.image_drag = None;
         // OnNewDocument and the open of a file (`FUN_1400d3670`) drop them.
         self.curved_slides.take();
-        self.curved_drag = None;
-        self.curved_group = None;
         self.recipes.clear();
         self.hot_image = None;
-        self.carry = None;
-        self.stretch = None;
-        self.stroke = None;
-        self.pending_insert = None;
-        self.pressed = None;
         self.message = i18n::string(READY).into();
     }
 
@@ -1221,7 +1342,12 @@ impl Shell {
     }
 
     /// The window title, with a star while the chart has unsaved changes (`FUN_1400e89a0`).
-    fn title(&self) -> String {
+    fn title(&self, cx: &App) -> String {
+        if self.game == Game::Sekai {
+            let sekai = self.sekai.read(cx);
+            let star = if sekai.is_dirty() { " *" } else { "" };
+            return format!("{}{star} - {APP_TITLE}", sekai.title());
+        }
         let star = if self.history.is_modified() { " *" } else { "" };
         format!("{}{star} - {APP_TITLE}", self.document_name())
     }
@@ -1296,10 +1422,10 @@ impl Shell {
                     "ファイルを確認してから、もう一度 [ファイル] > [上書き保存] を実行してください。",
                 );
                 let detail = format!("{error}. {retry}");
-                crate::kit::toast(
+                crate::design::toast(
                     window,
                     cx,
-                    crate::kit::Tone::Error,
+                    crate::design::Tone::Error,
                     i18n::string(FAILED_TO_SAVE),
                     Some(detail.into()),
                 );
@@ -1349,7 +1475,7 @@ impl Shell {
             with_extension(path, UGC_EXTENSION)
         };
         this.update_in(cx, |this, window, cx| {
-            use crate::kit::{Tone, toast};
+            use crate::design::{Tone, toast};
             if this.chart.meta.song_id.is_empty() {
                 // The notice no longer waits for an answer: Chart Property opens under it.
                 let detail = i18n::string(SONG_ID_REQUIRED);
@@ -1444,8 +1570,16 @@ impl Shell {
         let options = PathPromptOptions { files: true, directories: false, multiple: false, prompt: None };
         let chosen = cx.prompt_for_paths(options);
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = chosen.await else { return };
-            let Some(path) = paths.into_iter().next() else { return };
+            let Ok(Ok(Some(paths))) = chosen.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            if crate::sekai::is_level(&path) {
+                this.update_in(cx, |this, window, cx| this.open_level(path, window, cx)).ok();
+                return;
+            }
             if !has_extension(&path, &CHART_FILES) {
                 let message = wrong_type(&path, &CHART_FILES);
                 this.update(cx, |this, cx| {
@@ -1480,6 +1614,11 @@ impl Shell {
     /// file association / CLI forwarding or drag-and-drop) without spawning a new window.
     async fn open_external_path(this: WeakEntity<Self>, cx: &mut AsyncWindowContext, path: PathBuf) {
         this.update_in(cx, |_, window, _| window.activate_window()).ok();
+        // Project SEKAI level data opens in the Project SEKAI editor.
+        if crate::sekai::is_level(&path) {
+            this.update_in(cx, |this, window, cx| this.open_level(path, window, cx)).ok();
+            return;
+        }
         let _ = Self::close_and_load(this, cx, true, &path).await;
     }
 
@@ -1495,13 +1634,17 @@ impl Shell {
         // (`CDocManager::OpenDocumentFile`).
         let same = |this: &Self| this.path.as_deref().is_some_and(|own| same_file(own, path));
         if open && this.read_with(cx, |this, _| same(this)).unwrap_or(true) {
+            this.update_in(cx, |this, window, cx| this.set_game(Game::Chunithm, window, cx)).ok();
             return None;
         }
         if !Self::save_modified(this.clone(), cx).await {
             return None;
         }
-        this.update(cx, |this, cx| {
+        this.update_in(cx, |this, window, cx| {
             let read = this.load(path);
+            if read {
+                this.set_game(Game::Chunithm, window, cx);
+            }
             cx.notify();
             read
         })
@@ -1511,15 +1654,63 @@ impl Shell {
     /// Whether the window may close now. A modified chart first asks whether to save it, and
     /// the window closes once that is settled (MFC's `CFrameWnd::OnClose`).
     pub fn should_close(&self, window: &Window, cx: &Context<Self>) -> bool {
-        if !self.history.is_modified() {
+        if !self.history.is_modified() && !self.sekai.read(cx).is_dirty() {
             return true;
         }
-        Self::close_document(window, cx, |_, window, _| window.remove_window());
+        Self::close_all(window, cx, |window, _| window.remove_window());
         false
+    }
+
+    /// The Project SEKAI editor's command for `command`, when it has one.
+    const fn sekai_command(command: Command) -> Option<crate::sekai::Command> {
+        use crate::sekai::Command as Sekai;
+        Some(match command {
+            Command::New => Sekai::New,
+            Command::Save => Sekai::Save,
+            Command::SaveAs => Sekai::SaveAs,
+            Command::Undo => Sekai::Undo,
+            Command::Redo => Sekai::Redo,
+            Command::Delete => Sekai::Delete,
+            Command::SelectAll => Sekai::SelectAll,
+            Command::Unselect => Sekai::Unselect,
+            Command::Play(_) => Sekai::Play,
+            Command::ZoomIn => Sekai::ZoomIn,
+            Command::ZoomOut => Sekai::ZoomOut,
+            Command::Tool(Tool::Pen) => Sekai::Pen,
+            Command::Tool(Tool::Select) => Sekai::Select,
+            _ => return None,
+        })
+    }
+
+    /// Whether `command` stays available while the Project SEKAI editor is shown, as it acts on
+    /// the window rather than on a chart.
+    fn is_window_command(command: Command) -> bool {
+        match command {
+            Command::Open
+            | Command::OpenRecent(_)
+            | Command::ChooseLanguage(_)
+            | Command::Quit
+            | Command::Preferences
+            | Command::ToggleStatusBar
+            | Command::ResetLayout
+            | Command::ToggleToolbar(_)
+            | Command::ToggleLockToolbars
+            | Command::CustomizeToolbars
+            | Command::SetTheme(_)
+            | Command::NewWindow => true,
+            Command::TogglePane(pane) => pane.game() == Game::Sekai,
+            _ => false,
+        }
     }
 
     #[expect(clippy::too_many_lines, reason = "top-level command dispatch table")]
     fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if self.game == Game::Sekai
+            && let Some(command) = Self::sekai_command(command)
+        {
+            self.sekai.update(cx, |sekai, cx| sekai.run(command, window, cx));
+            return;
+        }
         match command {
             Command::New => Self::close_document(window, cx, |this, _, _| {
                 // OnNewDocument (`FUN_1400c3680`) also selects TIL 0 in the timeline combo.
@@ -1545,7 +1736,7 @@ impl Shell {
             Command::Export { save_as } => {
                 cx.spawn_in(window, async move |this, cx| Self::file_export(this, cx, save_as).await).detach();
             }
-            Command::Quit => Self::close_document(window, cx, |_, _, cx| cx.quit()),
+            Command::Quit => Self::close_all(window, cx, |_, cx| cx.quit()),
             Command::ZoomIn => self.zoom = (self.zoom + 1).min(MAX_ZOOM),
             Command::ZoomOut => self.zoom = (self.zoom - 1).max(0),
             Command::ToggleControlNotes => self.control_notes = !self.control_notes,
@@ -1638,6 +1829,7 @@ impl Shell {
                 }
             }
             Command::FillAlongSlide(id) => self.fill_along_slide(id),
+            Command::FillArea => self.fill_area(),
             Command::SimplifySlides(id) => self.simplify_slides(id),
             Command::Repeat { count, mirrored, linked } => self.repeat_selection(count, mirrored, linked),
             Command::UnlinkRepeats
@@ -1657,6 +1849,7 @@ impl Shell {
             Command::ToggleFixCursor => self.fix_cursor = !self.fix_cursor,
             Command::ToggleDivisionSnap => self.division_snap = !self.division_snap,
             Command::TogglePane(pane) => self.panes.toggle(pane),
+            Command::ResetLayout => self.panes.reset_layout(self.game),
             Command::ToggleToolbar(toolbar) => {
                 let index = toolbar.index();
                 self.settings.toolbars_shown[index] ^= true;
@@ -1665,11 +1858,11 @@ impl Shell {
             Command::CustomizeToolbars => self.open_customize_dialog(window, cx),
             Command::SetTheme(mode) => {
                 self.settings.theme = mode.setting();
-                crate::kit::set_mode(mode);
-                crate::kit::apply_theme(cx);
+                crate::design::set_mode(mode);
+                cx.refresh_windows();
                 cx.notify();
             }
-            Command::ToggleSplit => self.toggle_split(window),
+            Command::ToggleSplit => self.toggle_split(),
             // `CView::OnNextPaneCmd` (`0x14016f1a0`) has the splitter activate its next or previous
             // pane; of two columns, both are the other one, and an unsplit view stays active.
             Command::NextPane => self.swap_panes(),
@@ -1750,7 +1943,7 @@ impl Shell {
     fn calculate_combo(&self, window: &mut Window, cx: &mut Context<Self>) {
         let rules = Rules::for_chart(&self.chart, self.settings.force_fixed_judgment);
         let count = ComboCount::of(&combo_points(&self.chart, rules)).to_string();
-        crate::kit::toast(window, cx, crate::kit::Tone::Info, i18n::string(COMBO_REPORT), Some(count.into()));
+        crate::design::toast(window, cx, crate::design::Tone::Info, i18n::string(COMBO_REPORT), Some(count.into()));
     }
 
     /// Opens the attribute popup of the note at `clicked` at `at` (`FUN_1400e2a10`).
@@ -1855,7 +2048,13 @@ impl Shell {
     }
 
     /// Whether `command` can run now; Margrete greys the menu entry and the button otherwise.
-    fn is_enabled(&self, command: Command) -> bool {
+    fn is_enabled(&self, command: Command, cx: &App) -> bool {
+        if self.game == Game::Sekai {
+            return match Self::sekai_command(command) {
+                Some(command) => self.sekai.read(cx).can(command),
+                None => Self::is_window_command(command),
+            };
+        }
         match command {
             Command::Undo => self.history.can_undo(),
             Command::Redo => self.history.can_redo(),
@@ -1869,7 +2068,7 @@ impl Shell {
             | Command::MergeSlides(_)
             | Command::SlidesToAirSlides
             | Command::MergeAirCrushes
-            | Command::ScaleTime => !self.selection.is_empty() && !self.pen_or_select_held && !self.playing(),
+            | Command::ScaleTime => !self.selection.is_empty() && !self.view_held() && !self.playing(),
             // `FUN_1400dd430`, and `FUN_1400dd580`, which also needs Margrete's clipboard format;
             // see `paste`.
             Command::SelectAll
@@ -1882,10 +2081,35 @@ impl Shell {
             | Command::ChartProperty
             | Command::SplitSlides
             | Command::AirSlidesToSlides
-            | Command::SplitAirCrushes => !self.pen_or_select_held,
+            | Command::SplitAirCrushes => !self.view_held(),
             Command::ZoomIn => self.zoom < MAX_ZOOM,
             Command::ZoomOut => self.zoom > 0,
             _ => true,
+        }
+    }
+    fn editor_shortcut_ready(&self, window: &Window, cx: &App) -> bool {
+        self.dialog.is_none()
+            && self.bpm_dialog.is_none()
+            && !self.menus_open()
+            && self.combo.is_none()
+            && !self.any_drag_active()
+            && !self.sekai.read(cx).dragging()
+            && !window.is_text_input_focused()
+    }
+
+    fn on_key_up(&mut self, event: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == TAB {
+            self.tab_held = false;
+            if mem::take(&mut self.tab_switch_pending) && self.editor_shortcut_ready(window, cx) {
+                let next = match self.game {
+                    Game::Chunithm => Game::Sekai,
+                    Game::Sekai => Game::Chunithm,
+                };
+                self.set_game(next, window, cx);
+            }
+        }
+        if self.umiguri_key_up(&event.keystroke) {
+            cx.notify();
         }
     }
 
@@ -1894,8 +2118,8 @@ impl Shell {
     /// nothing, as Windows translates no accelerators while it tracks a menu.
     /// While the Snap grid interval dialog is open, the window takes no keys.
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.key == TAB {
-            self.tab_held = true;
+        if event.keystroke.key != TAB {
+            self.tab_switch_pending = false;
         }
         if self.dialog.is_some() || self.bpm_dialog.is_some() {
             return;
@@ -1906,23 +2130,31 @@ impl Shell {
             return;
         }
         if self.menus_open() {
-            if event.keystroke.key == "escape" {
-                self.close_menus();
-                cx.notify();
-            }
+            self.navigate_menu(&event.keystroke.key, window, cx);
             return;
         }
+        if event.keystroke.key == TAB && !event.keystroke.modifiers.modified() && self.editor_shortcut_ready(window, cx)
+        {
+            if !self.tab_held {
+                self.tab_switch_pending = true;
+                self.tab_held = true;
+            }
+            cx.stop_propagation();
+            return;
+        }
+        let typing = window.is_text_input_focused();
         // `F8` shows/hides the UMIGURI quick-controls strip while the 3D view is open.
-        if event.keystroke.key == "f8"
+        if !typing
+            && event.keystroke.key == "f8"
             && !event.keystroke.modifiers.modified()
-            && self.panes.is_shown(panes::PaneKind::Umiguri)
+            && self.panes.is_visible(panes::PaneKind::Umiguri)
         {
             self.panes.umiguri_controls_shown ^= true;
             cx.notify();
             cx.stop_propagation();
             return;
         }
-        if self.umiguri_key_down(&event.keystroke) {
+        if !typing && self.umiguri_key_down(&event.keystroke) {
             cx.notify();
             cx.stop_propagation();
             return;
@@ -1930,6 +2162,21 @@ impl Shell {
         if let Some(list) = self.combo {
             self.list_key(list, &event.keystroke.key, window, cx);
             cx.notify();
+            return;
+        }
+        if self.game == Game::Sekai {
+            self.sekai_key_down(&event.keystroke, typing, window, cx);
+            return;
+        }
+        if typing {
+            if let Some(command) = accelerator(&event.keystroke).and_then(Command::from_id)
+                && Self::runs_while_typing(command)
+                && self.is_enabled(command, cx)
+            {
+                self.run(command, window, cx);
+                cx.notify();
+                cx.stop_propagation();
+            }
             return;
         }
         if self.preset_placer_key(&event.keystroke) {
@@ -1948,7 +2195,7 @@ impl Shell {
             return;
         }
         if let Some(command) = accelerator(&event.keystroke).and_then(Command::from_id)
-            && self.is_enabled(command)
+            && self.is_enabled(command, cx)
         {
             // The number keys only pick the note type; the tool stays where it is. Menu and
             // toolbar picks still take up the Pen (`run`).
@@ -1963,6 +2210,26 @@ impl Shell {
             cx.notify();
             cx.stop_propagation();
         }
+    }
+
+    /// A key while the Project SEKAI editor is shown: an enabled accelerator runs, and the
+    /// editor's own keys act unless a text field has the keyboard. Save, Open, New and Quit run
+    /// even while a field has the keyboard, as other accelerators would edit text.
+    fn sekai_key_down(&mut self, keystroke: &Keystroke, typing: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(command) = accelerator(keystroke).and_then(Command::from_id)
+            && self.is_enabled(command, cx)
+            && (!typing || Self::runs_while_typing(command))
+        {
+            self.run(command, window, cx);
+            cx.notify();
+            cx.stop_propagation();
+        } else if !typing && self.sekai.update(cx, |sekai, cx| sekai.key(keystroke, window, cx)) {
+            cx.stop_propagation();
+        }
+    }
+
+    fn runs_while_typing(command: Command) -> bool {
+        matches!(command, Command::Save | Command::SaveAs | Command::New | Command::Open | Command::Quit)
     }
 
     /// A key while the drop-down list `list` is open, which takes them all, as the list has the
@@ -2126,9 +2393,7 @@ impl Shell {
             "down" => false,
             "escape" => {
                 if !self.curved_slides.is_empty() {
-                    self.curved_slides.take();
-                    self.curved_drag = None;
-                    self.curved_group = None;
+                    self.drop_curved_slides();
                 } else if self.any_drag_active() {
                     self.cancel_drag();
                 } else {
@@ -2171,30 +2436,31 @@ impl Shell {
     /// the drag does nothing.
     fn cancel_drag(&mut self) {
         self.edge_scroll = None;
-        self.stroke = None;
-        self.pending_insert = None;
-        self.event_drag = None;
-        self.event_click = None;
-        self.image_drag = None;
-        self.curved_drag = None;
-        self.curved_group = None;
-        self.panes.finish();
+        self.panes.cancel();
         if let Some(before) = self.take_pressed() {
             self.chart = before;
             self.bump_chart();
         }
-        self.carry = None;
-        if let Some(stretch) = self.stretch.take() {
+        if let Gesture::Stretch(stretch) = mem::replace(&mut self.gesture, Gesture::Held) {
             self.selection = stretch.base_selection;
             self.message = i18n::string(READY).into();
         }
-        self.marquee = None;
+        self.fill_area = None;
         self.preset_placer = None;
-        self.brushing = None;
-        self.brush_path.clear();
-        self.brush_preview = None;
-        self.erased_event = None;
-        self.erased_image = None;
+    }
+
+    /// Drops the Curved SLIDEs not committed yet, and the drag of one of their handles.
+    fn drop_curved_slides(&mut self) {
+        self.curved_slides.take();
+        if matches!(self.gesture, Gesture::Curved(_)) {
+            self.gesture = Gesture::Held;
+        }
+    }
+
+    /// Whether the left button went down in a chart view and is still down (view state
+    /// `+0x138`); the edit commands are greyed meanwhile.
+    fn view_held(&self) -> bool {
+        !matches!(self.gesture, Gesture::Idle | Gesture::Volume { .. } | Gesture::Speed { .. })
     }
 
     fn is_checked(&self, command: Command) -> bool {
@@ -2209,7 +2475,7 @@ impl Shell {
             Command::TogglePane(pane) => self.panes.is_shown(pane),
             Command::ToggleToolbar(toolbar) => self.settings.toolbars_shown[toolbar.index()],
             Command::ToggleLockToolbars => self.settings.lock_toolbars,
-            Command::SetTheme(mode) => crate::kit::mode() == mode,
+            Command::SetTheme(mode) => crate::design::mode() == mode,
             // `0x1400eabe0`: checked while the splitter has two columns.
             Command::ToggleSplit => self.split.is_some(),
             Command::Tool(tool) => self.tool == tool,
@@ -2297,15 +2563,17 @@ impl Shell {
             return;
         }
         self.scroll_to(next);
-        if self.marquee.is_some() {
-            let at = self.pointer(self.pointer_at);
-            self.marquee = self.marquee.map(|marquee| Marquee { end: at, ..marquee });
-        } else if let Some(carry) = self.carry {
-            self.carry = Some(self.carry_to(carry, self.pointer_at));
-        } else if self.stretch.is_some() {
-            self.drag_stretch(self.pointer_at, false, false);
-        } else if self.stroke.is_some() {
-            self.drag_note(self.pointer_at);
+        let at = self.pointer_at;
+        match self.gesture {
+            Gesture::Marquee(marquee) => self.gesture = Gesture::Marquee(Marquee { end: self.pointer(at), ..marquee }),
+            Gesture::Carry(carry) => self.gesture = Gesture::Carry(self.carry_to(carry, at)),
+            Gesture::Stretch(_) => {
+                self.drag_stretch(at, false, false);
+            }
+            Gesture::Note(_) => {
+                self.drag_note(at);
+            }
+            _ => {}
         }
         cx.notify();
     }
@@ -2360,11 +2628,17 @@ impl Shell {
     /// Left button pressed in the chart view (`FUN_1400e5f60`).
     ///
     /// The mouse actions are asked in Margrete's order and the first that applies takes the click.
+    /// It sets the one [`Gesture`] the press makes; a press that only deselects, or that is the
+    /// second click of a double click whose first click created a note, places nothing.
     #[expect(clippy::too_many_lines, reason = "dispatches Margrete's mouse-action priority chain")]
     fn on_view_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // A press while the last one is still open means its release never reached the window;
+        // the last press ends where the pointer was last seen before this one begins.
+        if self.any_drag_active() {
+            self.on_up(self.pointer_at, cx);
+        }
         self.pointer_at = event.position;
-        // `FUN_1400b07f0` sets it before asking the mouse actions.
-        self.pen_or_select_held = matches!(self.tool, Tool::Pen | Tool::Select);
+        let placed_before = mem::take(&mut self.placed_by_press);
         let (x, y) = self.view_pixel(event.position);
         // While playing, the view takes no presses; which of Margrete's mouse actions stay usable
         // then is not known.
@@ -2378,7 +2652,12 @@ impl Shell {
             placer.lane = lane;
             placer.tick = tick;
             self.commit_preset(&placer);
+            self.gesture = Gesture::Held;
             cx.notify();
+            return;
+        }
+        self.gesture = Gesture::Held;
+        if placed_before && event.click_count >= 2 {
             return;
         }
         self.edge_scroll = Some(Self::every(EDGE_INTERVAL, cx, Self::scroll_at_edge));
@@ -2386,6 +2665,7 @@ impl Shell {
         let control = event.modifiers.control;
         let attribute = self.tool == Tool::Attribute;
         let layout = self.layout();
+        let in_field = (layout.field.0..=layout.field.1).contains(&x);
         // Attribute Editing Mode asks for notes alone, as a Ctrl+click does (`FUN_1400e2a10`).
         let found = self.hit_at(event.position, control || attribute);
         let on_frame = matches!(found, Some(Hit::Frame)) || found.as_ref().and_then(Hit::frame_handle).is_some();
@@ -2393,9 +2673,9 @@ impl Shell {
             ops::toggle(&self.chart, &mut self.selection, &object);
             self.selection_by_toggle = true;
         } else if matches!(found, Some(Hit::Frame)) {
-            self.carry = Some(self.begin_carry(self.raw_pointer(event.position)));
+            self.gesture = Gesture::Carry(self.begin_carry(self.raw_pointer(event.position)));
         } else if self.click_curved_slide(found.as_ref(), &layout, y, event) {
-            self.pressed = None;
+            self.press = None;
         } else if let Some(stroke) = self
             .height_stroke(found.as_ref(), y, event.modifiers)
             .filter(|_| self.tool == Tool::Pen && event.click_count == 1)
@@ -2403,13 +2683,13 @@ impl Shell {
             // Alt+drag on an AIR-SLIDE or AIR-CRUSH node sets its height; a double click still
             // lifts a slide below.
             self.selection.clear();
-            self.stroke = Some(stroke);
+            self.gesture = Gesture::Note(stroke);
         } else if let Some(path) =
             self.slide_hit(found.as_ref()).filter(|_| self.tool == Tool::Pen && event.modifiers.alt)
         {
             // Alt+Double-Click lifts the slide into the Curved SLIDE editor; its first click does
             // nothing.
-            self.pressed = None;
+            self.press = None;
             if event.click_count == 2
                 && let Some(slide) = self.lift_slide(&path)
             {
@@ -2418,8 +2698,9 @@ impl Shell {
         } else if let Some(Hit::Note(path)) = found.as_ref().filter(|_| attribute) {
             // The popup's entries make their own undo steps. The popup takes the release, which
             // the view then misses, so the press ends here.
-            self.pressed = None;
+            self.press = None;
             self.edge_scroll = None;
+            self.gesture = Gesture::Idle;
             self.open_attribute_menu(path.clone(), event.position);
         } else if self.tool == Tool::Pen && event.click_count == 2 && self.switch_note(found.as_ref()) {
             // NoteDblClk took the double click.
@@ -2429,7 +2710,7 @@ impl Shell {
         {
             // NoteDblClk on an event label; the dialog sets the event as its own history step.
             self.selection.clear();
-            self.pressed = None;
+            self.press = None;
             self.open_event_dialog(object, window, cx);
         } else if let Some(Hit::Body(crush)) = found
             .as_ref()
@@ -2437,9 +2718,9 @@ impl Shell {
         {
             // MoveAirCrushInterval (`FUN_1400a7490`).
             self.selection.clear();
-            self.stroke = Some(Stroke { note: crush.clone(), grip: Grip::Interval });
+            self.gesture = Gesture::Note(Stroke { note: crush.clone(), grip: Grip::Interval });
         } else if event.modifiers.alt
-            && (layout.field.0..=layout.field.1).contains(&x)
+            && in_field
             && ((self.tool == Tool::Pen && found.is_none())
                 || (self.tool == Tool::Eraser && !matches!(found, Some(Hit::Event(_) | Hit::ImageBody(_)))))
         {
@@ -2447,68 +2728,68 @@ impl Shell {
             // on the field, the erase brush.
             self.selection.clear();
             let at = self.pointer(event.position);
-            self.brushing = Some(BrushDrag { from: at, to: at, erase: self.tool == Tool::Eraser });
-            self.brush_path = vec![at];
+            let drag = BrushDrag { from: at, to: at, erase: self.tool == Tool::Eraser };
+            self.gesture = Gesture::Brush(Box::new(Brushing { drag, path: vec![at], preview: None }));
             self.paint_brush();
         } else if self.tool == Tool::Pen
-            && (pen::applies(
-                self.note_type,
-                &self.chart,
-                found.as_ref(),
-                (layout.field.0..=layout.field.1).contains(&x),
-            ) || matches!(found, Some(Hit::Body(_) | Hit::SideBody(_))))
+            && (pen::applies(self.note_type, &self.chart, found.as_ref(), in_field)
+                || matches!(found, Some(Hit::Body(_) | Hit::SideBody(_))))
         {
-            self.selection.clear();
-            let applies = pen::applies(
-                self.note_type,
-                &self.chart,
-                found.as_ref(),
-                (layout.field.0..=layout.field.1).contains(&x),
-            );
+            let applies = pen::applies(self.note_type, &self.chart, found.as_ref(), in_field);
             let shift = (!applies && matches!(found, Some(Hit::Body(_)))).then_some(event.modifiers.shift);
             if let Some(hit @ (Hit::Note(_) | Hit::Body(_))) = found.as_ref() {
                 // A press on a note adds to it only once released without a drag; until then a
                 // head is held to be moved.
-                if let Some((note, grip)) = self.grip(found.as_ref(), x, y) {
-                    self.stroke = Some(Stroke { note, grip });
-                }
-                self.pending_insert =
-                    Some(PendingInsert { hit: hit.clone(), at: (x, y), from: event.position, point: shift });
+                self.selection.clear();
+                let insert = PendingInsert { hit: hit.clone(), at: (x, y), from: event.position, point: shift };
+                let stroke = self.grip(found.as_ref(), x, y).map(|(note, grip)| Stroke { note, grip });
+                self.gesture = Gesture::Pending { insert, stroke };
+            } else if found.is_none() && !self.selection.is_empty() {
+                // A click that clears the selection does only that; the next click places.
+                self.selection.clear();
             } else {
-                self.insert_note(found.as_ref(), (x, y), shift);
+                self.selection.clear();
+                if let Some(stroke) = self.insert_note(found.as_ref(), (x, y), shift) {
+                    self.gesture = Gesture::Note(stroke);
+                }
             }
         } else if let Some((note, grip)) = (self.tool == Tool::Pen).then(|| self.grip(found.as_ref(), x, y)).flatten() {
             self.selection.clear();
-            self.stroke = Some(Stroke { note, grip });
+            self.gesture = Gesture::Note(Stroke { note, grip });
         } else if let Some(Hit::Event(object)) =
             found.as_ref().filter(|_| matches!(self.tool, Tool::Pen | Tool::Select))
         {
             // The port also takes the label with the Select tool; a click without a drag opens
             // its dialog on release, a drag moves the event.
             self.selection.clear();
-            self.event_drag = Some(object.clone());
-            self.event_click = Some((object.clone(), event.position));
+            self.gesture = Gesture::Event { object: object.clone(), click: Some(event.position) };
         } else if let Some(Hit::Event(object)) = found.as_ref().filter(|_| self.tool == Tool::Eraser) {
-            self.erased_event = Some(object.clone());
+            self.gesture = Gesture::EraseEvent(object.clone());
         } else if let Some(&Hit::ImageBody(index)) = found.as_ref().filter(|_| self.tool == Tool::Eraser) {
-            self.erased_image = Some(index);
+            self.gesture = Gesture::EraseImage(index);
         } else if let Some(drag) =
             found.as_ref().filter(|_| self.tool == Tool::Pen).and_then(|hit| self.grab_image(hit, y))
         {
             // Margrete changes reference images outside its transactions, so this drag makes
             // no undo step.
-            self.pressed = None;
-            self.image_drag = Some(drag);
+            self.press = None;
+            self.gesture = Gesture::Image(drag);
         } else if self.tool == Tool::Eraser || (self.tool == Tool::Select && !on_frame) {
             let at = self.pointer(event.position);
             self.cursor = at.1;
-            self.marquee =
-                Some(Marquee { erase: self.tool == Tool::Eraser, each: event.modifiers.shift, start: at, end: at });
+            self.gesture = Gesture::Marquee(Marquee {
+                erase: self.tool == Tool::Eraser,
+                each: event.modifiers.shift,
+                start: at,
+                end: at,
+            });
             if !control {
                 self.selection.clear();
             }
         } else if let Some(handle) = found.as_ref().and_then(Hit::frame_handle) {
-            self.stretch = self.begin_stretch(handle);
+            if let Some(stretch) = self.begin_stretch(handle) {
+                self.gesture = Gesture::Stretch(Box::new(stretch));
+            }
         } else if !attribute {
             // `FUN_1400e5f60`: clicking where no action applies clears selection unless in Attribute mode.
             self.selection.clear();
@@ -2558,10 +2839,10 @@ impl Shell {
                     slide.remove_copy(copy);
                 }
             } else if handle.drags() {
-                self.curved_drag = Some((index, handle, offset));
                 let last = self.curved_slides.slides().get(index).map_or(0, |s| s.anchors.len() - 1);
                 let ends = matches!(handle, Handle::Anchor(i) if i == 0 || i == last);
-                self.curved_group = (ends && event.modifiers.control).then(|| self.curved_slides.slides().to_vec());
+                let group = (ends && event.modifiers.control).then(|| self.curved_slides.slides().to_vec());
+                self.gesture = Gesture::Curved(Box::new(CurvedDrag { index, handle, offset, group }));
             } else if let Some(slide) = self.curved_slides.get_mut(index) {
                 slide.toggle(handle);
             }
@@ -2643,6 +2924,34 @@ impl Shell {
                 pen::place(chart, &pen, None, lane, tick);
             }
         });
+    }
+
+    /// Fill Area with Slide in the chart context menu: fills the free lanes of the last
+    /// Select-tool drag with SLIDEs of the Pen's timeline in one undo step, and selects them.
+    fn fill_area(&mut self) {
+        let Some(region) = self.fill_area else { return };
+        let area = gap_fill::Area { lanes: region.lanes, ticks: (region.ticks.0.0, region.ticks.1.0) };
+        let slides = gap_fill::fill(&self.chart.notes, area, self.snap);
+        if slides.is_empty() {
+            self.message = "Fill Area with Slide: no free lanes".into();
+            return;
+        }
+        let (timeline, start) = (self.timeline, self.chart.notes.len());
+        record(&mut self.history, &mut self.chart, &mut self.links, |chart| {
+            for points in &slides {
+                Self::place_slide(
+                    chart,
+                    None,
+                    points,
+                    (NoteKind::Slide, LongAttr::End),
+                    timeline,
+                    margrete_model::ExAttr::None,
+                );
+            }
+        });
+        let end = self.chart.notes.len();
+        self.select_note_range(start..end);
+        self.message = format!("Fill Area with Slide: {} SLIDE", end - start).into();
     }
 
     /// Unlink Repeats, Note Brush > pattern, Step and Taper, and Stamp Pattern > Mirrored and
@@ -3000,13 +3309,15 @@ impl Shell {
 
     /// Moves the note brush's end to `position`; returns whether it changed.
     fn drag_brush(&mut self, position: Point<Pixels>) -> bool {
-        let Some(drag) = self.brushing else { return false };
         let to = self.pointer(position);
+        let Gesture::Brush(brushing) = &mut self.gesture else {
+            return false;
+        };
         #[expect(clippy::float_cmp, reason = "exact change detection on pointer position")]
-        let moved = to.0 != drag.to.0 || to.1 != drag.to.1;
+        let moved = to.0 != brushing.drag.to.0 || to.1 != brushing.drag.to.1;
         if moved {
-            self.brushing = Some(BrushDrag { to, ..drag });
-            self.brush_path.push(to);
+            brushing.drag.to = to;
+            brushing.path.push(to);
             self.paint_brush();
         }
         moved
@@ -3015,7 +3326,10 @@ impl Shell {
     /// Redraws the note brush's notes as ghosts over the chart as it was at the press, works out
     /// the chart its release leaves, and tells its settings and keys in the status bar.
     fn paint_brush(&mut self) {
-        let (Some(drag), Some(before)) = (self.brushing, self.pressed.clone()) else { return };
+        let (Gesture::Brush(brushing), Some(press)) = (&self.gesture, &self.press) else {
+            return;
+        };
+        let (drag, before) = (brushing.drag, Rc::clone(&press.before));
         if drag.erase {
             self.paint_erase_brush(drag, &before);
             return;
@@ -3049,15 +3363,11 @@ impl Shell {
             _ => (NoteType::Tap, !air),
         };
         let field = if before.meta.extended_field { (-FIELD_LANES, 2 * FIELD_LANES) } else { (0, FIELD_LANES) };
-        let path: Vec<f32> = ticks.iter().map(|&tick| brush::lane_on_path(&self.brush_path, tick)).collect();
+        let path: Vec<f32> = ticks.iter().map(|&tick| brush::lane_on_path(self.brush_path(), tick)).collect();
         let stamps = self.brush.run(&ticks, drag.from.0, drag.to.0, &path, self.note_width, field);
         let ghost_of = |note_type, stamp: &brush::Stamp| {
-            ghost_note_for(note_type, stamp.width, 0.0, stamp.tick, 1).map(|ghost| timeline::GhostNote {
-                x: stamp.x,
-                width: stamp.width,
-                tick: stamp.tick,
-                ..ghost
-            })
+            let (kind, direction) = ghost_look(note_type);
+            Some(timeline::GhostNote { kind, direction, x: stamp.x, width: stamp.width, tick: stamp.tick })
         };
         let mut ghosts = Vec::new();
         let mut placed = Vec::new();
@@ -3100,7 +3410,7 @@ impl Shell {
             }
         }
         // The notes stay ghosts until the release adds them (see `on_up`).
-        self.brush_preview = Some((Rc::new(chart), ghosts.into()));
+        self.set_brush_preview(Rc::new(chart), ghosts.into());
         self.brush_status(placed.len(), skipped, replaced.len(), unsupported);
     }
 
@@ -3153,7 +3463,7 @@ impl Shell {
         let erased: Vec<usize> = (before.notes.iter().enumerate())
             .filter(|(_, note)| {
                 let short = matches!(note.kind, NoteKind::Tap | NoteKind::ExTap | NoteKind::Flick | NoteKind::Damage);
-                let lane = brush::lane_on_path(&self.brush_path, note.tick.0);
+                let lane = brush::lane_on_path(self.brush_path(), note.tick.0);
                 #[expect(clippy::cast_precision_loss, reason = "lanes are small")]
                 let meets = (note.x as f32) < lane + half && lane - half < (note.x + note.width) as f32;
                 short && note.timeline == self.timeline && (first..=last).contains(&note.tick.0) && meets
@@ -3177,7 +3487,7 @@ impl Shell {
         for &index in erased.iter().rev() {
             chart.notes.remove(index);
         }
-        self.brush_preview = Some((Rc::new(chart), ghosts));
+        self.set_brush_preview(Rc::new(chart), ghosts);
         let japanese = matches!(i18n::language(), i18n::Language::Japanese);
         self.message = if japanese {
             format!("消去ブラシ: {}個・幅{} — Ctrl+ホイール: 幅", erased.len(), self.note_width)
@@ -3187,10 +3497,25 @@ impl Shell {
         .into();
     }
 
+    /// The points the brush's pointer went through, as fractional lane and snapped tick.
+    fn brush_path(&self) -> &[(f32, i32)] {
+        match &self.gesture {
+            Gesture::Brush(brushing) => &brushing.path,
+            _ => &[],
+        }
+    }
+
+    /// Keeps the chart the brush's release leaves and the ghosts drawn meanwhile.
+    fn set_brush_preview(&mut self, chart: Rc<Chart>, ghosts: BrushGhosts) {
+        if let Gesture::Brush(brushing) = &mut self.gesture {
+            brushing.preview = Some((chart, ghosts));
+        }
+    }
+
     /// Keys of the note brush while it drags: Space for the next pattern, `[` and `]` for the
     /// lane step, T for the taper, M for the mirror. Returns whether the key was one.
     fn brush_key(&mut self, keystroke: &Keystroke) -> bool {
-        if self.brushing.is_none_or(|drag| drag.erase) {
+        if !matches!(&self.gesture, Gesture::Brush(brushing) if !brushing.drag.erase) {
             return false;
         }
         match keystroke.key.as_str() {
@@ -3441,7 +3766,9 @@ impl Shell {
         {
             (pointer.lane, pointer.raw_lane, pointer.tick) = (lane, lane, tick);
         }
-        if let Some(group) = &self.curved_group {
+        if let Gesture::Curved(drag) = &self.gesture
+            && let Some(group) = &drag.group
+        {
             let slides = Self::transform_group(group, index, handle, &pointer);
             self.curved_slides.take();
             for slide in slides {
@@ -3609,8 +3936,7 @@ impl Shell {
 
     /// Opens the transaction of a press from `before`, the chart as the press found it.
     pub(super) fn press_from(&mut self, before: Rc<Chart>) {
-        self.pressed = Some(before);
-        self.pressed_generation = self.history.generation();
+        self.press = Some(Press { before, generation: self.history.generation() });
     }
 
     /// Takes the chart from before the press, or `None` when the history has moved on since.
@@ -3618,8 +3944,8 @@ impl Shell {
     /// snapshot behind; restoring or committing it then would undo a later step, such as traced
     /// AIR art placed before Play cancels the drag.
     fn take_pressed(&mut self) -> Option<Rc<Chart>> {
-        let before = self.pressed.take()?;
-        (self.history.generation() == self.pressed_generation).then_some(before)
+        let press = self.press.take()?;
+        (self.history.generation() == press.generation).then_some(press.before)
     }
 
     /// Marks `self.chart` as directly mutated outside [`History`] (e.g. during live drags).
@@ -3679,8 +4005,32 @@ impl Shell {
     /// `point` asks for the point and tells whether Shift is held, which makes a control point
     /// a curve control point.
     ///
-    /// The drag that follows moves the new note, or its end if it is a long note.
-    fn insert_note(&mut self, found: Option<&Hit>, at: (i32, i32), point: Option<bool>) {
+    /// Returns the drag that follows, which moves the new note, or its end if it is a long note.
+    fn insert_note(&mut self, found: Option<&Hit>, at: (i32, i32), point: Option<bool>) -> Option<Stroke> {
+        let layout = self.layout();
+        let (pen, lane, tick) = self.pen_target(found, at);
+        let chart = Rc::make_mut(&mut self.chart);
+        let placed = match (point, found) {
+            (Some(curve), Some(Hit::Body(begin))) => pen::add_point(chart, &pen, begin, curve, lane, tick),
+            (_, Some(Hit::SideBody(begin))) => pen::add_side_point(chart, &pen, begin, tick),
+            _ => pen::place(chart, &pen, found, lane, tick),
+        };
+        if placed.is_some() {
+            self.bump_chart();
+            self.placed_by_press = true;
+        }
+        placed.and_then(|note| {
+            let grip = match found {
+                Some(Hit::SideBody(_)) => Grip::SIDE_POINT,
+                _ => pen::hold(&self.chart, &layout, &note, at.0, at.1)?,
+            };
+            Some(Stroke { note, grip })
+        })
+    }
+
+    /// The Pen, lane and snapped tick a Pen click at view pixel `at` over `found` creates its
+    /// note with; a TAP, ExTAP, FLICK or DAMAGE on a SLIDE takes the slide's lanes.
+    fn pen_target(&self, found: Option<&Hit>, at: (i32, i32)) -> (Pen, f32, i32) {
         let layout = self.layout();
         let tick = self.chart.events.snap_tick(Tick(layout.tick_at(at.1)), self.snap).0;
         let mut pen =
@@ -3692,25 +4042,7 @@ impl Shell {
             let half = width as f32 * 0.5;
             lane = left + half;
         }
-        let chart = Rc::make_mut(&mut self.chart);
-        let placed = match (point, found) {
-            (Some(curve), Some(Hit::Body(begin))) => pen::add_point(chart, &pen, begin, curve, lane, tick),
-            (_, Some(Hit::SideBody(begin))) => pen::add_side_point(chart, &pen, begin, tick),
-            _ => pen::place(chart, &pen, found, lane, tick),
-        };
-        if placed.is_some() {
-            self.bump_chart();
-        }
-        let held = placed.and_then(|note| {
-            let grip = match found {
-                Some(Hit::SideBody(_)) => Grip::SIDE_POINT,
-                _ => pen::hold(&self.chart, &layout, &note, at.0, at.1)?,
-            };
-            Some((grip, note))
-        });
-        if let Some((grip, note)) = held {
-            self.stroke = Some(Stroke { note, grip });
-        }
+        (pen, lane, tick)
     }
 
     /// Moves, resizes or turns the note held by the Pen tool (`FUN_1400a5770`, `FUN_1400a6b70`).
@@ -3721,10 +4053,9 @@ impl Shell {
     fn drag_note(&mut self, position: Point<Pixels>) -> bool {
         let layout = self.layout();
         let (x, y) = self.view_pixel(position);
-        if self.pending_insert.is_some() {
+        let Gesture::Note(stroke) = &mut self.gesture else {
             return false;
-        }
-        let Some(stroke) = &mut self.stroke else { return false };
+        };
         let Some(dragged) = pen::drag(
             Rc::make_mut(&mut self.chart),
             &layout,
@@ -3821,12 +4152,13 @@ impl Shell {
         let raw_tick = layout.tick_at(y);
         let snapped_tick =
             if self.selection_snaps() { self.chart.events.snap_tick(Tick(raw_tick), self.snap).0 } else { raw_tick };
-        let changed =
-            self.stretch.as_mut().is_some_and(|stretch| stretch.update(raw_lane, raw_tick, snapped_tick, shift, alt));
-        if !changed {
+        let Gesture::Stretch(stretch) = &mut self.gesture else {
+            return false;
+        };
+        if !stretch.update(raw_lane, raw_tick, snapped_tick, shift, alt) {
             return false;
         }
-        if let Some(stretch) = self.stretch.as_ref() {
+        if let Gesture::Stretch(stretch) = &self.gesture {
             let mut chart = (*stretch.base_chart).clone();
             let kept = ops::scale_selection_2d(&mut chart, &stretch.base_selection, stretch.params());
             let aspect_hint = if stretch.handle.has_x() && stretch.handle.has_y() { "Shift: aspect, " } else { "" };
@@ -3843,11 +4175,12 @@ impl Shell {
         true
     }
 
-    /// Left button released: ends the drag in progress.
-    fn on_up(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+    /// Left button released: ends the gesture in progress.
+    ///
+    /// Returns the event label pressed and released without a drag, whose dialog the caller
+    /// opens.
+    fn on_up(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) -> Option<Object> {
         // `FUN_1400b0b20`.
-        self.pen_or_select_held = false;
-        self.volume_drag = None;
         if let Some(stroke) = self.panes.stroke.take() {
             self.place_freehand(&stroke);
         }
@@ -3857,28 +4190,26 @@ impl Shell {
             cx.notify();
         }
         self.edge_scroll = None;
-        // A Pen press on a note that never left the slop is a click: it adds to the note now.
-        if let Some(pending) = self.pending_insert.take() {
-            self.stroke = None;
-            self.insert_note(Some(&pending.hit), pending.at, pending.point);
-        }
+        let after = match mem::take(&mut self.gesture) {
+            // A Pen press on a note that never left the slop is a click: it adds to the note now.
+            Gesture::Pending { insert, .. } => {
+                self.insert_note(Some(&insert.hit), insert.at, insert.point);
+                None
+            }
+            Gesture::Brush(brushing) => {
+                if let Some((chart, _)) = brushing.preview {
+                    self.chart = chart;
+                }
+                None
+            }
+            Gesture::Stretch(_) => {
+                self.message = i18n::string(READY).into();
+                None
+            }
+            gesture => Some(gesture),
+        };
         // The edits of the press and the drag become one undo step; those of the release below
         // each make their own.
-        self.stroke = None;
-        self.event_drag = None;
-        self.event_click = None;
-        self.image_drag = None;
-        self.curved_drag = None;
-        self.curved_group = None;
-        self.brush_path.clear();
-        if self.brushing.take().is_some()
-            && let Some((chart, _)) = self.brush_preview.take()
-        {
-            self.chart = chart;
-        }
-        if self.stretch.take().is_some() {
-            self.message = i18n::string(READY).into();
-        }
         if let Some(before) = self.take_pressed() {
             if !self.links.is_empty() {
                 repeat::sync(&mut self.links, Rc::make_mut(&mut self.chart));
@@ -3886,16 +4217,20 @@ impl Shell {
             self.history.commit(&before, &self.chart);
             cx.notify();
         }
-        self.finish_carry(cx);
-        self.finish_marquee(position, cx);
-        self.erase_event(position, cx);
-        self.erase_image(position, cx);
+        match after? {
+            Gesture::Carry(carry) => self.finish_carry(carry, cx),
+            Gesture::Marquee(marquee) => self.finish_marquee(marquee, position, cx),
+            Gesture::EraseEvent(object) => self.erase_event(&object, position, cx),
+            Gesture::EraseImage(index) => self.erase_image(index, position, cx),
+            Gesture::Event { object, click: Some(_) } => return Some(object),
+            _ => {}
+        }
+        None
     }
 
     /// Removes the reference image the Eraser was pressed on if it is released there too
     /// (`FUN_1400ab7d0`), without an undo step, as Margrete does.
-    fn erase_image(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        let Some(pressed) = self.erased_image.take() else { return };
+    fn erase_image(&mut self, pressed: usize, position: Point<Pixels>, cx: &mut Context<Self>) {
         if self.hit_at(position, false) == Some(Hit::ImageBody(pressed)) {
             events::delete_reference_image(Rc::make_mut(&mut self.chart), pressed);
             self.bump_chart();
@@ -3906,14 +4241,13 @@ impl Shell {
 
     /// Deletes the event label the Eraser was pressed on if it is released there too
     /// (`FUN_1400ab0b0`).
-    fn erase_event(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        let Some(pressed) = self.erased_event.take() else { return };
-        if self.hit_at(position, false).as_ref().and_then(Hit::object).as_ref() != Some(&pressed) {
+    fn erase_event(&mut self, pressed: &Object, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.hit_at(position, false).as_ref().and_then(Hit::object).as_ref() != Some(pressed) {
             return;
         }
         self.selection.clear();
         record(&mut self.history, &mut self.chart, &mut self.links, |chart| {
-            ops::delete(chart, &iter::once(pressed).collect());
+            ops::delete(chart, &iter::once(pressed.clone()).collect());
         });
         cx.notify();
     }
@@ -3921,8 +4255,7 @@ impl Shell {
     /// Moves the selection to where it was dragged (`FUN_1400a80b0`).
     ///
     /// Margrete beeps when the move would break a long note; the port only leaves the chart alone.
-    fn finish_carry(&mut self, cx: &mut Context<Self>) {
-        let Some(carry) = self.carry.take() else { return };
+    fn finish_carry(&mut self, carry: Carry, cx: &mut Context<Self>) {
         let selection = self.selection.clone();
         let mut moved = None;
         record(&mut self.history, &mut self.chart, &mut self.links, |chart| {
@@ -3949,7 +4282,7 @@ impl Shell {
             Some(Hit::Note(path) | Hit::Body(path) | Hit::SideNode(path) | Hit::SideBody(path)) => Some(path),
             _ => None,
         }
-        .filter(|_| inside && self.panes.is_shown(panes::PaneKind::FrontView));
+        .filter(|_| inside && self.panes.is_visible(panes::PaneKind::FrontView));
         let changed = hot != self.hot_image || note != self.hover_note;
         self.hover_note = note;
         self.hot_image = hot;
@@ -3967,30 +4300,25 @@ impl Shell {
     /// is not ported. Playing is handled where the view is drawn.
     fn hover_cursor(&self, position: Point<Pixels>, modifiers: Modifiers) -> ViewCursor {
         let notes = &self.chart.notes;
-        if let Some(stroke) = &self.stroke {
-            return match stroke.grip {
-                Grip::Left | Grip::Right => ViewCursor::SizeWe,
-                Grip::Body(_) | Grip::Air(_) => stroke.note.get(notes).map_or(ViewCursor::Arrow, pen::move_cursor),
-                Grip::Side(_) => stroke.note.get(notes).map_or(ViewCursor::Arrow, pen::side_cursor),
-                Grip::Interval | Grip::Height { .. } => ViewCursor::SizeNs,
-            };
-        }
-        if self.carry.is_some() {
-            return ViewCursor::SizeAll;
-        }
-        if let Some(stretch) = &self.stretch {
-            return frame_handle_cursor(stretch.handle);
-        }
-        if self.event_drag.is_some() {
-            return ViewCursor::SizeNs;
-        }
-        if let Some(drag) = self.image_drag {
-            return if drag.end.is_some() { ViewCursor::SizeNs } else { ViewCursor::SizeAll };
+        match &self.gesture {
+            Gesture::Note(stroke) => {
+                return match stroke.grip {
+                    Grip::Left | Grip::Right => ViewCursor::SizeWe,
+                    Grip::Body(_) | Grip::Air(_) => stroke.note.get(notes).map_or(ViewCursor::Arrow, pen::move_cursor),
+                    Grip::Side(_) => stroke.note.get(notes).map_or(ViewCursor::Arrow, pen::side_cursor),
+                    Grip::Interval | Grip::Height { .. } => ViewCursor::SizeNs,
+                };
+            }
+            Gesture::Carry(_) => return ViewCursor::SizeAll,
+            Gesture::Stretch(stretch) => return frame_handle_cursor(stretch.handle),
+            Gesture::Event { .. } => return ViewCursor::SizeNs,
+            Gesture::Image(drag) => {
+                return if drag.end.is_some() { ViewCursor::SizeNs } else { ViewCursor::SizeAll };
+            }
+            Gesture::Marquee(_) | Gesture::Curved(_) => return self.hover,
+            _ => {}
         }
         let (x, y) = self.view_pixel(position);
-        if self.marquee.is_some() || self.curved_drag.is_some() {
-            return self.hover;
-        }
         if self.preset_placer.is_some() {
             return ViewCursor::Arrow;
         }
@@ -4046,111 +4374,134 @@ impl Shell {
 
     /// Whether any mouse drag is currently active.
     fn any_drag_active(&self) -> bool {
-        self.pen_or_select_held
-            || self.volume_drag.is_some()
-            || self.carry.is_some()
-            || self.stretch.is_some()
-            || self.stroke.is_some()
-            || self.pending_insert.is_some()
-            || self.event_drag.is_some()
-            || self.image_drag.is_some()
-            || self.curved_drag.is_some()
-            || self.marquee.is_some()
-            || self.brushing.is_some()
-            || self.erased_event.is_some()
-            || self.erased_image.is_some()
-            || self.pressed.is_some()
+        !matches!(self.gesture, Gesture::Idle)
+            || self.press.is_some()
             || self.panes.front_drag.is_some()
             || self.panes.wave_drag.is_some()
             || self.panes.dragging_layout()
     }
 
+    /// The pointer moved over the window: drives the held gesture, or with no button held
+    /// queues the hover update of the next frame.
     fn on_drag(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.pointer_at = event.position;
+        self.hover_modifiers = event.modifiers;
         if event.pressed_button != Some(MouseButton::Left) {
             // The button was released where the window could not see it.
-            if self.finish_bar(window) {
+            if self.finish_bar() {
                 cx.notify();
             }
             if self.any_drag_active() {
                 self.on_up(event.position, cx);
             }
-            let now = Instant::now();
-            if now.duration_since(self.last_hover_check) < HOVER_INTERVAL {
-                return;
-            }
-            self.last_hover_check = now;
-            let mut changed = false;
-            self.each_view(|this| changed |= this.hover_view(event.position));
-            if changed {
-                cx.notify();
-            }
-            self.update_hover(event.position, event.modifiers, cx);
+            self.queue_hover(window, cx);
             return;
         }
         if !self.leave_pending_insert(event.position) {
             return;
         }
-        if self.drag_bar(event.position, window)
-            || self.panes.drag(event.position, window.viewport_size())
-            || self.drag_panes(event.position, event.modifiers.shift)
-            || self.drag_brush(event.position)
-        {
-            cx.notify();
-        } else if let Some(press) = self.volume_drag {
-            self.drag_volume(press, event.position);
-            cx.notify();
-        } else if let Some(carry) = self.carry {
-            let next = self.carry_to(carry, event.position);
-            if next.by != carry.by {
-                self.carry = Some(next);
-                cx.notify();
-            }
-        } else if self.stretch.is_some() {
-            if self.drag_stretch(event.position, event.modifiers.shift, event.modifiers.alt) {
-                cx.notify();
-            }
-        } else if self.stroke.is_some() {
-            if self.drag_note(event.position) {
-                cx.notify();
-            }
-        } else if let Some(object) = self.event_drag.clone() {
-            // A press stays a click, and the event stays put, until the pointer leaves the slop.
-            if let Some((_, from)) = &self.event_click {
-                let (dx, dy) = (f32::from(event.position.x - from.x), f32::from(event.position.y - from.y));
-                if dx.hypot(dy) < CLICK_SLOP {
-                    return;
+        let position = event.position;
+        let changed = self.drag_bar(position)
+            || self.panes.drag(position)
+            || self.drag_panes(position, event.modifiers.shift)
+            || self.drag_brush(position)
+            || match &self.gesture {
+                &Gesture::Volume { from, level } => {
+                    self.drag_volume((from, level), position);
+                    true
                 }
-                self.event_click = None;
-            }
-            let tick = self.pointer(event.position).1;
-            if let Some(moved) = events::move_event(Rc::make_mut(&mut self.chart), &object, Tick(tick)) {
-                if moved != object {
-                    self.selection.clear();
-                    self.event_drag = Some(moved);
+                &Gesture::Speed { from, speed } => {
+                    self.drag_speed((from, speed), position, cx);
+                    true
                 }
-                self.bump_chart();
+                &Gesture::Carry(carry) => {
+                    let next = self.carry_to(carry, position);
+                    let moved = next.by != carry.by;
+                    self.gesture = Gesture::Carry(next);
+                    moved
+                }
+                Gesture::Stretch(_) => self.drag_stretch(position, event.modifiers.shift, event.modifiers.alt),
+                Gesture::Note(_) => self.drag_note(position),
+                Gesture::Event { .. } => self.drag_event(position),
+                &Gesture::Image(drag) => {
+                    self.drag_image(drag, position);
+                    true
+                }
+                Gesture::Curved(drag) => {
+                    let (index, handle, offset) = (drag.index, drag.handle, drag.offset);
+                    self.drag_curved_slide(index, handle, offset, position, event.modifiers);
+                    self.bump_chart();
+                    true
+                }
+                &Gesture::Marquee(marquee) => {
+                    let end = self.pointer(position);
+                    #[expect(clippy::float_cmp, reason = "exact change detection on pointer position")]
+                    let moved = end.0 != marquee.end.0 || end.1 != marquee.end.1;
+                    self.gesture = Gesture::Marquee(Marquee { end, ..marquee });
+                    moved
+                }
+                Gesture::Idle
+                | Gesture::Held
+                | Gesture::Pending { .. }
+                | Gesture::Brush(_)
+                | Gesture::EraseEvent(_)
+                | Gesture::EraseImage(_) => false,
+            };
+        if changed {
+            cx.notify();
+        }
+        // Only a note drag can change the cursor while it goes on.
+        if matches!(self.gesture, Gesture::Note(_)) {
+            self.update_hover(position, event.modifiers, cx);
+        }
+    }
+
+    /// Runs the hover update once at the next frame, with the latest pointer position.
+    ///
+    /// Pointer moves arrive far more often than frames on high-polling mice; folding them into
+    /// one update per frame keeps hit testing off the input path, and because the update reads
+    /// the position when it runs, the last move is never dropped.
+    fn queue_hover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if mem::replace(&mut self.hover_queued, true) {
+            return;
+        }
+        cx.on_next_frame(window, |this, _, cx| {
+            this.hover_queued = false;
+            let position = this.pointer_at;
+            let mut changed = false;
+            this.each_view(|view| changed |= view.hover_view(position));
+            if changed {
                 cx.notify();
             }
-        } else if let Some(drag) = self.image_drag {
-            self.drag_image(drag, event.position);
-            cx.notify();
-        } else if let Some((index, handle, offset)) = self.curved_drag {
-            self.drag_curved_slide(index, handle, offset, event.position, event.modifiers);
-            self.bump_chart();
-            cx.notify();
-        } else if let Some(marquee) = self.marquee {
-            let at = self.pointer(event.position);
-            #[expect(clippy::float_cmp, reason = "exact change detection on pointer position")]
-            if at.0 != marquee.end.0 || at.1 != marquee.end.1 {
-                self.marquee = Some(Marquee { end: at, ..marquee });
-                cx.notify();
+            this.update_hover(position, this.hover_modifiers, cx);
+        });
+    }
+
+    /// Moves the pressed event label to the tick under `position` once the pointer has left the
+    /// slop of the press; returns whether the chart changed.
+    fn drag_event(&mut self, position: Point<Pixels>) -> bool {
+        let Gesture::Event { object, click } = &self.gesture else {
+            return false;
+        };
+        // A press stays a click, and the event stays put, until the pointer leaves the slop.
+        if let Some(from) = click {
+            let (dx, dy) = (f32::from(position.x - from.x), f32::from(position.y - from.y));
+            if dx.hypot(dy) < CLICK_SLOP {
+                return false;
             }
         }
-        // Only recompute hover cursor during drags whose cursor can actually change.
-        if self.stroke.is_some() {
-            self.update_hover(event.position, event.modifiers, cx);
+        let object = object.clone();
+        let tick = self.pointer(position).1;
+        let Some(moved) = events::move_event(Rc::make_mut(&mut self.chart), &object, Tick(tick)) else {
+            self.gesture = Gesture::Event { object, click: None };
+            return false;
+        };
+        if moved != object {
+            self.selection.clear();
         }
+        self.gesture = Gesture::Event { object: moved, click: None };
+        self.bump_chart();
+        true
     }
 
     /// Turns a pending Pen press on a note into a drag once the pointer at `position` leaves the
@@ -4159,20 +4510,28 @@ impl Shell {
     /// A head goes on with the [`Stroke`] the press holds; a long-note body selects the long
     /// note and carries it.
     fn leave_pending_insert(&mut self, position: Point<Pixels>) -> bool {
-        let Some(pending) = &self.pending_insert else { return true };
-        let (dx, dy) = (f32::from(position.x - pending.from.x), f32::from(position.y - pending.from.y));
+        let Gesture::Pending { insert, .. } = &self.gesture else {
+            return true;
+        };
+        let (dx, dy) = (f32::from(position.x - insert.from.x), f32::from(position.y - insert.from.y));
         if dx.hypot(dy) < CLICK_SLOP {
             return false;
         }
-        let Some(pending) = self.pending_insert.take() else { return true };
-        if let Hit::Body(begin) = &pending.hit
+        let Gesture::Pending { insert, stroke } = mem::take(&mut self.gesture) else {
+            return true;
+        };
+        self.gesture = if let Hit::Body(begin) = &insert.hit
             && let Some(note) = begin.get(&self.chart.notes)
         {
             self.selection.clear();
             select_tree(note, begin, &mut self.selection);
             self.selection_by_toggle = false;
-            self.carry = Some(self.begin_carry(self.raw_pointer(pending.from)));
-        }
+            Gesture::Carry(self.begin_carry(self.raw_pointer(insert.from)))
+        } else if let Some(stroke) = stroke {
+            Gesture::Note(stroke)
+        } else {
+            Gesture::Held
+        };
         true
     }
 
@@ -4181,13 +4540,16 @@ impl Shell {
     /// Windows asks the view under the pointer for its cursor on every move, and the view under
     /// a drag is the one holding it, so while dragging both views show the drag's cursor.
     fn update_hover(&mut self, position: Point<Pixels>, modifiers: Modifiers, cx: &mut Context<Self>) {
-        let dragging = self.stroke.is_some()
-            || self.event_drag.is_some()
-            || self.carry.is_some()
-            || self.stretch.is_some()
-            || self.image_drag.is_some()
-            || self.marquee.is_some()
-            || self.curved_drag.is_some();
+        let dragging = matches!(
+            self.gesture,
+            Gesture::Note(_)
+                | Gesture::Event { .. }
+                | Gesture::Carry(_)
+                | Gesture::Stretch(_)
+                | Gesture::Image(_)
+                | Gesture::Marquee(_)
+                | Gesture::Curved(_)
+        );
         let mut changed = false;
         if self.shift_held != modifiers.shift {
             self.shift_held = modifiers.shift;
@@ -4224,13 +4586,13 @@ impl Shell {
                 changed = true;
             }
         }
-        let ghost = if !dragging
+        let ghost = if matches!(self.gesture, Gesture::Idle)
             && !self.playing()
             && self.preset_placer.is_none()
             && self.settings.ghost_note
             && self.tool == Tool::Pen
         {
-            self.compute_ghost_note(position)
+            self.compute_ghost_note(position, modifiers)
         } else {
             None
         };
@@ -4243,29 +4605,51 @@ impl Shell {
         }
     }
 
-    /// Computes the hovered ghost preview note when `position` lies over the active note lanes.
-    fn compute_ghost_note(&self, position: Point<Pixels>) -> Option<timeline::GhostNote> {
-        if !self.view_bounds.get().contains(&position) {
+    /// The note a Pen click at `position` with `modifiers` held would create, to show under the
+    /// pointer; `None` wherever the click would do anything else.
+    ///
+    /// It asks the press's own questions in the press's order (see [`Self::on_view_down`]) and
+    /// then [`pen::preview`], which shares [`pen::place`]'s rounding, clamping and fitting, so
+    /// the ghost is exactly the note the click leaves.
+    fn compute_ghost_note(&self, position: Point<Pixels>, modifiers: Modifiers) -> Option<timeline::GhostNote> {
+        if !self.view_bounds.get().contains(&position)
+            || modifiers.control
+            || modifiers.alt
+            || !self.curved_slides.is_empty()
+        {
             return None;
         }
-        let (x, _) = self.view_pixel(position);
+        let (x, y) = self.view_pixel(position);
         let layout = self.layout();
-        if x < layout.lanes.0 || x > layout.lanes.1 {
+        if !(layout.field.0..=layout.field.1).contains(&x) {
             return None;
         }
-        let (lane, tick) = self.pointer(position);
-        ghost_note_for(self.note_type, self.note_width, lane, tick, self.snap)
+        let found = self.hit_at(position, false);
+        let takes = match &found {
+            None => self.selection.is_empty(),
+            Some(Hit::Note(_)) => true,
+            Some(Hit::Body(_)) => !(modifiers.shift && self.on_air_crush(found.as_ref())),
+            Some(_) => false,
+        };
+        if !takes || !pen::applies(self.note_type, &self.chart, found.as_ref(), true) {
+            return None;
+        }
+        let (pen, lane, tick) = self.pen_target(found.as_ref(), (x, y));
+        pen::preview(&self.chart, &pen, found.as_ref(), lane, tick)
     }
 
     /// Left button released: selects what the drag went over (`FUN_1400a7ae0`).
     ///
     /// The Eraser then deletes the selection, or with nothing selected the note under the
     /// pointer (`FUN_1400aaa00`).
-    fn finish_marquee(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        let Some(marquee) = self.marquee.take() else { return };
+    fn finish_marquee(&mut self, marquee: Marquee, position: Point<Pixels>, cx: &mut Context<Self>) {
         self.selection_by_toggle = false;
+        self.fill_area = marquee.region().filter(|_| !marquee.erase);
         if let Some(region) = marquee.region() {
             let inside = select_marquee_notes(&self.chart, self.note_filter, region, marquee.each);
+            if self.fill_area.is_some() {
+                self.fill_area = Some(notes_bounds(&self.chart, &inside).unwrap_or(region));
+            }
             self.selection.extend(inside.iter().cloned());
         }
         if marquee.erase {
@@ -4286,6 +4670,7 @@ impl Shell {
     fn on_wheel(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let (control, shift) = (event.modifiers.control, event.modifiers.shift);
         // The platform turns a wheel with Shift held into a sideways one.
+        self.tab_switch_pending = false;
         let units = wheel_units(event.delta, shift);
         self.wheel += units as i32;
         if !control && !shift && !self.tab_held {
@@ -4306,16 +4691,16 @@ impl Shell {
             self.scroll_to(self.scroll + ticks);
         } else if self.wheel.abs() >= WHEEL_NOTCH {
             let up = mem::take(&mut self.wheel) > 0;
-            if control && !shift && self.brushing.is_some() {
+            if control && !shift && matches!(self.gesture, Gesture::Brush(_)) {
                 self.note_width = (self.note_width + if up { 1 } else { -1 }).clamp(1, FIELD_LANES);
             } else if control && !shift {
                 if !self.resize_dragged_note_width(up) {
                     self.zoom_about(event.position, up);
                     // A box the Select tool is dragging out follows the pointer at the new
                     // zoom, so it keeps covering what it covered.
-                    if self.marquee.is_some() {
-                        let at = self.pointer(self.pointer_at);
-                        self.marquee = self.marquee.map(|marquee| Marquee { end: at, ..marquee });
+                    if let Gesture::Marquee(marquee) = self.gesture {
+                        let end = self.pointer(self.pointer_at);
+                        self.gesture = Gesture::Marquee(Marquee { end, ..marquee });
                     }
                 }
             } else if !control && shift {
@@ -4332,7 +4717,9 @@ impl Shell {
     /// `Ctrl + Mouse Wheel` while dragging a note (`FUN_1400e3060` lines 335-452): resizes the
     /// dragged note's width by +/-1 lane. Returns `true` if a note drag handled the wheel event.
     fn resize_dragged_note_width(&mut self, wider: bool) -> bool {
-        let Some(stroke) = &mut self.stroke else { return false };
+        let Gesture::Note(stroke) = &mut self.gesture else {
+            return false;
+        };
         let Some((cur_x, cur_width, is_slide_begin)) = stroke.note.get(&self.chart.notes).map(|n| {
             (
                 n.x,
@@ -4377,7 +4764,7 @@ impl Shell {
 
     /// The chart view, or the two views and the bar between them while split.
     fn render_timeline(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let (Some(split), Some((left, right))) = (self.split.as_ref(), self.columns(window)) else {
+        let (Some(split), Some((left, right))) = (self.split.as_ref(), self.columns()) else {
             return self.render_view(None, window, cx).flex_1();
         };
         let (left_pane, right_pane) = if split.right_active {
@@ -4388,7 +4775,7 @@ impl Shell {
         // Each view has its own border; the gap between them is the bar, a hairline that
         // lights up under the pointer.
         let border = split::BORDER as f32;
-        let ui = crate::kit::ui();
+        let ui = crate::design::ui();
         let bar = div()
             .id("split-bar")
             .absolute()
@@ -4405,8 +4792,8 @@ impl Shell {
             .active(|bar| bar.bg(ui.pressed))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    this.on_bar_down(event.click_count, window);
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.on_bar_down(event.click_count);
                     cx.notify();
                 }),
             );
@@ -4451,9 +4838,12 @@ impl Shell {
             Some(pane) => (&pane.selection, pane.zoom, pane.scroll, self.line_tick_at(pane.cursor), &pane.view_bounds),
         };
         let selection = selection.clone();
-        let marquee = self.marquee.filter(|m| active && m.region().is_some()).map(|m| [m.start, m.end]);
-        let drag = match self.carry {
-            Some(carry) if active => Drag { lanes: carry.by.0, ticks: carry.by.1, ..Drag::default() },
+        let marquee = match self.gesture {
+            Gesture::Marquee(m) if active && m.region().is_some() => Some([m.start, m.end]),
+            _ => None,
+        };
+        let drag = match self.gesture {
+            Gesture::Carry(carry) if active => Drag { lanes: carry.by.0, ticks: carry.by.1, ..Drag::default() },
             _ => Drag::default(),
         };
         let layout = self.layout_in(view_bounds.get(), zoom, scroll);
@@ -4481,8 +4871,10 @@ impl Shell {
         let hidden: Rc<[ObjectId]> = self.curved_slides.hidden().into();
         let preset_preview =
             active.then(|| self.preset_placer.as_ref().map(|p| self.build_preset_preview(p))).flatten();
-        let ghosts: BrushGhosts = match (&self.brush_preview, active) {
-            (Some((_, ghosts)), true) => Rc::clone(ghosts),
+        let ghosts: BrushGhosts = match &self.gesture {
+            Gesture::Brush(brushing) if active => {
+                brushing.preview.as_ref().map_or_else(|| Rc::from([]), |(_, ghosts)| Rc::clone(ghosts))
+            }
             _ => Rc::from([]),
         };
         let note_index = self.note_index();
@@ -4534,13 +4926,13 @@ impl Shell {
             active.then(|| self.render_preset_placer_hud(cx).or_else(|| self.render_curved_slide_hud(cx))).flatten();
         let view_div = div()
             .min_h_0()
-            .rounded(px(crate::kit::radius::OVERLAY))
             .overflow_hidden()
             .relative()
             .bg(crate::palette::colorref(crate::palette::BACKGROUND, 1.0))
             .cursor(style)
-            .child(div().relative().size_full().overflow_hidden().child(view.size_full()).children(icons).children(hud))
-            .children(crate::kit::sheet_corners());
+            .child(
+                div().relative().size_full().overflow_hidden().child(view.size_full()).children(icons).children(hud),
+            );
         if active {
             view_div
                 .on_scroll(cx.listener(Self::on_wheel))
@@ -4575,7 +4967,7 @@ impl Shell {
             .flat_map(|slide| timeline::curved_slide_icons(slide, layout).collect::<Vec<_>>())
             .filter_map(|(id, (x, y))| {
                 let icon = self.menu_icon(id)?;
-                let color = crate::kit::ui().text.to_rgb();
+                let color = crate::design::ui().text.to_rgb();
                 Some(icon.render(false, color).absolute().left(px(x as f32)).top(px(y as f32)))
             })
             .collect()
@@ -4588,7 +4980,7 @@ impl Shell {
         cx: &mut Context<Self>,
         on_click: impl Fn(&mut Self) + 'static,
     ) -> gpui::Stateful<Div> {
-        use crate::kit::{radius, size, ui};
+        use crate::design::{radius, size, ui};
         let ui = ui();
         div()
             .id(SharedString::from(format!("hud-{label}")))
@@ -4599,8 +4991,8 @@ impl Shell {
             .whitespace_nowrap()
             .rounded(px(radius::CONTROL))
             .border_1()
-            .border_color(if active { ui.accent } else { ui.border_strong })
-            .bg(if active { ui.accent_subtle } else { ui.interactive })
+            .border_color(ui.border_strong)
+            .bg(if active { ui.focus } else { ui.interactive })
             .type_meta()
             .text_color(ui.text)
             .cursor_pointer()
@@ -4731,10 +5123,10 @@ impl Shell {
         Some(Self::hud_anchor(bar))
     }
 
-    /// The floating bar of a HUD: an overlay surface with a hairline, the kit's overlay radius and
+    /// The floating bar of a HUD: an overlay surface with a hairline, the overlay radius and
     /// shadow, which keeps presses from reaching the chart view under it.
     fn hud_bar() -> Div {
-        use crate::kit::{radius, ui};
+        use crate::design::{radius, ui};
         div()
             .flex()
             .items_center()
@@ -4825,11 +5217,7 @@ impl Shell {
             .child(pill("Flip (H)".to_string(), false, "h", false, cx))
             .child(pill("Reverse (V)".to_string(), false, "v", false, cx))
             .child(pill("Commit (↵)".to_string(), true, "enter", false, cx))
-            .child(Self::hud_pill("Cancel (Esc)".to_string(), false, cx, |this| {
-                this.curved_slides.take();
-                this.curved_drag = None;
-                this.curved_group = None;
-            }));
+            .child(Self::hud_pill("Cancel (Esc)".to_string(), false, cx, Self::drop_curved_slides));
 
         Some(Self::hud_anchor(bar.flex_wrap()))
     }
@@ -4844,6 +5232,7 @@ impl Focusable for Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.advance_playback_frame(window);
+        self.menu.max_height = window.viewport_size().height - px(menubar::BAR_HEIGHT + 16.);
         let popup_key = if let Some(index) = self.menu.open_index() {
             Some(toolbar::PopupKey::TopMenu(index))
         } else if let Some(combo) = self.combo {
@@ -4855,8 +5244,11 @@ impl Render for Shell {
         } else {
             None
         };
-        self.ui_motion.sync(self.note_type, self.tool, popup_key, window, cx);
-        let title = self.title();
+        self.ui_motion.sync(self.note_type, self.tool, popup_key, window);
+        if self.game == Game::Sekai {
+            self.sekai.update(cx, |sekai, cx| sekai.prepare(window, cx));
+        }
+        let title = self.title(cx);
         if title != self.shown_title {
             window.set_window_title(&title);
             self.shown_title = title;
@@ -4877,18 +5269,11 @@ impl Render for Shell {
             .size_full()
             .flex()
             .flex_col()
-            .bg(crate::kit::ui().base)
+            .bg(crate::design::ui().base)
             .type_body()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
-            .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, cx| {
-                if event.keystroke.key == TAB {
-                    this.tab_held = false;
-                }
-                if this.umiguri_key_up(&event.keystroke) {
-                    cx.notify();
-                }
-            }))
+            .on_key_up(cx.listener(Self::on_key_up))
             // On the whole window, so that a drag goes on outside the chart view.
             .on_mouse_move(cx.listener(Self::on_drag))
             .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
@@ -4897,13 +5282,11 @@ impl Render for Shell {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseUpEvent, window, cx| {
-                    if this.finish_bar(window) {
+                    if this.finish_bar() {
                         cx.notify();
                     }
-                    let click = this.event_click.take();
-                    this.on_up(event.position, cx);
                     // An event label clicked without a drag opens its dialog.
-                    if let Some((object, _)) = click {
+                    if let Some(object) = this.on_up(event.position, cx) {
                         this.open_event_dialog(&object, window, cx);
                         cx.notify();
                     }
@@ -4913,18 +5296,19 @@ impl Render for Shell {
             // list, a dialog); one over them still ends the drag, else its press stays open.
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, event: &MouseUpEvent, window, cx| {
-                    if this.finish_bar(window) {
+                cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                    if this.finish_bar() {
                         cx.notify();
                     }
                     if this.any_drag_active() {
-                        this.event_click = None;
                         this.on_up(event.position, cx);
                     }
                 }),
             )
-            .on_drop(cx.listener(|_this, paths: &ExternalPaths, window, cx| {
-                if let Some(path) = dropped_chart_path(paths.paths()) {
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                if let Some(level) = paths.paths().iter().find(|path| crate::sekai::is_level(path)) {
+                    this.open_level(level.clone(), window, cx);
+                } else if let Some(path) = dropped_chart_path(paths.paths()) {
                     cx.spawn_in(window, async move |this, cx| {
                         Self::open_external_path(this, cx, path).await;
                     })
@@ -4933,7 +5317,7 @@ impl Render for Shell {
             }))
             .child(self.render_top_chrome(cx))
             .child(self.render_dock(window, cx))
-            .when(self.status_bar, |root| root.child(self.render_status_bar()))
+            .when(self.status_bar, |root| root.child(self.render_status_bar(cx)))
             .children(self.render_menu_dismiss(cx))
             .children(self.render_attribute_menu(cx))
             .children(self.render_context_menu(cx))
@@ -4948,7 +5332,7 @@ enum Icon {
     /// The `index`th of the `count` images of a toolbar bitmap.
     Bitmap(Arc<Image>, usize, usize),
     /// A Lucide icon ([`crate::icons`]).
-    Lucide(gpui::assets::IconName),
+    Lucide(crate::icons::IconName),
 }
 
 impl Icon {
@@ -5264,6 +5648,29 @@ fn select_all_notes(chart: &Chart, filter: NoteFilter) -> Selection {
 
 /// Drag-select marquee: the notes passing `filter` inside `region`; event labels are never
 /// selected.
+/// The lanes and ticks the notes of `selection` span, as the selection frame shows them, or
+/// `None` when it holds no note. Fill Area with Slide fills this rather than the raw drag.
+fn notes_bounds(chart: &Chart, selection: &Selection) -> Option<ops::Region> {
+    selection
+        .iter()
+        .filter_map(|object| match object {
+            Object::Note(path) => path.get(&chart.notes),
+            _ => None,
+        })
+        .flat_map(|note| {
+            let mut stack = vec![note];
+            std::iter::from_fn(move || {
+                let note = stack.pop()?;
+                stack.extend(&note.children);
+                Some(ops::Region { lanes: (note.x, note.x + note.width), ticks: (note.tick, note.tick) })
+            })
+        })
+        .reduce(|a, b| ops::Region {
+            lanes: (a.lanes.0.min(b.lanes.0), a.lanes.1.max(b.lanes.1)),
+            ticks: (a.ticks.0.min(b.ticks.0), a.ticks.1.max(b.ticks.1)),
+        })
+}
+
 fn select_marquee_notes(chart: &Chart, filter: NoteFilter, region: ops::Region, each: bool) -> Selection {
     ops::select_region(chart, |kind| filter.shows(kind), region, each)
 }
@@ -5305,17 +5712,10 @@ fn brush_blocking(chart: &Chart, stamp: &brush::Stamp) -> BrushBlocking {
     if short.is_empty() { BrushBlocking::Free } else { BrushBlocking::Short(short) }
 }
 
-/// Computes the snapped translucent preview note for `GhostNote` (`settings.ghost_note`).
-fn ghost_note_for(note_type: NoteType, width: i32, lane: f32, tick: i32, snap: i32) -> Option<timeline::GhostNote> {
+/// The kind and AIR direction a brush ghost of `note_type` is drawn as.
+fn ghost_look(note_type: NoteType) -> (NoteKind, margrete_model::Direction) {
     use margrete_model::Direction;
-    if tick < 0 {
-        return None;
-    }
-    let step = snap.max(1);
-    let snapped_tick = (tick / step) * step;
-    let width = width.clamp(1, FIELD_LANES);
-    let x = (lane.floor() as i32 - width / 2).clamp(0, FIELD_LANES - width);
-    let (kind, direction) = match note_type {
+    match note_type {
         NoteType::Tap => (NoteKind::Tap, Direction::None),
         NoteType::ExTap => (NoteKind::ExTap, Direction::None),
         NoteType::Flick => (NoteKind::Flick, Direction::None),
@@ -5331,8 +5731,7 @@ fn ghost_note_for(note_type: NoteType, width: i32, lane: f32, tick: i32, snap: i
         NoteType::AirSlide | NoteType::AirSlideControl => (NoteKind::AirSlide, Direction::None),
         NoteType::AirCrush | NoteType::AirCrushControl => (NoteKind::AirCrush, Direction::None),
         NoteType::Damage => (NoteKind::Damage, Direction::None),
-    };
-    Some(timeline::GhostNote { kind, direction, x, width, tick: snapped_tick })
+    }
 }
 
 /// Picks the first chart file (`.mgxc`, `.ugc`, or `.sus`) from a list of dropped paths.
@@ -5590,9 +5989,11 @@ mod tests {
         assert_eq!(accelerator(&keystroke("8", Some("8"), false, false)), Some(32800));
         assert_eq!(accelerator(&keystroke("0", Some("0"), false, false)), Some(32802));
         assert_eq!(accelerator(&keystroke("i", Some("i"), false, false)), Some(32811));
-        // P, E and A on their own pick the Pen, Eraser and Attribute tools; Ctrl+A stays Select All.
+        // E (and P), D and A on their own pick the Pen, Eraser and Attribute tools; Ctrl+A stays
+        // Select All.
         assert_eq!(accelerator(&keystroke("p", Some("p"), false, false)), Some(32790));
-        assert_eq!(accelerator(&keystroke("e", Some("e"), false, false)), Some(32792));
+        assert_eq!(accelerator(&keystroke("e", Some("e"), false, false)), Some(32790));
+        assert_eq!(accelerator(&keystroke("d", Some("d"), false, false)), Some(32792));
         assert_eq!(accelerator(&keystroke("a", Some("a"), false, false)), Some(32837));
         assert_eq!(accelerator(&keystroke("s", Some("s"), false, false)), Some(32791));
         assert_eq!(accelerator(&keystroke("2", Some("2"), true, false)), Some(32791));
@@ -5897,24 +6298,14 @@ mod tests {
     }
 
     #[test]
-    fn ghost_note_for_snaps_tick_clamps_lane_and_maps_types() {
+    fn ghost_look_maps_types() {
         use margrete_model::{Direction, NoteKind};
 
         use crate::pen::NoteType;
 
-        let ghost = super::ghost_note_for(NoteType::Tap, 4, 0.2, 500, 240).expect("valid ghost");
-        assert_eq!(ghost.kind, NoteKind::Tap);
-        assert_eq!(ghost.x, 0);
-        assert_eq!(ghost.width, 4);
-        assert_eq!(ghost.tick, 480);
-
-        let air = super::ghost_note_for(NoteType::AirDownRight, 4, 15.9, 1000, 480).expect("valid air ghost");
-        assert_eq!(air.kind, NoteKind::Air);
-        assert_eq!(air.direction, Direction::DownRight);
-        assert_eq!(air.x, 12);
-        assert_eq!(air.tick, 960);
-
-        assert_eq!(super::ghost_note_for(NoteType::Tap, 4, 4.0, -10, 240), None);
+        assert_eq!(super::ghost_look(NoteType::Tap), (NoteKind::Tap, Direction::None));
+        assert_eq!(super::ghost_look(NoteType::AirDownRight), (NoteKind::Air, Direction::DownRight));
+        assert_eq!(super::ghost_look(NoteType::SlideStep), (NoteKind::Slide, Direction::None));
     }
 
     #[test]

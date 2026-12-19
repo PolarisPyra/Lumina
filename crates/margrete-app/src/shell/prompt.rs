@@ -1,25 +1,22 @@
-//! Margrete's prompt for GPUI's `Window::prompt`: a kit-styled alert dialog for the questions
+//! Margrete's prompt for GPUI's `Window::prompt`: an alert dialog for the questions
 //! that need a real answer, such as whether to save a modified chart.
 //!
 //! It replaces GPUI's plain fallback so prompts match the chrome: a scrim over the window, an
-//! overlay panel with the message, its detail, an icon for the level and the kit's buttons. It
+//! overlay panel with the message, its detail, an icon for the level and action buttons. It
 //! answers clicks and the keyboard at once (`Enter` the highlighted button, `Esc` the cancel
 //! answer, `Left`/`Right`/`Tab` move the highlight, and the `S`/`Y`/`N`/`C` mnemonics of the
 //! three-button save question), and keeps pointer events from reaching the chart view
-//! underneath. Notices that only need acknowledging are toasts (`crate::kit::toast`) instead.
+//! underneath. Notices that only need acknowledging are toasts (`crate::design::toast`) instead.
 
 // Rust guideline compliant 2026-11-28
 
-use gpui::assets::IconName;
-use gpui::component::button::{Button, ButtonVariants as _};
-use gpui::component::dialog::DialogFooter;
-use gpui::component::{ActiveTheme as _, Icon, h_flex, v_flex};
+use crate::icons::IconName;
 use gpui::{
     App, AppContext as _, EventEmitter, FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton, PromptButton,
     PromptHandle, PromptLevel, PromptResponse, RenderablePromptHandle, Window, div, prelude::*, px,
 };
 
-use crate::kit::{ActionButton as _, TypeScale as _, radius, size, ui};
+use crate::design::{TypeScale as _, radius, size, ui};
 
 /// Registers Margrete's prompt renderer with [`App::set_prompt_builder`].
 pub(crate) fn build(
@@ -58,7 +55,7 @@ fn default_index(actions: &[PromptButton]) -> usize {
 }
 
 /// The buttons from left to right: the cancel answer first, then the others from the last to
-/// the first, so the default answer sits at the right edge as the kit's footers place the
+/// the first, so the default answer sits at the right edge as other dialogs place the
 /// primary button.
 fn display_order(actions: &[PromptButton]) -> Vec<usize> {
     let cancel = cancel_index(actions);
@@ -143,7 +140,7 @@ impl Focusable for Prompt {
 impl Render for Prompt {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (icon, tint) = self.icon();
-        let body = h_flex()
+        let body = crate::chrome::row()
             .items_start()
             .gap_3()
             .child(
@@ -153,10 +150,10 @@ impl Render for Prompt {
                     .flex()
                     .items_center()
                     .text_color(tint)
-                    .child(Icon::new(icon).size(px(size::ICON))),
+                    .child(gpui::svg().path(icon.path()).text_color(tint).size(px(size::ICON))),
             )
             .child(
-                v_flex()
+                crate::chrome::column()
                     .flex_1()
                     .min_w_0()
                     .gap_1()
@@ -164,13 +161,23 @@ impl Render for Prompt {
                     .children(self.detail.clone().map(|detail| div().type_meta().child(detail))),
             );
         let buttons = self.order.iter().map(|&ix| {
-            let button = Button::new(("prompt-action", ix))
-                .action()
-                .label(self.actions[ix].label().clone())
-                .on_click(cx.listener(move |this, _, _, cx| this.choose(ix, cx)));
-            if ix == self.selected { button.primary() } else { button }
+            let primary = ix == self.selected;
+            crate::chrome::row()
+                .id(("prompt-action", ix))
+                .justify_center()
+                .h(px(size::FIELD))
+                .min_w(px(size::ACTION_MIN_W))
+                .px_4()
+                .rounded(px(radius::CONTROL))
+                .cursor_pointer()
+                .text_color(if primary { ui().on_accent } else { ui().text })
+                .bg(if primary { ui().accent } else { ui().interactive })
+                .hover(move |style| style.bg(if primary { ui().accent_hover } else { ui().hover }))
+                .active(move |style| style.bg(if primary { ui().accent_pressed } else { ui().pressed }))
+                .child(self.actions[ix].label().clone())
+                .on_click(cx.listener(move |this, _, _, cx| this.choose(ix, cx)))
         });
-        let panel = v_flex()
+        let panel = crate::chrome::column()
             .id("prompt")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
@@ -182,13 +189,11 @@ impl Render for Prompt {
             .border_color(ui().border_strong)
             .rounded(px(radius::OVERLAY))
             .shadow_xl()
-            // The prompt is drawn above the window's root, outside the kit's `Root`, so it sets
-            // the theme's font itself.
-            .font_family(cx.theme().font_family.clone())
+            .font_family(crate::fonts::UI_FONT)
             .type_body()
             .cursor_default()
             .child(body)
-            .child(DialogFooter::new().children(buttons));
+            .child(crate::chrome::footer().children(buttons));
         div()
             .size_full()
             .absolute()

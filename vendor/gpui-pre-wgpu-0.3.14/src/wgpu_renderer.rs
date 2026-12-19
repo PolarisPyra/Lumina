@@ -49,9 +49,6 @@ const SUBPIXEL_SHADERS: &str = concat!(
 /// Retained-mesh shader (margrete mesh patch). Its own module, the same for every backend.
 const MESH_SHADER: &str = include_str!("mesh.wgsl");
 
-/// Mesh textures not drawn for this long are freed (margrete mesh patch).
-const MESH_TEXTURE_IDLE_SECONDS: f64 = 5.0;
-
 const _: () = assert!(std::mem::size_of::<MeshVertex>() == 80);
 
 fn least_common_multiple(left: u64, right: u64) -> u64 {
@@ -137,7 +134,7 @@ struct MeshTextureEntry {
     width: u32,
     height: u32,
     levels: u32,
-    last_used: f64,
+    owner: std::sync::Weak<MeshTexture>,
     /// Texture and sampler bind groups, one per sampler this texture is drawn with.
     bind_groups: FxHashMap<MeshSamplerKey, wgpu::BindGroup>,
 }
@@ -177,29 +174,14 @@ struct MeshFrame {
     calls: Vec<MeshCall>,
 }
 
-/// Seconds on a monotonic clock, for mesh texture idle times.
-fn mesh_clock_seconds() -> f64 {
-    #[cfg(target_family = "wasm")]
-    {
-        js_sys::Date::now() / 1000.0
-    }
-    #[cfg(not(target_family = "wasm"))]
-    {
-        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-        START
-            .get_or_init(std::time::Instant::now)
-            .elapsed()
-            .as_secs_f64()
-    }
-}
-
 /// Creates a texture from `levels` (level 0 first) and queues the uploads of its pixels.
-/// Levels whose size or byte length does not match the halving chain are dropped.
+/// Levels whose size or byte length does not match the halving chain are dropped. The texture
+/// stays resident while `owner` is alive.
 fn create_mesh_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     levels: &[MeshMip],
-    now: f64,
+    owner: std::sync::Weak<MeshTexture>,
 ) -> Option<MeshTextureEntry> {
     let base = levels.first()?;
     let max_size = device.limits().max_texture_dimension_2d;
@@ -262,7 +244,7 @@ fn create_mesh_texture(
         width: base.width,
         height: base.height,
         levels: count as u32,
-        last_used: now,
+        owner,
         bind_groups: FxHashMap::default(),
     })
 }
@@ -2034,25 +2016,25 @@ impl WgpuRendererCore {
         }
     }
 
-    /// Frees idle mesh textures, uploads the textures the scene's meshes reference for the
-    /// first time, and writes this frame's mesh vertices and per-draw parameters.
+    /// Frees the textures of dropped [`MeshTexture`]s, uploads the textures the scene's meshes
+    /// reference for the first time, and writes this frame's mesh vertices and per-draw
+    /// parameters.
     fn prepare_meshes(&mut self, scene: &Scene, size: Size<DevicePixels>) -> MeshFrame {
-        let now = mesh_clock_seconds();
         let resources = &mut self.resources;
         let meshes = &mut resources.meshes;
         let mut missing: Vec<&Arc<MeshTexture>> = Vec::new();
         for mesh in &scene.meshes {
             for texture in mesh.data.draws.iter().filter_map(|draw| draw.texture.as_ref()) {
-                if let Some(entry) = meshes.textures.get_mut(&texture.id()) {
-                    entry.last_used = now;
-                } else if !missing.iter().any(|other| other.id() == texture.id()) {
+                if !meshes.textures.contains_key(&texture.id())
+                    && !missing.iter().any(|other| other.id() == texture.id())
+                {
                     missing.push(texture);
                 }
             }
         }
         meshes
             .textures
-            .retain(|_, entry| now - entry.last_used < MESH_TEXTURE_IDLE_SECONDS);
+            .retain(|_, entry| entry.owner.strong_count() > 0);
 
         let mut frame = MeshFrame::default();
         if scene.meshes.is_empty() {
@@ -2066,10 +2048,10 @@ impl WgpuRendererCore {
                 height: 1,
                 rgba: vec![255; 4],
             }];
-            meshes.white = create_mesh_texture(device, queue, &white, now);
+            meshes.white = create_mesh_texture(device, queue, &white, std::sync::Weak::new());
         }
         for texture in missing {
-            match create_mesh_texture(device, queue, &texture.load(), now) {
+            match create_mesh_texture(device, queue, &texture.load(), Arc::downgrade(texture)) {
                 Some(entry) => {
                     meshes.textures.insert(texture.id(), entry);
                 }

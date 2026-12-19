@@ -1,79 +1,120 @@
-//! The icons of the program: Lucide, the kit's own family, at one size and stroke everywhere.
-//!
-//! [`command_icon`] gives the icon of a menu or toolbar command. The SVGs are the ones
-//! `gpui-kit-assets` bundles (Lucide, ISC license); [`Assets`] embeds only the icons the program
-//! names in [`ExtraIcons`] on top of the kit's default component icons.
+//! Margrete commands and embedded Lucide 1.94.0 icons.
 
-// Rust guideline compliant 2026-11-28
+// Rust guideline compliant 2026-10-09
 
+use gpui::{AssetSource, SharedString};
+use rust_embed::RustEmbed;
 use std::borrow::Cow;
 
-use gpui::assets::{IconName, icon_assets};
-use gpui::{AssetSource, SharedString};
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IconName {
+    AppWindow,
+    AudioWaveform,
+    Bookmark,
+    Check,
+    ChevronDown,
+    ChevronRight,
+    ChevronUp,
+    CircleAlert,
+    CircleQuestionMark,
+    CircleX,
+    ClipboardPaste,
+    Copy,
+    Eraser,
+    ExternalLink,
+    FileOutput,
+    FilePlus,
+    FlipHorizontal2,
+    FlipVertical2,
+    FolderOpen,
+    Gauge,
+    Ghost,
+    GripVertical,
+    Info,
+    LayoutDashboard,
+    ListChecks,
+    Minus,
+    Music,
+    Pencil,
+    Play,
+    Plus,
+    Puzzle,
+    Redo2,
+    RotateCw,
+    Save,
+    Scissors,
+    ScrollText,
+    Settings,
+    SlidersHorizontal,
+    Sparkles,
+    SquareDashedMousePointer,
+    Tag,
+    Trash,
+    TriangleAlert,
+    Undo2,
+    Volume2,
+    VolumeX,
+    X,
+    ZoomIn,
+    ZoomOut,
+}
 
-icon_assets!(
-    ExtraIcons,
-    [
-        AppWindow,
-        AudioWaveform,
-        Bookmark,
-        BookmarkPlus,
-        Check,
-        ChevronDown,
-        CircleAlert,
-        CircleQuestionMark,
-        CircleX,
-        ClipboardPaste,
-        Columns2,
-        Copy,
-        Eraser,
-        FileCode,
-        FileOutput,
-        FilePlus,
-        FlipHorizontal2,
-        FlipVertical2,
-        FolderOpen,
-        Gauge,
-        Image,
-        Inbox,
-        Info,
-        Layers,
-        ListChecks,
-        ListMusic,
-        Minus,
-        MousePointer2,
-        Music,
-        Paintbrush,
-        Pencil,
-        Pin,
-        PinOff,
-        Play,
-        Plus,
-        Puzzle,
-        Redo2,
-        RotateCw,
-        Save,
-        Scissors,
-        ScrollText,
-        Search,
-        Settings,
-        SlidersHorizontal,
-        Spline,
-        SquareDashedMousePointer,
-        SquarePen,
-        Tag,
-        Timer,
-        Trash,
-        TriangleAlert,
-        Undo2,
-        Volume2,
-        VolumeX,
-        WandSparkles,
-        X,
-        ZoomIn,
-        ZoomOut,
-    ]
-);
+impl IconName {
+    pub fn path(self) -> SharedString {
+        match self {
+            Self::AppWindow => "icons/app-window.svg",
+            Self::AudioWaveform => "icons/audio-waveform.svg",
+            Self::Bookmark => "icons/bookmark.svg",
+            Self::Check => "icons/check.svg",
+            Self::ChevronDown => "icons/chevron-down.svg",
+            Self::ChevronRight => "icons/chevron-right.svg",
+            Self::ChevronUp => "icons/chevron-up.svg",
+            Self::CircleAlert => "icons/circle-alert.svg",
+            Self::CircleQuestionMark => "icons/circle-question-mark.svg",
+            Self::CircleX => "icons/circle-x.svg",
+            Self::ClipboardPaste => "icons/clipboard-paste.svg",
+            Self::Copy => "icons/copy.svg",
+            Self::Eraser => "icons/eraser.svg",
+            Self::ExternalLink => "icons/external-link.svg",
+            Self::FileOutput => "icons/file-output.svg",
+            Self::FilePlus => "icons/file-plus.svg",
+            Self::FlipHorizontal2 => "icons/flip-horizontal-2.svg",
+            Self::FlipVertical2 => "icons/flip-vertical-2.svg",
+            Self::FolderOpen => "icons/folder-open.svg",
+            Self::Gauge => "icons/gauge.svg",
+            Self::Ghost => "icons/ghost.svg",
+            Self::GripVertical => "icons/grip-vertical.svg",
+            Self::Info => "icons/info.svg",
+            Self::LayoutDashboard => "icons/layout-dashboard.svg",
+            Self::ListChecks => "icons/list-checks.svg",
+            Self::Minus => "icons/minus.svg",
+            Self::Music => "icons/music.svg",
+            Self::Pencil => "icons/pencil.svg",
+            Self::Play => "icons/play.svg",
+            Self::Plus => "icons/plus.svg",
+            Self::Puzzle => "icons/puzzle.svg",
+            Self::Redo2 => "icons/redo-2.svg",
+            Self::RotateCw => "icons/rotate-cw.svg",
+            Self::Save => "icons/save.svg",
+            Self::Scissors => "icons/scissors.svg",
+            Self::ScrollText => "icons/scroll-text.svg",
+            Self::Settings => "icons/settings.svg",
+            Self::SlidersHorizontal => "icons/sliders-horizontal.svg",
+            Self::Sparkles => "icons/sparkles.svg",
+            Self::SquareDashedMousePointer => "icons/square-dashed-mouse-pointer.svg",
+            Self::Tag => "icons/tag.svg",
+            Self::Trash => "icons/trash.svg",
+            Self::TriangleAlert => "icons/triangle-alert.svg",
+            Self::Undo2 => "icons/undo-2.svg",
+            Self::Volume2 => "icons/volume-2.svg",
+            Self::VolumeX => "icons/volume-x.svg",
+            Self::X => "icons/x.svg",
+            Self::ZoomIn => "icons/zoom-in.svg",
+            Self::ZoomOut => "icons/zoom-out.svg",
+        }
+        .into()
+    }
+}
 
 /// Command id and icon of each command that has one.
 const COMMAND_ICONS: [(u16, IconName); 21] = [
@@ -105,24 +146,17 @@ pub fn command_icon(id: u16) -> Option<IconName> {
     COMMAND_ICONS.iter().find(|&&(command, _)| command == id).map(|&(_, icon)| icon)
 }
 
-/// The assets of the program: [`ExtraIcons`] over the kit's default component icons.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, RustEmbed)]
+#[folder = "assets/lucide/"]
 pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
-        match ExtraIcons.load(path)? {
-            Some(svg) => Ok(Some(svg)),
-            None => gpui::assets::Assets.load(path),
-        }
+        Ok(Self::get(path).map(|file| file.data))
     }
 
     fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
-        let mut all = gpui::assets::Assets.list(path)?;
-        all.extend(ExtraIcons.list(path)?);
-        all.sort();
-        all.dedup();
-        Ok(all)
+        Ok(Self::iter().filter(|p| p.starts_with(path)).map(|p| p.into_owned().into()).collect())
     }
 }
 

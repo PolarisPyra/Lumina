@@ -14,7 +14,7 @@ use margrete_model::{Chart, Direction, FIELD_LANES, LongAttr, MAX_AIR_HEIGHT, No
 
 use crate::hit::{Group, Hit};
 use crate::layout::Layout;
-use crate::timeline::{Drag, object_rect};
+use crate::timeline::{Drag, GhostNote, object_rect};
 use crate::view_cursor::ViewCursor;
 
 /// Width in lanes of the notes a new view creates (view state constructor near `1400b0f48`).
@@ -224,25 +224,6 @@ pub fn applies(note_type: NoteType, chart: &Chart, hit: Option<&Hit>, in_field: 
 ///
 /// Returns `None` when the note cannot be created; an AIR created or turned on the way stays.
 pub fn place(chart: &mut Chart, pen: &Pen, hit: Option<&Hit>, lane: f32, tick: i32) -> Option<NotePath> {
-    let (min, max) = if chart.meta.extended_field { (-FIELD_LANES, 2 * FIELD_LANES) } else { (0, FIELD_LANES) };
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_precision_loss,
-        reason = "lanes and widths are small numbers"
-    )]
-    let x = ((lane - pen.width as f32 * 0.5).round() as i32).clamp(min, max - 1);
-    let new = |kind, long_attr, direction, crush_interval| NewNote {
-        kind,
-        long_attr,
-        direction,
-        x,
-        width: pen.width,
-        tick: Tick(tick),
-        timeline: pen.timeline,
-        length: pen.snap,
-        crush_interval,
-        height: insert::DEFAULT_HEIGHT,
-    };
     let parent = hit.and_then(hit_note);
     if let Some(kind) = pen.note_type.air_long() {
         let parent = parent?;
@@ -252,20 +233,72 @@ pub fn place(chart: &mut Chart, pen: &Pen, hit: Option<&Hit>, lane: f32, tick: i
         } else if let Some(index) = under.children.iter().position(|child| child.kind == NoteKind::Air) {
             parent.child(index)
         } else {
-            // The AIR takes its place from the note it sits on.
-            let air = NewNote {
-                x: 0,
-                width: 0,
-                tick: Tick(0),
-                length: 0,
-                ..new(NoteKind::Air, LongAttr::None, Direction::Up, 0)
-            };
-            insert::insert(chart, &air, Some(parent))?
+            insert::insert(chart, &carried_air(pen), Some(parent))?
         };
         air.get_mut(&mut chart.notes)?.direction = Direction::Up;
-        return insert::insert(chart, &new(kind, LongAttr::Begin, Direction::None, 0), Some(&air));
+        return insert::insert(chart, &air_long_note(chart, pen, kind, lane, tick), Some(&air));
     }
-    let note = match pen.note_type {
+    let note = pen_note(chart, pen, lane, tick)?;
+    insert::insert(chart, &note, parent)
+}
+
+/// What a Pen click with `hit` under the pointer would create, without changing `chart`.
+///
+/// This is [`place`] dry: the same note at the same lanes and tick, so the ghost under the
+/// pointer shows exactly what a click leaves. An AIR-HOLD or AIR-SLIDE shows as its begin on
+/// the AIR it would hang from. `None` when [`place`] would create nothing.
+#[must_use]
+pub fn preview(chart: &Chart, pen: &Pen, hit: Option<&Hit>, lane: f32, tick: i32) -> Option<GhostNote> {
+    let parent = hit.and_then(hit_note);
+    if let Some(kind) = pen.note_type.air_long() {
+        let parent = parent?;
+        let under = parent.get(&chart.notes)?;
+        let air = if under.kind == NoteKind::Air {
+            Some(parent.clone())
+        } else {
+            under.children.iter().position(|child| child.kind == NoteKind::Air).map(|index| parent.child(index))
+        };
+        let new = air_long_note(chart, pen, kind, lane, tick);
+        let fit = match &air {
+            Some(air) => insert::footprint(chart, &new, Some(air))?,
+            // The AIR the click creates first sits on `parent` and has no long note yet.
+            None => insert::footprint(chart, &carried_air(pen), Some(parent))?,
+        };
+        return Some(GhostNote { kind, direction: Direction::None, x: fit.x, width: fit.width, tick: fit.tick.0 });
+    }
+    let new = pen_note(chart, pen, lane, tick)?;
+    let fit = insert::footprint(chart, &new, parent)?;
+    Some(GhostNote { kind: new.kind, direction: new.direction, x: fit.x, width: fit.width, tick: fit.tick.0 })
+}
+
+/// Leftmost lane of a note of the Pen's width centered on `lane`, kept in the field.
+fn left_lane(chart: &Chart, pen: &Pen, lane: f32) -> i32 {
+    let (min, max) = if chart.meta.extended_field { (-FIELD_LANES, 2 * FIELD_LANES) } else { (0, FIELD_LANES) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        reason = "lanes and widths are small numbers"
+    )]
+    let x = (lane - pen.width as f32 * 0.5).round() as i32;
+    x.clamp(min, max - 1)
+}
+
+/// The note a Pen click creates centered on `lane` at `tick`, for every type that stands on
+/// its own or on a ground note; `None` for a type with no such note.
+fn pen_note(chart: &Chart, pen: &Pen, lane: f32, tick: i32) -> Option<NewNote> {
+    let new = |kind, long_attr, direction, crush_interval| NewNote {
+        kind,
+        long_attr,
+        direction,
+        x: left_lane(chart, pen, lane),
+        width: pen.width,
+        tick: Tick(tick),
+        timeline: pen.timeline,
+        length: pen.snap,
+        crush_interval,
+        height: insert::DEFAULT_HEIGHT,
+    };
+    Some(match pen.note_type {
         NoteType::Tap => new(NoteKind::Tap, LongAttr::None, Direction::None, 0),
         NoteType::ExTap => new(NoteKind::ExTap, LongAttr::None, Direction::Up, 0),
         NoteType::Flick => new(NoteKind::Flick, LongAttr::None, Direction::Auto, 0),
@@ -275,8 +308,40 @@ pub fn place(chart: &mut Chart, pen: &Pen, hit: Option<&Hit>, lane: f32, tick: i
         NoteType::AirCrush => new(NoteKind::AirCrush, LongAttr::Begin, Direction::None, pen.snap),
         NoteType::AirCrushControl => new(NoteKind::AirCrush, LongAttr::Begin, Direction::None, 0),
         air => new(NoteKind::Air, LongAttr::None, air.air_direction()?, 0),
-    };
-    insert::insert(chart, &note, parent)
+    })
+}
+
+/// The begin of the AIR-HOLD or AIR-SLIDE of `kind` a Pen click hangs from an AIR.
+fn air_long_note(chart: &Chart, pen: &Pen, kind: NoteKind, lane: f32, tick: i32) -> NewNote {
+    NewNote {
+        kind,
+        long_attr: LongAttr::Begin,
+        direction: Direction::None,
+        x: left_lane(chart, pen, lane),
+        width: pen.width,
+        tick: Tick(tick),
+        timeline: pen.timeline,
+        length: pen.snap,
+        crush_interval: 0,
+        height: insert::DEFAULT_HEIGHT,
+    }
+}
+
+/// The upward AIR a Pen click creates under an AIR-HOLD or AIR-SLIDE; it takes its place from
+/// the note it sits on.
+fn carried_air(pen: &Pen) -> NewNote {
+    NewNote {
+        kind: NoteKind::Air,
+        long_attr: LongAttr::None,
+        direction: Direction::Up,
+        x: 0,
+        width: 0,
+        tick: Tick(0),
+        timeline: pen.timeline,
+        length: 0,
+        crush_interval: 0,
+        height: insert::DEFAULT_HEIGHT,
+    }
 }
 
 /// Adds a point to the long note that begins at `begin` and returns where it is (`FUN_1400a66b0`).
@@ -632,6 +697,63 @@ mod tests {
         slide.children.push(Note::new(NoteKind::Slide, LongAttr::End, Tick(960), 0, 4));
         chart.notes.push(slide);
         chart
+    }
+
+    /// Every note in `notes` and their children, as kind, role, lanes and tick.
+    fn flat(notes: &[Note], out: &mut Vec<(NoteKind, LongAttr, i32, i32, i32)>) {
+        for note in notes {
+            out.push((note.kind, note.long_attr, note.x, note.width, note.tick.0));
+            flat(&note.children, out);
+        }
+    }
+
+    #[test]
+    fn preview_is_exactly_what_place_creates() {
+        let types = [
+            NoteType::Tap,
+            NoteType::ExTap,
+            NoteType::Flick,
+            NoteType::Slide,
+            NoteType::SlideStep,
+            NoteType::Hold,
+            NoteType::AirUp,
+            NoteType::AirDownRight,
+            NoteType::AirHold,
+            NoteType::AirSlide,
+            NoteType::AirSlideControl,
+            NoteType::AirCrush,
+            NoteType::AirCrushControl,
+            NoteType::Damage,
+        ];
+        let hits = [None, Some(Hit::Note(NotePath::root(0))), Some(Hit::Body(NotePath::root(1)))];
+        for extended in [false, true] {
+            for note_type in types {
+                for width in [1, 3, 4, 16] {
+                    for lane in [-20.0, -0.4, 0.2, 5.6, 8.0, 14.5, 15.9, 40.0] {
+                        for hit in &hits {
+                            let mut chart = chart();
+                            chart.meta.extended_field = extended;
+                            let pen = Pen { width, ..pen(note_type) };
+                            let shown = preview(&chart, &pen, hit.as_ref(), lane, 720);
+                            let mut before = Vec::new();
+                            flat(&chart.notes, &mut before);
+                            let placed = place(&mut chart, &pen, hit.as_ref(), lane, 720);
+                            let mut after = Vec::new();
+                            flat(&chart.notes, &mut after);
+                            let case = format!("{note_type:?} width {width} lane {lane} {hit:?} extended {extended}");
+                            assert_eq!(shown.is_some(), placed.is_some(), "{case}");
+                            let Some(shown) = shown else { continue };
+                            let created = after.iter().any(|&(kind, long_attr, x, width, tick)| {
+                                !before.contains(&(kind, long_attr, x, width, tick))
+                                    && matches!(long_attr, LongAttr::None | LongAttr::Begin)
+                                    && (kind, x, width, tick) == (shown.kind, shown.x, shown.width, shown.tick)
+                            });
+                            assert!(created, "{case}: preview {shown:?} not among {after:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! File > Chart Property (command 32776): the chart property dialog (`CDialogChartProperty`,
-//! dialogs 106 "Basic Info" and 320 "Comments"), shown as a centred kit panel dialog with a tab bar, a
+//! dialogs 106 "Basic Info" and 320 "Comments"), shown as a centred panel dialog with a tab bar, a
 //! scrolling body and a footer that stays in view.
 //!
 //! - **Basic Info** (`CDialogChartProperty_General`, dialog 106, `FUN_140024370`): a form of six
@@ -29,18 +29,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use gpui::assets::IconName;
-use gpui::base::actions::Cancel;
-use gpui::component::button::{Button, ButtonVariants as _};
-use gpui::component::dialog::DialogFooter;
-use gpui::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui::component::scroll::ScrollableElement as _;
-use gpui::component::searchable_list::SearchableListItem;
-use gpui::component::select::{Select, SelectEvent, SelectState};
-use gpui::component::switch::Switch;
-use gpui::component::tab::{Tab as KitTab, TabBar};
-use gpui::component::{Icon, IndexPath, Sizable as _, h_flex, v_flex};
+use crate::button::Button;
+use crate::icons::IconName;
+use crate::input::{Input, InputEvent, InputState};
+use crate::select::{Select, SelectItem, SelectState, Selected};
+use crate::toggle::Toggle;
 use gpui::{
     AnyElement, App, Div, Entity, FocusHandle, Focusable, KeyDownEvent, PathPromptOptions, SharedString, Subscription,
     WeakEntity, Window, div, prelude::*, px,
@@ -49,8 +42,8 @@ use margrete_model::{Chart, ChartMeta, Difficulty, FIELD_LANES, Note};
 
 use super::playback::resolve_music_path;
 use super::{Shell, apply_tags_to_meta, stored_bgm_path, update_default_bpm_event};
+use crate::design::{self, Section, TypeScale as _, radius, size, ui};
 use crate::i18n;
-use crate::kit::{self, ActionButton as _, Section, TypeScale as _, radius, size, ui};
 use crate::palette;
 
 /// Dialog title (string 126, "Edit chart property").
@@ -727,19 +720,15 @@ pub(super) fn has_notes_outside_field(chart: &Chart) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ColorOption(&'static str);
 
-impl SearchableListItem for ColorOption {
+impl SelectItem for ColorOption {
     type Value = &'static str;
 
     fn title(&self) -> SharedString {
         self.0.into()
     }
 
-    fn display_title(&self) -> Option<AnyElement> {
-        Some(color_label(self.0).into_any_element())
-    }
-
-    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        color_label(self.0)
+    fn label(&self) -> AnyElement {
+        color_label(self.0).into_any_element()
     }
 
     fn value(&self) -> &Self::Value {
@@ -749,7 +738,7 @@ impl SearchableListItem for ColorOption {
 
 /// The name of a field line color after its swatch (none for `"Auto"`).
 fn color_label(name: &'static str) -> Div {
-    h_flex()
+    crate::chrome::row()
         .gap_2()
         .when_some(field_color_swatch(name), |d, color| {
             d.child(div().size_2().rounded_full().flex_shrink_0().bg(palette::colorref(palette::from_rgb(color), 1.0)))
@@ -770,9 +759,9 @@ fn color_options() -> Vec<ColorOption> {
 }
 
 /// The select of the `Difficulty` property.
-type DifficultySelect = SelectState<Vec<&'static str>>;
+type DifficultySelect = SelectState<&'static str>;
 /// The select of the `Field dividing line color` property.
-type ColorSelect = SelectState<Vec<ColorOption>>;
+type ColorSelect = SelectState<ColorOption>;
 
 /// The Chart Property dialog.
 ///
@@ -793,7 +782,7 @@ pub(super) struct PropertyDialog {
     /// Whether the difficulty select holds the extended field's choices.
     difficulty_extended: bool,
     field_color: Entity<ColorSelect>,
-    comment: Entity<TextareaState>,
+    comment: Entity<InputState>,
     /// The field being edited and its text when it got the focus, which Escape restores.
     editing: Option<(Prop, SharedString)>,
     scanned_bpm: Option<f64>,
@@ -841,26 +830,26 @@ impl PropertyDialog {
 
         let extended = draft.meta.extended_field;
         let options = difficulty_options(extended);
-        let selected = options.iter().position(|&label| label == draft.meta.difficulty.label()).map(IndexPath::new);
-        let difficulty = cx.new(|cx| SelectState::new(options, selected, window, cx));
+        let selected = options.iter().position(|&label| label == draft.meta.difficulty.label());
+        let difficulty = cx.new(|cx| SelectState::new(options, selected, cx));
         subscriptions.push(cx.subscribe_in(
             &difficulty,
             window,
-            |this, _, event: &SelectEvent<Vec<&'static str>>, window, cx| {
-                let SelectEvent::Confirm(Some(label)) = event else { return };
+            |this, _, event: &Selected<&'static str>, window, cx| {
+                let Selected(label) = event;
                 this.draft.set_prop(Prop::Difficulty, label);
                 this.after_change(window, cx);
             },
         ));
 
         let color = field_color_name(draft.meta.field_color_index);
-        let selected = FIELD_COLORS.iter().position(|&name| name == color).map(IndexPath::new);
-        let field_color = cx.new(|cx| SelectState::new(color_options(), selected, window, cx));
+        let selected = FIELD_COLORS.iter().position(|&name| name == color);
+        let field_color = cx.new(|cx| SelectState::new(color_options(), selected, cx));
         subscriptions.push(cx.subscribe_in(
             &field_color,
             window,
-            |this, _, event: &SelectEvent<Vec<ColorOption>>, window, cx| {
-                let SelectEvent::Confirm(Some(name)) = event else { return };
+            |this, _, event: &Selected<&'static str>, window, cx| {
+                let Selected(name) = event;
                 this.draft.set_prop(Prop::FieldLineColor, name);
                 this.after_change(window, cx);
             },
@@ -868,7 +857,8 @@ impl PropertyDialog {
 
         let comment_text = draft.meta.comment.replace("\r\n", "\n");
         let comment = cx.new(|cx| {
-            let mut state = TextareaState::new(window, cx)
+            let mut state = InputState::new(window, cx)
+                .multiline()
                 .placeholder(i18n::ui("Add chart comments or notes...", "譜面のコメントを入力..."));
             state.set_value(comment_text, window, cx);
             state
@@ -933,7 +923,7 @@ impl PropertyDialog {
                     state.update(cx, |state, cx| state.set_value(shown, window, cx));
                 }
             }
-            InputEvent::PressEnter { .. } => {}
+            InputEvent::PressEnter => {}
         }
         cx.notify();
     }
@@ -961,10 +951,10 @@ impl PropertyDialog {
         let label = self.draft.meta.difficulty.label();
         self.difficulty.update(cx, |select, cx| {
             if extended != self.difficulty_extended {
-                select.set_items(difficulty_options(extended), window, cx);
+                select.set_items(difficulty_options(extended), cx);
             }
             if select.selected_value() != Some(&label) {
-                select.set_selected_value(&label, window, cx);
+                select.set_selected_value(&label, cx);
             }
         });
         self.difficulty_extended = extended;
@@ -972,7 +962,7 @@ impl PropertyDialog {
         let color = field_color_name(self.draft.meta.field_color_index);
         self.field_color.update(cx, |select, cx| {
             if select.selected_value() != Some(&color) {
-                select.set_selected_value(&color, window, cx);
+                select.set_selected_value(&color, cx);
             }
         });
     }
@@ -1032,7 +1022,7 @@ impl PropertyDialog {
                 })
                 .ok();
         }
-        kit::close_dialog(window, cx);
+        design::close_dialog(window, cx);
     }
 
     /// Scans MusicBrainz Picard / audio tags from the currently configured BGM file (if it
@@ -1084,7 +1074,7 @@ impl PropertyDialog {
     }
 
     /// Escape (the dialog's Cancel action): restores the field being edited, or cancels.
-    fn on_cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((prop, original)) = self.editing.take() {
             if let Some(state) = self.input(prop).cloned() {
                 state.update(cx, |state, cx| state.set_value(original.clone(), window, cx));
@@ -1100,6 +1090,11 @@ impl PropertyDialog {
 
     /// Enter ends the edit of a field, or confirms when no control holds the focus.
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == "escape" {
+            self.on_cancel(window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if event.keystroke.key != "enter" {
             return;
         }
@@ -1114,14 +1109,12 @@ impl PropertyDialog {
         }
     }
 
-    fn render_tabs(&self, cx: &mut Context<Self>) -> TabBar {
-        TabBar::new("prop-tabs")
-            .underline()
-            .small()
-            .selected_index(self.tab as usize)
-            .child(KitTab::new().label(i18n::dialog(106, "Basic Info")).cursor_pointer())
-            .child(KitTab::new().label(i18n::dialog(320, "Comments")).cursor_pointer())
-            .on_click(cx.listener(|this, index: &usize, window, cx| {
+    fn render_tabs(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        crate::chrome::tabs(
+            "prop-tabs",
+            &[i18n::dialog(106, "Basic Info"), i18n::dialog(320, "Comments")],
+            self.tab as usize,
+            cx.listener(|this, index: &usize, window, cx| {
                 this.tab = if *index == 0 { Tab::BasicInfo } else { Tab::Comments };
                 let handle = match this.tab {
                     Tab::BasicInfo => this.focus.clone(),
@@ -1129,7 +1122,8 @@ impl PropertyDialog {
                 };
                 window.focus(&handle, cx);
                 cx.notify();
-            }))
+            }),
+        )
     }
 
     /// The Basic Info form: one section per group, its header folding it.
@@ -1145,13 +1139,13 @@ impl PropertyDialog {
                 }
             }
         }
-        v_flex().gap_6().children(sections)
+        crate::chrome::column().gap_6().children(sections)
     }
 
     /// A section header: a fold chevron and the group's name.
     fn render_group_header(&self, group: Group, cx: &mut Context<Self>) -> impl IntoElement {
         let expanded = !self.draft.collapsed[group.index()];
-        h_flex()
+        crate::chrome::row()
             .id(("prop-group", group.index()))
             .gap_2()
             .mx_neg_2()
@@ -1161,7 +1155,8 @@ impl PropertyDialog {
             .hover(|s| s.bg(ui().hover))
             .active(|s| s.bg(ui().pressed))
             .child(
-                Icon::new(if expanded { IconName::ChevronDown } else { IconName::ChevronRight })
+                gpui::svg()
+                    .path(if expanded { IconName::ChevronDown } else { IconName::ChevronRight }.path())
                     .size(px(size::ICON_SM))
                     .text_color(ui().text_muted),
             )
@@ -1176,7 +1171,7 @@ impl PropertyDialog {
     /// switch, is centred on that line too.
     fn field_row(label: &'static str, control: impl IntoElement) -> Div {
         let line = px(size::FIELD);
-        h_flex()
+        crate::chrome::row()
             .w_full()
             .gap_4()
             .items_start()
@@ -1191,7 +1186,7 @@ impl PropertyDialog {
                     .text_color(ui().text_secondary)
                     .child(div().flex_1().min_w_0().child(label)),
             )
-            .child(v_flex().flex_1().min_w_0().min_h(line).justify_center().gap_1().child(control))
+            .child(crate::chrome::column().flex_1().min_w_0().min_h(line).justify_center().gap_1().child(control))
     }
 
     fn render_row(&self, row: Row, cx: &mut Context<Self>) -> AnyElement {
@@ -1199,7 +1194,7 @@ impl PropertyDialog {
             Row::Group(_) => div().into_any_element(),
             Row::BgmPreviewRange => self.render_range_row().into_any_element(),
             Row::Prop(prop) => {
-                let mut field = v_flex().w_full().gap_1().child(self.render_control(prop, cx));
+                let mut field = crate::chrome::column().w_full().gap_1().child(self.render_control(prop, cx));
                 if prop.editor() == EditorKind::File {
                     let resolved = resolve_music_path(self.chart_path.as_deref(), &self.draft.prop_value(prop));
                     field =
@@ -1209,7 +1204,7 @@ impl PropertyDialog {
                 }
                 if prop == Prop::ExtendedField && self.extended_field_blocked() {
                     let message = i18n::string(EXTENDED_FIELD_BLOCKED).replace('\n', " ");
-                    field = field.child(kit::field_error(message));
+                    field = field.child(design::field_error(message));
                 }
                 Self::field_row(prop.label(), field).into_any_element()
             }
@@ -1219,7 +1214,7 @@ impl PropertyDialog {
     /// `BGM preview range`: the start and end side by side.
     fn render_range_row(&self) -> Div {
         let part = |prop: Prop| {
-            h_flex()
+            crate::chrome::row()
                 .flex_1()
                 .min_w_0()
                 .gap_2()
@@ -1228,7 +1223,7 @@ impl PropertyDialog {
         };
         Self::field_row(
             Row::BgmPreviewRange.label(),
-            h_flex().w_full().gap_4().child(part(Prop::BgmPreviewStart)).child(part(Prop::BgmPreviewEnd)),
+            crate::chrome::row().w_full().gap_4().child(part(Prop::BgmPreviewStart)).child(part(Prop::BgmPreviewEnd)),
         )
     }
 
@@ -1240,44 +1235,35 @@ impl PropertyDialog {
         }
         let current = self.draft.prop_value(prop);
         let this = cx.entity().downgrade();
-        let button =
-            Button::new(("prop-drop", prop as usize)).ghost().xsmall().icon(IconName::ChevronDown).dropdown_menu(
-                move |menu, _, _| {
-                    options.iter().fold(menu.scrollable(true).max_h(px(DROPDOWN_MAX_HEIGHT)), |menu, option| {
-                        let (this, value) = (this.clone(), option.clone());
-                        menu.item(PopupMenuItem::new(option.clone()).checked(*option == current).on_click(
-                            move |_, window, cx| {
-                                this.update(cx, |this, cx| this.pick_option(prop, &value, window, cx)).ok();
-                            },
-                        ))
-                    })
-                },
-            );
+        let labels = options.iter().cloned().map(Into::into).collect();
+        let button = Select::dropdown(("prop-drop", prop as usize), labels, &current, move |index, window, cx| {
+            let _ = this.update(cx, |this, cx| this.pick_option(prop, &options[index], window, cx));
+        })
+        .menu_max_h(px(DROPDOWN_MAX_HEIGHT));
         Some(button)
     }
 
     fn render_control(&self, prop: Prop, cx: &mut Context<Self>) -> AnyElement {
         match prop.editor() {
-            EditorKind::Bool => Switch::new(("prop-bool", prop as usize))
-                .small()
+            EditorKind::Bool => Toggle::switch(("prop-bool", prop as usize))
                 .checked(self.draft.bool_value(prop))
                 .on_click(cx.listener(move |this, checked: &bool, window, cx| {
                     this.draft.set_prop(prop, Draft::bool_label(*checked));
                     this.after_change(window, cx);
                 }))
                 .into_any_element(),
-            EditorKind::StrictCombo if prop == Prop::Difficulty => {
-                Select::new(&self.difficulty).w_full().into_any_element()
-            }
-            EditorKind::StrictCombo => Select::new(&self.field_color).w_full().into_any_element(),
+            EditorKind::StrictCombo if prop == Prop::Difficulty => Select::new(&self.difficulty, cx).into_any_element(),
+            EditorKind::StrictCombo => Select::new(&self.field_color, cx).into_any_element(),
             EditorKind::Text | EditorKind::Int | EditorKind::Float | EditorKind::EditableCombo | EditorKind::File => {
-                let Some(state) = self.input(prop) else { return div().into_any_element() };
+                let Some(state) = self.input(prop) else {
+                    return div().into_any_element();
+                };
                 let is_file = prop.editor() == EditorKind::File;
                 let input = Input::new(state)
                     .flex_1()
                     .cleanable(is_file)
                     .when_some(self.render_options_button(prop, cx), Input::suffix);
-                h_flex()
+                crate::chrome::row()
                     .w_full()
                     .gap_2()
                     .child(input)
@@ -1295,14 +1281,14 @@ impl PropertyDialog {
         }
     }
 
-    fn render_footer(&self, cx: &mut Context<Self>) -> DialogFooter {
-        DialogFooter::new()
+    fn render_footer(&self, cx: &mut Context<Self>) -> gpui::Div {
+        crate::chrome::footer()
             .flex_shrink_0()
             .py_4()
             .border_t_1()
             .border_color(ui().border)
             .child(
-                h_flex()
+                crate::chrome::row()
                     .mr_auto()
                     .min_w_0()
                     .gap_2()
@@ -1346,29 +1332,31 @@ impl Focusable for PropertyDialog {
 impl Render for PropertyDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match self.tab {
-            Tab::BasicInfo => kit::dialog_scroll(
-                v_flex()
+            Tab::BasicInfo => design::dialog_scroll(crate::scroll_frame::ScrollFrame::new(
+                "prop-body-scroll",
+                crate::chrome::column()
                     .id("prop-body")
                     .flex_1()
                     .min_h_0()
                     .py_6()
                     .pr(px(size::DIALOG_PADDING))
-                    .child(self.render_basic_info(cx))
-                    .overflow_y_scrollbar(),
-            )
+                    .child(self.render_basic_info(cx)),
+            ))
             .into_any_element(),
-            Tab::Comments => {
-                v_flex().flex_1().min_h_0().py_6().child(Textarea::new(&self.comment).h_full()).into_any_element()
-            }
+            Tab::Comments => crate::chrome::column()
+                .flex_1()
+                .min_h_0()
+                .py_6()
+                .child(Input::new(&self.comment).h_full())
+                .into_any_element(),
         };
-        v_flex()
+        crate::chrome::column()
             .id("property-dialog")
             .flex_1()
             .h_full()
             .min_h_0()
             .type_body()
             .track_focus(&self.focus)
-            .on_action(cx.listener(Self::on_cancel))
             .on_key_down(cx.listener(Self::on_key_down))
             .child(div().flex_shrink_0().border_b_1().border_color(ui().border).child(self.render_tabs(cx)))
             .child(body)
@@ -1387,7 +1375,7 @@ impl Shell {
         let chart_path = self.path.clone();
         let outside_field = has_notes_outside_field(&self.chart);
         let shell = cx.entity().downgrade();
-        let spec = kit::DialogSpec::panel(i18n::string(TITLE), size::DIALOG_LG);
+        let spec = design::DialogSpec::panel(i18n::string(TITLE), size::DIALOG_LG);
         self.open_dialog(spec, window, cx, |window, cx| {
             cx.new(|cx| PropertyDialog::new(shell, meta, chart_path, outside_field, window, cx))
         });

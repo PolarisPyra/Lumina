@@ -949,7 +949,7 @@ pub(super) const STRINGS: &[(u16, Option<&str>, Option<&str>)] = &[
         Some("Split control notes of AIR-CRUSH\nSplit AIR-CRUSH"),
         Some("AIR-CRUSH 制御点部分で分割\nAIR-CRUSH 分割"),
     ),
-    (57344, Some("Margrete"), Some("Margrete")),
+    (57344, Some("Lumina"), Some("Lumina")),
     (57345, Some("Ready"), Some("準備完了")),
     (57600, Some("Create a new chart\nNew"), Some("新しい譜面を作成\n新規作成")),
     (57601, Some("Open an existing chart\nOpen"), Some("既存の譜面を開く\n開く")),
@@ -1261,9 +1261,9 @@ pub(super) const DIALOGS: &[(u16, &[(&str, &str)])] = &[
     (
         100,
         &[
-            ("About Margrete", "Margrete について"),
+            ("About Lumina", "Lumina について"),
             ("#128", "#128"),
-            ("Margrete", "Margrete"),
+            ("Lumina", "Lumina"),
             ("Copyright (C) 2026 inonote", "Copyright (C) 2026 inonote"),
             ("OK", "OK"),
             ("Version x.x.x.x (xxxxxx)", "Version x.x.x.x (xxxxxx)"),

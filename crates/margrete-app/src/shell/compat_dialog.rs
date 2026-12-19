@@ -5,23 +5,21 @@
 //! content (566), a check box (524) and the buttons Yes (`IDYES`) and No (`IDNO`), with the file
 //! name as the title and no close button. Yes sets the chart's `ex_version` to
 //! [`EX_VERSION_NEXT`]; with the check box ticked, Yes and No are remembered in
-//! `ConvertNextChart` and the question is not asked again. The question is a kit modal in the
+//! `ConvertNextChart` and the question is not asked again. The question is a modal in the
 //! main window, titled with the instruction; the file name heads its body.
 
 // Rust guideline compliant 2026-11-28
 
 use std::rc::Rc;
 
-use gpui::component::button::{Button, ButtonVariants as _};
-use gpui::component::checkbox::Checkbox;
-use gpui::component::dialog::DialogFooter;
-use gpui::component::{Sizable as _, v_flex};
+use crate::button::Button;
+use crate::toggle::Toggle;
 use gpui::{App, FocusHandle, Focusable, KeyDownEvent, SharedString, WeakEntity, Window, div, prelude::*};
 use margrete_model::EX_VERSION_NEXT;
 
 use super::Shell;
+use crate::design::{TypeScale as _, size, ui};
 use crate::i18n;
-use crate::kit::{ActionButton as _, TypeScale as _, size, ui};
 
 /// The instruction, its content and the label of the check box (string table).
 const INSTRUCTION: u16 = 565;
@@ -86,9 +84,9 @@ pub(super) fn conversion(ex_version: i32, remembered: ConvertNextChart) -> Conve
     }
 }
 
-/// The question, a kit modal over the main window, which waits on it.
+/// The question, a modal over the main window, which waits on it.
 ///
-/// The check box and the buttons are gpui-kit's; the kit's [`Root`](gpui::component::Root) moves
+/// The check box and the buttons are native; the overlay host moves
 /// the focus between them with Tab and Shift+Tab.
 #[derive(Debug)]
 pub(super) struct CompatDialog {
@@ -122,7 +120,7 @@ impl CompatDialog {
                 })
                 .ok();
         }
-        crate::kit::close_dialog(window, cx);
+        crate::design::close_dialog(window, cx);
     }
 
     /// Esc closes the dialog without an answer from any control; Enter does while no control
@@ -149,17 +147,16 @@ impl Focusable for CompatDialog {
 
 impl Render for CompatDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let check =
-            Checkbox::new("compat-check").small().label(i18n::string(DONT_ASK)).checked(self.dont_ask).on_click(
-                cx.listener(|this, checked: &bool, _, cx| {
-                    this.dont_ask = *checked;
-                    cx.notify();
-                }),
-            );
-        let body = v_flex()
+        let check = Toggle::checkbox("compat-check").label(i18n::string(DONT_ASK)).checked(self.dont_ask).on_click(
+            cx.listener(|this, checked: &bool, _, cx| {
+                this.dont_ask = *checked;
+                cx.notify();
+            }),
+        );
+        let body = crate::chrome::column()
             .gap_4()
             .child(
-                v_flex()
+                crate::chrome::column()
                     .gap_1()
                     .child(div().type_meta().truncate().child(self.file.clone()))
                     .child(div().text_color(ui().text_secondary).child(i18n::string(CONTENT))),
@@ -171,9 +168,10 @@ impl Render for CompatDialog {
                 .label(label)
                 .on_click(cx.listener(move |this, _, window, cx| this.finish(Some(yes), window, cx)))
         };
-        let footer =
-            DialogFooter::new().child(answer("compat-no", NO, false)).child(answer("compat-yes", YES, true).primary());
-        v_flex()
+        let footer = crate::chrome::footer()
+            .child(answer("compat-no", NO, false))
+            .child(answer("compat-yes", YES, true).primary());
+        crate::chrome::column()
             .id("compat-dialog")
             .gap_6()
             .type_body()
@@ -206,7 +204,7 @@ impl Shell {
     /// on it.
     pub(super) fn open_compat_dialog(&mut self, file: String, window: &mut Window, cx: &mut Context<Self>) {
         let shell = cx.entity().downgrade();
-        let spec = crate::kit::DialogSpec::modal(i18n::string(INSTRUCTION), size::DIALOG_MD);
+        let spec = crate::design::DialogSpec::modal(i18n::string(INSTRUCTION), size::DIALOG_MD);
         self.open_dialog(spec, window, cx, |_, cx| cx.new(|cx| CompatDialog::new(shell, file, cx)));
     }
 }

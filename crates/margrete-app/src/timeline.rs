@@ -149,7 +149,7 @@ pub struct GhostNote {
     pub kind: NoteKind,
     /// AIR direction when `kind == NoteKind::Air`.
     pub direction: Direction,
-    /// Left lane of the preview note (`0..16`).
+    /// Left lane of the preview note; negative or past 16 on an extended field.
     pub x: i32,
     /// Width in lanes (`1..=16`).
     pub width: i32,

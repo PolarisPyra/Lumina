@@ -20,3 +20,6 @@
 *.swp
 *~
 .DS_Store
+
+# Community chart fixtures (fan-made charts of copyrighted songs); kept local only
+/crates/margrete-sekai/testdata/*.json

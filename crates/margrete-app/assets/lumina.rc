@@ -1,0 +1,3 @@
+// Windows resources for lumina.exe. GPUI loads icon resource 1 for the window class
+// (title bar, taskbar, Alt+Tab); Explorer shows the lowest-numbered icon for the file.
+1 ICON "icon/lumina.ico"

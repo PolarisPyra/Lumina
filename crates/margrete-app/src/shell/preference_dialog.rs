@@ -3,24 +3,19 @@
 //!
 //! Volume sliders update the audio engine live as they move (`Shell::apply_volumes`); Cancel,
 //! Escape or closing the dialog puts the volumes back, and OK commits every change into
-//! `Shell::settings` (persisted on exit to `Margrete2_<lang>.ini`). It is a centred kit panel
+//! `Shell::settings` (persisted on exit to `Margrete2_<lang>.ini`). It is a centred panel
 //! dialog: a tab bar, a scrolling body of grouped settings and a footer that stays in view.
 
 // Rust guideline compliant 2026-11-28
 
 use std::fmt;
 
-use gpui::assets::IconName;
-use gpui::base::actions::Cancel;
-use gpui::component::button::{Button, ButtonVariants as _};
-use gpui::component::dialog::DialogFooter;
-use gpui::component::input::{Input, InputEvent, InputState};
-use gpui::component::scroll::ScrollableElement as _;
-use gpui::component::select::{Select, SelectEvent, SelectState};
-use gpui::component::slider::{Slider, SliderEvent, SliderState};
-use gpui::component::switch::Switch;
-use gpui::component::tab::{Tab as TabItem, TabBar};
-use gpui::component::{IndexPath, Sizable as _, h_flex, v_flex};
+use crate::button::Button;
+use crate::icons::IconName;
+use crate::input::{Input, InputEvent, InputState};
+use crate::select::{Select, SelectState, Selected};
+use crate::slider::Slider;
+use crate::toggle::Toggle;
 use gpui::{
     AnyElement, App, Div, Entity, FocusHandle, Focusable, KeyDownEvent, SharedString, Subscription, WeakEntity, Window,
     div, prelude::*, px,
@@ -29,8 +24,8 @@ use umiguri::{FieldInfo, FieldLines, JudgeDetail, JudgePos, JudgeSeCond, Umiguri
 
 use super::Shell;
 use super::playback::{VOLUME_RANGE, volume_position};
+use crate::design::{self, Section, TypeScale as _, size, ui};
 use crate::i18n::{self, Language};
-use crate::kit::{self, ActionButton as _, Section, TypeScale as _, size, ui};
 use crate::settings::Settings;
 
 /// OK button string (542) and Convert options (strings 569..571).
@@ -71,12 +66,8 @@ enum VolumeKind {
     Metronome,
 }
 
-impl VolumeKind {
-    const ALL: [Self; 3] = [Self::Bgm, Self::Note, Self::Metronome];
-}
-
 /// A select's state over static labels.
-type LabelSelect = Entity<SelectState<Vec<&'static str>>>;
+type LabelSelect = Entity<SelectState<&'static str>>;
 
 /// A UMIGURI option picked from a list of labelled values.
 #[derive(Clone, Copy)]
@@ -212,13 +203,13 @@ fn section(title: &'static str) -> Section {
 /// Every row is at least a field tall ([`size::FIELD`]) with its control centred, so a switch
 /// sits on the same line as the fields in the rows around it.
 fn setting_row(label: &str, description: Option<&'static str>, control: impl IntoElement) -> Div {
-    h_flex()
+    crate::chrome::row()
         .w_full()
         .min_h(px(size::FIELD))
         .gap_4()
         .justify_between()
         .child(
-            v_flex()
+            crate::chrome::column()
                 .flex_1()
                 .min_w_0()
                 .gap_1()
@@ -239,8 +230,6 @@ pub(super) struct PreferenceDialog {
     mru_input: Entity<InputState>,
     designer_input: Entity<InputState>,
     keymap_input: Entity<InputState>,
-    /// Sliders for [`VolumeKind::ALL`], in that order.
-    volume_sliders: [Entity<SliderState>; 3],
     convert_select: LabelSelect,
     /// Selects for [`umiguri_choices`], in that order.
     choice_selects: Vec<(Choice, LabelSelect)>,
@@ -284,42 +273,14 @@ impl PreferenceDialog {
             }
         })];
 
-        #[expect(clippy::cast_precision_loss, reason = "volume is 0..=10")]
-        let volume_sliders = VolumeKind::ALL.map(|kind| {
-            let value = match kind {
-                VolumeKind::Bgm => settings.play_volume_bgm,
-                VolumeKind::Note => settings.play_volume_note,
-                VolumeKind::Metronome => settings.play_volume_met,
-            };
-            let slider = cx.new(|_| {
-                SliderState::new()
-                    .min(VOLUME_RANGE.0 as f32)
-                    .max(VOLUME_RANGE.1 as f32)
-                    .step(1.0)
-                    .default_value(volume_position(value) as f32)
-            });
-            subscriptions.push(cx.subscribe_in(&slider, window, move |this, _, event: &SliderEvent, _, cx| {
-                if let SliderEvent::Change(value) = event {
-                    #[expect(clippy::cast_possible_truncation, reason = "volume is 0..=10")]
-                    let position = value.start().round() as i32;
-                    if position != this.volume(kind) {
-                        this.set_volume(kind, position, cx);
-                        cx.notify();
-                    }
-                }
-            }));
-            slider
-        });
-
         let convert_labels: Vec<&'static str> = CONVERT_OPTIONS.iter().map(|&id| i18n::string(id)).collect();
         let convert_ix = usize::try_from(settings.convert_next_chart).unwrap_or(0).min(CONVERT_OPTIONS.len() - 1);
-        let convert_select =
-            cx.new(|cx| SelectState::new(convert_labels.clone(), Some(IndexPath::new(convert_ix)), window, cx));
+        let convert_select = cx.new(|cx| SelectState::new(convert_labels.clone(), Some(convert_ix), cx));
         subscriptions.push(cx.subscribe_in(
             &convert_select,
             window,
-            move |this, _, event: &SelectEvent<Vec<&'static str>>, _, cx| {
-                let SelectEvent::Confirm(Some(label)) = event else { return };
+            move |this, _, event: &Selected<&'static str>, _, cx| {
+                let Selected(label) = event;
                 if let Some(ix) = convert_labels.iter().position(|l| l == label) {
                     this.draft.convert_next_chart = i32::try_from(ix).unwrap_or(0);
                     cx.notify();
@@ -332,16 +293,15 @@ impl PreferenceDialog {
             .map(|choice| {
                 let labels = (choice.labels)();
                 let current = (choice.get)(&settings.umiguri);
-                let selected = labels.iter().position(|&l| l == current).map(IndexPath::new);
-                let select = cx.new(|cx| SelectState::new(labels, selected, window, cx));
+                let selected = labels.iter().position(|&l| l == current);
+                let select = cx.new(|cx| SelectState::new(labels, selected, cx));
                 subscriptions.push(cx.subscribe_in(
                     &select,
                     window,
-                    move |this, _, event: &SelectEvent<Vec<&'static str>>, _, cx| {
-                        if let SelectEvent::Confirm(Some(label)) = event {
-                            (choice.set)(&mut this.draft.umiguri, label);
-                            cx.notify();
-                        }
+                    move |this, _, event: &Selected<&'static str>, _, cx| {
+                        let Selected(label) = event;
+                        (choice.set)(&mut this.draft.umiguri, label);
+                        cx.notify();
                     },
                 ));
                 (choice, select)
@@ -367,7 +327,6 @@ impl PreferenceDialog {
             mru_input,
             designer_input,
             keymap_input,
-            volume_sliders,
             convert_select,
             choice_selects,
             focus: cx.focus_handle(),
@@ -406,11 +365,8 @@ impl PreferenceDialog {
     }
 
     /// Steps the volume of `kind` by `delta` and moves its slider to match.
-    fn step_volume(&mut self, kind: VolumeKind, delta: i32, window: &mut Window, cx: &mut Context<Self>) {
+    fn step_volume(&mut self, kind: VolumeKind, delta: i32, cx: &mut Context<Self>) {
         self.set_volume(kind, self.volume(kind) + delta, cx);
-        #[expect(clippy::cast_precision_loss, reason = "volume is 0..=10")]
-        let value = self.volume(kind) as f32;
-        self.volume_sliders[kind as usize].update(cx, |slider, cx| slider.set_value(value, window, cx));
         cx.notify();
     }
 
@@ -439,33 +395,34 @@ impl PreferenceDialog {
                 .ok();
         }
         self.finished = true;
-        crate::kit::close_dialog(window, cx);
+        crate::design::close_dialog(window, cx);
     }
 
     /// Enter confirms, unless a control such as an open select used the key.
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == "escape" {
+            self.finish(false, window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if event.keystroke.key == "enter" {
             cx.stop_propagation();
             self.finish(true, window, cx);
         }
     }
 
-    fn render_tabs(&self, cx: &mut Context<Self>) -> TabBar {
-        TabBar::new("pref-tabs")
-            .underline()
-            .small()
-            .selected_index(self.tab.index())
-            .children([
-                TabItem::new().label(i18n::dialog(330, "General")).cursor_pointer(),
-                TabItem::new().label(i18n::dialog(331, "Play")).cursor_pointer(),
-                TabItem::new().label("UMIGURI").cursor_pointer(),
-            ])
-            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+    fn render_tabs(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        crate::chrome::tabs(
+            "pref-tabs",
+            &[i18n::dialog(330, "General"), i18n::dialog(331, "Play"), "UMIGURI"],
+            self.tab.index(),
+            cx.listener(|this, ix: &usize, _, cx| {
                 if let Some(&tab) = Tab::ORDER.get(*ix) {
                     this.tab = tab;
                     cx.notify();
                 }
-            }))
+            }),
+        )
     }
 
     /// A switch that flips the setting `toggle` flips.
@@ -475,8 +432,8 @@ impl PreferenceDialog {
         label: &str,
         toggle: fn(&mut Self),
         cx: &mut Context<Self>,
-    ) -> Switch {
-        Switch::new(id).small().checked(checked).accessibility_label(field_label(label)).on_click(cx.listener(
+    ) -> Toggle {
+        Toggle::switch(id).checked(checked).accessibility_label(field_label(label)).on_click(cx.listener(
             move |this, _: &bool, _, cx| {
                 toggle(this);
                 cx.notify();
@@ -504,21 +461,32 @@ impl PreferenceDialog {
     fn render_volume_row(&self, kind: VolumeKind, label: &'static str, cx: &mut Context<Self>) -> Div {
         let step = |suffix: &'static str, icon: IconName, delta: i32, cx: &mut Context<Self>| {
             Self::icon_button(SharedString::from(format!("pref-vol-{suffix}-{}", kind as usize)), icon)
-                .on_click(cx.listener(move |this, _, window, cx| this.step_volume(kind, delta, window, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| this.step_volume(kind, delta, cx)))
         };
-        h_flex()
+        crate::chrome::row()
             .w_full()
             .min_h(px(size::FIELD))
             .gap_2()
             .child(div().w(px(VOLUME_LABEL_WIDTH)).flex_shrink_0().type_body().child(field_label(label)))
             .child(step("dec", IconName::Minus, -1, cx))
-            .child(div().flex_1().min_w_0().px_1().child(Slider::new(&self.volume_sliders[kind as usize])))
+            .child(div().flex_1().min_w_0().px_1().child(Slider::new(
+                ("volume", kind as usize),
+                field_label(label),
+                VOLUME_RANGE,
+                self.volume(kind),
+                cx.listener(move |this, value: &i32, _, cx| {
+                    if *value != this.volume(kind) {
+                        this.set_volume(kind, *value, cx);
+                        cx.notify();
+                    }
+                }),
+            )))
             .child(step("inc", IconName::Plus, 1, cx))
             .child(div().w_6().flex_shrink_0().text_right().type_body().tabular().child(self.volume(kind).to_string()))
     }
 
     fn render_play_tab(&self, cx: &mut Context<Self>) -> Div {
-        v_flex()
+        crate::chrome::column()
             .gap_6()
             .child(
                 section(i18n::dialog(331, "Volume"))
@@ -551,7 +519,7 @@ impl PreferenceDialog {
     }
 
     fn render_general_tab(&self, cx: &mut Context<Self>) -> Div {
-        v_flex()
+        crate::chrome::column()
             .gap_6()
             .child(
                 section(i18n::ui("Files", "ファイル"))
@@ -563,7 +531,7 @@ impl PreferenceDialog {
                     .child(setting_row(
                         i18n::dialog(330, "&Convert to UMIGURI NEXT format:"),
                         None,
-                        Select::new(&self.convert_select).w(px(VALUE_WIDTH)),
+                        div().w(px(VALUE_WIDTH)).child(Select::new(&self.convert_select, cx)),
                     ))
                     .child(Self::switch_row(
                         "pref-pretty",
@@ -623,7 +591,7 @@ impl PreferenceDialog {
                 cx.notify();
             }))
         };
-        let control = h_flex()
+        let control = crate::chrome::row()
             .w(px(VALUE_WIDTH))
             .justify_between()
             .child(button(0, IconName::Minus, dec, cx))
@@ -633,9 +601,9 @@ impl PreferenceDialog {
     }
 
     /// The UMIGURI list option at `ix` of [`umiguri_choices`] as a select row.
-    fn choice_row(&self, ix: usize) -> Option<Div> {
+    fn choice_row(&self, ix: usize, cx: &App) -> Option<Div> {
         let (choice, select) = self.choice_selects.get(ix)?;
-        Some(setting_row(choice.label, None, Select::new(select).id(choice.id).w(px(VALUE_WIDTH))))
+        Some(setting_row(choice.label, None, div().w(px(VALUE_WIDTH)).child(Select::new(select, cx).id(choice.id))))
     }
 
     #[expect(clippy::too_many_lines, reason = "lays out every UMIGURI preference row")]
@@ -717,9 +685,9 @@ impl PreferenceDialog {
                 |s| s.field_color = (s.field_color + 1).min(5),
                 cx,
             ))
-            .children((0..2).filter_map(|ix| self.choice_row(ix)));
+            .children((0..2).filter_map(|ix| self.choice_row(ix, cx)));
 
-        let judge = section("Judge Display").children((2..7).filter_map(|ix| self.choice_row(ix)));
+        let judge = section("Judge Display").children((2..7).filter_map(|ix| self.choice_row(ix, cx)));
 
         let volumes = section("SE Volumes (0..10)")
             .child(volume(
@@ -771,7 +739,13 @@ impl PreferenceDialog {
                 cx,
             ));
 
-        v_flex().gap_6().child(gameplay).child(field).child(judge).child(volumes).child(self.render_keymap(cx))
+        crate::chrome::column()
+            .gap_6()
+            .child(gameplay)
+            .child(field)
+            .child(judge)
+            .child(volumes)
+            .child(self.render_keymap(cx))
     }
 
     /// The 38-key keymap: the whole map in one field, Reset, and why OK will keep the old map
@@ -797,21 +771,21 @@ impl PreferenceDialog {
             }
         });
         section("38-Key Keymap").child(
-            v_flex()
+            crate::chrome::column()
                 .gap_2()
                 .child(
-                    h_flex()
+                    crate::chrome::row()
                         .w_full()
                         .gap_2()
                         .child(Input::new(&self.keymap_input).flex_1().type_mono())
                         .child(reset_keymap),
                 )
-                .children(error.map(crate::kit::field_error)),
+                .children(error.map(crate::design::field_error)),
         )
     }
 
-    fn render_footer(cx: &mut Context<Self>) -> DialogFooter {
-        DialogFooter::new()
+    fn render_footer(cx: &mut Context<Self>) -> gpui::Div {
+        crate::chrome::footer()
             .flex_shrink_0()
             .py_4()
             .border_t_1()
@@ -845,24 +819,23 @@ impl Render for PreferenceDialog {
             Tab::General => self.render_general_tab(cx).into_any_element(),
             Tab::Umiguri => self.render_umiguri_tab(cx).into_any_element(),
         };
-        let body = kit::dialog_scroll(
-            v_flex()
+        let body = design::dialog_scroll(crate::scroll_frame::ScrollFrame::new(
+            "pref-body-scroll",
+            crate::chrome::column()
                 .id("pref-body")
                 .flex_1()
                 .min_h_0()
                 .py_6()
                 .pr(px(size::DIALOG_PADDING))
-                .child(content)
-                .overflow_y_scrollbar(),
-        );
-        v_flex()
+                .child(content),
+        ));
+        crate::chrome::column()
             .id("preference-dialog")
             .flex_1()
             .h_full()
             .min_h_0()
             .type_body()
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &Cancel, window, cx| this.finish(false, window, cx)))
             .on_key_down(cx.listener(Self::on_key_down))
             .child(div().flex_shrink_0().border_b_1().border_color(ui().border).child(self.render_tabs(cx)))
             .child(body)
@@ -888,7 +861,7 @@ impl Shell {
         }
         let settings = self.settings.clone();
         let shell = cx.entity().downgrade();
-        self.open_dialog(crate::kit::DialogSpec::panel(title(), size::DIALOG_LG), window, cx, |window, cx| {
+        self.open_dialog(crate::design::DialogSpec::panel(title(), size::DIALOG_LG), window, cx, |window, cx| {
             cx.new(|cx| PreferenceDialog::new(shell, settings, tab, window, cx))
         });
     }

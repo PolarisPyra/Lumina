@@ -90,10 +90,10 @@ index 8dd2d02..3d7ceac 100644
      out.background_tag = background.tag;
      return out;
 diff --git a/gpui-pre-wgpu-0.3.14/src/wgpu_renderer.rs b/gpui-pre-wgpu-0.3.14/src/wgpu_renderer.rs
-index 470fdd7..c09c269 100644
+index c710218..3e50d5d 100644
 --- a/gpui-pre-wgpu-0.3.14/src/wgpu_renderer.rs
 +++ b/gpui-pre-wgpu-0.3.14/src/wgpu_renderer.rs
-@@ -300,6 +300,8 @@ pub struct WgpuSurfaceConfig {
+@@ -282,6 +282,8 @@ pub struct WgpuSurfaceConfig {
  
  struct WgpuPipelines {
      quads: wgpu::RenderPipeline,
@@ -102,7 +102,7 @@ index 470fdd7..c09c269 100644
      /// Retained meshes with `MeshBlend::Alpha`, also used for cover draws (margrete mesh patch).
      mesh_alpha: wgpu::RenderPipeline,
      /// Retained meshes with `MeshBlend::Additive`.
-@@ -1052,6 +1054,36 @@ impl WgpuRendererCore {
+@@ -1034,6 +1036,36 @@ impl WgpuRendererCore {
              &shader_module,
          );
  
@@ -139,7 +139,7 @@ index 470fdd7..c09c269 100644
          let opaque_quads = create_pipeline(
              "opaque_quads",
              "vs_opaque_quad",
-@@ -1261,6 +1293,7 @@ impl WgpuRendererCore {
+@@ -1243,6 +1275,7 @@ impl WgpuRendererCore {
  
          WgpuPipelines {
              quads,
@@ -147,7 +147,7 @@ index 470fdd7..c09c269 100644
              mesh_alpha,
              mesh_additive,
              opaque_quads,
-@@ -1759,12 +1792,26 @@ impl WgpuRendererCore {
+@@ -1741,12 +1774,26 @@ impl WgpuRendererCore {
                  match batch {
                      PrimitiveBatch::Quads(range) => {
                          quad_cursor += range.len() as u32;

@@ -333,7 +333,7 @@ impl Shell {
 
     /// A tick of the timer (`FUN_14000b470`).
     fn advance_playback(&mut self, cx: &mut Context<Self>) {
-        let vsync_driving = self.panes.is_shown(PaneKind::Umiguri)
+        let vsync_driving = self.panes.is_visible(PaneKind::Umiguri)
             && self
                 .playback
                 .as_ref()
@@ -351,7 +351,7 @@ impl Shell {
     /// runs, so audio cues stay on time while the window isn't presenting frames. Only the 3D view
     /// animates every frame; without it the timer's repaints suffice and cost far less CPU.
     pub(super) fn advance_playback_frame(&mut self, window: &mut Window) {
-        if self.playback.is_some() && self.panes.is_shown(PaneKind::Umiguri) {
+        if self.playback.is_some() && self.panes.is_visible(PaneKind::Umiguri) {
             if let Some(playback) = &mut self.playback {
                 playback.last_vsync = Some(Instant::now());
             }
@@ -368,7 +368,7 @@ impl Shell {
     /// frame clock instead of the callback's own, jittery, arrival time.
     fn step_playback(&mut self, update_umiguri: bool, on_frame: bool) -> bool {
         let (metronome, high_performance) = (self.metronome, self.settings.play_high_performance);
-        let umiguri_open = self.panes.is_shown(PaneKind::Umiguri);
+        let umiguri_open = self.panes.is_visible(PaneKind::Umiguri);
         let (step, dt, visual_time) = {
             let Some(playback) = &mut self.playback else { return false };
             let now = Instant::now();

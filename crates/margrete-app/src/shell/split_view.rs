@@ -10,7 +10,7 @@ use std::cell::Cell;
 use std::mem;
 use std::rc::Rc;
 
-use gpui::{Bounds, Pixels, Point, Window};
+use gpui::{Bounds, Pixels, Point};
 use margrete_edit::Selection;
 use margrete_model::Chart;
 
@@ -59,7 +59,7 @@ impl Shell {
     ///
     /// The new right view starts with the left view's cursor, scroll and zoom; its other
     /// state is a new view's.
-    pub(super) fn toggle_split(&mut self, window: &Window) {
+    pub(super) fn toggle_split(&mut self) {
         if self.playing() {
             return;
         }
@@ -67,7 +67,9 @@ impl Shell {
             self.close_pane(true);
             return;
         }
-        let Some(ideal) = split::split_at(self.splitter_width(window)) else { return };
+        let Some(ideal) = split::split_at(self.splitter_width()) else {
+            return;
+        };
         self.split = Some(Split {
             ideal,
             other: Pane {
@@ -143,15 +145,19 @@ impl Shell {
     }
 
     /// Widths of the left and right views in the window as it is now.
-    pub(super) fn columns(&self, window: &Window) -> Option<(i32, i32)> {
-        self.split.as_ref().map(|split| split::columns(self.splitter_width(window), split.ideal))
+    pub(super) fn columns(&self) -> Option<(i32, i32)> {
+        self.split.as_ref().map(|split| split::columns(self.splitter_width(), split.ideal))
     }
 
     /// Left button pressed on the bar between the views: starts dragging it, or on a double
     /// click closes the view that is not active (`CSplitterWnd::OnLButtonDblClk`).
-    pub(super) fn on_bar_down(&mut self, clicks: usize, window: &Window) {
-        let Some((left, _)) = self.columns(window) else { return };
-        let Some(split) = self.split.as_mut() else { return };
+    pub(super) fn on_bar_down(&mut self, clicks: usize) {
+        let Some((left, _)) = self.columns() else {
+            return;
+        };
+        let Some(split) = self.split.as_mut() else {
+            return;
+        };
         if clicks >= 2 {
             let right = !split.right_active;
             split.drag = false;
@@ -163,9 +169,11 @@ impl Shell {
     }
 
     /// Moves the tracker of the dragged bar; `false` if no bar is dragged.
-    pub(super) fn drag_bar(&mut self, position: Point<Pixels>, window: &Window) -> bool {
-        let width = self.splitter_width(window);
-        let Some(split) = self.split.as_mut() else { return false };
+    pub(super) fn drag_bar(&mut self, position: Point<Pixels>) -> bool {
+        let width = self.splitter_width();
+        let Some(split) = self.split.as_mut() else {
+            return false;
+        };
         if !split.drag {
             return false;
         }
@@ -175,9 +183,13 @@ impl Shell {
 
     /// Ends a drag of the bar where its tracker is (`StopTracking`); `false` if no bar was
     /// dragged.
-    pub(super) fn finish_bar(&mut self, window: &Window) -> bool {
-        let Some(panes) = self.columns(window) else { return false };
-        let Some(split) = self.split.as_mut() else { return false };
+    pub(super) fn finish_bar(&mut self) -> bool {
+        let Some(panes) = self.columns() else {
+            return false;
+        };
+        let Some(split) = self.split.as_mut() else {
+            return false;
+        };
         if !mem::take(&mut split.drag) {
             return false;
         }
@@ -189,9 +201,10 @@ impl Shell {
         true
     }
 
-    /// Width of the splitter, which fills the frame's client area left of the right panes.
-    fn splitter_width(&self, window: &Window) -> i32 {
-        (f32::from(window.viewport_size().width) - self.panes.right_width() - 2.0 * super::panes::DOCK_PAD) as i32
+    /// Width of the splitter, which fills the chart view's place in the docking layout.
+    #[expect(clippy::cast_possible_truncation, reason = "a window's width in whole pixels")]
+    fn splitter_width(&self) -> i32 {
+        self.panes.chart_width() as i32
     }
 
     /// Whether `position` is in the active view.

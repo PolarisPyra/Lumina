@@ -7,7 +7,7 @@
 //! soon as it changes (`FUN_14003c6a0`). Insert sets the changes on the view's timeline from the
 //! cursor on and selects them, as one undo step (`margrete_edit::curve`).
 //!
-//! The dialog is a large kit modal in the main window; the controls are gpui-kit's, and the
+//! The dialog is a large modal in the main window; the controls are native, and the
 //! canvas follows the decompiled GDI+ calls.
 
 // Rust guideline compliant 2026-11-28
@@ -16,11 +16,9 @@ use std::cell::Cell;
 use std::fmt;
 use std::rc::Rc;
 
-use gpui::component::button::{Button, ButtonVariants as _};
-use gpui::component::dialog::DialogFooter;
-use gpui::component::input::{Input, InputEvent, InputState, NumberInput, NumberInputEvent, StepAction};
-use gpui::component::select::{SearchableVec, Select, SelectEvent, SelectState};
-use gpui::component::{IndexPath, h_flex, v_flex};
+use crate::button::Button;
+use crate::input::{Input, InputEvent, InputState, Step};
+use crate::select::{Select, SelectState, Selected};
 use gpui::{
     AnyElement, App, Bounds, ContentMask, DispatchPhase, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, Subscription, WeakEntity, Window, canvas,
@@ -31,8 +29,8 @@ use margrete_edit::curve::{CurvePoint, DIVISION_RANGE, SpeedCurve, TEMPLATES};
 use super::Shell;
 use super::snap_dialog::wtoi;
 use super::value_dialog::updown_value;
+use crate::design::{DialogSpec, TypeScale as _, radius, ui};
 use crate::i18n;
-use crate::kit::{ActionButton as _, DialogSpec, TypeScale as _, radius, ui};
 
 /// The dialog's caption, from template 585.
 fn title() -> &'static str {
@@ -217,14 +215,14 @@ fn paint_canvas(bounds: Bounds<Pixels>, curve: &SpeedCurve, window: &mut Window)
     });
 }
 
-/// The kit's select that holds the Template list.
-type TemplateList = SelectState<SearchableVec<&'static str>>;
+/// The select that holds the Template list.
+type TemplateList = SelectState<&'static str>;
 
-/// The dialog, a kit modal over the main window, which waits on it.
+/// The dialog, a modal over the main window, which waits on it.
 ///
-/// The Template list is gpui-kit's [`Select`], the edit fields its [`Input`], and Division a
-/// [`NumberInput`] whose stepper and Up and Down keys step it as the up-down control did. The
-/// kit's [`Root`](gpui::component::Root) moves the focus with Tab and Shift+Tab.
+/// The Template list is native [`Select`], the edit fields its [`Input`], and Division a
+/// numeric input whose stepper and Up and Down keys step it as the up-down control did. The
+/// overlay host moves the focus with Tab and Shift+Tab.
 pub(super) struct CurveDialog {
     shell: WeakEntity<Shell>,
     curve: SpeedCurve,
@@ -253,33 +251,24 @@ impl CurveDialog {
     fn new(shell: WeakEntity<Shell>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let names: Vec<&'static str> =
             std::iter::once("").chain(TEMPLATES.iter().map(|template| template.name)).collect();
-        let template = cx.new(|cx| SelectState::new(SearchableVec::new(names), Some(IndexPath::new(0)), window, cx));
+        let template = cx.new(|cx| SelectState::new(names, Some(0), cx));
         let edits: [Entity<InputState>; 7] = std::array::from_fn(|index| {
             cx.new(|cx| {
                 let field = InputState::new(window, cx);
                 // Division is `ES_NUMBER`: it takes only digits.
-                if index == DIVISION {
-                    field.validate(|text, _| text.chars().all(|c| c.is_ascii_digit()))
-                } else {
-                    field
-                }
+                if index == DIVISION { field.validate(|text| text.chars().all(|c| c.is_ascii_digit())) } else { field }
             })
         });
         let mut subscriptions = vec![
-            cx.subscribe_in(
-                &template,
-                window,
-                |this, _, event: &SelectEvent<SearchableVec<&'static str>>, window, cx| {
-                    let SelectEvent::Confirm(Some(name)) = event else { return };
-                    let names = std::iter::once("").chain(TEMPLATES.iter().map(|template| template.name));
-                    if let Some(index) = names.into_iter().position(|entry| entry == *name) {
-                        this.choose_template(index, window, cx);
-                    }
-                },
-            ),
-            cx.subscribe_in(&edits[DIVISION], window, |this, _, event: &NumberInputEvent, window, cx| {
-                let NumberInputEvent::Step(action) = event;
-                this.step_division(if *action == StepAction::Increment { 1 } else { -1 }, window, cx);
+            cx.subscribe_in(&template, window, |this, _, event: &Selected<&'static str>, window, cx| {
+                let Selected(name) = event;
+                let names = std::iter::once("").chain(TEMPLATES.iter().map(|template| template.name));
+                if let Some(index) = names.into_iter().position(|entry| entry == *name) {
+                    this.choose_template(index, window, cx);
+                }
+            }),
+            cx.subscribe_in(&edits[DIVISION], window, |this, _, action: &Step, window, cx| {
+                this.step_division(if matches!(action, Step::Up) { 1 } else { -1 }, window, cx);
             }),
         ];
         subscriptions.extend(edits.iter().map(|edit| {
@@ -288,7 +277,7 @@ impl CurveDialog {
                     this.read_values(cx);
                     cx.notify();
                 }
-                InputEvent::PressEnter { .. } => this.finish(true, window, cx),
+                InputEvent::PressEnter => this.finish(true, window, cx),
                 _ => {}
             })
         }));
@@ -375,7 +364,7 @@ impl CurveDialog {
                 })
                 .ok();
         }
-        crate::kit::close_dialog(window, cx);
+        crate::design::close_dialog(window, cx);
     }
 
     /// The place in tab order of the control with the focus, as [`MNEMONICS`] counts them.
@@ -489,32 +478,32 @@ impl CurveDialog {
                 .size_auto(),
             )
             .on_mouse_down(MouseButton::Left, cx.listener(|this, event, _, cx| this.press_canvas(event, cx)));
-        let time = h_flex().justify_center().type_caption().child(i18n::dialog(585, "> TIME >"));
-        v_flex().flex_1().min_w_0().gap_1().child(frame).child(time)
+        let time = crate::chrome::row().justify_center().type_caption().child(i18n::dialog(585, "> TIME >"));
+        crate::chrome::column().flex_1().min_w_0().gap_1().child(frame).child(time)
     }
 
     /// A row of the fields' column: the static text and the controls after it. Alt and the
     /// text's mnemonic letter still focus the controls ([`MNEMONICS`]).
     fn render_row(label: i18n::Text, controls: Vec<AnyElement>) -> impl IntoElement + use<> {
-        h_flex()
+        crate::chrome::row()
             .w_full()
             .gap_2()
             .child(div().w(relative(LABEL_SHARE)).flex_shrink_0().type_meta().child(label().replace('&', "")))
-            .child(h_flex().flex_1().min_w_0().gap_2().children(controls))
+            .child(crate::chrome::row().flex_1().min_w_0().gap_2().children(controls))
     }
 
     /// The edit field with `index` in [`Self::edits`], or an empty half row for `None`.
     fn render_edit(&self, index: Option<usize>) -> impl IntoElement + use<> {
         div().flex_1().min_w_0().children(index.map(|index| match index {
-            DIVISION => NumberInput::new(&self.edits[index]).tabular().into_any_element(),
+            DIVISION => Input::number(&self.edits[index]).tabular().into_any_element(),
             index => Input::new(&self.edits[index]).tabular().into_any_element(),
         }))
     }
 
     /// The column of the Template list and the edit fields.
-    fn render_fields(&self) -> impl IntoElement + use<> {
+    fn render_fields(&self, cx: &App) -> impl IntoElement + use<> {
         let edits = [[Some(0), None], [Some(1), Some(2)], [Some(3), Some(4)], [Some(5), None], [Some(DIVISION), None]];
-        let template = Self::render_row(LABELS[0], vec![Select::new(&self.template).w_full().into_any_element()]);
+        let template = Self::render_row(LABELS[0], vec![Select::new(&self.template, cx).into_any_element()]);
         let rows = LABELS[1..].iter().zip(edits).map(|(&label, [left, right])| {
             Self::render_row(
                 label,
@@ -522,7 +511,12 @@ impl CurveDialog {
             )
             .into_any_element()
         });
-        v_flex().w(px(FIELDS_WIDTH)).flex_shrink_0().gap_2().child(template).children(rows.collect::<Vec<_>>())
+        crate::chrome::column()
+            .w(px(FIELDS_WIDTH))
+            .flex_shrink_0()
+            .gap_2()
+            .child(template)
+            .children(rows.collect::<Vec<_>>())
     }
 }
 
@@ -559,7 +553,7 @@ impl Focusable for CurveDialog {
 
 impl Render for CurveDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let footer = DialogFooter::new()
+        let footer = crate::chrome::footer()
             .child(
                 Button::new("curve-cancel")
                     .action()
@@ -573,12 +567,17 @@ impl Render for CurveDialog {
                     .label(i18n::dialog(585, "Insert"))
                     .on_click(cx.listener(|this, _, window, cx| this.finish(true, window, cx))),
             );
-        let body = h_flex().w_full().items_start().gap_6().child(self.render_canvas(cx)).child(self.render_fields());
-        v_flex()
+        let body = crate::chrome::row()
+            .w_full()
+            .items_start()
+            .gap_6()
+            .child(self.render_canvas(cx))
+            .child(self.render_fields(cx));
+        crate::chrome::column()
             .id("curve-dialog")
             .gap_6()
             .type_body()
-            .capture_key_down(cx.listener(Self::on_key_down))
+            .on_key_down(cx.listener(Self::on_key_down))
             .child(body)
             .child(footer)
     }
@@ -589,7 +588,7 @@ impl Shell {
     /// which then waits on it.
     pub(super) fn open_curve_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shell = cx.entity().downgrade();
-        self.open_dialog(DialogSpec::modal(title(), crate::kit::size::DIALOG_LG), window, cx, |window, cx| {
+        self.open_dialog(DialogSpec::modal(title(), crate::design::size::DIALOG_LG), window, cx, |window, cx| {
             cx.new(|cx| CurveDialog::new(shell, window, cx))
         });
     }

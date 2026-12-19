@@ -1,5 +1,5 @@
 //! Single-instance IPC so opening a saved `.mgxc` (or `.ugc`/`.sus`) file from the desktop or
-//! command line loads it into the existing Margrete window instead of spawning a new window.
+//! command line loads it into the existing Lumina window instead of spawning a new window.
 //!
 //! Explicit `File > New window` launches pass window position flags with no chart argument, so
 //! they bypass forwarding and open a separate window without stealing the primary instance's
@@ -29,7 +29,7 @@ pub(crate) fn absolutize(path: &Path) -> PathBuf {
     }
 }
 
-/// Sends `path` to an already-running Margrete instance on the default socket.
+/// Sends `path` to an already-running Lumina instance on the default socket.
 ///
 /// Returns `true` only when the running instance acknowledged receipt.
 pub(crate) fn try_forward_open(path: &Path) -> bool {
@@ -70,8 +70,8 @@ mod unix {
 
     use crate::settings;
 
-    /// Socket file name inside `$XDG_RUNTIME_DIR` (or Margrete's data dir).
-    const SOCKET_NAME: &str = "margrete.sock";
+    /// Socket file name inside `$XDG_RUNTIME_DIR` (or Lumina's data dir).
+    const SOCKET_NAME: &str = "lumina.sock";
     /// Upper bound on an IPC path payload (64 KiB) to guard against corrupt streams.
     const MAX_PATH_BYTES: usize = 64 * 1024;
     /// Short I/O timeout so a hung peer can never stall startup or the listener thread.
@@ -79,8 +79,8 @@ mod unix {
     /// Single-byte acknowledgement sent once the path has been queued.
     const ACK: u8 = 1;
 
-    /// Default per-user socket path: `$XDG_RUNTIME_DIR/margrete.sock`, falling back to
-    /// Margrete's config directory (never `/tmp`).
+    /// Default per-user socket path: `$XDG_RUNTIME_DIR/lumina.sock`, falling back to
+    /// Lumina's config directory (never `/tmp`).
     pub(super) fn default_socket_path() -> PathBuf {
         if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty()) {
             return PathBuf::from(dir).join(SOCKET_NAME);
@@ -165,7 +165,7 @@ mod unix {
             let (tx, rx) = mpsc::channel();
             let guard = SocketGuard { path: Some(self.path) };
             let socket = self.socket;
-            let _ = thread::Builder::new().name("margrete-ipc".into()).spawn(move || {
+            let _ = thread::Builder::new().name("lumina-ipc".into()).spawn(move || {
                 for incoming in socket.incoming() {
                     let Ok(mut stream) = incoming else {
                         break;

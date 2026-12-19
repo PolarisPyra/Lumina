@@ -95,12 +95,16 @@ pub(crate) struct Settings {
     /// `BrushPattern`, `BrushStep`, `BrushTaper`, `BrushMirrored` and `BrushReplace`: the note
     /// brush's settings (port only).
     pub brush: crate::brush::Brush,
-    /// The docking layout: which panes are shown, their sizes, and which are pinned, in
-    /// [`crate::shell::panes::PaneKind::ALL`] order. Margrete keeps the same layout in MFC's
-    /// `Workspace` key; the port keeps it here.
-    pub dock_shown: [bool; 6],
-    pub dock_sizes: [i32; 6],
-    pub dock_pinned: [bool; 6],
+    /// `DockLayout`: the docking layout of the chart view and the panes, as the shell's dock
+    /// encodes it; empty for the default layout. Margrete keeps its layout in MFC's `Workspace`
+    /// key; the port keeps it here.
+    pub dock_layout: String,
+    /// `SekaiDockLayout`: the docking layout of the Project SEKAI editor, as `DockLayout` is
+    /// written; empty for its default layout (port only).
+    pub sekai_dock_layout: String,
+    /// `EditorGame`: the game the chart view edits, 0 for CHUNITHM and 1 for Project SEKAI
+    /// (port only).
+    pub editor_game: i32,
     /// Which of the four toolbars are shown (`ToolbarsShown`); `LockToolbars` keeps them so.
     pub toolbars_shown: [bool; 4],
     /// `Theme`: the colour scheme, 0 for the dark one and 1 for the light one (port only).
@@ -137,9 +141,9 @@ impl Default for Settings {
             custom_snap_denominator: "4".into(),
             snap_tick: 0,
             brush: crate::brush::Brush::default(),
-            dock_shown: [false; 6],
-            dock_sizes: [200, 200, 200, 150, 200, 720],
-            dock_pinned: [true; 6],
+            dock_layout: String::new(),
+            sekai_dock_layout: String::new(),
+            editor_game: 0,
             toolbars_shown: [true; 4],
             theme: 0,
         }
@@ -184,14 +188,6 @@ impl Settings {
                 .get(SETTINGS, key)
                 .map(|text| text.split(',').filter_map(|value| value.trim().parse().ok()).collect())
                 .unwrap_or_default()
-        };
-        let flags = |key: &str, defaults: [bool; 6]| {
-            let list = numbers(key);
-            std::array::from_fn(|index| list.get(index).map_or(defaults[index], |&value| value != 0))
-        };
-        let sizes = |key: &str, defaults: [i32; 6]| {
-            let list = numbers(key);
-            std::array::from_fn(|index| list.get(index).copied().filter(|value| *value > 0).unwrap_or(defaults[index]))
         };
         let shown: Vec<i32> = numbers("ToolbarsShown");
         let mru_files = int("MRUFiles", defaults.mru_files);
@@ -244,9 +240,9 @@ impl Settings {
                 mirrored: flag("BrushMirrored", defaults.brush.mirrored),
                 replace: flag("BrushReplace", defaults.brush.replace),
             },
-            dock_shown: flags("DockShown", defaults.dock_shown),
-            dock_sizes: sizes("DockSizes", defaults.dock_sizes),
-            dock_pinned: flags("DockPinned", defaults.dock_pinned),
+            dock_layout: string("DockLayout"),
+            sekai_dock_layout: string("SekaiDockLayout"),
+            editor_game: int("EditorGame", defaults.editor_game),
             toolbars_shown: std::array::from_fn(|index| shown.get(index).is_none_or(|&value| value != 0)),
             theme: int("Theme", defaults.theme),
         }
@@ -308,13 +304,10 @@ impl Settings {
             writeln!(text, "{key}={value}").expect("writing to a String cannot fail");
         }
         let list = |values: &[String]| values.join(",");
-        let shown: Vec<String> = self.dock_shown.iter().map(|shown| i32::from(*shown).to_string()).collect();
-        let pinned: Vec<String> = self.dock_pinned.iter().map(|pinned| i32::from(*pinned).to_string()).collect();
-        let sizes: Vec<String> = self.dock_sizes.iter().map(i32::to_string).collect();
         let toolbars: Vec<String> = self.toolbars_shown.iter().map(|shown| i32::from(*shown).to_string()).collect();
-        writeln!(text, "DockShown={}", list(&shown)).expect("writing to a String cannot fail");
-        writeln!(text, "DockSizes={}", list(&sizes)).expect("writing to a String cannot fail");
-        writeln!(text, "DockPinned={}", list(&pinned)).expect("writing to a String cannot fail");
+        writeln!(text, "DockLayout={}", self.dock_layout).expect("writing to a String cannot fail");
+        writeln!(text, "SekaiDockLayout={}", self.sekai_dock_layout).expect("writing to a String cannot fail");
+        writeln!(text, "EditorGame={}", self.editor_game).expect("writing to a String cannot fail");
         writeln!(text, "ToolbarsShown={}", list(&toolbars)).expect("writing to a String cannot fail");
         writeln!(text, "Theme={}", self.theme).expect("writing to a String cannot fail");
         writeln!(text, "\n[{RECENT_FILES}]").expect("writing to a String cannot fail");
@@ -507,9 +500,7 @@ mod tests {
             plugins: "a.dll;b.dll;".into(),
             hide_unsaved_notice: true,
             recent_files: vec!["/charts/a.mgxc".into(), "/charts/b.mgxc".into()],
-            dock_shown: [true, false, false, true, false, false],
-            dock_sizes: [220, 200, 200, 150, 200, 640],
-            dock_pinned: [true, false, true, true, true, true],
+            dock_layout: "row(0.7500:[0:chart],0.2500:[1:wave,notes])".into(),
             toolbars_shown: [true, false, true, true],
             theme: 1,
             umiguri: umiguri::UmiguriSettings {

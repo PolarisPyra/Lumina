@@ -9,18 +9,18 @@
 
 use std::sync::Arc;
 
-/// The window's app id, which Wayland matches against `margrete.desktop` and the `margrete` icon.
-pub(crate) const APP_ID: &str = "margrete";
+/// The window's app id, which Wayland matches against `lumina.desktop` and the `lumina` icon.
+pub(crate) const APP_ID: &str = "lumina";
 
 /// The icon at each size the hicolor theme gets, as `(pixels, PNG bytes)`.
 #[cfg(target_os = "linux")]
 const PNGS: [(u32, &[u8]); 6] = [
-    (16, include_bytes!("../assets/icon/margrete-16.png")),
-    (32, include_bytes!("../assets/icon/margrete-32.png")),
-    (48, include_bytes!("../assets/icon/margrete-48.png")),
-    (64, include_bytes!("../assets/icon/margrete-64.png")),
-    (128, include_bytes!("../assets/icon/margrete-128.png")),
-    (256, include_bytes!("../assets/icon/margrete-256.png")),
+    (16, include_bytes!("../assets/icon/lumina-16.png")),
+    (32, include_bytes!("../assets/icon/lumina-32.png")),
+    (48, include_bytes!("../assets/icon/lumina-48.png")),
+    (64, include_bytes!("../assets/icon/lumina-64.png")),
+    (128, include_bytes!("../assets/icon/lumina-128.png")),
+    (256, include_bytes!("../assets/icon/lumina-256.png")),
 ];
 
 /// The window icon pixels for X11; `None` elsewhere, where the platform finds the icon itself.
@@ -106,7 +106,7 @@ fn try_integrate() -> std::io::Result<()> {
             format!(
                 "[Desktop Entry]\n\
                  Type=Application\n\
-                 Name=Margrete\n\
+                 Name=Lumina\n\
                  GenericName=Chart Editor\n\
                  Exec={quoted} %f\n\
                  Icon={APP_ID}\n\

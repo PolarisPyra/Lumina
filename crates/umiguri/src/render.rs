@@ -384,11 +384,9 @@ fn frame_cache_key(
     h | 1
 }
 
-/// The view rectangle inside `bounds`. UMIGURI renders a fixed 1920×1080 canvas; a pane wider
-/// than 16:9 is pillarboxed, while a taller one (up to 1:2) is filled: the framebuffer grows upward (see
-/// [`Framebuffer::update_camera`]) so the field keeps its 16:9 framing at the bottom and the sky
-/// extends above it instead of black bars.
-fn fit_16_9(bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+/// The centered 16:9 playfield inside the available panel bounds.
+#[must_use]
+pub fn fit_16_9(bounds: Bounds<Pixels>) -> Bounds<Pixels> {
     let bw = f32::from(bounds.size.width).max(1.0);
     let bh = f32::from(bounds.size.height).max(1.0);
     let (w, h) = if bw * 9.0 > bh * 16.0 { (bh * 16.0 / 9.0, bh) } else { (bw, bw * 9.0 / 16.0) };

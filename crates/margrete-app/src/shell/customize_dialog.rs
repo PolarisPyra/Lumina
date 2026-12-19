@@ -3,23 +3,21 @@
 //!
 //! MFC's customization dialog (`CMFCToolBarsCustomizeDialog`) edits toolbars button by button
 //! and drags them around the frame. A window as custom-drawn as the port's has neither, so the
-//! port's dialog is a list of the four toolbars and the six panes, each with a check box, OK
+//! port's dialog is a list of the four toolbars and the panes of the game being edited, each with a check box, OK
 //! and Cancel. While `LockToolbars` is on the boxes are disabled, since a locked layout cannot
 //! be changed; Cancel leaves every box as it was.
 
-use gpui::component::button::{Button, ButtonVariants as _};
-use gpui::component::checkbox::Checkbox;
-use gpui::component::dialog::DialogFooter;
-use gpui::component::{Disableable as _, h_flex, v_flex};
+use crate::button::Button;
+use crate::toggle::Toggle;
 use gpui::{
     AnyElement, App, FocusHandle, Focusable, KeyDownEvent, MouseButton, WeakEntity, Window, div, prelude::*, px,
 };
 
-use super::Shell;
 use super::panes::PaneKind;
 use super::toolbar::ToolbarId;
+use super::{Game, Shell};
+use crate::design::{DialogSpec, TypeScale as _, radius, size, ui};
 use crate::i18n;
-use crate::kit::{ActionButton as _, DialogSpec, TypeScale as _, radius, size, ui};
 
 /// Title of the dialog, which Margrete has no string for.
 fn title() -> &'static str {
@@ -40,20 +38,23 @@ pub(super) struct CustomizeDialog {
     /// Each toolbar of [`ToolbarId::ALL`] and each pane of [`PaneKind::ALL`], by their index:
     /// whether the box is ticked while the dialog is open.
     toolbars: [bool; 4],
-    panes: [bool; 6],
+    panes: [bool; PaneKind::ALL.len()],
+    /// The game being edited, whose panes the dialog lists.
+    game: Game,
     /// Whether the layout is locked, which greys every box.
     locked: bool,
 }
 
 impl CustomizeDialog {
     fn new(shell: WeakEntity<Shell>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (toolbars, panes, locked) = shell.upgrade().map_or(([true; 4], [false; 6], false), |shell| {
+        let unbound = ([true; 4], [false; PaneKind::ALL.len()], false, Game::Chunithm);
+        let (toolbars, panes, locked, game) = shell.upgrade().map_or(unbound, |shell| {
             let shell = shell.read(cx);
             let panes = PaneKind::ALL.map(|pane| shell.panes.is_shown(pane));
-            (shell.settings.toolbars_shown, panes, shell.settings.lock_toolbars)
+            (shell.settings.toolbars_shown, panes, shell.settings.lock_toolbars, shell.game)
         });
         window.focus(&cx.focus_handle(), cx);
-        Self { shell, toolbars, panes, locked }
+        Self { shell, toolbars, panes, game, locked }
     }
 
     /// Writes the boxes into the window's layout and closes, or just closes.
@@ -64,7 +65,7 @@ impl CustomizeDialog {
                 .update(cx, |shell, cx| {
                     shell.settings.toolbars_shown = toolbars;
                     for (index, pane) in PaneKind::ALL.into_iter().enumerate() {
-                        if shell.panes.is_shown(pane) != panes[index] {
+                        if pane.game() == shell.game && shell.panes.is_shown(pane) != panes[index] {
                             shell.panes.toggle(pane);
                         }
                     }
@@ -72,7 +73,7 @@ impl CustomizeDialog {
                 })
                 .ok();
         }
-        crate::kit::close_dialog(window, cx);
+        crate::design::close_dialog(window, cx);
     }
 
     /// Flips the box at `index` of `kind`.
@@ -100,13 +101,13 @@ impl CustomizeDialog {
             },
             index,
         );
-        h_flex()
+        crate::chrome::row()
             .id(id)
             .h(px(size::ROW))
             .px_2()
             .rounded(px(radius::CONTROL))
             .when(!locked, |row| row.hover(|row| row.bg(ui().hover)).cursor_pointer())
-            .child(Checkbox::new(box_id).checked(checked).disabled(locked).label(label))
+            .child(Toggle::checkbox(box_id).checked(checked).disabled(locked).label(label))
             .when(!locked, |row| {
                 row.on_mouse_down(
                     MouseButton::Left,
@@ -134,7 +135,7 @@ impl Render for CustomizeDialog {
             toolbars.push(self.row(Kind::Toolbar, toolbar.index(), toolbar.title(), checked, cx));
         }
         let mut panes = Vec::new();
-        for pane in PaneKind::ALL {
+        for pane in PaneKind::ALL.into_iter().filter(|pane| pane.game() == self.game) {
             let checked = self.panes[pane.index()];
             panes.push(self.row(Kind::Pane, pane.index(), pane.title(), checked, cx));
         }
@@ -144,7 +145,7 @@ impl Render for CustomizeDialog {
                 "ツールバーはロックされています: 表示 > ツールバーのロック で解除できます。",
             ))
         });
-        let footer = DialogFooter::new()
+        let footer = crate::chrome::footer()
             .child(
                 Button::new("customize-cancel")
                     .action()
@@ -158,13 +159,13 @@ impl Render for CustomizeDialog {
                     .label(i18n::ui("OK", "OK"))
                     .on_click(cx.listener(|this, _, window, cx| this.finish(true, window, cx))),
             );
-        v_flex()
+        crate::chrome::column()
             .gap_4()
             .type_body()
             .child(div().type_section().child(i18n::ui("Toolbars", "ツールバー")))
-            .child(v_flex().gap_0p5().children(toolbars))
+            .child(crate::chrome::column().gap_0p5().children(toolbars))
             .child(div().type_section().child(i18n::ui("Panes", "ペイン")))
-            .child(v_flex().gap_0p5().children(panes))
+            .child(crate::chrome::column().gap_0p5().children(panes))
             .children(locked)
             .child(footer)
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {

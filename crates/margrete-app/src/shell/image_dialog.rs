@@ -1,7 +1,7 @@
 //! File > Convert Chart to Image: dialog 496, which previews the chart drawn by
 //! `margrete-image` and saves it as PNG (`FUN_1400de520`, `FUN_1400237f0`).
 //!
-//! The dialog gets a copy of the chart when it opens and is modal; it is a centred kit panel
+//! The dialog gets a copy of the chart when it opens and is modal; it is a centred panel
 //! dialog with a fixed body height, which the preview fills. Its check boxes
 //! "Display music info" and "Extended Field (48 lanes)" draw the image again; the preview below
 //! them shows it at full size and scrolls, starting at its bottom. Save asks for a file name and
@@ -16,12 +16,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui::assets::IconName;
-use gpui::component::button::{Button, ButtonVariants as _};
-use gpui::component::checkbox::Checkbox;
-use gpui::component::dialog::DialogFooter;
-use gpui::component::scroll::{ScrollableElement as _, ScrollbarAxis};
-use gpui::component::{Disableable as _, Sizable as _, h_flex, v_flex};
+use crate::button::Button;
+use crate::icons::IconName;
+use crate::toggle::Toggle;
 use gpui::{
     AnyElement, App, FocusHandle, Focusable, KeyDownEvent, RenderImage, ScrollHandle, SharedString, Window, div, img,
     point, prelude::*, px,
@@ -31,7 +28,7 @@ use margrete_image::{ChartImage, NoteIcons, Options};
 use margrete_model::Chart;
 
 use super::Shell;
-use crate::kit::{ActionButton as _, DialogSpec, Tone, TypeScale as _, radius, size, ui};
+use crate::design::{DialogSpec, Tone, TypeScale as _, radius, size, ui};
 use crate::{fonts, i18n};
 
 /// Title of the dialog (template 496).
@@ -176,15 +173,15 @@ impl ImageDialog {
                 match written {
                     Ok(()) => {
                         let detail = SharedString::from(path.display().to_string());
-                        crate::kit::toast(window, cx, Tone::Success, i18n::string(EXPORTED), Some(detail));
-                        crate::kit::close_dialog(window, cx);
+                        crate::design::toast(window, cx, Tone::Success, i18n::string(EXPORTED), Some(detail));
+                        crate::design::close_dialog(window, cx);
                     }
                     // The dialog stays open: Save again retries.
                     Err(reason) => {
                         let retry = i18n::ui("Save again to retry.", "もう一度保存すると再試行できます。");
                         let detail = if reason.is_empty() { retry.to_owned() } else { format!("{reason}\n{retry}") };
                         let detail = Some(SharedString::from(detail));
-                        crate::kit::toast(window, cx, Tone::Error, i18n::string(EXPORT_FAILED), detail);
+                        crate::design::toast(window, cx, Tone::Error, i18n::string(EXPORT_FAILED), detail);
                     }
                 }
             })
@@ -197,7 +194,7 @@ impl ImageDialog {
     fn on_capture_key_down(_: &mut Self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.key == "escape" {
             cx.stop_propagation();
-            crate::kit::close_dialog(window, cx);
+            crate::design::close_dialog(window, cx);
         }
     }
 
@@ -205,7 +202,7 @@ impl ImageDialog {
     /// Alt.
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event.keystroke.key.as_str() {
-            "enter" => crate::kit::close_dialog(window, cx),
+            "enter" => crate::design::close_dialog(window, cx),
             "s" => self.save(window, cx),
             "i" => self.toggle(false, window, cx),
             "x" => self.toggle(true, window, cx),
@@ -232,13 +229,12 @@ impl ImageDialog {
     fn render_options(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let check =
             |id: &'static str, label: &'static str, checked: bool, extended_field: bool, cx: &mut Context<Self>| {
-                Checkbox::new(id)
-                    .small()
+                Toggle::checkbox(id)
                     .label(without_mnemonic(label))
                     .checked(checked)
                     .on_click(cx.listener(move |this, _: &bool, window, cx| this.toggle(extended_field, window, cx)))
             };
-        v_flex()
+        crate::chrome::column()
             .gap_2()
             .child(check(
                 "image-music-info",
@@ -273,7 +269,7 @@ impl ImageDialog {
             Ok(drawn) => drawn,
             Err(reason) => {
                 return well
-                    .child(crate::kit::empty_state(IconName::TriangleAlert, title(), reason.clone(), None))
+                    .child(crate::design::empty_state(IconName::TriangleAlert, title(), reason.clone(), None))
                     .into_any_element();
             }
         };
@@ -282,13 +278,15 @@ impl ImageDialog {
             let width = tile.size(0).width.0 as f32;
             img(Arc::clone(tile)).flex_shrink_0().w(px(width)).h(px(height))
         });
-        let content = div()
-            .id("image-preview")
-            .size_full()
-            .overflow_scroll()
-            .track_scroll(&self.scroll)
-            .child(h_flex().flex_shrink_0().items_start().children(tiles))
-            .scrollbar(&self.scroll, ScrollbarAxis::Both);
+        let content = crate::scroll_frame::ScrollFrame::new(
+            "image-preview-scroll",
+            div()
+                .id("image-preview")
+                .size_full()
+                .child(crate::chrome::row().flex_shrink_0().items_start().children(tiles)),
+        )
+        .track(&self.scroll)
+        .both();
         well.child(content).into_any_element()
     }
 }
@@ -312,23 +310,26 @@ impl Focusable for ImageDialog {
 impl Render for ImageDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.start_at_bottom(window, cx);
-        let footer = DialogFooter::new()
+        let footer = crate::chrome::footer()
             .child(
                 Button::new("image-close")
                     .action()
                     .label(i18n::dialog(496, "Close"))
-                    .on_click(|_, window, cx| crate::kit::close_dialog(window, cx)),
+                    .on_click(|_, window, cx| crate::design::close_dialog(window, cx)),
             )
             .child(
                 Button::new("image-save")
                     .primary()
                     .action()
-                    .label(without_mnemonic(i18n::dialog(496, "&Save")))
-                    .loading(self.exporting)
-                    .disabled(self.drawn.is_err())
+                    .label(if self.exporting {
+                        i18n::ui("Saving...", "保存中...").to_owned()
+                    } else {
+                        without_mnemonic(i18n::dialog(496, "&Save"))
+                    })
+                    .disabled(self.exporting || self.drawn.is_err())
                     .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
             );
-        v_flex()
+        crate::chrome::column()
             .id("image-dialog")
             .h_full()
             .gap_4()

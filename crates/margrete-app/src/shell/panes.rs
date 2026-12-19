@@ -1,23 +1,21 @@
-//! The docking panes around the chart view: Proofread, Front View, Waveform, Visible Notes, and
-//! the port's own Overview.
+//! The docking workspace around the chart view: Proofread, Front View, Waveform, Visible Notes,
+//! and the port's own Overview and UMIGURI play view; in the Project SEKAI mode, the editor's
+//! Library, Preview and Inspector around its timeline. Each game keeps a layout of its own.
 //!
-//! Margrete's frame creates the four `CDockablePane`s in `FUN_1400e9370` and docks them in
-//! that order, so the earlier ones sit nearer the frame's edge: Proofread along the bottom,
-//! Front View above it, Waveform at the right above both, and Visible Notes left of
-//! Waveform. Each pane has its own divider toward the chart view. View > Toolbars and Docking
-//! Windows shows and hides them. See "Docking panes" in `docs/rendering.md`.
+//! Margrete's frame creates the four `CDockablePane`s in `FUN_1400e9370`: Proofread and Front
+//! View along the bottom, Waveform and Visible Notes at the right. The port docks a pane shown
+//! from View > Toolbars and Docking Windows at the same home, and from there it can be dragged
+//! by its tab into another tab strip, to an edge of the workspace or out to float; see
+//! [`super::dock`] for the layout and "Docking panes" in `docs/rendering.md`.
 
 // Rust guideline compliant 2026-11-28
 
-use gpui::assets::IconName;
-use gpui::component::button::{Button, ButtonVariants as _};
-use gpui::component::scroll::ScrollableElement as _;
-use gpui::component::spinner::Spinner;
-use gpui::component::{Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex};
+use crate::button::Button;
+use crate::icons::IconName;
 use gpui::{
     Bounds, Context, CursorStyle, Div, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ParentElement as _, Pixels, Point, ScrollEvent, ScrollHandle, StatefulInteractiveElement as _,
-    Styled as _, Window, canvas, div, prelude::FluentBuilder as _, px,
+    MouseMoveEvent, ParentElement as _, Pixels, Point, ScrollEvent, ScrollHandle, Stateful,
+    StatefulInteractiveElement as _, Styled, Window, canvas, div, prelude::FluentBuilder as _, px,
 };
 
 use std::cell::{Cell, RefCell};
@@ -32,10 +30,11 @@ use margrete_edit::NotePath;
 use margrete_edit::adjust::{self, Target};
 use margrete_model::{Chart, MAX_AIR_HEIGHT, Tick};
 
-use super::{Command, ICON, Shell};
+use super::dock::{self, Axis, Hit, Item, Layout, Node, NodeId, Rect, Stack, Zone};
+use super::{Command, Game, ICON, Shell};
+use crate::design::{ScrollGutter as _, TypeScale as _, radius, size, ui};
 use crate::front_view::{self, FrontView};
 use crate::i18n;
-use crate::kit::{ScrollGutter as _, TypeScale as _, radius, size, ui};
 use crate::note_filter::{self, NoteFilter};
 use crate::overview::{self, Overview};
 use crate::palette;
@@ -43,10 +42,31 @@ use crate::waveform;
 
 /// Space between the window's edges, the chart view and the docked panes.
 pub(super) const DOCK_PAD: f32 = 8.0;
-/// Width or height of the resize gutter between the chart view and a pane.
+/// Width or height of the gutter between two nodes of the layout.
 const DIVIDER: f32 = 8.0;
-/// Length of the grip drawn in the middle of a resize gutter.
+/// Length of the grip drawn in the middle of a gutter that resizes.
 const GRIP: f32 = 32.0;
+/// Distance the pointer moves with a tab pressed before the tab is carried.
+const DRAG_SLOP: f32 = 4.0;
+/// Smallest width or height a divider leaves either of its nodes.
+const MIN_EXTENT: f32 = 96.0;
+/// Share of the chart view's width the UMIGURI view takes when shown: 1.6 to the chart's 1.
+const PLAYFIELD_SHARE: f32 = 1.6 / 2.6;
+/// Smallest and largest share a pane shown from the menu takes at its home.
+const MIN_SHARE: f32 = 0.1;
+const MAX_SHARE: f32 = 0.5;
+/// Smallest size of a floating stack.
+const FLOAT_MIN: (f32, f32) = (240.0, 160.0);
+/// Largest share of the workspace's width or height a stack floated by its button keeps.
+const FLOAT_MAX: f32 = 0.8;
+/// Offset from its docked place of a stack floated by its button.
+const FLOAT_STEP: f32 = 24.0;
+/// Size of the corner that resizes a floating stack.
+const CORNER: f32 = 12.0;
+/// Offset from the pointer of a carried tab's title.
+const GHOST_OFFSET: f32 = 12.0;
+/// Bound on a split's children, for numbering its dividers.
+const MAX_CHILDREN: usize = 64;
 
 /// Space between a Visible Notes row's image and its text.
 const TEXT_MARGIN: f32 = 8.0;
@@ -66,6 +86,12 @@ pub(super) enum PaneKind {
     Overview,
     /// Native embedded UMIGURI 3D play view (`umiguri` crate).
     Umiguri,
+    /// The Project SEKAI editor's tempo, timescale, camera and stage tracks.
+    SekaiLibrary,
+    /// The Project SEKAI editor's playfield in perspective at the playhead.
+    SekaiPreview,
+    /// The Project SEKAI editor's fields of the selected entity.
+    SekaiInspector,
 }
 
 /// The edge of the frame a pane is docked to.
@@ -76,9 +102,28 @@ enum Side {
 }
 
 impl PaneKind {
-    /// The panes in the order `FUN_1400e9370` docks them, outermost first.
-    pub(super) const ALL: [Self; 6] =
-        [Self::Proofread, Self::FrontView, Self::Waveform, Self::VisibleNotes, Self::Overview, Self::Umiguri];
+    /// The panes in the order `FUN_1400e9370` docks them, outermost first, then the port's own
+    /// and the Project SEKAI editor's.
+    pub(super) const ALL: [Self; 9] = [
+        Self::Proofread,
+        Self::FrontView,
+        Self::Waveform,
+        Self::VisibleNotes,
+        Self::Overview,
+        Self::Umiguri,
+        Self::SekaiLibrary,
+        Self::SekaiPreview,
+        Self::SekaiInspector,
+    ];
+
+    /// The game whose editor the pane belongs to; the View menu and the layout hold only the
+    /// panes of the game being edited.
+    pub(super) fn game(self) -> Game {
+        match self {
+            Self::SekaiLibrary | Self::SekaiPreview | Self::SekaiInspector => Game::Sekai,
+            _ => Game::Chunithm,
+        }
+    }
 
     /// The caption of the pane and its entry in the View menu (strings 130, 131, 527, 549).
     pub(super) fn title(self) -> &'static str {
@@ -91,27 +136,35 @@ impl PaneKind {
                 i18n::Language::English => "Overview",
                 i18n::Language::Japanese => "全体表示",
             },
-            Self::Umiguri => match i18n::language() {
-                i18n::Language::English => "UMIGURI Play",
-                i18n::Language::Japanese => "UMIGURI プレイ",
-            },
+            Self::Umiguri => "Chunithm",
+            Self::SekaiLibrary => i18n::ui("Library", "ライブラリ"),
+            Self::SekaiPreview => "Project Sekai",
+            Self::SekaiInspector => i18n::ui("Inspector", "インスペクター"),
         }
     }
 
     fn side(self) -> Side {
         match self {
             Self::Proofread | Self::FrontView | Self::Overview => Side::Bottom,
-            Self::Waveform | Self::VisibleNotes | Self::Umiguri => Side::Right,
+            Self::Waveform
+            | Self::VisibleNotes
+            | Self::Umiguri
+            | Self::SekaiPreview
+            | Self::SekaiInspector
+            | Self::SekaiLibrary => Side::Right,
         }
     }
 
-    /// Height of a bottom pane or width of a right pane when it is created: the size
-    /// `FUN_1400e9370` gives `CreateEx`, in logical pixels.
+    /// Height of a bottom pane or width of a side pane when it is created: the size
+    /// `FUN_1400e9370` gives `CreateEx`, in logical pixels, or the width the Project SEKAI
+    /// window gave its columns.
     fn initial_size(self) -> f32 {
         match self {
             Self::Proofread | Self::FrontView | Self::Waveform | Self::Overview => 200.0,
             Self::VisibleNotes => 150.0,
             Self::Umiguri => 720.0,
+            Self::SekaiLibrary => 256.0,
+            Self::SekaiPreview | Self::SekaiInspector => 448.0,
         }
     }
 
@@ -139,7 +192,9 @@ fn resolve_jacket_path(chart_path: Option<&Path>, jacket: &str) -> Option<PathBu
 /// Content/metadata fingerprint for a jacket file on disk (`0` when absent or unreadable).
 fn jacket_file_key(resolved: Option<&Path>) -> u64 {
     let Some(path) = resolved else { return 0 };
-    let Ok(meta) = fs::metadata(path) else { return 0 };
+    let Ok(meta) = fs::metadata(path) else {
+        return 0;
+    };
     if !meta.is_file() {
         return 0;
     }
@@ -298,23 +353,23 @@ impl UmiguriPane {
     }
 }
 
-/// Which panes are shown, their sizes, whether each is pinned, and the divider being dragged.
+/// The docking workspace: the layout of the chart view and the panes, the drag that edits it,
+/// and each pane's own state.
 ///
 /// Margrete's frame saves the docking layout in the registry through MFC; the port keeps the
-/// same three lists in the profile (`DockShown`, `DockSizes`, `DockPinned`), written when the
-/// window closes.
+/// encoded [`dock::Layout`] in the profile (`DockLayout`), written when the window closes.
 #[derive(Debug)]
 pub(super) struct Panes {
-    shown: [bool; 6],
-    sizes: [f32; 6],
-    /// A pinned pane stays open; an unpinned one collapses to its caption while the pointer is
-    /// away from it, as an auto-hidden pane of MFC collapses to its tab.
-    pinned: [bool; 6],
-    /// The pane the pointer is over, which an unpinned pane shows open.
-    hot: Option<PaneKind>,
-    /// The pane whose divider is dragged, the pointer's coordinate across the divider when
-    /// it was pressed, and the pane's size then.
-    resize: Option<(PaneKind, f32, f32)>,
+    /// Where the chart view and each shown pane of the game being edited are.
+    layout: Layout,
+    /// The layout of the other game, kept while it is not edited.
+    parked: Layout,
+    /// Where the last frame painted the workspace, its nodes and its stacks.
+    geometry: Rc<RefCell<Geometry>>,
+    /// The tab, divider or floating stack being dragged.
+    dock_drag: Option<DockDrag>,
+    /// The stack last pressed, whose tab strip shows it is the active one.
+    active_stack: Option<NodeId>,
     /// Scroll position of the Visible Notes list.
     list_scroll: ScrollHandle,
     /// Scroll and zoom of the Front View.
@@ -333,8 +388,6 @@ pub(super) struct Panes {
     overview_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Embedded UMIGURI gameplay state.
     pub(super) umiguri: Rc<RefCell<UmiguriPane>>,
-    /// Whether the user has manually resized the UMIGURI divider (kept for backward compatibility).
-    umiguri_custom_size: bool,
     /// Whether the UMIGURI quick-controls strip is shown (toggled with `F8`; hidden by default).
     pub(super) umiguri_controls_shown: bool,
     /// Last painted bounds of the UMIGURI 16:9 canvas.
@@ -355,14 +408,79 @@ pub(super) struct Panes {
     hover: Option<Pixels>,
 }
 
+/// Where the last frame painted the workspace, in window coordinates.
+#[derive(Debug, Default)]
+struct Geometry {
+    /// The workspace the docked tree fills and the floating stacks lie over.
+    dock: Rect,
+    /// Every split and stack.
+    nodes: Vec<(NodeId, Rect)>,
+    /// Every stack, docked ones first and floating ones bottom first, for dropping tabs.
+    hits: Vec<Hit>,
+}
+
+impl Geometry {
+    /// Forgets the last frame, keeping the lists' storage.
+    fn clear(&mut self) {
+        self.dock = Rect::default();
+        self.nodes.clear();
+        self.hits.clear();
+    }
+
+    /// Where the node `id` was painted.
+    fn rect(&self, id: NodeId) -> Option<Rect> {
+        self.nodes.iter().find(|(node, _)| *node == id).map(|(_, rect)| *rect)
+    }
+
+    /// The workspace's own area, in which floating stacks are placed.
+    fn local(&self) -> Rect {
+        Rect { x: 0.0, y: 0.0, ..self.dock }
+    }
+}
+
+/// What a tab drag carries.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Carried {
+    /// One tab, out of its stack.
+    Tab(Item),
+    /// A whole stack, by the empty end of its tab strip.
+    Stack(NodeId),
+}
+
+/// A drag that edits the layout.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DockDrag {
+    /// A tab or stack pressed and, once past the slop, carried to a drop target.
+    Carry {
+        carried: Carried,
+        /// Where the press was.
+        from: Point<Pixels>,
+        /// Where the pointer is, relative to the workspace.
+        at: (f32, f32),
+        /// Whether the pointer has left the slop.
+        live: bool,
+        /// Where a release would put it.
+        target: Option<dock::Target>,
+        /// The area a release would fill, relative to the workspace.
+        preview: Option<Rect>,
+    },
+    /// The divider between the children `index` and `index + 1` of a split, with the pointer's
+    /// coordinate along the split and the two children's sizes when it was pressed.
+    Divider { split: NodeId, index: usize, axis: Axis, from: f32, first: f32, second: f32 },
+    /// A floating stack moved by its tab strip, from where it was when pressed.
+    Move { id: NodeId, from: Point<Pixels>, rect: Rect, target: Option<dock::Target>, preview: Option<Rect> },
+    /// A floating stack resized by its corner, from its size when pressed.
+    Size { id: NodeId, from: Point<Pixels>, rect: Rect },
+}
+
 impl Default for Panes {
     fn default() -> Self {
         Self {
-            shown: [false; 6],
-            sizes: PaneKind::ALL.map(PaneKind::initial_size),
-            pinned: [true; 6],
-            hot: None,
-            resize: None,
+            layout: Layout::default(),
+            parked: Layout::sekai(),
+            geometry: Rc::default(),
+            dock_drag: None,
+            active_stack: None,
             list_scroll: ScrollHandle::new(),
             front_view: FrontView::default(),
             front_bounds: Rc::default(),
@@ -372,7 +490,6 @@ impl Default for Panes {
             overview: Overview::default(),
             overview_bounds: Rc::default(),
             umiguri: Rc::new(RefCell::new(UmiguriPane::default())),
-            umiguri_custom_size: false,
             umiguri_controls_shown: false,
             umiguri_bounds: Rc::default(),
             wave: None,
@@ -387,283 +504,704 @@ impl Default for Panes {
 }
 
 impl Panes {
-    /// The panes with the layout `settings` keeps.
-    pub(super) fn from_settings(settings: &crate::settings::Settings) -> Self {
-        let mut panes = Self { shown: settings.dock_shown, pinned: settings.dock_pinned, ..Self::default() };
-        #[expect(clippy::cast_precision_loss, reason = "pane sizes are a few hundred pixels")]
-        let sizes: [f32; 6] = std::array::from_fn(|index| (settings.dock_sizes[index] as f32).max(size::PANE_HEADER));
-        panes.sizes = sizes;
-        panes
+    /// The panes with the layouts `settings` keeps, laid out for `game`; a missing or
+    /// unreadable layout is the game's default.
+    pub(super) fn from_settings(settings: &crate::settings::Settings, game: Game) -> Self {
+        let (chunithm, sekai) = Layout::restore_pair(&settings.dock_layout, &settings.sekai_dock_layout);
+        let (layout, parked) = match game {
+            Game::Chunithm => (chunithm, sekai),
+            Game::Sekai => (sekai, chunithm),
+        };
+        Self { layout, parked, ..Self::default() }
     }
 
-    /// Writes the layout into `settings`, which the window saves when it closes.
-    pub(super) fn save_into(&self, settings: &mut crate::settings::Settings) {
-        settings.dock_shown = self.shown;
-        #[expect(clippy::cast_possible_truncation, reason = "pane sizes are whole pixels")]
-        let sizes: [i32; 6] = self.sizes.map(|size| size.round() as i32);
-        settings.dock_sizes = sizes;
-        settings.dock_pinned = self.pinned;
+    /// Writes both layouts into `settings`, the shown one as `game`'s, which the window saves
+    /// when it closes.
+    pub(super) fn save_into(&self, settings: &mut crate::settings::Settings, game: Game) {
+        let (chunithm, sekai) = match game {
+            Game::Chunithm => (&self.layout, &self.parked),
+            Game::Sekai => (&self.parked, &self.layout),
+        };
+        settings.dock_layout = chunithm.encode();
+        settings.sekai_dock_layout = sekai.encode();
     }
 
+    /// Shows the other game's layout and keeps this one until it comes back; a drag in progress
+    /// is dropped.
+    pub(super) fn switch_game(&mut self) {
+        self.parked.follow_playfield(&self.layout);
+        std::mem::swap(&mut self.layout, &mut self.parked);
+        self.dock_drag = None;
+        self.active_stack = None;
+        self.release_hidden();
+    }
+
+    /// Whether the pane is in the layout, shown or behind another tab.
     pub(super) fn is_shown(&self, pane: PaneKind) -> bool {
-        self.shown[pane.index()]
+        self.layout.contains(Item::Pane(pane))
     }
 
-    /// Whether the pane is pinned, which keeps it open.
-    pub(super) fn is_pinned(&self, pane: PaneKind) -> bool {
-        self.pinned[pane.index()]
+    /// Whether the pane is drawn: its tab is the one shown and its stack is not collapsed.
+    pub(super) fn is_visible(&self, pane: PaneKind) -> bool {
+        self.layout.is_visible(Item::Pane(pane))
     }
 
-    /// Pins the pane or unpins it (`CFrameWndEx::OnPaneAutoHide`).
-    pub(super) fn toggle_pinned(&mut self, pane: PaneKind) {
-        self.pinned[pane.index()] ^= true;
-    }
-
-    /// Notes the pane the pointer is over, which an unpinned pane opens for.
-    pub(super) fn set_hot(&mut self, pane: Option<PaneKind>) {
-        self.hot = pane;
-    }
-
-    /// Whether the pane is drawn collapsed to its caption: unpinned, with the pointer away.
-    pub(super) fn is_collapsed(&self, pane: PaneKind) -> bool {
-        self.is_shown(pane) && !self.is_pinned(pane) && self.hot != Some(pane)
-    }
-
-    /// The size the pane takes across its side: its caption alone while it is collapsed.
-    pub(super) fn shown_size(&self, pane: PaneKind) -> f32 {
-        if self.is_collapsed(pane) { size::PANE_HEADER } else { self.sizes[pane.index()] }
-    }
-
-    /// Shows the pane if it is hidden, else hides it (`CFrameWndEx::OnPaneCheck`).
+    /// Hides the pane if it is in the layout, else docks it at its home beside the chart view
+    /// (`CFrameWndEx::OnPaneCheck`).
     pub(super) fn toggle(&mut self, pane: PaneKind) {
-        self.shown[pane.index()] ^= true;
-        if pane == PaneKind::Waveform && !self.is_shown(PaneKind::Waveform) {
+        let item = Item::Pane(pane);
+        if !self.layout.remove(item) {
+            let (home, share) = self.home(pane);
+            self.layout.show(item, home, share);
+        }
+        self.release_hidden();
+    }
+
+    /// Restores `game`'s layout of a new profile, its panes docked around the chart view.
+    pub(super) fn reset_layout(&mut self, game: Game) {
+        self.layout = match game {
+            Game::Chunithm => Layout::default(),
+            Game::Sekai => Layout::sekai(),
+        };
+        self.dock_drag = None;
+        self.active_stack = None;
+        self.release_hidden();
+    }
+
+    /// Where a pane shown from the menu docks, and the share of the space it takes there: a
+    /// column right of the chart view for Waveform, Visible Notes, UMIGURI and the Project SEKAI
+    /// playfield and Inspector, and a row along the bottom of the
+    /// workspace for the others, sized as `FUN_1400e9370` creates them.
+    fn home(&self, pane: PaneKind) -> (dock::Target, f32) {
+        let sibling = match pane {
+            PaneKind::SekaiLibrary => Some(PaneKind::SekaiInspector),
+            PaneKind::SekaiInspector => Some(PaneKind::SekaiLibrary),
+            _ => None,
+        };
+        if let Some(stack) = sibling.and_then(|kind| self.layout.stack_of(Item::Pane(kind))) {
+            return (dock::Target::Stack(stack.id(), Zone::Center), dock::SIDE_SHARE);
+        }
+        let geometry = self.geometry.borrow();
+        let (target, extent) = match pane.side() {
+            Side::Right => {
+                let chart = self.layout.chart_stack();
+
+                (dock::Target::Stack(chart, Zone::Right), geometry.rect(chart).map_or(0.0, |rect| rect.w))
+            }
+            Side::Bottom => (dock::Target::Edge(Zone::Bottom), geometry.dock.h),
+        };
+        let share = if matches!(pane, PaneKind::Umiguri | PaneKind::SekaiPreview) {
+            PLAYFIELD_SHARE
+        } else if extent > 0.0 {
+            ((pane.initial_size() + DIVIDER) / extent).clamp(MIN_SHARE, MAX_SHARE)
+        } else {
+            dock::SIDE_SHARE / 2.0
+        };
+        (target, share)
+    }
+
+    /// Drops the decoded music once the Waveform pane has left the layout.
+    fn release_hidden(&mut self) {
+        if !self.is_shown(PaneKind::Waveform) {
             self.wave = None;
             self.wave_loading = false;
             self.wave_cache.borrow_mut().clear();
         }
     }
 
-    /// Width the right panes and their dividers take from the chart view.
-    pub(super) fn right_width(&self) -> f32 {
-        PaneKind::ALL
-            .iter()
-            .filter(|pane| pane.side() == Side::Right && self.is_shown(**pane))
-            .map(|pane| {
-                let w = if *pane == PaneKind::Umiguri && !self.umiguri_custom_size && !self.is_collapsed(*pane) {
-                    let painted = f32::from(self.umiguri_bounds.get().size.width);
-                    if painted > 0.0 { painted } else { self.sizes[pane.index()] }
-                } else {
-                    self.shown_size(*pane)
-                };
-                w + DIVIDER
-            })
-            .sum()
+    /// Width the chart view was last painted at, which the split views share.
+    pub(super) fn chart_width(&self) -> f32 {
+        self.geometry.borrow().rect(self.layout.chart_stack()).map_or(0.0, |rect| rect.w)
     }
 
-    /// Moves the dragged divider to `position`, within `limit`; `false` if none is dragged.
-    pub(super) fn drag(&mut self, position: Point<Pixels>, limit: gpui::Size<Pixels>) -> bool {
-        let Some((pane, from, size)) = self.resize else { return false };
-        let (at, most) = match pane.side() {
-            Side::Bottom => (f32::from(position.y), f32::from(limit.height)),
-            Side::Right => (f32::from(position.x), f32::from(limit.width)),
+    /// Moves the dragged tab, divider or floating stack to `position`; `false` if none is
+    /// dragged.
+    pub(super) fn drag(&mut self, position: Point<Pixels>) -> bool {
+        let Some(drag) = self.dock_drag else {
+            return false;
         };
-        // Dragging toward the chart view grows the pane, down to its caption.
-        self.sizes[pane.index()] = (size + from - at).clamp(size::PANE_HEADER, most.max(size::PANE_HEADER));
+        let geometry = self.geometry.borrow();
+        let (x, y) = (f32::from(position.x), f32::from(position.y));
+        match drag {
+            DockDrag::Carry { carried, from, live, .. } => {
+                let live = live || (position - from).magnitude() >= f64::from(DRAG_SLOP);
+                let target =
+                    live.then(|| dock::target_at(geometry.dock, &geometry.hits, None, x, y)).filter(|&target| {
+                        match carried {
+                            Carried::Tab(_) => true,
+                            Carried::Stack(id) => self.layout.can_move_stack(id, target),
+                        }
+                    });
+                let chart = self.carries_chart(carried);
+                let preview = target
+                    .and_then(|target| {
+                        dock::preview(geometry.dock, &geometry.hits, target, dock::drop_share(target, chart))
+                    })
+                    .map(|rect| rect.offset(-geometry.dock.x, -geometry.dock.y));
+                let at = (x - geometry.dock.x, y - geometry.dock.y);
+                self.dock_drag = Some(DockDrag::Carry { carried, from, at, live, target, preview });
+            }
+            DockDrag::Divider { split, index, axis, from, first, second } => {
+                let total = first + second;
+                if total > 2.0 * MIN_EXTENT {
+                    let along = if axis == Axis::Row { x } else { y };
+                    let size = (first + along - from).clamp(MIN_EXTENT, total - MIN_EXTENT);
+                    self.layout.resize(split, index, size / total);
+                }
+            }
+            DockDrag::Move { id, from, rect, .. } => {
+                let target = ((position - from).magnitude() >= f64::from(DRAG_SLOP))
+                    .then(|| dock::target_at(geometry.dock, &geometry.hits, Some(id), x, y))
+                    .filter(|target| !matches!(target, dock::Target::Float(_)));
+                let preview = target
+                    .and_then(|target| dock::preview(geometry.dock, &geometry.hits, target, dock::EDGE_SHARE))
+                    .map(|rect| rect.offset(-geometry.dock.x, -geometry.dock.y));
+                self.dock_drag = Some(DockDrag::Move { id, from, rect, target, preview });
+                let moved = rect.offset(f32::from(position.x - from.x), f32::from(position.y - from.y));
+                self.layout.place_floating(id, moved.clamped(geometry.local()));
+            }
+            DockDrag::Size { id, from, rect } => {
+                let bounds = geometry.local();
+                let w =
+                    (rect.w + f32::from(position.x - from.x)).clamp(FLOAT_MIN.0, (bounds.w - rect.x).max(FLOAT_MIN.0));
+                let h =
+                    (rect.h + f32::from(position.y - from.y)).clamp(FLOAT_MIN.1, (bounds.h - rect.y).max(FLOAT_MIN.1));
+                self.layout.place_floating(id, Rect { w, h, ..rect });
+            }
+        }
         true
     }
 
-    /// Ends a drag of a divider, Front View node or stroke, or Waveform offset.
+    /// Ends a drag: a carried tab or stack drops where the pointer is, and a Front View node
+    /// or stroke, Waveform offset, divider or floating stack stays where it was dragged.
     pub(super) fn finish(&mut self) {
-        self.resize = None;
+        let drag = self.dock_drag.take();
+        if let Some(DockDrag::Move { id, target: Some(target), .. }) = drag {
+            self.layout.move_stack(id, target, dock::EDGE_SHARE);
+        }
+        if let Some(DockDrag::Carry { carried, live: true, target: Some(target), .. }) = drag {
+            let share = dock::drop_share(target, self.carries_chart(carried));
+            match carried {
+                Carried::Tab(item) => self.layout.move_item(item, target, share),
+                Carried::Stack(id) => self.layout.move_stack(id, target, share),
+            };
+        }
         self.front_drag = None;
         self.wave_drag = None;
         self.stroke = None;
     }
 
-    /// Whether a pane divider is being dragged, so a release outside the window still ends it.
+    /// Whether `carried` is the chart view's stack.
+    fn carries_chart(&self, carried: Carried) -> bool {
+        matches!(carried, Carried::Stack(id) if id == self.layout.chart_stack())
+    }
+
+    /// Drops a drag without its effect: a carried tab or stack stays where it was.
+    pub(super) fn cancel(&mut self) {
+        self.dock_drag = None;
+        self.finish();
+    }
+
+    /// Whether the layout is being dragged, so a release outside the window still ends it.
     pub(super) fn dragging_layout(&self) -> bool {
-        self.resize.is_some()
+        self.dock_drag.is_some()
     }
 }
 
+/// `element` keeping a press of the left button to itself, so a press on it does not carry the
+/// header it sits in.
+fn shield(element: Div) -> Div {
+    element.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
+/// A number for the tab of `item`, unique within the layout.
+fn tab_index(item: Item) -> usize {
+    match item {
+        Item::Chart => 0,
+        Item::Pane(pane) => pane.index() + 1,
+    }
+}
+
+/// The title of a tab.
+fn title(item: Item) -> &'static str {
+    match item {
+        Item::Chart => i18n::ui("Timeline", "タイムライン"),
+        Item::Pane(pane) => pane.title(),
+    }
+}
+
+/// An empty element over its parent that notes where the parent was painted.
+fn recorder(geometry: &Rc<RefCell<Geometry>>, record: impl FnOnce(&mut Geometry, Rect) + 'static) -> impl IntoElement {
+    let geometry = Rc::clone(geometry);
+    canvas(
+        move |bounds, _, _| {
+            let rect = Rect {
+                x: f32::from(bounds.origin.x),
+                y: f32::from(bounds.origin.y),
+                w: f32::from(bounds.size.width),
+                h: f32::from(bounds.size.height),
+            };
+            record(&mut geometry.borrow_mut(), rect);
+        },
+        |_, (), _, _| {},
+    )
+    .absolute()
+    .size_full()
+}
+
+/// Places `element` at `rect` within its `relative` parent.
+fn place<E: Styled>(element: E, rect: Rect) -> E {
+    element.absolute().left(px(rect.x)).top(px(rect.y)).w(px(rect.w)).h(px(rect.h))
+}
+
 impl Shell {
-    /// The chart view with the shown panes docked around it as cards on the window's base.
+    /// The workspace: the docked tree filling it, the floating stacks over it and, while a tab
+    /// is carried, the area its drop would fill.
     pub(super) fn render_dock(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let shown = |side| {
-            PaneKind::ALL.into_iter().rev().filter(move |pane| pane.side() == side && self.panes.is_shown(*pane))
-        };
-        let mut top = div().flex_1().min_h_0().flex().flex_row().child(self.render_timeline(window, cx).min_w_0());
-        for pane in shown(Side::Right) {
-            top = top.child(self.render_divider(pane, cx)).child(self.render_pane(pane, cx));
-        }
+        let geometry = &self.panes.geometry;
+        geometry.borrow_mut().clear();
+        let root = self.render_node(self.panes.layout.root(), None, window, cx).flex_1().min_w_0().min_h_0();
+        let floating: Vec<Div> =
+            self.panes.layout.floating().iter().map(|floating| self.render_floating(floating, window, cx)).collect();
+        let workspace = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .child(recorder(geometry, |geometry, rect| geometry.dock = rect))
+            .child(root)
+            .children(floating)
+            .children(self.render_carried());
         // The strip above already leaves half a gap under its banks, so the top takes the other half.
-        let mut dock = div().flex_1().min_h_0().p(px(DOCK_PAD)).pt(px(DOCK_PAD / 2.0)).flex().flex_col().child(top);
-        for pane in shown(Side::Bottom) {
-            dock = dock.child(self.render_divider(pane, cx)).child(self.render_pane(pane, cx));
-        }
-        dock
+        div().flex_1().min_h_0().p(px(DOCK_PAD)).pt(px(DOCK_PAD / 2.0)).flex().flex_col().child(workspace)
     }
 
-    /// The resize gutter between the chart view and `pane`: a short grip in its middle that
-    /// shows under the pointer and takes the accent while it is dragged.
-    fn render_divider(&self, pane: PaneKind, cx: &mut Context<Self>) -> impl IntoElement {
-        let bottom = pane.side() == Side::Bottom;
-        let dragging = self.panes.resize.is_some_and(|(p, _, _)| p == pane);
-        let handle = div()
-            .rounded_full()
-            .bg(if dragging { ui().accent } else { ui().border_strong })
-            .map(|h| if bottom { h.w(px(GRIP)).h_0p5() } else { h.w_0p5().h(px(GRIP)) });
-        div()
-            .id(("pane-divider", pane.index()))
-            .flex_none()
+    /// A node of the docked tree: a stack, or a split laying its children out by their
+    /// weights with a divider between each two. `parent` is the axis of the split it is in.
+    fn render_node(&self, node: &Node, parent: Option<Axis>, window: &Window, cx: &mut Context<Self>) -> Div {
+        let split = match node {
+            Node::Stack(stack) => return self.render_stack(stack, parent, false, window, cx),
+            Node::Split(split) => split,
+        };
+        let (id, axis) = (split.id(), split.axis());
+        let mut element = div()
+            .relative()
             .flex()
+            .map(|d| if axis == Axis::Row { d.flex_row() } else { d.flex_col() })
+            .child(recorder(&self.panes.geometry, move |geometry, rect| geometry.nodes.push((id, rect))));
+        // Grow factors that sum to less than one leave space unused, so the open children share
+        // the whole split between them.
+        let open: f32 = split.children().filter(|(child, _)| !child.is_collapsed()).map(|(_, weight)| weight).sum();
+        let mut previous: Option<&Node> = None;
+        for (index, (child, weight)) in split.children().enumerate() {
+            if let Some(before) = previous {
+                let resizable = !before.is_collapsed() && !child.is_collapsed();
+                element =
+                    element.child(self.render_divider(id, index - 1, axis, (before.id(), child.id()), resizable, cx));
+            }
+            let slot = self.render_node(child, Some(axis), window, cx);
+            let slot = if child.is_collapsed() {
+                let extent = px(size::PANE_HEADER);
+                slot.flex_none().map(|s| if axis == Axis::Row { s.w(extent) } else { s.h(extent) })
+            } else {
+                let mut slot = slot.flex_basis(px(0.0)).flex_shrink_1().min_w_0().min_h_0();
+                slot.style().flex_grow = Some(weight / open);
+                slot
+            };
+            element = element.child(slot);
+            previous = Some(child);
+        }
+        element
+    }
+
+    /// The gutter between the children `index` and `index + 1` of the split `split`, whose
+    /// nodes are `pair`: a short grip in its middle that shows under the pointer and brightens
+    /// while it is dragged. Next to a collapsed stack it is only space.
+    fn render_divider(
+        &self,
+        split: NodeId,
+        index: usize,
+        axis: Axis,
+        pair: (NodeId, NodeId),
+        resizable: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let row = axis == Axis::Row;
+        let bar = div()
+            .id(("dock-divider", split.index() * MAX_CHILDREN + index))
+            .flex_none()
+            .map(|bar| if row { bar.w(px(DIVIDER)).h_full() } else { bar.h(px(DIVIDER)).w_full() });
+        if !resizable {
+            return bar;
+        }
+        let dragging = matches!(self.panes.dock_drag, Some(DockDrag::Divider { split: s, index: i, .. }) if s == split && i == index);
+        let grip = div()
+            .rounded_full()
+            .bg(if dragging { ui().text_secondary } else { ui().border_strong })
+            .map(|grip| if row { grip.w_0p5().h(px(GRIP)) } else { grip.w(px(GRIP)).h_0p5() });
+        bar.flex()
             .items_center()
             .justify_center()
             .rounded(px(radius::CONTROL))
-            .map(|bar| if bottom { bar.h(px(DIVIDER)).w_full() } else { bar.w(px(DIVIDER)).h_full() })
-            .cursor(if bottom { CursorStyle::ResizeRow } else { CursorStyle::ResizeColumn })
+            .cursor(if row { CursorStyle::ResizeColumn } else { CursorStyle::ResizeRow })
             .hover(|bar| bar.bg(ui().hover))
-            .child(handle)
+            .child(grip)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, _| {
-                    let at = if bottom { event.position.y } else { event.position.x };
-                    if pane == PaneKind::Umiguri && !this.panes.umiguri_custom_size {
-                        let painted = f32::from(this.panes.umiguri_bounds.get().size.width);
-                        if painted > size::PANE_HEADER {
-                            this.panes.sizes[pane.index()] = painted;
-                        }
-                        this.panes.umiguri_custom_size = true;
-                    }
-                    this.panes.resize = Some((pane, f32::from(at), this.panes.sizes[pane.index()]));
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    let rects = {
+                        let geometry = this.panes.geometry.borrow();
+                        geometry.rect(pair.0).zip(geometry.rect(pair.1))
+                    };
+                    let Some((first, second)) = rects else { return };
+                    let (from, first, second) = if row {
+                        (f32::from(event.position.x), first.w, second.w)
+                    } else {
+                        (f32::from(event.position.y), first.h, second.h)
+                    };
+                    this.panes.dock_drag = Some(DockDrag::Divider { split, index, axis, from, first, second });
+                    cx.stop_propagation();
+                    cx.notify();
                 }),
             )
     }
 
-    /// A docked pane: a raised card with a header over its content.
-    fn render_pane(&self, pane: PaneKind, cx: &mut Context<Self>) -> impl IntoElement {
-        let collapsed = self.panes.is_collapsed(pane);
-        let extent = px(self.panes.shown_size(pane));
-        let hover = cx.listener(move |this, hovered: &bool, _, cx| {
-            let hot = hovered.then_some(pane);
-            if this.panes.hot != hot {
-                this.panes.set_hot(hot);
+    /// A stack: a card with a header over its content. The chart view's header has its title and a pane stack's has a tab per pane over the pane of its
+    /// shown tab. A collapsed stack is its header alone, or in a row a narrow strip with a button
+    /// that expands it.
+    fn render_stack(
+        &self,
+        stack: &Stack,
+        parent: Option<Axis>,
+        floating: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let id = stack.id();
+        let chart = stack.holds_chart();
+        let record = recorder(&self.panes.geometry, move |geometry, rect| {
+            geometry.nodes.push((id, rect));
+            geometry.hits.push(Hit { id, rect, chart });
+        });
+        if chart {
+            let view = match self.game {
+                Game::Chunithm => self.render_timeline(window, cx).min_w_0().min_h_0().into_any_element(),
+                Game::Sekai => self.sekai.update(cx, |sekai, cx| sekai.timeline(cx)),
+            };
+            let header = Self::render_header(id, cx)
+                .child(div().flex_1().min_w_0().truncate().type_body().child(title(Item::Chart)));
+            return div()
+                .relative()
+                .flex()
+                .flex_col()
+                .rounded(px(radius::OVERLAY))
+                .overflow_hidden()
+                .bg(ui().raised)
+                .child(record)
+                .child(header)
+                .child(div().flex_1().min_h_0().flex().child(view))
+                .children(crate::design::sheet_corners());
+        }
+        let focus = cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+            if floating {
+                this.panes.layout.raise(id);
+            }
+            if this.panes.active_stack != Some(id) {
+                this.panes.active_stack = Some(id);
                 cx.notify();
             }
         });
-        if pane == PaneKind::Umiguri {
-            // Default to a 1:1.6 split (~38% chart editor, ~62% UMIGURI playfield) until the user
-            // drags the divider; a collapsed pane keeps its caption's width.
-            return div()
-                .map(|d| {
-                    if self.panes.umiguri_custom_size || collapsed {
-                        d.flex_none().w(extent)
-                    } else {
-                        let mut d = d.flex_1();
-                        d.style().flex_grow = Some(1.6);
-                        d
-                    }
-                })
-                .min_w_0()
-                .min_h_0()
-                .h_full()
-                .rounded(px(radius::OVERLAY))
-                .overflow_hidden()
-                .relative()
-                .bg(palette::colorref(palette::BACKGROUND, 1.0))
-                .id(("pane-card", pane.index()))
-                .on_hover(hover)
-                .child(self.render_umiguri_or_caption(pane, collapsed, cx))
-                .children(crate::kit::sheet_corners());
+        let card = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .rounded(px(radius::OVERLAY))
+            .overflow_hidden()
+            .bg(ui().raised)
+            .capture_any_mouse_down(focus)
+            .child(record);
+        if stack.is_collapsed() && parent == Some(Axis::Row) {
+            return card.items_center().pt_1().child(
+                Button::new(("dock-expand", id.index()))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Plus)
+                    .tooltip(i18n::ui("Expand", "展開"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.panes.layout.toggle_collapsed(id);
+                        cx.notify();
+                    })),
+            );
         }
-        let frame = div().flex().flex_col().rounded(px(radius::OVERLAY)).overflow_hidden().relative().bg(ui().raised);
-        // A pane keeps its size until the window is too small for the panes shown, when it
-        // shrinks; a collapsed one never grows past its caption.
-        let frame = match pane.side() {
-            Side::Bottom => frame.flex_shrink_1().min_h(px(size::PANE_HEADER)).h(extent).w_full(),
-            Side::Right => frame.flex_shrink_1().min_w(px(size::PANE_HEADER)).w(extent).h_full(),
-        };
-        let content = (!collapsed).then(|| {
+        let content = (!stack.is_collapsed()).then(|| {
+            let Item::Pane(pane) = stack.active() else {
+                unreachable!("only the chart view's stack holds the chart view")
+            };
             let content = match pane {
                 PaneKind::VisibleNotes => self.render_note_filter(cx),
                 PaneKind::Proofread => render_proofread(),
                 PaneKind::FrontView => self.render_front_view(cx),
                 PaneKind::Waveform => self.render_waveform_pane(cx),
                 PaneKind::Overview => self.render_overview(cx),
-                PaneKind::Umiguri => unreachable!(),
+                PaneKind::Umiguri => self.render_umiguri(cx).bg(palette::colorref(palette::BACKGROUND, 1.0)),
+                PaneKind::SekaiLibrary => {
+                    div().flex().flex_col().child(self.sekai.update(cx, |sekai, cx| sekai.library(cx)))
+                }
+                PaneKind::SekaiPreview => div().flex().child(self.sekai.read(cx).preview()),
+                PaneKind::SekaiInspector => {
+                    div().flex().flex_col().child(self.sekai.update(cx, |sekai, cx| sekai.inspector(cx)))
+                }
             };
             content.flex_1().min_h_0()
         });
-        frame
-            .id(("pane-card", pane.index()))
-            .on_hover(hover)
-            .child(self.render_caption(pane, cx))
+        card.child(self.render_tab_strip(stack, floating, cx))
             .children(content)
-            .children(crate::kit::sheet_corners())
+            .when(!floating, |card| card.children(crate::design::sheet_corners()))
     }
 
-    /// The UMIGURI view, or the pane's caption alone while it is collapsed.
-    fn render_umiguri_or_caption(&self, pane: PaneKind, collapsed: bool, cx: &mut Context<Self>) -> Div {
-        if collapsed {
-            return v_flex().size_full().child(self.render_caption(pane, cx));
-        }
-        self.render_umiguri(cx)
+    /// One tab of stack `id` at `index`, showing `item`: `selected` when it is the shown tab of the
+    /// focused stack, `muted` when it is not shown.
+    fn render_tab(
+        id: NodeId,
+        index: usize,
+        item: Item,
+        selected: bool,
+        muted: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id(("dock-tab", tab_index(item)))
+            .min_w_0()
+            .overflow_hidden()
+            .h(px(size::CONTROL))
+            .px_2()
+            .flex()
+            .items_center()
+            .rounded(px(radius::CONTROL))
+            .cursor_pointer()
+            .type_body()
+            .when(muted, |tab| {
+                tab.text_color(ui().text_muted).hover(|tab| tab.bg(ui().hover).text_color(ui().text_secondary))
+            })
+            .when(!muted, |tab| tab.bg(ui().selected))
+            .when(!muted && !selected, |tab| tab.text_color(ui().text_secondary))
+            .child(div().truncate().child(title(item)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.panes.layout.activate(id, index);
+                    this.panes.active_stack = Some(id);
+                    this.panes.dock_drag = Some(DockDrag::Carry {
+                        carried: Carried::Tab(item),
+                        from: event.position,
+                        at: (0.0, 0.0),
+                        live: false,
+                        target: None,
+                        preview: None,
+                    });
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, _, _, cx| {
+                    if let Item::Pane(pane) = item {
+                        this.panes.toggle(pane);
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
     }
 
-    /// The header of a pane: its title, the pane's own actions, an auto-hide pin and a close
-    /// button.
+    /// The header bar of stack `id`: a surface of its own over the stack's content, with a grip at its start and the open hand over it.
     ///
-    /// Margrete's caption ends with a ▼ menu holding the pane's docking choices; the port puts
-    /// the two that change the layout, the pin and the close button, next to each other.
-    fn render_caption(&self, pane: PaneKind, cx: &mut Context<Self>) -> Div {
-        let pinned = self.panes.is_pinned(pane);
-        let pin = Button::new(("pane-pin", pane.index()))
+    /// Pressing the header anywhere a tab or a button does not take the press carries the whole
+    /// stack to another place in the workspace, or moves it while it floats.
+    fn render_header(id: NodeId, cx: &mut Context<Self>) -> Div {
+        let grip = gpui::svg().size(px(size::ICON_SM)).path(IconName::GripVertical.path()).text_color(ui().text_muted);
+        crate::chrome::row()
+            .flex_none()
+            .h(px(size::PANE_HEADER))
+            .px_2()
+            .gap_1()
+            .bg(ui().header)
+            .cursor(CursorStyle::OpenHand)
+            .child(div().flex_none().w(px(size::CONTROL)).flex().justify_center().child(grip))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    let rect =
+                        this.panes.layout.floating().iter().find(|f| f.stack().id() == id).map(dock::Floating::rect);
+                    this.panes.dock_drag = Some(match rect {
+                        Some(rect) => DockDrag::Move { id, from: event.position, rect, target: None, preview: None },
+                        None => DockDrag::Carry {
+                            carried: Carried::Stack(id),
+                            from: event.position,
+                            at: (0.0, 0.0),
+                            live: false,
+                            target: None,
+                            preview: None,
+                        },
+                    });
+                    cx.stop_propagation();
+                }),
+            )
+    }
+
+    /// The header of a pane stack: a tab for each pane, then the stack's collapse, float or dock,
+    /// and close buttons.
+    ///
+    /// Pressing a tab shows it; dragging it carries it to another stack, beside one, to an edge
+    /// of the workspace or out to float. Dragging the rest of the header carries the whole stack
+    /// ([`Self::render_header`]).
+    fn render_tab_strip(&self, stack: &Stack, floating: bool, cx: &mut Context<Self>) -> Div {
+        let id = stack.id();
+        let collapsed = stack.is_collapsed();
+        let current = self.panes.active_stack == Some(id);
+        let tabs = (stack.tabs().iter().enumerate())
+            .map(|(index, &item)| {
+                let shown = item == stack.active() && !collapsed;
+                Self::render_tab(id, index, item, shown && current, !shown, cx)
+            })
+            .collect::<Vec<_>>();
+        let active = stack.active();
+        let collapse = Button::new(("dock-collapse", id.index()))
             .ghost()
             .xsmall()
-            .icon(if pinned { IconName::Pin } else { IconName::PinOff })
-            .tooltip(if pinned {
-                i18n::ui("Auto-hide this pane", "このペインを自動的に隠す")
-            } else {
-                i18n::ui("Keep this pane open", "このペインを常に表示する")
-            })
+            .icon(if collapsed { IconName::Plus } else { IconName::Minus })
+            .tooltip(if collapsed { i18n::ui("Expand", "展開") } else { i18n::ui("Collapse", "折りたたむ") })
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.panes.toggle_pinned(pane);
+                this.panes.layout.toggle_collapsed(id);
                 cx.notify();
             }));
-        let close = Button::new(("pane-close", pane.index()))
+        let float = Button::new(("dock-float", id.index()))
+            .ghost()
+            .xsmall()
+            .icon(if floating { IconName::LayoutDashboard } else { IconName::ExternalLink })
+            .tooltip(if floating {
+                i18n::ui("Dock", "ドッキング")
+            } else {
+                i18n::ui("Float", "フローティング")
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_floating(id);
+                cx.notify();
+            }));
+        let close = Button::new(("dock-close", id.index()))
             .ghost()
             .xsmall()
             .icon(IconName::X)
             .tooltip(i18n::ui("Hide pane", "ペインを隠す"))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.panes.toggle(pane);
+                if let Item::Pane(pane) = active {
+                    this.panes.toggle(pane);
+                }
                 cx.notify();
             }));
-        // Visible Notes is a filter, so it can be reset to show everything.
-        let reset = (pane == PaneKind::VisibleNotes).then(|| {
-            Button::new("visible-notes-reset")
-                .ghost()
-                .xsmall()
-                .label(i18n::ui("Show all", "すべて表示"))
-                .disabled(self.note_filter == NoteFilter::default())
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.note_filter = NoteFilter::default();
-                    cx.notify();
-                }))
+        Self::render_header(id, cx)
+            .child(crate::chrome::row().min_w_0().gap_1().children(tabs))
+            .child(div().flex_1().min_w_0())
+            .child(shield(crate::chrome::row().flex_none().gap_1().child(collapse).child(float).child(close)))
+    }
+
+    /// Floats the docked stack `id` where it is, or docks the floating one at the home of the
+    /// pane it shows.
+    fn toggle_floating(&mut self, id: NodeId) {
+        let panes = &mut self.panes;
+        if panes.layout.floating().iter().any(|floating| floating.stack().id() == id) {
+            let Some(Item::Pane(pane)) = panes.layout.stack(id).map(Stack::active) else {
+                return;
+            };
+            let (home, share) = panes.home(pane);
+            panes.layout.move_stack(id, home, share);
+            return;
+        }
+        let rect = {
+            let geometry = panes.geometry.borrow();
+            let Some(rect) = geometry.rect(id) else {
+                return;
+            };
+            let bounds = geometry.local();
+            let size =
+                (rect.w.clamp(FLOAT_MIN.0, bounds.w * FLOAT_MAX), rect.h.clamp(FLOAT_MIN.1, bounds.h * FLOAT_MAX));
+            Rect {
+                x: rect.x - geometry.dock.x + FLOAT_STEP,
+                y: rect.y - geometry.dock.y + FLOAT_STEP,
+                w: size.0,
+                h: size.1,
+            }
+            .clamped(bounds)
+        };
+        panes.layout.move_stack(id, dock::Target::Float(rect), dock::SIDE_SHARE);
+    }
+
+    /// A floating stack, over the docked tree at its placement, with a corner that resizes it.
+    fn render_floating(&self, floating: &dock::Floating, window: &Window, cx: &mut Context<Self>) -> Div {
+        let (stack, rect) = (floating.stack(), floating.rect());
+        let id = stack.id();
+        let collapsed = stack.is_collapsed();
+        let corner = (!collapsed).then(|| {
+            div()
+                .id(("dock-corner", id.index()))
+                .absolute()
+                .right_0()
+                .bottom_0()
+                .size(px(CORNER))
+                .cursor(CursorStyle::ResizeUpLeftDownRight)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        this.panes.dock_drag = Some(DockDrag::Size { id, from: event.position, rect });
+                        cx.stop_propagation();
+                    }),
+                )
         });
-        h_flex()
-            .flex_none()
-            .h(px(size::PANE_HEADER))
-            .pl_3()
-            .pr_1()
-            .gap_1()
-            .border_b_1()
-            .border_color(ui().border)
-            .child(div().flex_1().min_w_0().truncate().type_section().child(pane.title()))
-            .children(reset)
-            .child(pin)
-            .child(close)
+        let placed = Rect { h: if collapsed { size::PANE_HEADER } else { rect.h }, ..rect };
+        place(self.render_stack(stack, None, true, window, cx), placed)
+            .occlude()
+            .border_1()
+            .border_color(ui().border_strong)
+            .shadow_lg()
+            .children(corner)
+    }
+
+    /// While a tab or stack is carried: the area its drop would fill and its title by the
+    /// pointer.
+    fn render_carried(&self) -> Option<impl IntoElement> {
+        let (carried, at, preview) = match self.panes.dock_drag? {
+            DockDrag::Carry { carried, at, live: true, preview, .. } => (carried, at, preview),
+            DockDrag::Move { id, preview: Some(rect), .. } => (Carried::Stack(id), (rect.x, rect.y), Some(rect)),
+            _ => return None,
+        };
+        let item = match carried {
+            Carried::Tab(item) => Some(item),
+            Carried::Stack(id) => self.panes.layout.stack(id).map(Stack::active),
+        }?;
+        let area = preview.map(|rect| {
+            place(div(), rect)
+                .rounded(px(radius::OVERLAY))
+                .bg(ui().selected.opacity(0.6))
+                .border_1()
+                .border_color(ui().border_strong)
+        });
+        let label = div()
+            .absolute()
+            .left(px(at.0 + GHOST_OFFSET))
+            .top(px(at.1 + GHOST_OFFSET))
+            .h(px(size::CONTROL))
+            .px_2()
+            .flex()
+            .items_center()
+            .rounded(px(radius::CONTROL))
+            .bg(ui().overlay)
+            .border_1()
+            .border_color(ui().border_strong)
+            .shadow_md()
+            .type_body()
+            .child(title(item));
+        Some(div().absolute().inset_0().children(area).child(label))
     }
 
     /// The Visible Notes list (`CPaneVisibleNotes`): a row per kind with its toolbar image, its
@@ -671,59 +1209,54 @@ impl Shell {
     /// ([`NoteFilter::click`]).
     fn render_note_filter(&self, cx: &mut Context<Self>) -> Div {
         let filter: NoteFilter = self.note_filter;
-        let rows =
-            note_filter::ROWS.iter().enumerate().map(|(index, row)| {
-                let checked = filter.is_checked(index);
-                let icon = row.image.and_then(|id| self.menu_icon(id));
-                div()
-                    .id(("note-filter-row", index))
-                    .flex_none()
-                    .h(px(size::ROW))
-                    .px_2()
-                    .rounded(px(radius::CONTROL))
-                    .flex()
-                    .items_center()
-                    .gap(px(TEXT_MARGIN))
-                    .cursor_pointer()
-                    .hover(|r| r.bg(ui().hover))
-                    .active(|r| r.bg(ui().pressed))
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(ICON.0))
-                            .children(icon.map(|icon| icon.render(!checked, ui().text.to_rgb()))),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .type_body()
-                            .when(index == 0, |label| label.font_weight(gpui::FontWeight::SEMIBOLD))
-                            .text_color(if checked { ui().text } else { ui().text_muted })
-                            .child(row.label),
-                    )
-                    .child(div().flex_none().size(px(size::ICON)).text_color(ui().accent_hover).when(checked, |mark| {
-                        mark.child(gpui::component::Icon::new(IconName::Check).size(px(size::ICON)))
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                            this.note_filter.click(index);
-                            cx.notify();
-                        }),
-                    )
-            });
-        div().p_1().child(
+        let rows = note_filter::ROWS.iter().enumerate().map(|(index, row)| {
+            let checked = filter.is_checked(index);
+            let icon = row.image.and_then(|id| self.menu_icon(id));
             div()
-                .id("visible-notes")
-                .size_full()
+                .id(("note-filter-row", index))
+                .flex_none()
+                .h(px(size::ROW))
+                .px_2()
+                .rounded(px(radius::CONTROL))
                 .flex()
-                .flex_col()
-                .scroll_gutter()
-                .children(rows)
-                .track_scroll(&self.panes.list_scroll)
-                .overflow_y_scrollbar(),
+                .items_center()
+                .gap(px(TEXT_MARGIN))
+                .cursor_pointer()
+                .hover(|r| r.bg(ui().hover))
+                .active(|r| r.bg(ui().pressed))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(ICON.0))
+                        .children(icon.map(|icon| icon.render(!checked, ui().text.to_rgb()))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .type_body()
+                        .when(index == 0, |label| label.font_weight(gpui::FontWeight::SEMIBOLD))
+                        .text_color(if checked { ui().text } else { ui().text_muted })
+                        .child(row.label),
+                )
+                .child(div().flex_none().size(px(size::ICON)).when(checked, |mark| {
+                    mark.child(gpui::svg().path(IconName::Check.path()).text_color(ui().text).size(px(size::ICON)))
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                        this.note_filter.click(index);
+                        cx.notify();
+                    }),
+                )
+        });
+        div().p_1().child(
+            crate::scroll_frame::ScrollFrame::new(
+                "visible-notes-scroll",
+                div().id("visible-notes").size_full().flex().flex_col().scroll_gutter().children(rows),
+            )
+            .track(&self.panes.list_scroll),
         )
     }
 
@@ -733,7 +1266,7 @@ impl Shell {
     /// [`FrontView::add_at`] and drags it.
     /// A Ctrl-drag draws a freehand AIR-CRUSH at the cursor ([`crate::air_shapes::freehand`]).
     fn render_front_view(&self, cx: &mut Context<Self>) -> Div {
-        let (view, chart) = (self.panes.front_view, Rc::clone(&self.chart));
+        let (view, chart, index) = (self.panes.front_view, Rc::clone(&self.chart), self.note_index());
         let highlight: Vec<NotePath> = self.selection.notes().cloned().chain(self.hover_note.clone()).collect();
         let (cursor, timeline, control_notes) = (self.cursor, self.timeline, self.control_notes && !self.playing());
         let (stroke, extended) = (self.panes.stroke.clone().unwrap_or_default(), self.chart.meta.extended_field);
@@ -743,7 +1276,14 @@ impl Shell {
                 front_bounds.set(bounds);
             },
             move |bounds, (), window, cx| {
-                let scene = front_view::Scene { chart: &chart, cursor, timeline, control_notes, highlight: &highlight };
+                let scene = front_view::Scene {
+                    chart: &chart,
+                    index: &index,
+                    cursor,
+                    timeline,
+                    control_notes,
+                    highlight: &highlight,
+                };
                 view.paint(bounds, &scene, window, cx);
                 view.paint_stroke(bounds, extended, &stroke, window);
             },
@@ -768,8 +1308,10 @@ impl Shell {
                         cx.notify();
                         return;
                     }
+                    let index = this.note_index();
                     let scene = front_view::Scene {
                         chart: &this.chart,
+                        index: &index,
                         cursor: this.cursor,
                         timeline: this.timeline,
                         control_notes: this.control_notes,
@@ -795,8 +1337,10 @@ impl Shell {
                 }
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                let index = this.note_index();
                 let scene = front_view::Scene {
                     chart: &this.chart,
+                    index: &index,
                     cursor: this.cursor,
                     timeline: this.timeline,
                     control_notes: this.control_notes,
@@ -900,7 +1444,7 @@ impl Shell {
 
     /// Routes a key-down event to the embedded UMIGURI pane when it is open, focused, and in manual play mode.
     pub(super) fn umiguri_key_down(&mut self, keystroke: &gpui::Keystroke) -> bool {
-        if !self.panes.is_shown(PaneKind::Umiguri) || self.settings.umiguri.auto_play {
+        if !self.panes.is_visible(PaneKind::Umiguri) || self.settings.umiguri.auto_play {
             return false;
         }
         let m = keystroke.modifiers;
@@ -925,7 +1469,7 @@ impl Shell {
 
     /// Routes a key-up event to the embedded UMIGURI pane so held sensors release cleanly.
     pub(super) fn umiguri_key_up(&mut self, keystroke: &gpui::Keystroke) -> bool {
-        if !self.panes.is_shown(PaneKind::Umiguri) {
+        if !self.panes.is_visible(PaneKind::Umiguri) {
             return false;
         }
         let key_str = keystroke.key_char.as_deref().unwrap_or(keystroke.key.as_str());
@@ -1001,7 +1545,7 @@ impl Shell {
         let u = &self.settings.umiguri;
         // A value with a step button on each side: `id` names the buttons and `step` gets -1 or 1.
         let stepper = |id: &'static str, value: String, step: fn(&mut Self, i32), cx: &mut Context<Self>| {
-            h_flex()
+            crate::chrome::row()
                 .gap_0p5()
                 .child(Button::new((id, 0_usize)).ghost().xsmall().icon(IconName::Minus).on_click(cx.listener(
                     move |this, _, _, cx| {
@@ -1032,7 +1576,7 @@ impl Shell {
             },
             cx,
         );
-        let controls = h_flex()
+        let controls = crate::chrome::row()
             .flex_none()
             .w_full()
             .h(px(size::PANE_HEADER))
@@ -1131,7 +1675,8 @@ impl Shell {
     fn add_front_point(&mut self, position: Point<Pixels>, free: bool) {
         let (bounds, view, at) = (self.panes.front_bounds.get(), self.panes.front_view, (self.cursor, self.timeline));
         let before = Rc::clone(&self.chart);
-        let Some(path) = view.add_at(bounds, Rc::make_mut(&mut self.chart), at, position, free) else {
+        let index = self.note_index();
+        let Some(path) = view.add_at(bounds, Rc::make_mut(&mut self.chart), &index, at, position, free) else {
             self.chart = before;
             self.message = "No AIR-SLIDE or AIR-CRUSH at the cursor to add a point to".into();
             return;
@@ -1244,7 +1789,7 @@ impl Shell {
                 .icon(IconName::Music)
                 .label(i18n::ui("Import music", "音源を読み込む"))
                 .on_click(cx.listener(|this, _, window, cx| this.run(Command::ImportMusic, window, cx)));
-            return v_flex().child(crate::kit::empty_state(
+            return crate::chrome::column().child(crate::design::empty_state(
                 IconName::AudioWaveform,
                 i18n::ui("No music", "音源がありません"),
                 i18n::ui(
@@ -1256,7 +1801,7 @@ impl Shell {
         }
         let failed = !self.panes.wave_loading && self.panes.wave.as_ref().is_some_and(|(_, wave)| wave.is_none());
         if failed {
-            return v_flex().child(crate::kit::empty_state(
+            return crate::chrome::column().child(crate::design::empty_state(
                 IconName::CircleAlert,
                 i18n::ui("Can't read the music", "音源を読み込めません"),
                 i18n::ui(
@@ -1282,7 +1827,7 @@ impl Shell {
                     .border_1()
                     .border_color(ui().border)
                     .type_meta()
-                    .child(Spinner::new().small())
+                    .child(crate::chrome::activity("decode-progress"))
                     .child(i18n::ui("Decoding…", "読み込み中…")),
             )
         })
@@ -1357,7 +1902,7 @@ impl Shell {
                             this.chart.meta.extended_field,
                             event.position.y,
                         );
-                        this.pressed = Some(Rc::clone(&this.chart));
+                        this.press_from(Rc::clone(&this.chart));
                         this.panes.wave_drag = Some((press_tick, this.chart.meta.bgm_offset));
                     }
                     cx.stop_propagation();
@@ -1400,12 +1945,18 @@ fn render_proofread() -> Div {
             .truncate()
             .child(i18n::string(title))
     });
-    v_flex()
+    crate::chrome::column()
         .overflow_hidden()
         .child(
-            h_flex().flex_none().h(px(size::ROW)).border_b_1().border_color(ui().border).type_meta().children(columns),
+            crate::chrome::row()
+                .flex_none()
+                .h(px(size::ROW))
+                .border_b_1()
+                .border_color(ui().border)
+                .type_meta()
+                .children(columns),
         )
-        .child(crate::kit::empty_state(
+        .child(crate::design::empty_state(
             IconName::ListChecks,
             i18n::ui("No problems found", "問題は見つかりませんでした"),
             i18n::ui(
@@ -1422,7 +1973,7 @@ mod tests {
 
     use margrete_model::{Chart, LongAttr, Note, NoteKind, Tick};
 
-    use super::{Panes, Reload, UmiguriPane};
+    use super::{Reload, UmiguriPane};
 
     #[test]
     fn umiguri_hot_reloads_on_in_place_note_add_and_delete() {
@@ -1453,12 +2004,6 @@ mod tests {
         pane.ensure_compiled(&chart, 3, false, true, 0.0, Reload::Now);
         assert_eq!(pane.compiled.notes.len(), 1);
         assert_eq!(pane.cache.last_frame_key, 0);
-    }
-
-    #[test]
-    fn umiguri_defaults_to_50_50_split() {
-        let panes = Panes::default();
-        assert!(!panes.umiguri_custom_size);
     }
 
     #[test]

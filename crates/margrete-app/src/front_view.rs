@@ -29,6 +29,7 @@ use margrete_model::{Chart, FIELD_LANES, LongAttr, MAX_AIR_HEIGHT, Note, NoteKin
 
 use crate::fonts::UI_FONT;
 use crate::palette::{self, colorref};
+use crate::timeline::NoteIndex;
 
 /// Ticks either side of the cursor a node is drawn within (`0x1403987b8`, 60.0).
 const REACH: i32 = 60;
@@ -86,6 +87,9 @@ pub struct FrontView {
 #[derive(Debug, Clone, Copy)]
 pub struct Scene<'a> {
     pub chart: &'a Chart,
+    /// The spatial index of the chart's notes, which finds the notes near the cursor without a
+    /// walk of the whole chart at every frame.
+    pub index: &'a NoteIndex,
     /// Tick of the cursor of the chart view.
     pub cursor: i32,
     /// Timeline being edited.
@@ -295,13 +299,14 @@ impl FrontView {
         self,
         bounds: Bounds<Pixels>,
         chart: &mut Chart,
+        index: &NoteIndex,
         at: (i32, i32),
         pos: Point<Pixels>,
         free: bool,
     ) -> Option<NotePath> {
         let (lane, height) = self.point_at(bounds, chart.meta.extended_field, pos);
         let height = if free { height } else { snap_height(height, self.height_step()) };
-        add_point(chart, at, self.reach(), lane, height)
+        add_point(chart, index, at, self.reach(), lane, height)
     }
 
     /// Hit-tests Front View nodes at window `pos`, returning the topmost hit node's path and
@@ -338,9 +343,9 @@ impl FrontView {
     }
 }
 
-/// The begins of the AIR-SLIDEs, then of the AIR-CRUSHes, of the edited timeline, with where
-/// they are.
-fn heads<'a>(scene: &Scene<'a>) -> Vec<(NotePath, &'a Note)> {
+/// The begins of the AIR-SLIDEs, then of the AIR-CRUSHes, of the edited timeline in the notes
+/// spanning any of the ticks `low` to `high`, with where they are.
+fn heads<'a>(scene: &Scene<'a>, (low, high): (i32, i32)) -> Vec<(NotePath, &'a Note)> {
     fn air_slides<'a>(note: &'a Note, path: NotePath, heads: &mut Vec<(NotePath, &'a Note)>) {
         if note.kind == NoteKind::AirSlide && note.long_attr == LongAttr::Begin {
             heads.push((path, note));
@@ -350,12 +355,14 @@ fn heads<'a>(scene: &Scene<'a>) -> Vec<(NotePath, &'a Note)> {
             }
         }
     }
+    let roots = scene.index.query(low, high);
     let mut heads = Vec::new();
-    for (index, note) in scene.chart.notes.iter().enumerate() {
-        air_slides(note, NotePath::root(index), &mut heads);
+    for &index in &roots {
+        air_slides(&scene.chart.notes[index], NotePath::root(index), &mut heads);
     }
     // Margrete looks for AIR-CRUSHes among the top-level notes only, where they all are.
-    for (index, note) in scene.chart.notes.iter().enumerate() {
+    for &index in &roots {
+        let note = &scene.chart.notes[index];
         if note.kind == NoteKind::AirCrush && note.long_attr == LongAttr::Begin {
             heads.push((NotePath::root(index), note));
         }
@@ -376,7 +383,7 @@ fn points<'a>(head: &'a Note, head_path: &NotePath) -> impl Iterator<Item = (Not
 /// A long note's nodes are drawn when the note spans past the cursor's reach.
 fn nodes<'a>(scene: &Scene<'a>, reach: i32) -> Vec<Node<'a>> {
     let mut nodes = Vec::new();
-    for (head_path, head) in heads(scene) {
+    for (head_path, head) in heads(scene, (scene.cursor - reach, scene.cursor + reach)) {
         let last = head.children.last().unwrap_or(head);
         if !(head.tick.0 < scene.cursor + reach && scene.cursor - reach < last.tick.0) {
             continue;
@@ -421,7 +428,7 @@ struct Piece {
 fn traces(scene: &Scene<'_>, reach: i32) -> Vec<Piece> {
     let (low, high) = (scene.cursor - reach, scene.cursor + reach);
     let mut pieces = Vec::new();
-    for (head_path, head) in heads(scene) {
+    for (head_path, head) in heads(scene, (low, high)) {
         let color = trace_color(head);
         let lit = scene.highlight.contains(&head_path);
         let at = |note: &Note| (f64::from(note.x) + f64::from(note.width) * 0.5, f64::from(note.height));
@@ -474,7 +481,7 @@ struct Crossing {
 /// CURVE-CONTROL points are left out, as in [`traces`].
 fn crossings(scene: &Scene<'_>) -> Vec<Crossing> {
     let mut crossings = Vec::new();
-    for (head_path, head) in heads(scene) {
+    for (head_path, head) in heads(scene, (scene.cursor, scene.cursor)) {
         let shown: Vec<&Note> =
             points(head, &head_path).map(|(_, n)| n).filter(|n| n.long_attr != LongAttr::CurveControl).collect();
         let Some(pair) = shown.windows(2).find(|w| w[0].tick.0 < scene.cursor && scene.cursor < w[1].tick.0) else {
@@ -502,7 +509,8 @@ pub fn snap_height(height: i32, step: i32) -> i32 {
 }
 
 /// Adds a point at the tick `at.0` to an AIR-SLIDE or AIR-CRUSH of the timeline `at.1`, centred
-/// on `lane` at `height`, and returns where it is (port only).
+/// on `lane` at `height`, and returns where it is (port only). `index` is the [`NoteIndex`] of
+/// `chart`'s notes as they are.
 ///
 /// The point goes into the trace passing the tick whose position there is nearest
 /// `(lane, height)`, as a STEP of an AIR-SLIDE or a CONTROL of an AIR-CRUSH, with the width of
@@ -511,14 +519,15 @@ pub fn snap_height(height: i32, step: i32) -> i32 {
 /// A tick a trace already has a point on is left alone.
 pub fn add_point(
     chart: &mut Chart,
+    index: &NoteIndex,
     (tick, timeline): (i32, i32),
     reach: i32,
     lane: f64,
     height: i32,
 ) -> Option<NotePath> {
-    let scene = Scene { chart, cursor: tick, timeline, control_notes: true, highlight: &[] };
+    let scene = Scene { chart, index, cursor: tick, timeline, control_notes: true, highlight: &[] };
     let mut best: Option<(f64, NotePath, bool)> = None;
-    for (path, head) in heads(&scene) {
+    for (path, head) in heads(&scene, (tick - reach, tick + reach)) {
         let last = head.children.last().unwrap_or(head);
         if points(head, &path).any(|(_, n)| n.tick.0 == tick) {
             continue;
@@ -713,8 +722,14 @@ mod tests {
         ground
     }
 
-    fn scene(chart: &Chart, cursor: i32) -> Scene<'_> {
-        Scene { chart, cursor, timeline: 0, control_notes: true, highlight: &[] }
+    fn scene<'a>(chart: &'a Chart, index: &'a NoteIndex, cursor: i32) -> Scene<'a> {
+        Scene { chart, index, cursor, timeline: 0, control_notes: true, highlight: &[] }
+    }
+
+    /// Adds a point with [`add_point`] at the default reach, the chart indexed as it is.
+    fn add(chart: &mut Chart, at: (i32, i32), lane: f64, height: i32) -> Option<NotePath> {
+        let index = NoteIndex::build(&chart.notes);
+        add_point(chart, &index, at, REACH, lane, height)
     }
 
     #[test]
@@ -768,15 +783,16 @@ mod tests {
     #[test]
     fn only_nodes_near_the_cursor_are_drawn_and_they_fade() {
         let chart = Chart { notes: vec![air_slide(&[0, 30, 200])], ..Chart::default() };
-        let drawn = nodes(&scene(&chart, 30), REACH);
+        let index = NoteIndex::build(&chart.notes);
+        let drawn = nodes(&scene(&chart, &index, 30), REACH);
         let ticks: Vec<(i32, bool)> = drawn.iter().map(|node| (node.note.tick.0, node.filled)).collect();
         assert_eq!(ticks, [(0, false), (30, true)]);
         assert!((drawn[0].opacity - 0.5 * NEAR_OPACITY).abs() < 1e-6);
         assert!((drawn[1].opacity - 1.0).abs() < f32::EPSILON);
-        assert_eq!(nodes(&scene(&chart, 300), REACH).len(), 0);
+        assert_eq!(nodes(&scene(&chart, &index, 300), REACH).len(), 0);
         // The slide spans the cursor, but none of its nodes is within reach.
-        assert_eq!(nodes(&scene(&chart, 115), REACH).len(), 0);
-        assert_eq!(nodes(&Scene { timeline: 1, ..scene(&chart, 30) }, REACH).len(), 0);
+        assert_eq!(nodes(&scene(&chart, &index, 115), REACH).len(), 0);
+        assert_eq!(nodes(&Scene { timeline: 1, ..scene(&chart, &index, 30) }, REACH).len(), 0);
     }
 
     #[test]
@@ -785,22 +801,24 @@ mod tests {
         crush.children.push(note(NoteKind::AirCrush, LongAttr::Control, 10, 40));
         crush.children.push(note(NoteKind::AirCrush, LongAttr::End, 20, 40));
         let chart = Chart { notes: vec![crush], ..Chart::default() };
-        let drawn = nodes(&scene(&chart, 10), REACH);
+        let index = NoteIndex::build(&chart.notes);
+        let drawn = nodes(&scene(&chart, &index, 10), REACH);
         assert_eq!(drawn.len(), 3);
         assert!(drawn.iter().all(|node| !node.filled));
-        let hidden = nodes(&Scene { control_notes: false, ..scene(&chart, 10) }, REACH);
+        let hidden = nodes(&Scene { control_notes: false, ..scene(&chart, &index, 10) }, REACH);
         assert_eq!(hidden.len(), 2);
     }
 
     #[test]
     fn shift_wheel_widens_the_reach_and_nodes_follow_it() {
         let chart = Chart { notes: vec![air_slide(&[0, 30, 200])], ..Chart::default() };
+        let index = NoteIndex::build(&chart.notes);
         let mut view = FrontView::default();
         for _ in 0..10 {
             view.wheel(WHEEL_NOTCH, false, true);
         }
         assert_eq!(view.reach(), 1920);
-        assert_eq!(nodes(&scene(&chart, 115), view.reach()).len(), 3);
+        assert_eq!(nodes(&scene(&chart, &index, 115), view.reach()).len(), 3);
         view.wheel(-WHEEL_NOTCH, false, true);
         assert_eq!(view.reach(), 960);
     }
@@ -808,7 +826,8 @@ mod tests {
     #[test]
     fn traces_fade_away_from_the_cursor_and_stop_at_the_reach() {
         let chart = Chart { notes: vec![air_slide(&[0, 240])], ..Chart::default() };
-        let pieces = traces(&scene(&chart, 120), REACH);
+        let index = NoteIndex::build(&chart.notes);
+        let pieces = traces(&scene(&chart, &index, 120), REACH);
         assert_eq!(pieces.len(), 16, "two reaches of eight pieces");
         // Lane centre 8, heights 80 to 120 over 240 ticks: the window is ticks 60 to 180.
         assert_eq!(pieces[0].from, (8.0, 90.0));
@@ -816,19 +835,20 @@ mod tests {
         let brightest = pieces.iter().map(|p| p.opacity).fold(0.0, f32::max);
         assert!(pieces[0].opacity < brightest && (pieces[7].opacity - brightest).abs() < f32::EPSILON);
         let head = [NotePath::root(0).child(0).child(0)];
-        let lit = Scene { highlight: &head, ..scene(&chart, 120) };
+        let lit = Scene { highlight: &head, ..scene(&chart, &index, 120) };
         assert!(traces(&lit, REACH).iter().all(|p| p.lit && p.color == palette::AIR_SLIDE_CENTER));
-        assert_eq!(traces(&scene(&chart, 400), REACH).len(), 0);
+        assert_eq!(traces(&scene(&chart, &index, 400), REACH).len(), 0);
     }
 
     #[test]
     fn nodes_of_a_highlighted_note_are_lit() {
         let chart = Chart { notes: vec![air_slide(&[0, 30, 200])], ..Chart::default() };
+        let index = NoteIndex::build(&chart.notes);
         let head = NotePath::root(0).child(0).child(0);
-        let lit = Scene { highlight: std::slice::from_ref(&head), ..scene(&chart, 30) };
+        let lit = Scene { highlight: std::slice::from_ref(&head), ..scene(&chart, &index, 30) };
         assert!(nodes(&lit, REACH).iter().all(|n| n.lit));
         let one = [head.child(0)];
-        let lit = Scene { highlight: &one, ..scene(&chart, 30) };
+        let lit = Scene { highlight: &one, ..scene(&chart, &index, 30) };
         assert_eq!(nodes(&lit, REACH).iter().map(|n| n.lit).collect::<Vec<_>>(), [false, true]);
     }
 
@@ -836,7 +856,7 @@ mod tests {
     fn a_point_goes_into_the_trace_passing_the_cursor() {
         let mut chart = Chart { notes: vec![air_slide(&[0, 240])], ..Chart::default() };
         let head = NotePath::root(0).child(0).child(0);
-        let added = add_point(&mut chart, (120, 0), REACH, 3.0, 200);
+        let added = add(&mut chart, (120, 0), 3.0, 200);
         assert_eq!(added, Some(head.child(0)));
         let point = head.child(0).get(&chart.notes).unwrap();
         assert_eq!(
@@ -844,8 +864,8 @@ mod tests {
             (LongAttr::Step, 120, 0, 8, 200)
         );
         assert_eq!(head.child(1).get(&chart.notes).unwrap().long_attr, LongAttr::End);
-        assert_eq!(add_point(&mut chart, (120, 0), REACH, 3.0, 200), None, "the tick is taken");
-        assert_eq!(add_point(&mut chart, (60, 1), REACH, 3.0, 200), None, "another timeline");
+        assert_eq!(add(&mut chart, (120, 0), 3.0, 200), None, "the tick is taken");
+        assert_eq!(add(&mut chart, (60, 1), 3.0, 200), None, "another timeline");
     }
 
     #[test]
@@ -853,10 +873,10 @@ mod tests {
         let mut crush = note(NoteKind::AirCrush, LongAttr::Begin, 0, 40);
         crush.children.push(note(NoteKind::AirCrush, LongAttr::End, 100, 40));
         let mut chart = Chart { notes: vec![crush], ..Chart::default() };
-        assert_eq!(add_point(&mut chart, (140, 0), REACH, 8.0, 120), Some(NotePath::root(0).child(1)));
+        assert_eq!(add(&mut chart, (140, 0), 8.0, 120), Some(NotePath::root(0).child(1)));
         let attrs: Vec<(LongAttr, i32)> = chart.notes[0].children.iter().map(|n| (n.long_attr, n.height)).collect();
         assert_eq!(attrs, [(LongAttr::Control, 40), (LongAttr::End, 120)]);
-        assert_eq!(add_point(&mut chart, (300, 0), REACH, 8.0, 120), None, "beyond the reach");
+        assert_eq!(add(&mut chart, (300, 0), 8.0, 120), None, "beyond the reach");
     }
 
     #[test]
@@ -867,13 +887,14 @@ mod tests {
     #[test]
     fn front_view_hit_and_lane_height_mapping() {
         let chart = Chart { notes: vec![air_slide(&[0, 30, 200])], ..Chart::default() };
+        let index = NoteIndex::build(&chart.notes);
         let view = FrontView::default();
         let bounds = Bounds::new(point(px(0.0), px(0.0)), gpui::size(px(400.0), px(384.0)));
         let field = Field::new(400, 384, false);
         // Node at tick 30 has x=4, width=8, height=120.
         let center_x = field.x(8.0 / 16.0);
         let center_y = field.y(view, 120);
-        let hit = view.hit(bounds, &scene(&chart, 30), point(px(center_x), px(center_y)));
+        let hit = view.hit(bounds, &scene(&chart, &index, 30), point(px(center_x), px(center_y)));
         assert_eq!(hit, Some((NotePath::root(0).child(0).child(0).child(0), 4, 0)));
         let (lane, h) = view.lane_height_at(bounds, false, point(px(center_x), px(center_y)));
         assert_eq!((lane, h), (8, 120));
@@ -884,13 +905,14 @@ mod tests {
         let mut head = note(NoteKind::AirCrush, LongAttr::Begin, 960, 100);
         head.children.push(note(NoteKind::AirCrush, LongAttr::End, 1440, 100));
         let chart = Chart { notes: vec![head], ..Chart::default() };
+        let index = NoteIndex::build(&chart.notes);
         // Far from both points no node shows, and the trace has no length across the pane.
-        assert_eq!(nodes(&scene(&chart, 1120), REACH), vec![]);
+        assert_eq!(nodes(&scene(&chart, &index, 1120), REACH), vec![]);
         let crossing = Crossing { lanes: (4.0, 12.0), height: 100.0, color: palette::AIR_CRUSH, lit: false };
-        assert_eq!(crossings(&scene(&chart, 1120)), vec![crossing]);
+        assert_eq!(crossings(&scene(&chart, &index, 1120)), vec![crossing]);
         // On a point its node shows instead, and outside the note nothing does.
-        assert_eq!(crossings(&scene(&chart, 960)), vec![]);
-        assert_eq!(crossings(&scene(&chart, 1500)), vec![]);
+        assert_eq!(crossings(&scene(&chart, &index, 960)), vec![]);
+        assert_eq!(crossings(&scene(&chart, &index, 1500)), vec![]);
     }
 
     #[test]
@@ -900,7 +922,8 @@ mod tests {
         (end.x, end.width) = (8, 4);
         head.children.push(end);
         let chart = Chart { notes: vec![head], ..Chart::default() };
-        let crossing = crossings(&scene(&chart, 1080))[0];
+        let index = NoteIndex::build(&chart.notes);
+        let crossing = crossings(&scene(&chart, &index, 1080))[0];
         assert_eq!((crossing.lanes, crossing.height), ((5.0, 12.0), 85.0));
     }
 }

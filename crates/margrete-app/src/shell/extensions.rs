@@ -12,7 +12,7 @@ use margrete_extension::{Extension, ExtensionInfo, enabled_list, enabled_names, 
 use margrete_model::Tick;
 
 use super::Shell;
-use crate::kit::Tone;
+use crate::design::Tone;
 use crate::settings;
 
 /// Folder next to the program that holds the extensions, as Margrete's `plugins`.
@@ -123,7 +123,7 @@ impl Shell {
     /// replace Margrete's OK-only message boxes.
     pub(super) fn show_alerts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for (tone, title, detail) in mem::take(&mut self.alerts) {
-            crate::kit::toast(window, cx, tone, title, detail.map(Into::into));
+            crate::design::toast(window, cx, tone, title, detail.map(Into::into));
         }
     }
 }

@@ -2749,6 +2749,11 @@ impl Window {
             .and_then(|id| FocusHandle::for_id(id, &cx.focus_handles))
     }
 
+    /// Whether the focused element takes text input, as of the last drawn frame.
+    pub fn is_text_input_focused(&self) -> bool {
+        self.focused_text_input.is_some() && self.focused_text_input == self.focus
+    }
+
     /// While focus-lost listeners are being dispatched, returns the closest ancestor of the
     /// previously focused element that can still receive focus, making it a suitable target
     /// for focus restoration. Returns `None` at all other times, or when no such ancestor exists.

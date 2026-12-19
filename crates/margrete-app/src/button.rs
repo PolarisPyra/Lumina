@@ -1,0 +1,139 @@
+//! Focusable GPUI commands for the editor and its dialogs.
+
+// Rust guideline compliant 2026-10-09
+
+use gpui::{App, ClickEvent, Div, ElementId, FocusHandle, SharedString, Stateful, Window, prelude::*, px, svg};
+
+use crate::chrome::{hint, row};
+use crate::design::{TypeScale as _, radius, size, ui};
+use crate::icons::IconName;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Variant {
+    Regular,
+    Primary,
+    Ghost,
+}
+
+#[derive(IntoElement)]
+pub(crate) struct Button {
+    body: Stateful<Div>,
+    label: Option<SharedString>,
+    icon: Option<IconName>,
+    variant: Variant,
+    selected: bool,
+    disabled: bool,
+    click: Option<Box<Handler>>,
+}
+
+type Handler = dyn Fn(&ClickEvent, &mut Window, &mut App);
+
+impl Button {
+    pub(crate) fn new(id: impl Into<ElementId>) -> Self {
+        Self {
+            body: row()
+                .id(id)
+                .focusable()
+                .justify_center()
+                .gap_2()
+                .rounded(px(radius::CONTROL))
+                .min_w(px(size::CONTROL))
+                .h(px(size::ROW))
+                .type_body(),
+            label: None,
+            icon: None,
+            variant: Variant::Regular,
+            selected: false,
+            disabled: false,
+            click: None,
+        }
+    }
+
+    pub(crate) fn action(mut self) -> Self {
+        self.body = self.body.h(px(size::FIELD)).min_w(px(size::ACTION_MIN_W)).px_4();
+        self
+    }
+    pub(crate) fn large(mut self) -> Self {
+        self.body = self.body.h(px(size::FIELD));
+        self
+    }
+    pub(crate) fn small(mut self) -> Self {
+        self.body = self.body.h(px(size::ROW)).type_meta();
+        self
+    }
+    pub(crate) fn xsmall(mut self) -> Self {
+        self.body = self.body.h(px(size::CONTROL)).type_meta();
+        self
+    }
+    pub(crate) fn flex_1(mut self) -> Self {
+        self.body = self.body.flex_1();
+        self
+    }
+    pub(crate) fn label(mut self, label: impl Into<SharedString>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+    pub(crate) fn icon(mut self, icon: IconName) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+    pub(crate) fn primary(mut self) -> Self {
+        self.variant = Variant::Primary;
+        self
+    }
+    pub(crate) fn ghost(mut self) -> Self {
+        self.variant = Variant::Ghost;
+        self
+    }
+    pub(crate) fn selected(mut self, value: bool) -> Self {
+        self.selected = value;
+        self
+    }
+    pub(crate) fn disabled(mut self, value: bool) -> Self {
+        self.disabled = value;
+        self
+    }
+    pub(crate) fn tooltip(mut self, label: &'static str) -> Self {
+        self.body = self.body.tooltip(move |_, cx| hint(label, cx));
+        self
+    }
+    pub(crate) fn tab_stop(mut self, value: bool) -> Self {
+        self.body = self.body.tab_stop(value);
+        self
+    }
+    pub(crate) fn track_focus(mut self, handle: &FocusHandle) -> Self {
+        self.body = self.body.track_focus(handle);
+        self
+    }
+    pub(crate) fn on_click(mut self, click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
+        self.click = Some(Box::new(click));
+        self
+    }
+}
+
+impl RenderOnce for Button {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let primary = self.variant == Variant::Primary;
+        let ink = if primary { ui().on_accent } else { ui().text };
+        let mut body = self
+            .body
+            .focus(move |s| s.bg(if primary { ui().accent_hover } else { ui().focus }))
+            .text_color(ink)
+            .when(primary, |s| s.bg(ui().accent))
+            .when(self.variant == Variant::Regular, |s| s.bg(ui().interactive))
+            .when(self.selected, |s| s.bg(ui().selected))
+            .children(self.icon.map(|icon| svg().path(icon.path()).text_color(ink).size(px(size::ICON)).flex_none()))
+            .children(self.label);
+        if self.disabled {
+            return body.tab_stop(false).opacity(0.5).cursor_default();
+        }
+        if let Some(click) = self.click {
+            body = body
+                .cursor_pointer()
+                .hover(move |s| s.bg(if primary { ui().accent_hover } else { ui().hover }))
+                .active(move |s| s.bg(if primary { ui().accent_pressed } else { ui().pressed }))
+                .on_click(click);
+        }
+        body
+    }
+}
