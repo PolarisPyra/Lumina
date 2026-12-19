@@ -28,7 +28,7 @@ pub(crate) mod size {
     /// Height of the main toolbar.
     pub(crate) const TOOLBAR: f32 = 40.0;
     /// Height of the status bar.
-    pub(crate) const STATUS_BAR: f32 = 24.0;
+    pub(crate) const STATUS_BAR: f32 = 32.0;
     /// Height of a pane's header.
     pub(crate) const PANE_HEADER: f32 = 40.0;
     /// Height of a list or table row.

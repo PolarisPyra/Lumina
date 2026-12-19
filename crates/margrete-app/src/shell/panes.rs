@@ -792,8 +792,17 @@ impl Shell {
             .child(root)
             .children(floating)
             .children(self.render_carried());
-        // The strip above already leaves half a gap under its banks, so the top takes the other half.
-        div().flex_1().min_h_0().p(px(DOCK_PAD)).pt(px(DOCK_PAD / 2.0)).flex().flex_col().child(workspace)
+        // The strip above already leaves half a gap under its banks, so the top takes the other half;
+        // the status bar's own height is the gap under the panes, its text centred in it.
+        div()
+            .flex_1()
+            .min_h_0()
+            .p(px(DOCK_PAD))
+            .pt(px(DOCK_PAD / 2.0))
+            .when(self.status_bar, Styled::pb_0)
+            .flex()
+            .flex_col()
+            .child(workspace)
     }
 
     /// A node of the docked tree: a stack, or a split laying its children out by their
