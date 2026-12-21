@@ -75,7 +75,7 @@ impl ChunithmSeBank {
         let voices = [
             ctx.decode_cue("se_touch_answer", TrackPick::FirstUnmuted),
             ctx.decode_cue("se_touch_tap_jcritical_action", TrackPick::FirstUnmuted),
-            ctx.decode_cue("se_touch_chara_laser", TrackPick::FirstUnmuted),
+            ctx.decode_cue("se_touch_chara_laser", TrackPick::FirstUnmuted).map(|s| tame_air_se(s, 0.32, 0.25, 6500.0)),
             ctx.decode_cue("se_touch_flick_jcritical", TrackPick::FirstUnmuted),
             ctx.decode_cue("se_touch_slide_jcritical", TrackPick::AllUnmuted(2)),
             ctx.decode_cue("se_air_cut_up", TrackPick::FirstUnmuted).map(|s| tame_air_se(s, 0.34, 0.48, 4200.0)),

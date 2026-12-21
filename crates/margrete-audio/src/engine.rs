@@ -75,7 +75,8 @@ impl UmiguriSe {
         Self::Damage,
     ];
 
-    const fn index(self) -> usize {
+    #[must_use]
+    pub const fn index(self) -> usize {
         self as usize
     }
 

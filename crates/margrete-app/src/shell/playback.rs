@@ -512,6 +512,7 @@ impl Shell {
                 let master = volumes(&self.settings).tap;
                 let u = &self.settings.umiguri;
                 let use_chunithm = u.skin_mode == umiguri::SkinMode::ChunithmData;
+                let mut played_mask = 0u32;
                 for ev in sounds {
                     let (kind, vol) = match ev {
                         umiguri::SoundEvent::Guide | umiguri::SoundEvent::JudgeAlert => {
@@ -530,6 +531,11 @@ impl Shell {
                         umiguri::SoundEvent::Miss => (margrete_audio::UmiguriSe::Miss, u.vol_tap),
                         umiguri::SoundEvent::Damage => (margrete_audio::UmiguriSe::Damage, u.vol_tap),
                     };
+                    let bit = 1u32 << kind.index();
+                    if (played_mask & bit) != 0 {
+                        continue;
+                    }
+                    played_mask |= bit;
                     let gain = master * (f32::from(vol) / 10.0);
                     if !use_chunithm || !engine.play_chunithm_se(kind, gain) {
                         engine.play_umiguri_se(kind, gain);
