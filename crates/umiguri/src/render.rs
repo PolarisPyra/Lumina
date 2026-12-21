@@ -36,9 +36,10 @@ use crate::surfride::SurfRideTextSlot;
 
 /// Visible scroll progress range (`Pg ∈ [-0.0625, 0.84]`, `game_pretty.js` line 178806).
 const PG_MIN: f64 = -0.0625;
-/// Past scroll progress limit for elevated AirHold/AirSlide/AirTrace geometry (`Og >= -0.25`).
 const PG_AIR_MIN: f64 = -0.25;
+const CHU_PG_AIR_MIN: f64 = -0.08;
 const PG_MAX: f64 = 0.84;
+const CHU_PG_MAX: f64 = 6960.0 / 6400.0;
 
 /// Ground note Z thickness (`R0 = 108.56`, half = `54.28`).
 const NOTE_HALF_Z: f32 = 54.28;
@@ -58,6 +59,7 @@ pub struct ChartMeta {
     pub artist: String,
     pub difficulty: Difficulty,
     pub level: String,
+    pub we_attribute: String,
 }
 
 impl Default for ChartMeta {
@@ -67,6 +69,7 @@ impl Default for ChartMeta {
             artist: String::new(),
             difficulty: Difficulty::Master,
             level: String::new(),
+            we_attribute: String::new(),
         }
     }
 }
@@ -116,13 +119,15 @@ pub fn render_3d_scene_with_text(
     fb.begin_frame();
     let hi_div = settings.hi_speed_divisor();
     let visual_time = engine.current_time + settings.visual_offset_secs();
-    let wall_pg = settings.field_wall_progress();
 
     let chu_pack = if settings.skin_mode == SkinMode::ChunithmData {
         crate::chunithm_fs::get_or_load_pack(&settings.chunithm_data_dir)
     } else {
         None
     };
+    let pg_max = if chu_pack.is_some() { CHU_PG_MAX } else { PG_MAX };
+    let air_clip_lo = if chu_pack.is_some() { CHU_PG_AIR_MIN } else { PG_AIR_MIN };
+    let wall_pg = settings.field_wall_progress().min(pg_max);
     fb.set_chunithm_playfield_mode(chu_pack.is_some());
     let chu_pf = chu_pack.as_ref().map(|p| p.playfield_tex());
     let chu_models = chu_pack.as_ref().map(|p| p.note_models());
@@ -244,8 +249,8 @@ pub fn render_3d_scene_with_text(
     let mut visible = std::mem::take(&mut fb.visible_scratch);
     visible.clear();
     if chart.has_scroll_mods {
-        let clip_lo = PG_AIR_MIN - 0.05;
-        let clip_hi = wall_pg.min(PG_MAX) + 0.05;
+        let clip_lo = air_clip_lo - 0.05;
+        let clip_hi = wall_pg + 0.05;
         for (idx, note) in chart.notes.iter().enumerate() {
             if engine.states[idx].long_state == 1 {
                 visible.push(idx);
@@ -272,8 +277,8 @@ pub fn render_3d_scene_with_text(
             }
         }
     } else {
-        let min_vis_time = visual_time + PG_AIR_MIN * hi_div - 0.1;
-        let max_vis_time = visual_time + wall_pg.min(PG_MAX) * hi_div + 0.1;
+        let min_vis_time = visual_time + air_clip_lo * hi_div - 0.1;
+        let max_vis_time = visual_time + wall_pg * hi_div + 0.1;
         let range = chart.active_note_range(min_vis_time, max_vis_time);
         for idx in range {
             if chart.notes[idx].end_time >= min_vis_time {
@@ -945,7 +950,7 @@ fn paint_bar_lines(
         chart.bar_lines.as_slice()
     } else {
         let min_t = visual_time - 0.05;
-        let max_t = visual_time + wall_pg.min(PG_MAX) * hi_div + 0.05;
+        let max_t = visual_time + wall_pg * hi_div + 0.05;
         let start = chart.bar_lines.partition_point(|b| b.time < min_t);
         let end = chart.bar_lines.partition_point(|b| b.time <= max_t);
         &chart.bar_lines[start..end]
@@ -954,7 +959,7 @@ fn paint_bar_lines(
     let mid_c = [0.92, 0.90, 1.0, 0.85];
     for bar in bars {
         let pg = chart.bar_progress(bar.time, visual_time, hi_div);
-        if pg <= 0.004 || pg >= PG_MAX || pg > wall_pg {
+        if pg <= 0.004 || pg > wall_pg {
             continue;
         }
         let z = (-pg * z_span) as f32;
@@ -1202,7 +1207,7 @@ fn paint_ground_long_body(
         let b = seg[1];
         let mut pg0 = chart.note_progress(a.timeline, a.note_speed, visual_time, a.time, hi_div);
         let mut pg1 = chart.note_progress(b.timeline, b.note_speed, visual_time, b.time, hi_div);
-        if (pg0 < PG_MIN && pg1 < PG_MIN) || (pg0 > PG_MAX && pg1 > PG_MAX) {
+        if (pg0 < PG_MIN && pg1 < PG_MIN) || (pg0 > wall_pg && pg1 > wall_pg) {
             continue;
         }
         let mut l0 = a.lane;
@@ -1221,7 +1226,7 @@ fn paint_ground_long_body(
             t0 += (t1 - t0) * t;
             pg0 = clip_lo;
         }
-        let clip_hi = wall_pg.min(PG_MAX);
+        let clip_hi = wall_pg;
         if pg1 > clip_hi && pg0 < clip_hi {
             let t = (clip_hi - pg0) / (pg1 - pg0);
             l1 = l0 + (l1 - l0) * t;
@@ -1423,16 +1428,16 @@ fn paint_ground_notes(
                 {
                     let pg = chart.note_progress(last.timeline, last.note_speed, visual_time, last.time, hi_div);
                     if last.has_air_child {
-                        if (0.0..PG_MAX).contains(&pg) && pg <= wall_pg {
+                        if (0.0..=wall_pg).contains(&pg) {
                             caps.push((2, last.width.round() as i32, 0, last.lane, last.width, pg, TapSprite::AirEnd as u8));
                         }
-                    } else if pg > PG_MIN && pg < PG_MAX && pg <= wall_pg {
+                    } else if pg > PG_MIN && pg <= wall_pg {
                         caps.push((0, last.width.round() as i32, 0, last.lane, last.width, pg, TapSprite::HoldEnd as u8));
                     }
                 }
                 if st.judgment.is_none() {
                     let pg = chart.note_progress(note.timeline, note.note_speed, visual_time, note.time, hi_div);
-                    if pg > PG_MIN && pg < PG_MAX && pg <= wall_pg {
+                    if pg > PG_MIN && pg <= wall_pg {
                         let (layer, sub, sp) = if note.ex_head { (6, 0, TapSprite::ExTap) } else { (3, 0, TapSprite::HoldStart) };
                         caps.push((layer, note.width, sub, f64::from(note.lane), f64::from(note.width), pg, sp as u8));
                     }
@@ -1446,17 +1451,17 @@ fn paint_ground_notes(
                         }
                         let pg = chart.note_progress(node.timeline, node.note_speed, visual_time, node.time, hi_div);
                         if node.has_air_child {
-                            if (0.0..PG_MAX).contains(&pg) && pg <= wall_pg {
+                            if (0.0..=wall_pg).contains(&pg) {
                                 caps.push((2, node.width.round() as i32, 0, node.lane, node.width, pg, TapSprite::AirEnd as u8));
                             }
-                        } else if pg > PG_MIN && pg < PG_MAX && pg <= wall_pg {
+                        } else if pg > PG_MIN && pg <= wall_pg {
                             caps.push((1, node.width.round() as i32, 0, node.lane, node.width, pg, TapSprite::SlideRelay as u8));
                         }
                     }
                 }
                 if st.judgment.is_none() {
                     let pg = chart.note_progress(note.timeline, note.note_speed, visual_time, note.time, hi_div);
-                    if pg > PG_MIN && pg < PG_MAX && pg <= wall_pg {
+                    if pg > PG_MIN && pg <= wall_pg {
                         let (layer, sub, sp) = if note.ex_head { (6, 0, TapSprite::ExTap) } else { (3, 1, TapSprite::SlideStart) };
                         caps.push((layer, note.width, sub, f64::from(note.lane), f64::from(note.width), pg, sp as u8));
                     }
@@ -1465,7 +1470,7 @@ fn paint_ground_notes(
             PlayNoteKind::Tap => {
                 if st.judgment.is_none() {
                     let pg = chart.note_progress(note.timeline, note.note_speed, visual_time, note.time, hi_div);
-                    if pg > PG_MIN && pg < PG_MAX && pg <= wall_pg {
+                    if pg > PG_MIN && pg <= wall_pg {
                         caps.push((5, note.width, 0, f64::from(note.lane), f64::from(note.width), pg, TapSprite::Tap as u8));
                     }
                 }
@@ -1473,7 +1478,7 @@ fn paint_ground_notes(
             PlayNoteKind::Flick(_) => {
                 if st.judgment.is_none() {
                     let pg = chart.note_progress(note.timeline, note.note_speed, visual_time, note.time, hi_div);
-                    if pg > PG_MIN && pg < PG_MAX && pg <= wall_pg {
+                    if pg > PG_MIN && pg <= wall_pg {
                         caps.push((5, note.width, 1, f64::from(note.lane), f64::from(note.width), pg, TapSprite::Flick as u8));
                     }
                 }
@@ -1481,14 +1486,14 @@ fn paint_ground_notes(
             PlayNoteKind::ExTap(_) => {
                 if st.judgment.is_none() {
                     let pg = chart.note_progress(note.timeline, note.note_speed, visual_time, note.time, hi_div);
-                    if pg > PG_MIN && pg < PG_MAX && pg <= wall_pg {
+                    if pg > PG_MIN && pg <= wall_pg {
                         caps.push((6, note.width, 0, f64::from(note.lane), f64::from(note.width), pg, TapSprite::ExTap as u8));
                     }
                 }
             }
             PlayNoteKind::Damage if st.judgment.is_none() => {
                 let pg = chart.note_progress(note.timeline, note.note_speed, visual_time, note.time, hi_div);
-                if pg > PG_MIN && pg < PG_MAX && pg <= wall_pg {
+                if pg > PG_MIN && pg <= wall_pg {
                     caps.push((7, note.width, 0, f64::from(note.lane), f64::from(note.width), pg, TapSprite::Damage as u8));
                 }
             }
@@ -1568,7 +1573,7 @@ fn paint_ground_idle_fx(
             || (matches!(note.kind, PlayNoteKind::Hold | PlayNoteKind::Slide) && note.ex_head);
         if is_ex {
             let pg = chart.note_progress(note.timeline, note.note_speed, visual_time, note.time, hi_div);
-            if pg > PG_MIN && pg < PG_MAX && pg <= wall_pg {
+            if pg > PG_MIN && pg <= wall_pg {
                 let x0 = lane_left_x(f64::from(note.lane)) as f32;
                 let x1 = lane_left_x(f64::from(note.lane + note.width)) as f32;
                 let z_center = (-pg * FIELD_Z_SPAN) as f32;
@@ -1595,7 +1600,7 @@ fn paint_ground_idle_fx(
             }
         } else if note.kind == PlayNoteKind::Damage {
             let pg = chart.note_progress(note.timeline, note.note_speed, visual_time, note.time, hi_div);
-            if pg > PG_MIN && pg < PG_MAX && pg <= wall_pg {
+            if pg > PG_MIN && pg <= wall_pg {
                 let x0 = lane_left_x(f64::from(note.lane)) as f32;
                 let x1 = lane_left_x(f64::from(note.lane + note.width)) as f32;
                 let z_center = (-pg * FIELD_Z_SPAN) as f32;
@@ -1663,7 +1668,7 @@ fn paint_air_slide_shadows(
     if note.path.len() < 2 {
         return;
     }
-    let clip_hi = wall_pg.min(PG_MAX);
+    let clip_hi = wall_pg;
     let sh = [0.0, 0.0, 0.0, 0.45];
     for seg in note.path.windows(2).rev() {
         let a = seg[0];
@@ -1733,7 +1738,7 @@ fn paint_air_action_ground(
             continue;
         }
         let pg = chart.note_progress(node.timeline, node.note_speed, visual_time, node.time, hi_div);
-        if pg <= PG_MIN || pg >= PG_MAX || pg > wall_pg {
+        if pg <= PG_MIN || pg > wall_pg {
             continue;
         }
         let w_lanes = node.width.round() as i32;
@@ -1810,7 +1815,7 @@ fn paint_air_long_post(
     // Ground post (`k.uc`, `J.$o`, `txAirHoldCenter/R` or CHUNITHM `ntt_ahline*.dds`, Alpha only, alpha 1.0):
     // ALWAYS at head `(first.lane, first.width, transZ = -(Pg|Og)*z_span)`.
     let pg = chart.note_progress(first.timeline, first.note_speed, visual_time, first.time, hi_div);
-    if pg > PG_AIR_MIN && pg < PG_MAX && pg <= wall_pg {
+    if pg > PG_AIR_MIN && pg <= wall_pg {
         let cx = lane_center_x(first.lane, first.width) as f32;
         let z = (-pg * z_span) as f32;
         let y_top = air_height_to_y(first.height) as f32;
@@ -1882,7 +1887,7 @@ fn paint_air_long_body(
     };
     let clamp = (WrapMode::Clamp, WrapMode::Clamp);
     let repeat = (WrapMode::Repeat, WrapMode::Repeat);
-    let clip_hi = wall_pg.min(PG_MAX);
+    let clip_hi = wall_pg;
 
     // 3D ribbon segments (`k._c`), iterated far-to-near and clipped at `PG_AIR_MIN = -0.25` even while active.
     for (seg_idx, seg) in note.path.windows(2).enumerate().rev() {
@@ -1999,7 +2004,7 @@ fn paint_air_action_boxes(
             continue;
         }
         let pg = chart.note_progress(node.timeline, node.note_speed, visual_time, node.time, hi_div);
-        if pg <= PG_MIN || pg >= PG_MAX || pg > wall_pg {
+        if pg <= PG_MIN || pg > wall_pg {
             continue;
         }
         let drew_chu = chu_models.is_some_and(|models| {
@@ -2377,17 +2382,17 @@ fn paint_air_crush_trace(
         (&*assets.air_trace, v)
     };
     let hw = if color_idx == 0 { 14.0_f32 } else { 7.0_f32 };
-    let clip_hi = wall_pg.min(PG_MAX);
+    let clip_hi = wall_pg;
 
+    let air_min = if chu_pf.is_some() { CHU_PG_AIR_MIN } else { PG_AIR_MIN };
     let mut segs = std::mem::take(&mut fb.trace_segs_scratch);
     segs.clear();
-    // Collect visible segments clipped to `[PG_AIR_MIN, clip_hi]` (allowing `dt == 0` flat strokes).
     for seg in note.path.windows(2) {
         let a = seg[0];
         let b = seg[1];
         let mut pg0 = chart.note_progress(a.timeline, a.note_speed, visual_time, a.time, hi_div);
         let mut pg1 = chart.note_progress(b.timeline, b.note_speed, visual_time, b.time, hi_div);
-        if (pg0 < PG_AIR_MIN && pg1 < PG_AIR_MIN) || (pg0 > clip_hi && pg1 > clip_hi) {
+        if (pg0 < air_min && pg1 < air_min) || (pg0 > clip_hi && pg1 > clip_hi) {
             continue;
         }
         let mut l0 = a.lane;
@@ -2396,18 +2401,18 @@ fn paint_air_crush_trace(
         let mut l1 = b.lane;
         let mut w1 = b.width;
         let mut y1 = air_height_to_y(b.height);
-        if pg0 < PG_AIR_MIN && pg1 > PG_AIR_MIN {
-            let t = (PG_AIR_MIN - pg0) / (pg1 - pg0);
+        if pg0 < air_min && pg1 > air_min {
+            let t = (air_min - pg0) / (pg1 - pg0);
             l0 += (l1 - l0) * t;
             w0 += (w1 - w0) * t;
             y0 += (y1 - y0) * t;
-            pg0 = PG_AIR_MIN;
-        } else if pg1 < PG_AIR_MIN && pg0 > PG_AIR_MIN {
-            let t = (PG_AIR_MIN - pg0) / (pg1 - pg0);
+            pg0 = air_min;
+        } else if pg1 < air_min && pg0 > air_min {
+            let t = (air_min - pg0) / (pg1 - pg0);
             l1 = l0 + (l1 - l0) * t;
             w1 = w0 + (w1 - w0) * t;
             y1 = y0 + (y1 - y0) * t;
-            pg1 = PG_AIR_MIN;
+            pg1 = air_min;
         }
         if pg1 > clip_hi && pg0 < clip_hi {
             let t = (clip_hi - pg0) / (pg1 - pg0);
@@ -2482,7 +2487,7 @@ fn paint_air_crush_boxes(
             continue;
         }
         let pg = chart.note_progress(tk.timeline, tk.note_speed, visual_time, tk.time, hi_div);
-        if pg <= PG_MIN || pg >= PG_MAX || pg > wall_pg {
+        if pg <= PG_MIN || pg > wall_pg {
             continue;
         }
         let drew_chu = chu_models.is_some_and(|models| {
@@ -2497,7 +2502,7 @@ fn paint_air_crush_boxes(
         && let Some(head) = note.path.first()
     {
         let pg = chart.note_progress(head.timeline, head.note_speed, visual_time, head.time, hi_div);
-        if pg > PG_MIN && pg < PG_MAX && pg <= wall_pg {
+        if pg > PG_MIN && pg <= wall_pg {
             let drew_chu = chu_models.is_some_and(|models| {
                 crate::chunithm_skin::draw_chunithm_air_crush_bar(fb, models, head.lane, head.width, head.height, pg, true, anim_time)
             });
@@ -2684,7 +2689,7 @@ fn paint_air_arrow(
     const YT_HALF: f32 = 445.44;
     // Exact UMIGURI past-judge clip: `-0.25 < Pg < 0.84` (`game_pretty.js:9465`).
     let pg = chart.note_progress(note.timeline, note.note_speed, visual_time, note.time, hi_div);
-    if pg <= PG_AIR_MIN || pg >= PG_MAX || pg > wall_pg {
+    if pg <= PG_AIR_MIN || pg > wall_pg {
         return;
     }
     if let Some(models) = chu_models

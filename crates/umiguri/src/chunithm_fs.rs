@@ -164,6 +164,7 @@ pub struct MusicEntry {
     pub cue_id: u32,
     pub stage_num_id: u32,
     pub we_tag: String,
+    pub star_dif_type: u8,
     pub fumens: Vec<FumenEntry>,
 }
 
@@ -1174,6 +1175,9 @@ pub fn parse_music_xml_dir(item_dir: &Path) -> Option<MusicEntry> {
         .filter(|s| !s.is_empty() && *s != "Invalid")
         .unwrap_or("")
         .to_owned();
+    let star_dif_type = extract_tag(&xml, "starDifType")
+        .and_then(|s| s.parse::<u8>().ok())
+        .unwrap_or(0);
 
     let mut fumens = Vec::new();
     if let Some(fumens_block) = extract_tag(&xml, "fumens") {
@@ -1208,7 +1212,8 @@ pub fn parse_music_xml_dir(item_dir: &Path) -> Option<MusicEntry> {
             let level_dec = extract_tag(block, "levelDecimal").and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
             let chart_constant = f64::from(level) + f64::from(level_dec) / 100.0;
             let level_text = if difficulty == margrete_model::Difficulty::WorldsEnd {
-                if we_tag.is_empty() { "WE".to_owned() } else { format!("WE {we_tag}") }
+                let stars = star_dif_type.saturating_add(1).div_ceil(2).clamp(1, 5);
+                stars.to_string()
             } else if level_dec >= 50 {
                 format!("{level}+")
             } else {
@@ -1231,6 +1236,7 @@ pub fn parse_music_xml_dir(item_dir: &Path) -> Option<MusicEntry> {
         cue_id,
         stage_num_id,
         we_tag,
+        star_dif_type,
         fumens,
     })
 }

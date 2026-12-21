@@ -753,6 +753,7 @@ fn capture_vfx_scenes(fb: &mut Framebuffer, input: &InputState, settings: &Umigu
         artist: vfx_raw.meta.artist.clone(),
         difficulty: vfx_raw.meta.difficulty,
         level: String::from("14"),
+        ..ChartMeta::default()
     };
     let mut vfx_engine = GameEngine::new(&vfx_chart);
 
@@ -813,6 +814,7 @@ fn capture_playfield_scenes(input: &InputState, out_dir: &Path) {
         artist: chart.meta.artist.clone(),
         difficulty: chart.meta.difficulty,
         level: String::from("14"),
+        ..ChartMeta::default()
     };
 
     let configs: &[(&str, u32, u32, FieldLines, &str)] = &[
@@ -897,6 +899,7 @@ fn capture_parity_scenes(showcase: &CompiledChart, input: &InputState, out_dir: 
         artist: String::from("verify_notes"),
         difficulty: Difficulty::Master,
         level: String::from("15"),
+        ..ChartMeta::default()
     };
     let mut seek_engine = GameEngine::new(showcase);
     seek_engine.seek(showcase, 3.20);
@@ -968,6 +971,7 @@ fn capture_parity_scenes(showcase: &CompiledChart, input: &InputState, out_dir: 
         artist: String::from("verify_notes"),
         difficulty: Difficulty::Master,
         level: String::from("14+"),
+        ..ChartMeta::default()
     };
     let vfx_settings = UmiguriSettings { auto_play: true, scroll_speed: 600, ..UmiguriSettings::default() };
     let mut vfx_engine = GameEngine::new(&compiled_vfx);
@@ -1076,6 +1080,7 @@ fn capture_air_shape_presets(input: &InputState, out_dir: &Path) {
             artist: chart.meta.artist.clone(),
             difficulty: chart.meta.difficulty,
             level: String::from("14"),
+            ..ChartMeta::default()
         };
         let mut engine = GameEngine::new(&compiled);
         // Position shape cleanly mid-foreground below top HUD (~0.10s before tick 960 = 1.00s).
@@ -1225,6 +1230,7 @@ fn main() {
         artist: showcase_raw.meta.artist.clone(),
         difficulty: showcase_raw.meta.difficulty,
         level: String::from("14+"),
+        ..ChartMeta::default()
     };
     let input = InputState::default();
 
@@ -1293,6 +1299,7 @@ fn main() {
         artist: String::from("bench"),
         difficulty: Difficulty::Master,
         level: String::from("15"),
+        ..ChartMeta::default()
     };
 
     run_benchmark("stress", WIDTH, HEIGHT, &stress, &stress_meta, &settings);

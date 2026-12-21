@@ -1570,6 +1570,7 @@ impl Shell {
             artist: self.chart.meta.artist.clone(),
             difficulty: self.chart.meta.difficulty,
             level: self.chart.meta.play_level.clone(),
+            we_attribute: self.chart.meta.we_attribute.clone(),
         };
         let view_canvas = canvas(
             |_, _, _| {},

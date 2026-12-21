@@ -554,12 +554,12 @@ pub fn parse(text: &str) -> Result<Chart, FormatError> {
     let mut air_longs: Vec<(i32, i32, i32, Note)> = Vec::new();
     for ah in air_holds {
         let mut begin = Note::new(NoteKind::AirHold, LongAttr::Begin, Tick(ah.start_tick), ah.x, ah.w);
-        begin.height = 180;
+        begin.height = 80;
         if ah.ex {
             begin.ex_attr = ExAttr::ExJudge;
         }
         let mut end = Note::new(NoteKind::AirHold, LongAttr::End, Tick(ah.end_tick), ah.x, ah.w);
-        end.height = 180;
+        end.height = 80;
         begin.children.push(end);
         air_longs.push((ah.start_tick, ah.x, ah.w, begin));
     }
@@ -746,21 +746,23 @@ fn build_air_slides(mut segs: Vec<RawAirSlideSeg>) -> Vec<(i32, i32, i32, Note)>
     out
 }
 
+type AirCrushKey = (i32, i32, i32, i32, i32, u8);
+
 fn build_air_crushes(mut segs: Vec<RawAirCrushSeg>) -> Vec<Note> {
-    segs.sort_by_key(|s| (s.start_tick, s.x0, s.w0, s.h0));
+    segs.sort_by_key(|s| (s.start_tick, s.x0, s.w0, s.h0, s.interval));
     let mut chains: Vec<Vec<RawAirCrushSeg>> = Vec::new();
-    let mut end_index: HashMap<(i32, i32, i32, i32, u8), Vec<usize>> = HashMap::new();
+    let mut end_index: HashMap<AirCrushKey, Vec<usize>> = HashMap::new();
 
     for seg in segs {
-        let key = (seg.start_tick, seg.x0, seg.w0, seg.h0, seg.color);
+        let key = (seg.start_tick, seg.x0, seg.w0, seg.h0, seg.interval, seg.color);
         let attached = end_index.get_mut(&key).and_then(Vec::pop);
         if let Some(chain_idx) = attached {
-            let end_key = (seg.end_tick, seg.x1, seg.w1, seg.h1, seg.color);
+            let end_key = (seg.end_tick, seg.x1, seg.w1, seg.h1, seg.interval, seg.color);
             chains[chain_idx].push(seg);
             end_index.entry(end_key).or_default().push(chain_idx);
         } else {
             let chain_idx = chains.len();
-            let end_key = (seg.end_tick, seg.x1, seg.w1, seg.h1, seg.color);
+            let end_key = (seg.end_tick, seg.x1, seg.w1, seg.h1, seg.interval, seg.color);
             chains.push(vec![seg]);
             end_index.entry(end_key).or_default().push(chain_idx);
         }
@@ -802,7 +804,7 @@ fn parse_4i(cols: &[&str]) -> FourInts {
 }
 
 fn c2s_height(h: f64) -> i32 {
-    (h * 36.0).round().clamp(0.0, f64::from(MAX_AIR_HEIGHT)) as i32
+    (h * 16.0).round().clamp(0.0, f64::from(MAX_AIR_HEIGHT)) as i32
 }
 
 fn parse_ex_dir(code: &str) -> Direction {

@@ -32,8 +32,8 @@ use super::player::{
 pub struct ChunithmHudState<'a> {
     /// Difficulty index (`0`=Basic, `1`=Advanced, `2`=Expert, `3`=Master, `4`=Ultima, `5`=World's End).
     pub difficulty: usize,
-    /// Level number string (e.g. `"15"`, `"14+"`, `"13"`).
     pub level_text: &'a str,
+    pub we_attribute: &'a str,
     /// Track number (`1..=99`).
     pub track_number: u32,
     /// Chart title and artist.
@@ -319,6 +319,31 @@ impl ChunithmSurfRideHud {
             ov.visible.insert("DIS_level_LV".into(), false);
             ov.numbers.insert("C_music_level_normal_num".into(), NumberOverride::Int(lvl_num));
             ov.visible.insert("C_plus".into(), has_plus && !is_we);
+            if is_we {
+                let stars = state
+                    .level_text
+                    .chars()
+                    .find(char::is_ascii_digit)
+                    .and_then(|c| c.to_digit(10))
+                    .unwrap_or(1)
+                    .clamp(1, 5) as i32;
+                let crop_count = layer
+                    .casts
+                    .iter()
+                    .find(|c| c.name == "C_music_box_jacket_level_box_WE_level")
+                    .and_then(|c| match &c.data {
+                        super::model::SrdCastData::Image(img) => Some(img.crops0.len() as i32),
+                        _ => None,
+                    })
+                    .unwrap_or(10);
+                let we_crop = if crop_count >= 10 {
+                    (stars * 2 - 1).clamp(0, crop_count - 1)
+                } else {
+                    (stars - 1).clamp(0, (crop_count - 1).max(0))
+                };
+                ov.crop_idx0.insert("C_music_box_jacket_level_box_WE_level".into(), we_crop);
+                ov.texts.insert("T_music_box_jacket_level_world_end".into(), state.we_attribute.to_owned());
+            }
             ov.numbers.insert("C_track_num".into(), NumberOverride::Int(u64::from(state.track_number.max(1))));
 
             render_layer(

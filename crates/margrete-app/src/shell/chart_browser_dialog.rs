@@ -215,7 +215,15 @@ impl Render for ChartBrowserDialog {
                         let s = song_for_row.clone();
                         let f = fumen.clone();
                         let bg = rgb(diff_badge_color(fumen.difficulty));
-                        let label = format!("{} {}", diff_short(fumen.difficulty), fumen.level_text);
+                        let label = if fumen.difficulty == Difficulty::WorldsEnd {
+                            if song.we_tag.is_empty() {
+                                format!("WE ★{}", fumen.level_text)
+                            } else {
+                                format!("WE ★{} {}", fumen.level_text, song.we_tag)
+                            }
+                        } else {
+                            format!("{} {}", diff_short(fumen.difficulty), fumen.level_text)
+                        };
                         div()
                             .id(("cb-fumen", song_idx * 16 + fi))
                             .px(px(7.0))
@@ -502,6 +510,7 @@ mod tests {
                 cue_id: 3,
                 jacket_path: Some(dir.join("jacket.dds")),
                 we_tag: String::new(),
+                star_dif_type: 0,
                 fumens: vec![FumenEntry {
                     difficulty: Difficulty::Master,
                     level_text: "14+".into(),
@@ -520,6 +529,7 @@ mod tests {
                 cue_id: 42,
                 jacket_path: None,
                 we_tag: String::new(),
+                star_dif_type: 0,
                 fumens: vec![FumenEntry {
                     difficulty: Difficulty::Expert,
                     level_text: "13".into(),

@@ -1003,6 +1003,7 @@ pub(crate) fn paint_chunithm_hud(
         fb.height.hash(&mut h);
         (meta.difficulty as u8).hash(&mut h);
         meta.level.hash(&mut h);
+        meta.we_attribute.hash(&mut h);
         track_number.max(1).hash(&mut h);
         title.hash(&mut h);
         meta.artist.hash(&mut h);
@@ -1036,9 +1037,18 @@ pub(crate) fn paint_chunithm_hud(
         let chara = pack.load_character_tex(&settings.character_id);
         let (trophy_tex, trophy_text, trophy_rare_type) = pack.load_trophy(active_trophy_id);
         let skill_crop_idx = pack.catalog.find_skill(&settings.skill_id).and_then(|s| s.crop_idx);
+        let hud_difficulty = match meta.difficulty {
+            margrete_model::Difficulty::Basic => 0,
+            margrete_model::Difficulty::Advanced => 1,
+            margrete_model::Difficulty::Expert => 2,
+            margrete_model::Difficulty::Master => 3,
+            margrete_model::Difficulty::Ultima => 4,
+            margrete_model::Difficulty::WorldsEnd => 5,
+        };
         let state = ChunithmHudState {
-            difficulty: meta.difficulty as usize,
+            difficulty: hud_difficulty,
             level_text: &meta.level,
+            we_attribute: &meta.we_attribute,
             track_number: u32::from(track_number.max(1)),
             title,
             artist: &meta.artist,
@@ -1138,6 +1148,13 @@ pub(crate) fn paint_surfride_text_slots(
                 rgba_to_hsla([0.10, 0.11, 0.15, slot.color[3]]),
                 FontWeight::BOLD,
                 true,
+                false,
+            ),
+            "T_music_box_jacket_level_world_end" => (
+                (h * 1.15).clamp(14.0, 44.0),
+                rgba_to_hsla([0.10, 0.12, 0.20, slot.color[3]]),
+                FontWeight::BOLD,
+                false,
                 false,
             ),
             _ => (
