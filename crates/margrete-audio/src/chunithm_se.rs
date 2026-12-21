@@ -73,19 +73,32 @@ impl ChunithmSeBank {
         };
 
         let voices = [
-            ctx.decode_cue("se_touch_answer", TrackPick::FirstUnmuted),
-            ctx.decode_cue("se_touch_tap_jcritical_action", TrackPick::FirstUnmuted),
-            ctx.decode_cue("se_touch_chara_laser", TrackPick::FirstUnmuted).map(|s| tame_air_se(s, 0.32, 0.25, 6500.0)),
-            ctx.decode_cue("se_touch_flick_jcritical", TrackPick::FirstUnmuted),
-            ctx.decode_cue("se_touch_slide_jcritical", TrackPick::AllUnmuted(2)),
-            ctx.decode_cue("se_air_cut_up", TrackPick::FirstUnmuted).map(|s| tame_air_se(s, 0.34, 0.48, 4200.0)),
-            ctx.decode_cue("se_air_cut_down", TrackPick::FirstUnmuted).map(|s| tame_air_se(s, 0.34, 0.48, 4200.0)),
-            ctx.decode_cue("se_air_hold_in", TrackPick::FirstUnmuted).map(|s| tame_air_se(s, 0.30, 0.50, 3800.0)),
-            ctx.decode_cue("se_air_hold_beat", TrackPick::FirstUnmuted).map(|s| tame_air_se(s, 0.30, 0.50, 3800.0)),
-            ctx.decode_cue("se_air_cut_break", TrackPick::AllUnmuted(2)).map(|s| tame_air_se(s, 0.30, 0.52, 3800.0)),
-            ctx.decode_cue("se_touch_tap_attack_action", TrackPick::FirstUnmuted),
-            ctx.decode_cue("se_touch_tap_miss", TrackPick::FirstUnmuted),
-            ctx.decode_cue("se_touch_nontap_miss", TrackPick::FirstUnmuted),
+            ctx.decode_cue("se_touch_answer", TrackPick::FirstUnmuted)
+                .map(|s| normalize_se(s, 0.11, 0.42, None)),
+            ctx.decode_cue("se_touch_tap_jcritical_action", TrackPick::FirstUnmuted)
+                .map(|s| normalize_se(s, 0.11, 0.42, None)),
+            ctx.decode_cue("se_touch_chara_laser", TrackPick::FirstUnmuted)
+                .map(|s| normalize_se(s, 0.10, 0.36, Some((0.25, 6000.0)))),
+            ctx.decode_cue("se_touch_flick_jcritical", TrackPick::FirstUnmuted)
+                .map(|s| normalize_se(s, 0.10, 0.36, Some((0.25, 5500.0)))),
+            ctx.decode_cue("se_touch_slide_jcritical", TrackPick::AllUnmuted(2))
+                .map(|s| normalize_se(s, 0.10, 0.36, None)),
+            ctx.decode_cue("se_air_cut_up", TrackPick::FirstUnmuted)
+                .map(|s| normalize_se(s, 0.10, 0.34, Some((0.45, 4200.0)))),
+            ctx.decode_cue("se_air_cut_down", TrackPick::FirstUnmuted)
+                .map(|s| normalize_se(s, 0.10, 0.34, Some((0.45, 4200.0)))),
+            ctx.decode_cue("se_air_hold_in", TrackPick::FirstUnmuted)
+                .map(|s| normalize_se(s, 0.09, 0.30, Some((0.48, 3800.0)))),
+            ctx.decode_cue("se_air_hold_beat", TrackPick::FirstUnmuted)
+                .map(|s| normalize_se(s, 0.09, 0.30, Some((0.48, 3800.0)))),
+            ctx.decode_cue("se_air_cut_break", TrackPick::AllUnmuted(2))
+                .map(|s| normalize_se(s, 0.09, 0.30, Some((0.50, 3800.0)))),
+            ctx.decode_cue("se_touch_tap_attack_action", TrackPick::FirstUnmuted)
+                .map(|s| normalize_se(s, 0.10, 0.38, None)),
+            ctx.decode_cue("se_touch_tap_miss", TrackPick::FirstUnmuted)
+                .map(|s| normalize_se(s, 0.09, 0.36, None)),
+            ctx.decode_cue("se_touch_nontap_miss", TrackPick::FirstUnmuted)
+                .map(|s| normalize_se(s, 0.09, 0.36, None)),
         ];
 
         if voices.iter().all(Option::is_none) {
@@ -262,23 +275,63 @@ impl AcbCtx<'_> {
     }
 }
 
-fn tame_air_se(mut se: DecodedSe, peak_target: f32, lpf_wet: f32, cutoff_hz: f32) -> DecodedSe {
+#[expect(clippy::cast_precision_loss, clippy::cast_possible_truncation, reason = "short SE buffer")]
+fn normalize_se(
+    mut se: DecodedSe,
+    target_rms: f32,
+    peak_ceiling: f32,
+    lpf: Option<(f32, f32)>,
+) -> DecodedSe {
     let ch = usize::from(se.channels).max(1);
-    let sr = f64::from(se.sample_rate.max(8000)) as f32;
-    let dt = 1.0 / sr;
-    let rc = 1.0 / (std::f32::consts::TAU * cutoff_hz);
-    let alpha = dt / (rc + dt);
-    let dry = 1.0 - lpf_wet;
-    let mut lp = vec![0.0_f32; ch];
-    for frame in se.samples.chunks_exact_mut(ch) {
-        for (c, sample) in frame.iter_mut().enumerate() {
-            lp[c] += alpha * (*sample - lp[c]);
-            *sample = *sample * dry + lp[c] * lpf_wet;
+    let sr = se.sample_rate.max(8000);
+    if let Some((lpf_wet, cutoff_hz)) = lpf {
+        let dt = 1.0 / f64::from(sr) as f32;
+        let rc = 1.0 / (std::f32::consts::TAU * cutoff_hz);
+        let alpha = dt / (rc + dt);
+        let dry = 1.0 - lpf_wet;
+        let mut lp = vec![0.0_f32; ch];
+        for frame in se.samples.chunks_exact_mut(ch) {
+            for (c, sample) in frame.iter_mut().enumerate() {
+                lp[c] += alpha * (*sample - lp[c]);
+                *sample = *sample * dry + lp[c] * lpf_wet;
+            }
         }
     }
+
     let peak = se.samples.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
-    if peak > peak_target && peak > 1e-5 {
-        let scale = peak_target / peak;
+    if peak <= 1e-5 {
+        return se;
+    }
+
+    // Measure perceived hit loudness using the loudest 80 ms RMS window so long silent tails
+    // do not bias normalization across short vs. long cues.
+    let win_samples = ((sr as usize * 80) / 1000).max(1) * ch;
+    let max_win_rms = if se.samples.len() <= win_samples {
+        let sum_sq: f64 = se.samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+        (sum_sq / se.samples.len().max(1) as f64).sqrt() as f32
+    } else {
+        let mut acc: f64 = se.samples[..win_samples]
+            .iter()
+            .map(|&s| f64::from(s) * f64::from(s))
+            .sum();
+        let mut best = acc;
+        for i in win_samples..se.samples.len() {
+            let add = f64::from(se.samples[i]);
+            let sub = f64::from(se.samples[i - win_samples]);
+            acc += add * add - sub * sub;
+            if acc > best {
+                best = acc;
+            }
+        }
+        (best.max(0.0) / win_samples as f64).sqrt() as f32
+    };
+
+    let scale = if max_win_rms > 1e-5 {
+        (target_rms / max_win_rms).min(peak_ceiling / peak)
+    } else {
+        peak_ceiling / peak
+    };
+    if (scale - 1.0).abs() > 1e-4 {
         for s in &mut se.samples {
             *s *= scale;
         }
