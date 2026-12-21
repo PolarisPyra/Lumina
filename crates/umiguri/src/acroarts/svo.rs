@@ -149,9 +149,9 @@ impl SvoModel {
                 yabx_slice = Some(slice);
             } else if slice.len() >= 4 && &slice[0..4] == b"DDS " {
                 dds_map.insert(name, Arc::from(slice));
-            } else if name.ends_with(".VBO") || name.ends_with(".vbo") {
+            } else if std::path::Path::new(&name).extension().is_some_and(|e| e.eq_ignore_ascii_case("vbo")) {
                 vbo_map.insert(name, slice);
-            } else if name.ends_with(".IBO") || name.ends_with(".ibo") {
+            } else if std::path::Path::new(&name).extension().is_some_and(|e| e.eq_ignore_ascii_case("ibo")) {
                 ibo_map.insert(name, slice);
             }
         }
@@ -309,7 +309,7 @@ impl SvoModel {
                 let mut tgpu = None;
                 if let Some(img_obj) = db.get(tex_obj.u16_field("_image")) {
                     let chunk_name = img_obj.str_field("_chunkFileName");
-                    tchunk = chunk_name.to_owned();
+                    chunk_name.clone_into(&mut tchunk);
                     let alpha_mode = img_obj.u32_field("_alphaMode");
                     if ttype == "base" && base_count == 0 && alpha_mode >= 2 && !alpha_test {
                         is_translucent = true;
@@ -351,10 +351,10 @@ impl SvoModel {
                     stevia_wrap(tex_obj.u32_field("_wrapU")),
                     stevia_wrap(tex_obj.u32_field("_wrapV")),
                 );
-                texture_name = tex_obj.str_field("_name").to_owned();
+                tex_obj.str_field("_name").clone_into(&mut texture_name);
                 if let Some(img_obj) = db.get(tex_obj.u16_field("_image")) {
                     let chunk_name = img_obj.str_field("_chunkFileName");
-                    texture_chunk_name = chunk_name.to_owned();
+                    chunk_name.clone_into(&mut texture_chunk_name);
                     if let Some(dds_bytes) = dds_map.get(chunk_name) {
                         texture = Some(GpuTexture::from_owned_dds(Arc::clone(dds_bytes), 4));
                     }
@@ -479,11 +479,9 @@ impl SvoModel {
                     let etype = el.u32_field("_elementType");
                     let eidx = el.u32_field("_index");
                     let esize = match etype {
-                        0 => 4,
                         1 => 8,
                         2 => 12,
                         3 => 16,
-                        8 => 4,
                         _ => 4,
                     };
                     match (sem, eidx) {
@@ -632,22 +630,20 @@ impl SvoModel {
                     // Decode Stevia interleaved skinning: `sem=1` -> `[w0, i0, w1, i1]`, `sem=2` -> `[w2, i2, w3, i3]`.
                     let mut blend_weights = [0.0_f32; 4];
                     let mut blend_indices = [0_u8; 4];
-                    if let Some((s0, etype)) = skin0_attr {
-                        if etype == 8 && base + s0 + 4 <= vb_raw.len() {
+                    if let Some((s0, etype)) = skin0_attr
+                        && etype == 8 && base + s0 + 4 <= vb_raw.len() {
                             blend_weights[0] = f32::from(vb_raw[base + s0]) / 255.0;
                             blend_indices[0] = vb_raw[base + s0 + 1];
                             blend_weights[1] = f32::from(vb_raw[base + s0 + 2]) / 255.0;
                             blend_indices[1] = vb_raw[base + s0 + 3];
                         }
-                    }
-                    if let Some((s1, etype)) = skin1_attr {
-                        if etype == 8 && base + s1 + 4 <= vb_raw.len() {
+                    if let Some((s1, etype)) = skin1_attr
+                        && etype == 8 && base + s1 + 4 <= vb_raw.len() {
                             blend_weights[2] = f32::from(vb_raw[base + s1]) / 255.0;
                             blend_indices[2] = vb_raw[base + s1 + 1];
                             blend_weights[3] = f32::from(vb_raw[base + s1 + 2]) / 255.0;
                             blend_indices[3] = vb_raw[base + s1 + 3];
                         }
-                    }
                     let id = vertices.len() as u32;
                     vertices.push(SvoVertex {
                         pos,

@@ -85,6 +85,7 @@ struct CatalogOption {
 }
 
 impl CatalogOption {
+    #[allow(clippy::too_many_lines, reason = "initializes all preference dialog inputs and subscriptions in one place")]
     fn new(id: impl Into<String>, label: impl Into<SharedString>) -> Self {
         Self { id: id.into(), label: label.into() }
     }
@@ -206,10 +207,8 @@ fn build_stage_options(catalog: Option<&ChunithmCatalog>, filter: &str, current:
     };
     let mut out = Vec::new();
     for entry in &cat.stages {
-        if entry.id == current || matches_catalog_filter(filter, &entry.id, &entry.name) {
-            if out.len() < MAX_CATALOG_ITEMS || entry.id == current {
-                out.push(CatalogOption::new(entry.id.clone(), format_catalog_label(&entry.id, &entry.name)));
-            }
+        if entry.id == current || matches_catalog_filter(filter, &entry.id, &entry.name) && out.len() < MAX_CATALOG_ITEMS {
+            out.push(CatalogOption::new(entry.id.clone(), format_catalog_label(&entry.id, &entry.name)));
         }
     }
     if out.is_empty() {
@@ -229,10 +228,8 @@ fn build_image_options(
         out.push(CatalogOption::new("", "None"));
     }
     for entry in entries {
-        if entry.id == current || matches_catalog_filter(filter, &entry.id, &entry.name) {
-            if out.len() < MAX_CATALOG_ITEMS || entry.id == current {
-                out.push(CatalogOption::new(entry.id.clone(), format_catalog_label(&entry.id, &entry.name)));
-            }
+        if entry.id == current || matches_catalog_filter(filter, &entry.id, &entry.name) && out.len() < MAX_CATALOG_ITEMS {
+            out.push(CatalogOption::new(entry.id.clone(), format_catalog_label(&entry.id, &entry.name)));
         }
     }
     if out.is_empty() {
@@ -245,10 +242,10 @@ fn build_trophy_options(catalog: Option<&ChunithmCatalog>, filter: &str, current
     let mut out = vec![CatalogOption::new("", "None")];
     let Some(cat) = catalog else { return out };
     // Always preserve current selection even if it lies past the dropdown cap.
-    if !current.is_empty() {
-        if let Some(cur) = cat.trophies.iter().find(|e| e.id == current) {
-            out.push(CatalogOption::new(cur.id.clone(), format_catalog_label(&cur.id, &cur.name)));
-        }
+    if !current.is_empty()
+        && let Some(cur) = cat.trophies.iter().find(|e| e.id == current)
+    {
+        out.push(CatalogOption::new(cur.id.clone(), format_catalog_label(&cur.id, &cur.name)));
     }
     // When unfiltered, prioritize custom-art image trophies first so visual trophies are easy to pick.
     let mut push_matching = |want_image: bool| {
@@ -279,10 +276,10 @@ fn build_trophy_options(catalog: Option<&ChunithmCatalog>, filter: &str, current
 fn build_chara_options(catalog: Option<&ChunithmCatalog>, filter: &str, current: &str) -> Vec<CatalogOption> {
     let mut out = vec![CatalogOption::new("", "None")];
     let Some(cat) = catalog else { return out };
-    if !current.is_empty() {
-        if let Some(cur) = cat.characters.iter().find(|e| e.id == current) {
-            out.push(CatalogOption::new(cur.id.clone(), format_catalog_label(&cur.id, &cur.name)));
-        }
+    if !current.is_empty()
+        && let Some(cur) = cat.characters.iter().find(|e| e.id == current)
+    {
+        out.push(CatalogOption::new(cur.id.clone(), format_catalog_label(&cur.id, &cur.name)));
     }
     for entry in &cat.characters {
         if out.len() >= MAX_CATALOG_ITEMS {
@@ -309,7 +306,7 @@ fn select_index_for(options: &[CatalogOption], current: &str) -> Option<usize> {
     options
         .iter()
         .position(|opt| opt.id == current)
-        .or_else(|| if options.is_empty() { None } else { Some(0) })
+        .or_else(|| (!options.is_empty()).then_some(0))
 }
 
 /// Labels of a cyclic option in the order `next` visits its values from the default.
@@ -466,6 +463,7 @@ impl fmt::Debug for PreferenceDialog {
 }
 
 impl PreferenceDialog {
+    #[allow(clippy::too_many_lines, reason = "initializes all preference dialog inputs and subscriptions in one place")]
     fn new(
         shell: WeakEntity<Shell>,
         settings: Settings,
@@ -726,18 +724,18 @@ impl PreferenceDialog {
 
     fn rescan_chunithm_folder(&mut self, cx: &mut Context<Self>) {
         let dir = self.chunithm_dir_input.read(cx).value().trim().to_owned();
-        self.draft.umiguri.chunithm_data_dir = dir.clone();
+        self.draft.umiguri.chunithm_data_dir.clone_from(&dir);
         self.catalog = chunithm_fs::rescan_pack(&dir).map(|pack| Arc::clone(&pack.catalog));
         if let Some(cat) = self.catalog.as_deref() {
-            if self.draft.umiguri.stage_id.is_empty() || !cat.stages.iter().any(|s| s.id == self.draft.umiguri.stage_id) {
-                if let Some(first) = cat.stages.first() {
-                    self.draft.umiguri.stage_id = first.id.clone();
-                }
+            if (self.draft.umiguri.stage_id.is_empty() || !cat.stages.iter().any(|s| s.id == self.draft.umiguri.stage_id))
+                && let Some(first) = cat.stages.first()
+            {
+                self.draft.umiguri.stage_id.clone_from(&first.id);
             }
-            if self.draft.umiguri.frame_id.is_empty() || !cat.frames.iter().any(|f| f.id == self.draft.umiguri.frame_id) {
-                if let Some(first) = cat.frames.first() {
-                    self.draft.umiguri.frame_id = first.id.clone();
-                }
+            if (self.draft.umiguri.frame_id.is_empty() || !cat.frames.iter().any(|f| f.id == self.draft.umiguri.frame_id))
+                && let Some(first) = cat.frames.first()
+            {
+                self.draft.umiguri.frame_id.clone_from(&first.id);
             }
         }
         self.refresh_catalog_selects(cx);
@@ -787,8 +785,16 @@ impl PreferenceDialog {
                 &self.designer_input.read(cx).value(),
                 &self.keymap_input.read(cx).value(),
             );
-            self.draft.umiguri.chunithm_data_dir = self.chunithm_dir_input.read(cx).value().trim().to_owned();
-            self.draft.umiguri.player_team = self.team_input.read(cx).value().trim().to_owned();
+            self.chunithm_dir_input
+                .read(cx)
+                .value()
+                .trim()
+                .clone_into(&mut self.draft.umiguri.chunithm_data_dir);
+            self.team_input
+                .read(cx)
+                .value()
+                .trim()
+                .clone_into(&mut self.draft.umiguri.player_team);
             let pname = self.player_name_input.read(cx).value().trim().to_owned();
             if !pname.is_empty() {
                 self.draft.umiguri.player_name = pname;

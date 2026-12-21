@@ -497,7 +497,7 @@ fn rasterize_mesh_png(mesh: &gpui::MeshData, width: u32, height: u32, path: &Pat
     for d in &mesh.draws {
         let tex_info = d.texture.as_ref().map(|tex| {
             let key = tex.id();
-            let idx = if let Some(i) = tex_cache.iter().position(|(k, _, _, _)| *k == key) {
+            if let Some(i) = tex_cache.iter().position(|(k, _, _, _)| *k == key) {
                 i
             } else {
                 let mips = tex.load();
@@ -506,8 +506,7 @@ fn rasterize_mesh_png(mesh: &gpui::MeshData, width: u32, height: u32, path: &Pat
                     m.rgba.as_chunks::<4>().0.iter().map(|c| [c[0], c[1], c[2], c[3]]).collect();
                 tex_cache.push((key, tex.width as usize, tex.height as usize, px));
                 tex_cache.len() - 1
-            };
-            idx
+            }
         });
         let additive = d.blend.is_additive();
         let multiply = d.blend.is_multiply();
@@ -520,7 +519,7 @@ fn rasterize_mesh_png(mesh: &gpui::MeshData, width: u32, height: u32, path: &Pat
         // Field-line vertices describe a padded bounding box, not textured triangles.
         if d.shade == gpui::MeshShade::FieldLine && let Some(index) = tex_info {
             let (_, tw, th, pixels) = &tex_cache[index];
-            for quad in mesh.vertices[vi..end].chunks_exact(6) {
+            for quad in mesh.vertices[vi..end].as_chunks::<6>().0 {
                 let [top, dy, fl, fr] = quad[0].aa;
                 let [nl, nr, far, near] = quad[0].extra;
                 for y in 0..h {
@@ -530,7 +529,7 @@ fn rasterize_mesh_png(mesh: &gpui::MeshData, width: u32, height: u32, path: &Pat
                     let row = ((v * *th as f32) as usize).min(th - 1);
                     let l = (fl + (nl - fl) * t) * width as f32;
                     let r = (fr + (nr - fr) * t) * width as f32;
-                    let center = (l + r) * 0.5;
+                    let center = f32::midpoint(l, r);
                     let span = (r - l).abs();
                     let radius = (span * 0.5).max(0.65);
                     let weight = (span / (2.0 * radius)).clamp(0.22, 1.0);
@@ -550,9 +549,10 @@ fn rasterize_mesh_png(mesh: &gpui::MeshData, width: u32, height: u32, path: &Pat
             continue;
         }
         while vi + 2 < end {
+            type TriCorner = ([f32; 2], [f32; 2], [f32; 4], f32, f32);
             let tri = [vi, vi + 1, vi + 2];
             vi += 3;
-            let mut corners: Option<[([f32; 2], [f32; 2], [f32; 4], f32, f32); 3]> = None;
+            let mut corners: Option<[TriCorner; 3]> = None;
             for slot in 0..3usize {
                 let v = &mesh.vertices[tri[slot]];
                 let ww = v.pos[3];

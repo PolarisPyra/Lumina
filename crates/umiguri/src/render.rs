@@ -2659,8 +2659,8 @@ fn paint_air_arrow(
     if pg <= PG_AIR_MIN || pg >= PG_MAX || pg > wall_pg {
         return;
     }
-    if let Some(models) = chu_models {
-        if crate::chunithm_skin::draw_chunithm_air_arrow(
+    if let Some(models) = chu_models
+        && crate::chunithm_skin::draw_chunithm_air_arrow(
             fb,
             models,
             f64::from(note.lane),
@@ -2674,7 +2674,6 @@ fn paint_air_arrow(
         ) {
             return;
         }
-    }
     let w_lanes = note.width.clamp(1, 16) as usize;
     let half_w = 64.0 * w_lanes as f32 * AIR_WIDTH_RATIO[w_lanes] * 0.5;
     let cx = lane_center_x(f64::from(note.lane), f64::from(note.width)) as f32;
@@ -4076,8 +4075,8 @@ fn paint_hit_effects(
     engine: &GameEngine,
 ) {
     for f in &engine.flashes {
-        if let Some(vfx) = chu_vfx {
-            if crate::chunithm_skin::paint_chunithm_flash_vfx(
+        if let Some(vfx) = chu_vfx
+            && crate::chunithm_skin::paint_chunithm_flash_vfx(
                 fb,
                 vfx,
                 f.kind,
@@ -4089,7 +4088,6 @@ fn paint_hit_effects(
             ) {
                 continue;
             }
-        }
         let frames = (f.age * 60.0) as f32;
         let cx = lane_center_x(f.lane_center - f.width * 0.5, f.width) as f32;
         match f.kind {
@@ -4167,11 +4165,10 @@ fn paint_judge_popups(
     // UMIGURI `Xl` draws in four passes: air behind, ground behind, air, ground.
     for (air, behind) in [(true, true), (false, true), (true, false), (false, false)] {
         for p in engine.popups.iter().filter(|p| p.is_air == air && p.behind == behind) {
-            if let Some(vfx) = chu_vfx {
-                if crate::chunithm_skin::paint_chunithm_judge_popup(fb, vfx, p, settings) {
+            if let Some(vfx) = chu_vfx
+                && crate::chunithm_skin::paint_chunithm_judge_popup(fb, vfx, p, settings) {
                     continue;
                 }
-            }
             paint_judge_popup(fb, assets, p, settings);
         }
     }

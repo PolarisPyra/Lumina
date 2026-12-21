@@ -575,7 +575,7 @@ enum Command {
         flipped: bool,
     },
     /// Edit > Paste (Preserve Timelines): preserves both lanes and each event's/note's timeline.
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "command variant kept for keymap and menu deserialization compatibility")]
     PasteExact {
         flipped: bool,
     },
@@ -693,15 +693,15 @@ enum Command {
     /// the panes docked around the chart view.
     ResetLayout,
     /// View > Toolbars and Docking Windows: shows or hides one of the four toolbars.
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "command variant kept for keymap and menu deserialization compatibility")]
     ToggleToolbar(toolbar::ToolbarId),
     /// View > Lock Toolbars: keeps the toolbars where they are, so they cannot be hidden or
     /// rearranged (`LockToolbars`).
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "command variant kept for keymap and menu deserialization compatibility")]
     ToggleLockToolbars,
     /// View > Toolbars and Docking Windows > Customize…: the dialog that shows and hides the
     /// toolbars and panes.
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "command variant kept for keymap and menu deserialization compatibility")]
     CustomizeToolbars,
     /// View > Theme: the dark or the light colour scheme (`Theme`).
     SetTheme(crate::design::Mode),
@@ -1105,9 +1105,8 @@ impl Shell {
         let level = path.filter(|path| crate::sekai::is_level(path));
         let game = match (level, path) {
             (Some(_), _) => Game::Sekai,
-            (None, Some(_)) => Game::Chunithm,
             (None, None) if sekai => Game::Sekai,
-            (None, None) => Game::Chunithm,
+            (None, Some(_) | None) => Game::Chunithm,
         };
         let panes = panes::Panes::from_settings(&settings, game);
         let sekai = cx.new(|cx| crate::sekai::Workspace::new(level, cx));

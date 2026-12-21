@@ -300,8 +300,8 @@ pub(crate) fn paint_chunithm_combo(
     let clamp = (WrapMode::Clamp, WrapMode::Clamp);
 
     // Draw "COMBO" banner (`512x64` full quad) centered on the CHUNITHM playfield (`Z ≈ -1528`).
-    if show_label {
-        if let Some(wtex) = word_tex {
+    if show_label
+        && let Some(wtex) = word_tex {
             let hw = 285.0_f32;
             let z_near = -1395.0_f32;
             let z_far = z_near - 255.0;
@@ -313,7 +313,6 @@ pub(crate) fn paint_chunithm_combo(
             ];
             fb.draw_quad_textured(q, wtex, clamp, BlendMode::Alpha, tint);
         }
-    }
 
     // `chu_count_number_combo_v110.dds` is `2048x128`: 10 uniform cells (`u = d * 0.1 .. (d+1) * 0.1`).
     let step_x = 195.0 * digit_scale * (1.0 + 0.08 * pop);
@@ -836,9 +835,9 @@ pub(crate) fn paint_chunithm_flash_vfx(
             }
         }
         HitEffectKind::AirHoldEnd => {
+            const AUTHORED_Y: f32 = 27.149 * 16.0;
             // Same layout as the AIR-ACTION end scene: lifted `27.149` units for the default AIR height.
             let Some(sc) = &vfx.air_hold_end else { return false };
-            const AUTHORED_Y: f32 = 27.149 * 16.0;
             let y = if height > 0 { air_height_to_y(height) as f32 - AUTHORED_Y } else { 0.0 };
             paint_vfx_instance_tagged(fb, sc, [cx, y, 0.0], s16, age_sec, [1.0; 4], false, Some(tag), None);
             true
@@ -853,9 +852,9 @@ pub(crate) fn paint_chunithm_flash_vfx(
             true
         }
         HitEffectKind::AirCrush => {
-            let Some(sc) = &vfx.air_crush_fin else { return false };
             // The scene raises itself by `6` units (`96` world units); anchor it on the bar's height.
             const AUTHORED_Y: f32 = 6.0 * 16.0;
+            let Some(sc) = &vfx.air_crush_fin else { return false };
             let y = air_height_to_y(if height > 0 { height } else { 80 }) as f32 - AUTHORED_Y;
             let sx = 16.0 * (width as f32 * 0.5).clamp(0.5, 8.0);
             paint_vfx_instance_tagged(fb, sc, [cx, y, 0.0], [sx, 16.0, 16.0], age_sec, [1.0; 4], false, Some(tag), None);
@@ -1214,7 +1213,7 @@ fn rgba_to_hsla(c: [f32; 4]) -> Hsla {
         .into()
 }
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "helper reserved for HUD text font weight overrides")]
 fn _ui_font(weight: FontWeight) -> Font {
     Font { weight, ..Font::default() }
 }

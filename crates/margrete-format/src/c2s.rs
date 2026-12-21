@@ -82,6 +82,7 @@ struct SoflanArea {
 ///
 /// # Errors
 /// Returns [`FormatError::Malformed`] if the input contains no valid header or chart lines.
+#[allow(clippy::too_many_lines, reason = "single-pass c2s record parser covering all CHUNITHM note and event opcodes")]
 pub fn parse(text: &str) -> Result<Chart, FormatError> {
     let mut chart = Chart::new_default();
     chart.events.time_signatures.clear();
@@ -109,7 +110,6 @@ pub fn parse(text: &str) -> Result<Chart, FormatError> {
                     "00" | "0" => Difficulty::Basic,
                     "01" | "1" => Difficulty::Advanced,
                     "02" | "2" => Difficulty::Expert,
-                    "03" | "3" => Difficulty::Master,
                     "04" | "4" => Difficulty::Ultima,
                     "05" | "5" => Difficulty::WorldsEnd,
                     _ => Difficulty::Master,
@@ -132,7 +132,7 @@ pub fn parse(text: &str) -> Result<Chart, FormatError> {
             }
             "CREATOR" if cols.len() >= 2 => {
                 recognized_lines += 1;
-                chart.meta.designer = cols[1].trim().to_owned();
+                cols[1].trim().clone_into(&mut chart.meta.designer);
             }
             "BPM_DEF" if cols.len() >= 2 => {
                 recognized_lines += 1;
@@ -785,7 +785,14 @@ fn build_air_crushes(mut segs: Vec<RawAirCrushSeg>) -> Vec<Note> {
     out
 }
 
-fn parse_4i(cols: &[&str]) -> (Result<i32, std::num::ParseIntError>, Result<i32, std::num::ParseIntError>, Result<i32, std::num::ParseIntError>, Result<i32, std::num::ParseIntError>) {
+type FourInts = (
+    Result<i32, std::num::ParseIntError>,
+    Result<i32, std::num::ParseIntError>,
+    Result<i32, std::num::ParseIntError>,
+    Result<i32, std::num::ParseIntError>,
+);
+
+fn parse_4i(cols: &[&str]) -> FourInts {
     (
         cols[0].trim().parse::<i32>(),
         cols[1].trim().parse::<i32>(),
@@ -800,7 +807,6 @@ fn c2s_height(h: f64) -> i32 {
 
 fn parse_ex_dir(code: &str) -> Direction {
     match code {
-        "UP" => Direction::Up,
         "DW" => Direction::Down,
         "CE" => Direction::Center,
         "LS" => Direction::Left,

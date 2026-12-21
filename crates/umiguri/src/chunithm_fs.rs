@@ -613,11 +613,10 @@ impl ChunithmNoteModels {
     /// Lazily loads `<data_dir>/svo/{stem}.svo` by filename stem (without `.svo`).
     #[must_use]
     pub fn get(&self, stem: &str) -> Option<Arc<SvoModel>> {
-        if let Ok(guard) = self.models.lock() {
-            if let Some(cached) = guard.get(stem) {
+        if let Ok(guard) = self.models.lock()
+            && let Some(cached) = guard.get(stem) {
                 return cached.clone();
             }
-        }
         let path = self.svo_dir.join(format!("{stem}.svo"));
         let loaded = std::fs::read(&path)
             .ok()
@@ -664,11 +663,11 @@ pub fn collect_chart_prewarm_plan(chart: &CompiledChart) -> ChartPrewarmPlan {
                 plan.has_damage = true;
                 stems.insert(format!("ntt_dmg_{iw:02}"));
             }
-            PlayNoteKind::Hold { .. } => {
+            PlayNoteKind::Hold => {
                 stems.insert(format!("ntt_hold_{iw:02}"));
                 stems.insert(format!("ntt_holdend_{iw:02}"));
             }
-            PlayNoteKind::Slide { .. } => {
+            PlayNoteKind::Slide => {
                 stems.insert(format!("ntt_slide_{iw:02}"));
                 stems.insert(format!("ntt_ahtapend_{iw:02}"));
                 stems.insert(format!("ntt_holdend_{iw:02}"));
@@ -858,11 +857,10 @@ impl ChunithmRuntimePack {
     pub fn load_stage(&self, stage_id: &str) -> Option<Arc<LoadedStage>> {
         let entry = self.catalog.find_stage(stage_id)?;
         let key = entry.id.clone();
-        if let Ok(guard) = self.stages.lock() {
-            if let Some(cached) = guard.get(&key) {
+        if let Ok(guard) = self.stages.lock()
+            && let Some(cached) = guard.get(&key) {
                 return cached.clone();
             }
-        }
         let stage_scene = load_afb_scene(&entry.stage_afb);
         let nf_bytes = entry.notefield_afb.as_ref().and_then(|p| std::fs::read(p).ok());
         let notefield = nf_bytes.as_deref().map_or_else(
@@ -891,11 +889,10 @@ impl ChunithmRuntimePack {
     /// Lazily loads a DDS texture by absolute path with LRU-like cap.
     #[must_use]
     pub fn load_dds_cached(&self, path: &Path) -> Option<GpuTexture> {
-        if let Ok(guard) = self.textures.lock() {
-            if let Some(cached) = guard.get(path) {
+        if let Ok(guard) = self.textures.lock()
+            && let Some(cached) = guard.get(path) {
                 return cached.clone();
             }
-        }
         let loaded = load_dds_texture(path);
         if let Ok(mut guard) = self.textures.lock() {
             if guard.len() >= 64 {
@@ -934,11 +931,10 @@ impl ChunithmRuntimePack {
         let Some(entry) = self.catalog.find_character(chara_id) else {
             return Arc::new(LoadedCharacterTextures { bust: None, icon: None });
         };
-        if let Ok(guard) = self.characters.lock() {
-            if let Some(cached) = guard.get(&entry.id) {
+        if let Ok(guard) = self.characters.lock()
+            && let Some(cached) = guard.get(&entry.id) {
                 return Arc::clone(cached);
             }
-        }
 
         let (bust_path, icon_path) = resolve_dds_image_paths(&self.roots, entry.dds_image_id);
         let loaded = Arc::new(LoadedCharacterTextures {
@@ -972,13 +968,11 @@ pub fn get_or_load_pack(dir: &str) -> Option<Arc<ChunithmRuntimePack>> {
         return None;
     }
     let lock = GLOBAL_PACK.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = lock.lock() {
-        if let Some(cached) = guard.as_ref() {
-            if cached.path == trimmed {
+    if let Ok(guard) = lock.lock()
+        && let Some(cached) = guard.as_ref()
+            && cached.path == trimmed {
                 return cached.pack.clone();
             }
-        }
-    }
     let loaded = ChunithmRuntimePack::open(Path::new(trimmed)).map(Arc::new);
     if let Ok(mut guard) = lock.lock() {
         *guard = Some(GlobalPackCache { path: trimmed.to_owned(), pack: loaded.clone() });

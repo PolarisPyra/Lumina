@@ -150,7 +150,7 @@ fn is_2d_backdrop(node: &AfncNode, spec: AfncSpriteSpec) -> bool {
     if node.node_type == 6_001_020 {
         return true;
     }
-    if matches!(node.blend_hint, 4 | 5 | 6) {
+    if matches!(node.blend_hint, 4..=6) {
         return false;
     }
     spec.is_fullscreen_bg || (spec.width >= 1200.0 && spec.flipbook.is_none())
@@ -692,7 +692,7 @@ fn position_seed(p: [f32; 3]) -> u32 {
 /// Like [`paint_vfx_instance_tagged`], but lays the effect flat on the lane: its local +y
 /// points toward the camera along the lane (`CHU_EF_Tap_bomb` sprays its sparks in -y,
 /// i.e. up the lane away from the judgment line). `scale_xyz` is in the effect's local axes.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "oriented VFX instance draw parameters")]
 pub fn paint_vfx_instance_on_lane(
     fb: &mut Framebuffer,
     scene: &AfncScene,
@@ -705,7 +705,7 @@ pub fn paint_vfx_instance_on_lane(
     paint_vfx_instance_oriented(fb, scene, world_pos, scale_xyz, elapsed_sec, tint, false, tag_filter, None, true, position_seed(world_pos));
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "oriented VFX instance draw parameters")]
 fn paint_vfx_instance_oriented(
     fb: &mut Framebuffer,
     scene: &AfncScene,
@@ -1261,9 +1261,9 @@ fn eval_t100_channel(ch: AfncTransformChannel, time_sec: f32, clamp_one_shot: bo
         let frames = time_sec * fps;
         let vel = if ch.has_end {
             [
-                (ch.start[0] + ch.delta_or_end[0]) * 0.5,
-                (ch.start[1] + ch.delta_or_end[1]) * 0.5,
-                (ch.start[2] + ch.delta_or_end[2]) * 0.5,
+                f32::midpoint(ch.start[0], ch.delta_or_end[0]),
+                f32::midpoint(ch.start[1], ch.delta_or_end[1]),
+                f32::midpoint(ch.start[2], ch.delta_or_end[2]),
             ]
         } else {
             ch.start
@@ -1571,7 +1571,7 @@ fn paint_locus_belt(
         } else {
             side = cam_up;
         }
-        let half_w = (spec.start_width + (spec.end_width - spec.start_width) * frac) * 0.5;
+        let half_w = f32::midpoint(spec.start_width, (spec.end_width - spec.start_width) * frac);
         let fade = (1.0 - frac).clamp(0.0, 1.0);
         let col = [
             node_color[0] * spec.material_color[0],
@@ -1755,8 +1755,7 @@ fn paint_svo_direct(
                 DepthMode::TestOnly
             };
             let uvc_off = uvc_uv
-                .map(|u| u.sample_uv_offset(&mat.name, &mat.texture_name, time_sec))
-                .unwrap_or([0.0, 0.0]);
+                .map_or([0.0, 0.0], |u| u.sample_uv_offset(&mat.name, &mat.texture_name, time_sec));
             let uv_off = [uvc_off[0] + t403_off[0], uvc_off[1] + t403_off[1]];
 
             let use_skinning = batch.is_skinned && !bone_skin_mats.is_empty();
@@ -2041,9 +2040,6 @@ fn compute_svo_node_worlds(
     uvc_anim: Option<&crate::acroarts::uvc::UvcAnim>,
     time_sec: f32,
 ) -> (Vec<Mat4>, Vec<bool>) {
-    let n = svo.nodes.len();
-    let mut resolved = vec![None::<(Mat4, bool)>; n];
-
     fn resolve(
         idx: usize,
         svo: &SvoModel,
@@ -2072,7 +2068,7 @@ fn compute_svo_node_worlds(
         } else {
             mat4_trs(t, node.rotation, sc)
         };
-        let self_vis = sample.map_or(true, |s| s.visible);
+        let self_vis = sample.is_none_or(|s| s.visible);
         let (parent_m, parent_vis) = match node.parent {
             Some(p) if p < svo.nodes.len() && p != idx => {
                 resolve(p, svo, root_world, uvc_anim, time_sec, resolved, depth + 1)
@@ -2083,6 +2079,9 @@ fn compute_svo_node_worlds(
         resolved[idx] = Some(res);
         res
     }
+
+    let n = svo.nodes.len();
+    let mut resolved = vec![None::<(Mat4, bool)>; n];
 
     for i in 0..n {
         let _ = resolve(i, svo, root_world, uvc_anim, time_sec, &mut resolved, 0);
@@ -2258,11 +2257,11 @@ fn paint_3d_particles(
 
         let scale_u = spec.scale_range[0] + (spec.scale_range[1] - spec.scale_range[0]) * u;
         let half = if use_depth_buffer {
-            ((spec.size + spec.size_var * rand01(seed ^ 0x55aa_55aa)) * 0.5 * scale_u * extra_scale)
+            (f32::midpoint(spec.size, spec.size_var * rand01(seed ^ 0x55aa_55aa)) * scale_u * extra_scale)
                 .clamp(0.4, 180.0)
         } else {
             let cap = if tex.width <= 32 && tex.height <= 32 { 5.5 } else { 11.5 } * vfx_scale;
-            ((spec.size + spec.size_var * rand01(seed ^ 0x55aa_55aa)) * 0.5 * scale_u * (vfx_scale * 2.5))
+            (f32::midpoint(spec.size, spec.size_var * rand01(seed ^ 0x55aa_55aa)) * scale_u * (vfx_scale * 2.5))
                 .clamp(1.5, cap)
         };
 
@@ -2301,7 +2300,7 @@ fn speed_integral(keys: &[(f32, f32)], age: f32) -> f32 {
         let end = f.min(age);
         if end > prev.0 {
             let v_end = prev.1 + (v - prev.1) * (end - prev.0) / (f - prev.0);
-            acc += (prev.1 + v_end) * 0.5 * (end - prev.0);
+            acc += f32::midpoint(prev.1, v_end) * (end - prev.0);
         }
         if age <= f {
             return acc;
@@ -2316,7 +2315,7 @@ fn speed_integral(keys: &[(f32, f32)], age: f32) -> f32 {
 /// of the emitter box, moving with a fixed random per-frame velocity and colored by the
 /// frame-timed color keys. Long-running stage emitters (`emit_duration >= 1000`) have been
 /// running long before the song starts, so they are treated as already warm.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "particle emitter render state")]
 fn paint_emitter(
     fb: &mut Framebuffer,
     node: &AfncNode,

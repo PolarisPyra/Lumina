@@ -284,7 +284,7 @@ impl AfncScene {
     #[must_use]
     pub fn parse(raw: &[u8]) -> Option<Self> {
         let (mut resources, raw_dds) = parse_afrc(raw);
-        let afnc_off = find_chunk(raw, b"AFNC")?;
+        let afnc_off = find_chunk(raw, *b"AFNC")?;
         if afnc_off + 0x30 > raw.len() {
             return None;
         }
@@ -350,12 +350,10 @@ impl AfncScene {
             } else if node.node_type == 3
                 && (node.duration_or_tag == 999 || node.duration_or_tag == 1001)
                 && !has_target
-            {
-                if let Some(t) = node.transform_channels.iter().find(|c| c.channel == 0) {
+                && let Some(t) = node.transform_channels.iter().find(|c| c.channel == 0) {
                     camera_target = t.start;
                     has_target = true;
                 }
-            }
         }
         // If eye and target ended up identical, back the eye up slightly along +Z.
         let d2 = (camera_eye[0] - camera_target[0]).powi(2)
@@ -470,28 +468,7 @@ impl NoteFieldStyle {
         let mut side_found = false;
         for node in &scene.nodes {
             if let AfncNodeKind::Model(spec) = node.kind {
-                if !side_found {
-                    side_found = true;
-                    // Use T300 color if non-white, otherwise fall back to SVO material diffuse / vertex color.
-                    if node.color[0] < 0.99 || node.color[1] < 0.99 || node.color[2] < 0.99 {
-                        style.rail_color = [node.color[0], node.color[1], node.color[2], 1.0];
-                    } else if let Some(svo) = scene.svo(spec.svo_idx) {
-                        if let Some(mat) = svo.materials.first() {
-                            if let Some(tex) = &mat.texture {
-                                style.rail_texture = Some(tex.clone());
-                            }
-                            style.rail_color = mat.lighting.diffuse;
-                        }
-                    }
-                    // Also capture texture if present alongside tint.
-                    if style.rail_texture.is_none()
-                        && let Some(svo) = scene.svo(spec.svo_idx)
-                        && let Some(mat) = svo.materials.first()
-                        && let Some(tex) = &mat.texture
-                    {
-                        style.rail_texture = Some(tex.clone());
-                    }
-                } else {
+                if side_found {
                     // Second model node is `nf_*_main` (deck).
                     if node.color[0] < 0.99 || node.color[1] < 0.99 || node.color[2] < 0.99 {
                         style.deck_color = [node.color[0], node.color[1], node.color[2], 0.72];
@@ -505,6 +482,26 @@ impl NoteFieldStyle {
                         ];
                     }
                     break;
+                }
+                side_found = true;
+                // Use T300 color if non-white, otherwise fall back to SVO material diffuse / vertex color.
+                if node.color[0] < 0.99 || node.color[1] < 0.99 || node.color[2] < 0.99 {
+                    style.rail_color = [node.color[0], node.color[1], node.color[2], 1.0];
+                } else if let Some(svo) = scene.svo(spec.svo_idx)
+                    && let Some(mat) = svo.materials.first()
+                {
+                    if let Some(tex) = &mat.texture {
+                        style.rail_texture = Some(tex.clone());
+                    }
+                    style.rail_color = mat.lighting.diffuse;
+                }
+                // Also capture texture if present alongside tint.
+                if style.rail_texture.is_none()
+                    && let Some(svo) = scene.svo(spec.svo_idx)
+                    && let Some(mat) = svo.materials.first()
+                    && let Some(tex) = &mat.texture
+                {
+                    style.rail_texture = Some(tex.clone());
                 }
             }
         }
@@ -532,7 +529,7 @@ fn line_tint_from_name(name: &str) -> [f32; 4] {
 }
 
 fn parse_afrc(raw: &[u8]) -> (Vec<AfrcResource>, Vec<Option<&[u8]>>) {
-    let Some(ai) = find_chunk(raw, b"AFRC") else {
+    let Some(ai) = find_chunk(raw, *b"AFRC") else {
         return (Vec::new(), Vec::new());
     };
     if ai + 0x30 > raw.len() {
@@ -646,8 +643,8 @@ fn parse_track_list(
                         out.color_keys = keys
                             .into_iter()
                             .map(|mut k| {
-                                for c in 0..4 {
-                                    k.color[c] *= base[c];
+                                for (dst, &b) in k.color.iter_mut().zip(&base) {
+                                    *dst *= b;
                                 }
                                 k
                             })
@@ -656,8 +653,8 @@ fn parse_track_list(
                     } else if keys.len() == 1 {
                         let tint = keys[0].color;
                         for k in &mut out.color_keys {
-                            for c in 0..4 {
-                                k.color[c] *= tint[c];
+                            for (dst, &t) in k.color.iter_mut().zip(&tint) {
+                                *dst *= t;
                             }
                         }
                         out.color = out.color_keys[0].color;
@@ -941,7 +938,6 @@ fn parse_node_recursive(
 
     let kind = match node_type {
         2 => AfncNodeKind::Root,
-        3 => AfncNodeKind::Group,
         200 => {
             let (x, y, w, h) = if data_p != 0 && data_p + 0x18 <= afnc.len() {
                 (
@@ -1412,7 +1408,7 @@ fn parse_t106(afnc: &[u8], pay_p: usize, out: &mut Vec<AfncTransformKey>) {
         let value = [read_f32(afnc, ep), read_f32(afnc, ep + 4), read_f32(afnc, ep + 8)];
         let channel = read_u32(afnc, ep + 0x24);
         let delta = read_f32(afnc, ep + 0x2c);
-        if value.iter().all(|v| v.is_finite()) && delta.is_finite() && delta >= 0.0 && delta < 60_000.0 {
+        if value.iter().all(|v| v.is_finite()) && delta.is_finite() && (0.0..60_000.0).contains(&delta) {
             let slot = (channel as usize).min(3);
             acc[slot] += delta;
             out.push(AfncTransformKey {
@@ -1504,14 +1500,8 @@ fn parse_t402(afnc: &[u8], pay_p: usize) -> Option<[f32; 4]> {
         read_f32(afnc, pay_p + 0x10),
         read_f32(afnc, pay_p + 0x14),
     ];
-    if rect.iter().all(|v| v.is_finite() && *v >= -10.0 && *v <= 10.0)
-        && (rect[2] - rect[0]).abs() > 1e-4
-        && (rect[3] - rect[1]).abs() > 1e-4
-    {
-        Some(rect)
-    } else {
-        None
-    }
+    (rect.iter().all(|v| v.is_finite() && *v >= -10.0 && *v <= 10.0)
+        && (rect[2] - rect[0]).abs() > 1e-4 && (rect[3] - rect[1]).abs() > 1e-4).then_some(rect)
 }
 
 fn parse_t300(afnc: &[u8], pay_p: usize) -> Vec<AfncColorKey> {
@@ -1532,7 +1522,7 @@ fn parse_t300(afnc: &[u8], pay_p: usize) -> Vec<AfncColorKey> {
         let color = unpack_rgba_u32(read_u32(afnc, o));
         let frames = if o + 0x24 <= afnc.len() {
             let f = read_f32(afnc, o + 0x20);
-            if f.is_finite() && f >= 0.0 && f < 60_000.0 { f } else { 0.0 }
+            if f.is_finite() && (0.0..60_000.0).contains(&f) { f } else { 0.0 }
         } else {
             0.0
         };
@@ -1715,7 +1705,7 @@ fn parse_particle_spec(
         spec.emit_rate_param = rate;
     }
     let life = read_f32(afnc, data_p + 0x7c);
-    if life.is_finite() && life >= 4.0 && life < 6000.0 {
+    if life.is_finite() && (4.0..6000.0).contains(&life) {
         spec.life_frames = life;
     }
     let sz = read_f32(afnc, data_p + 0x80);
@@ -1723,7 +1713,7 @@ fn parse_particle_spec(
     if sz.is_finite() && sz > 0.05 && sz < 500.0 {
         spec.size = sz;
     }
-    if sz_v.is_finite() && sz_v >= 0.0 && sz_v < 500.0 {
+    if sz_v.is_finite() && (0.0..500.0).contains(&sz_v) {
         spec.size_var = sz_v;
     }
 
@@ -1733,6 +1723,7 @@ fn parse_particle_spec(
 /// Unpacks AcroArts packed `0xAABBGGRR` color into straight RGBA `[0..1]`.
 /// (Verified on `nf_27001.afb` `0xff0e3d0f` = Zunda dark forest-green `R=15, G=61, B=14, A=255`.)
 #[inline]
+#[must_use]
 pub fn unpack_rgba_u32(v: u32) -> [f32; 4] {
     [
         f32::from((v & 0xff) as u8) / 255.0,
@@ -1742,7 +1733,7 @@ pub fn unpack_rgba_u32(v: u32) -> [f32; 4] {
     ]
 }
 
-fn find_chunk(buf: &[u8], tag: &[u8; 4]) -> Option<usize> {
+fn find_chunk(buf: &[u8], tag: [u8; 4]) -> Option<usize> {
     buf.windows(4).position(|w| w == tag)
 }
 

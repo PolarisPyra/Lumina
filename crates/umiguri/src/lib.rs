@@ -2,6 +2,17 @@
 //! pluggable skin system (built-in UMIGURI skin + runtime CHUNITHM game-folder loader
 //! powered by SEGA SurfRide `.srd` and AcroArts `.afb`/`.svo`/`.uvc`), and in-game settings.
 
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::similar_names,
+    clippy::many_single_char_names,
+    clippy::struct_excessive_bools,
+    clippy::unreadable_literal,
+    reason = "3D graphics math, binary format parsers (AFNC/SVO/UVC/SRD), and shader state structs naturally use float casts, coordinate names, and multi-field draw pipelines"
+)]
+
 pub mod acroarts;
 pub mod assets;
 pub mod camera;

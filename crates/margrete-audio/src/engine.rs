@@ -282,6 +282,9 @@ impl Engine {
         self.chunithm_se_dir.as_deref() == Some(dir)
     }
 
+    /// # Panics
+    ///
+    /// Never panics in practice: `channels.max(1)` and `sample_rate.max(1)` are guaranteed non-zero.
     pub fn install_chunithm_se(&mut self, bank: crate::ChunithmSeBank) {
         let Some(output) = self.output.as_ref() else {
             return;

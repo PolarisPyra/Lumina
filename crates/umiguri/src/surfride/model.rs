@@ -379,11 +379,10 @@ fn parse_texture(node: &VtbfNode) -> SrdTexture {
     for ch in &node.children {
         if &ch.tag == b"CROP" {
             for f in &ch.fields {
-                if f.tag == 101 {
-                    if let VtbfValue::Vec4I16([x0, y0, x1, y1]) = f.value {
+                if f.tag == 101
+                    && let VtbfValue::Vec4I16([x0, y0, x1, y1]) = f.value {
                         crops.push([f32::from(x0), f32::from(y0), f32::from(x1), f32::from(y1)]);
                     }
-                }
             }
         }
     }
@@ -511,16 +510,15 @@ fn parse_casts(cast_node: &VtbfNode) -> Vec<SrdCast> {
     casts
 }
 
-fn collect_crop_refs(node: &VtbfNode, tag: &[u8; 4]) -> Vec<SrdCropRef> {
+fn collect_crop_refs(node: &VtbfNode, tag: [u8; 4]) -> Vec<SrdCropRef> {
     let mut out = Vec::new();
     for ch in &node.children {
-        if &ch.tag == tag {
+        if ch.tag == tag {
             for f in &ch.fields {
-                if f.tag == 74 {
-                    if let VtbfValue::Vec2I16([tex_idx, crop_idx]) = f.value {
+                if f.tag == 74
+                    && let VtbfValue::Vec2I16([tex_idx, crop_idx]) = f.value {
                         out.push(SrdCropRef { tex_idx, crop_idx });
                     }
-                }
             }
         }
     }
@@ -531,12 +529,11 @@ fn collect_vertex_colors(node: &VtbfNode) -> [[f32; 4]; 4] {
     let mut cols = [[1.0; 4]; 4];
     let mut i = 0usize;
     for f in &node.fields {
-        if f.tag == 68 && i < 4 {
-            if let Some(rgba) = f.value.as_rgba_f32() {
+        if f.tag == 68 && i < 4
+            && let Some(rgba) = f.value.as_rgba_f32() {
                 cols[i] = rgba;
                 i += 1;
             }
-        }
     }
     cols
 }
@@ -562,15 +559,15 @@ fn parse_cast_data(item: &VtbfNode) -> Option<SrdCastData> {
                 crop_idx0: item.i32_field(70),
                 crop_idx1: item.i32_field(78),
                 vertex_colors: collect_vertex_colors(item),
-                crops0: collect_crop_refs(item, b"CREF"),
-                crops1: collect_crop_refs(item, b"CRE1"),
+                crops0: collect_crop_refs(item, *b"CREF"),
+                crops1: collect_crop_refs(item, *b"CRE1"),
                 text,
             }))
         }
         b"CSLI" => {
             let h_count = item.u32_field(129).clamp(1, 3) as u8;
             let v_count = item.u32_field(130).clamp(1, 3) as u8;
-            let crops = collect_crop_refs(item, b"CREF");
+            let crops = collect_crop_refs(item, *b"CREF");
             let mut cells = Vec::new();
             if let Some(slic) = item.children.iter().find(|c| &c.tag == b"SLIC") {
                 // `SLIC` stores cells separated by `0xfe` markers (and ending with `0xfd`).
@@ -661,7 +658,7 @@ fn parse_cast_data(item: &VtbfNode) -> Option<SrdCastData> {
             plus_crop: item.i32_field(146) as i16,
             minus_crop: item.i32_field(147) as i16,
             dot_crop: item.i32_field(148) as i16,
-            crops: collect_crop_refs(item, b"CREF"),
+            crops: collect_crop_refs(item, *b"CREF"),
         })),
         b"TEXT" => Some(SrdCastData::Text(parse_text_node(item))),
         _ => None,

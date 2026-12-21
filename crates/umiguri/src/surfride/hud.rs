@@ -165,15 +165,13 @@ impl ChunithmSurfRideHud {
             let dds_file = format!("{tex_name}.dds");
             for dir in &search_dirs {
                 let path = dir.join(&dds_file);
-                if path.is_file() {
-                    if let Ok(bytes) = std::fs::read(&path) {
-                        if Texture::dds_dimensions(&bytes).is_some() {
+                if path.is_file()
+                    && let Ok(bytes) = std::fs::read(&path)
+                        && Texture::dds_dimensions(&bytes).is_some() {
                             let cpu_tex = Arc::new(Texture::from_dds_2d(&bytes));
                             textures.insert(tex_name.clone(), GpuTexture::from_texture(cpu_tex));
                             break;
                         }
-                    }
-                }
             }
         }
 
@@ -338,8 +336,8 @@ impl ChunithmSurfRideHud {
         }
 
         // 4. `L_Playing_character` + `L_SkillData` (skipping `L_Playing_Avatar`!).
-        if let Some(p01) = &self.playing_01 {
-            if let Some((scene, layer)) = p01.find_layer("L_Playing_character") {
+        if let Some(p01) = &self.playing_01
+            && let Some((scene, layer)) = p01.find_layer("L_Playing_character") {
                 let mut ov = SurfRideOverrides::default();
                 if let Some(bust) = state.chara_bust_tex {
                     ov.textures.insert("C_character_bust".into(), TextureOverride { tex: bust, src: None });
@@ -373,22 +371,17 @@ impl ChunithmSurfRideHud {
                     &mut text_slots,
                 );
             }
-        }
 
         // 5. `L_Playing_player` + `L_CHU_UI_Common_Rating_00`.
-        if let Some(pd) = &self.player_data {
-            if let Some((scene, layer)) = pd.find_layer("L_Playing_player") {
+        if let Some(pd) = &self.player_data
+            && let Some((scene, layer)) = pd.find_layer("L_Playing_player") {
                 let mut ov = SurfRideOverrides::default();
                 if let Some(np) = state.nameplate_tex {
                     ov.textures.insert("C_nameplate_dummy".into(), TextureOverride { tex: np, src: None });
                 }
                 if let Some(trophy) = state.trophy_tex {
                     // Dual-row `608x148` trophy atlases pack the primary banner in the top `608x72`.
-                    let src = if trophy.height > 100 && trophy.width >= 500 {
-                        Some((0.0, 0.0, trophy.width as f32, 72.0))
-                    } else {
-                        None
-                    };
+                    let src = (trophy.height > 100 && trophy.width >= 500).then_some((0.0, 0.0, trophy.width as f32, 72.0));
                     ov.textures.insert(
                         "C_player_character_title_rank".into(),
                         TextureOverride { tex: trophy, src },
@@ -452,7 +445,6 @@ impl ChunithmSurfRideHud {
                     &mut text_slots,
                 );
             }
-        }
 
         text_slots
     }

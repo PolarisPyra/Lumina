@@ -122,6 +122,8 @@ pub struct YabxDb {
     pub order: Vec<u16>,
 }
 
+type YabxClassSchema = (String, u16, Vec<(String, u8)>);
+
 impl YabxDb {
     #[must_use]
     pub fn get(&self, id: u16) -> Option<&YabxObject> {
@@ -162,14 +164,13 @@ impl YabxDb {
         pos = pos.checked_add(1)?;
 
         // Parse class schemas (1-based IDs).
-        let mut classes: Vec<(String, u16, Vec<(String, u8)>)> = Vec::new();
+        let mut classes: Vec<YabxClassSchema> = Vec::new();
         while pos < data.len() && data[pos] != 0 {
             let (cname, next) = read_u8_str(data, pos)?;
             pos = next;
             if pos + 3 > data.len() {
                 return None;
             }
-            let _flag = data[pos];
             let base_id = u16::from_le_bytes([data[pos + 1], data[pos + 2]]);
             pos += 3;
             let mut fields = Vec::new();

@@ -69,10 +69,11 @@ impl Document {
             return Ok(doc);
         }
         let text = String::from_utf8(bytes).map_err(|e| not_level(&e))?;
-        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("usc")) || text.trim_start().contains("\"usc\"") {
-            if let Ok(chart) = parse_usc_to_sekai(&text) {
-                return Ok(Self::from_chart(chart, None));
-            }
+        if (path.extension().is_some_and(|e| e.eq_ignore_ascii_case("usc"))
+            || text.trim_start().contains("\"usc\""))
+            && let Ok(chart) = parse_usc_to_sekai(&text)
+        {
+            return Ok(Self::from_chart(chart, None));
         }
         let chart = Chart::parse(&text).map_err(|e| not_level(&e))?;
         Ok(Self::from_chart(chart, Some(path.to_owned())))
@@ -207,10 +208,12 @@ fn extract_scp_level_data(zip: &[u8]) -> Option<Vec<u8>> {
     };
 
     let is_level_name = |name: &str| {
-        (name.contains("/levels/") && name.ends_with("/data"))
-            || name.ends_with("LevelData")
-            || name.ends_with(".json")
-            || name.ends_with(".gz")
+        let lower = name.to_ascii_lowercase();
+        (lower.contains("/levels/") && lower.ends_with("/data"))
+            || lower.ends_with("leveldata")
+            || std::path::Path::new(&lower)
+                .extension()
+                .is_some_and(|e| e == "json" || e == "gz")
     };
 
     // Prefer Central Directory (`PK\x01\x02`) so streaming ZIPs with data descriptors work too.

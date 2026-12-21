@@ -398,8 +398,8 @@ fn walk_cast(
             } else {
                 resolver.resolve_project(&rf.scene_name).or(Some(project))
             };
-            if let Some(tp) = target_proj {
-                if let Some((_, sub_layer)) = tp.find_layer(&rf.layer_name) {
+            if let Some(tp) = target_proj
+                && let Some((_, sub_layer)) = tp.find_layer(&rf.layer_name) {
                     let (sub_anim, sub_frame) = if let Some((an, fr)) = overrides.ref_anims.get(&cast.name) {
                         let a = sub_layer
                             .anim_index_by_name
@@ -408,14 +408,14 @@ fn walk_cast(
                             .and_then(|i| sub_layer.animations.get(i));
                         (a, *fr)
                     } else {
-                        let a = if !rf.anim_name.is_empty() {
+                        let a = if rf.anim_name.is_empty() {
+                            sub_layer.animations.get(usize::from(rf.anim_index))
+                        } else {
                             sub_layer
                                 .anim_index_by_name
                                 .get(&rf.anim_name)
                                 .copied()
                                 .and_then(|i| sub_layer.animations.get(i))
-                        } else {
-                            sub_layer.animations.get(usize::from(rf.anim_index))
                         };
                         (a, ev.ref_frame.unwrap_or(rf.frame))
                     };
@@ -434,7 +434,6 @@ fn walk_cast(
                         depth + 1,
                     );
                 }
-            }
         }
         SrdCastData::Text(txt) => {
             let text = overrides.texts.get(&cast.name).cloned().unwrap_or_else(|| txt.default_text.clone());
@@ -512,8 +511,8 @@ fn draw_image_cast(
             .get(&cast.name)
             .cloned()
             .or_else(|| img.text.as_ref().map(|t| t.default_text.clone()));
-        if let Some(text) = maybe_text {
-            if !text.is_empty() {
+        if let Some(text) = maybe_text
+            && !text.is_empty() {
                 let tl = world_mat.transform_pt(x0, y0);
                 let br = world_mat.transform_pt(x0 + w, y0 + h);
                 let rx0 = tl[0].min(br[0]);
@@ -523,12 +522,11 @@ fn draw_image_cast(
                 let align = img
                     .text
                     .as_ref()
-                    .map(|t| match t.align {
+                    .map_or(TextSlotAlign::Left, |t| match t.align {
                         1 | 4 => TextSlotAlign::Center,
                         2 | 5 => TextSlotAlign::Right,
                         _ => TextSlotAlign::Left,
-                    })
-                    .unwrap_or(TextSlotAlign::Left);
+                    });
                 let font_scale = img.text.as_ref().map_or(1.0, |t| t.scale[1].max(0.5));
                 text_slots.push(SurfRideTextSlot {
                     cast_name: cast.name.clone(),
@@ -539,7 +537,6 @@ fn draw_image_cast(
                     font_scale,
                 });
             }
-        }
         return;
     }
 
@@ -591,15 +588,14 @@ fn draw_image_cast(
 
     let ci = ev.crop_idx0.unwrap_or(img.crop_idx0).clamp(0, img.crops0.len().saturating_sub(1) as i32) as usize;
     let crop_ref = img.crops0[ci];
-    if let Some((tex_name, [cx0, cy0, cx1, cy1])) = project.resolve_crop(crop_ref) {
-        if let Some(tex) = resolver.resolve_texture(tex_name) {
+    if let Some((tex_name, [cx0, cy0, cx1, cy1])) = project.resolve_crop(crop_ref)
+        && let Some(tex) = resolver.resolve_texture(tex_name) {
             let sw = (cx1 - cx0).max(0.0) * fill_x;
             let sh = (cy1 - cy0).max(0.0);
             if sw > 0.0 && sh > 0.0 {
                 fb.blit_2d_quad_clamped(pts, tex, (cx0, cy0, sw, sh), colors, blend);
             }
         }
-    }
 }
 
 /// The cast's own crop, as a fraction of its placeholder texture, mapped onto `tex`.
@@ -637,10 +633,10 @@ fn draw_slice_cast(
     let mut col_w = [0.0f32; 3];
     let mut fixed_w_sum = 0.0f32;
     let mut flex_cols = 0usize;
-    for cx in 0..hc {
+    for (cx, dst) in col_w.iter_mut().enumerate().take(hc) {
         let fw = sl.cells[cx].fixed_width;
         if fw > 0.0 {
-            col_w[cx] = fw;
+            *dst = fw;
             fixed_w_sum += fw;
         } else {
             flex_cols += 1;
@@ -663,10 +659,10 @@ fn draw_slice_cast(
     let mut row_h = [0.0f32; 3];
     let mut fixed_h_sum = 0.0f32;
     let mut flex_rows = 0usize;
-    for ry in 0..vc {
+    for (ry, dst) in row_h.iter_mut().enumerate().take(vc) {
         let fh = sl.cells[ry * hc].fixed_height;
         if fh > 0.0 {
-            row_h[ry] = fh;
+            *dst = fh;
             fixed_h_sum += fh;
         } else {
             flex_rows += 1;
@@ -687,17 +683,15 @@ fn draw_slice_cast(
     }
 
     let mut y_cur = -sl.pivot[1];
-    for ry in 0..vc {
-        let ch = row_h[ry];
+    for (ry, &ch) in row_h.iter().enumerate().take(vc) {
         let mut x_cur = -sl.pivot[0];
-        for cx in 0..hc {
-            let cw = col_w[cx];
+        for (cx, &cw) in col_w.iter().enumerate().take(hc) {
             let cell = &sl.cells[ry * hc + cx];
             if cw > 0.5 && ch > 0.5 {
                 let ci = usize::try_from(cell.crop_idx).ok();
-                if let Some(crop_ref) = ci.and_then(|i| sl.crops.get(i).copied()) {
-                    if let Some((tex_name, [sx0, sy0, sx1, sy1])) = project.resolve_crop(crop_ref) {
-                        if let Some(tex) = resolver.resolve_texture(tex_name) {
+                if let Some(crop_ref) = ci.and_then(|i| sl.crops.get(i).copied())
+                    && let Some((tex_name, [sx0, sy0, sx1, sy1])) = project.resolve_crop(crop_ref)
+                        && let Some(tex) = resolver.resolve_texture(tex_name) {
                             let pts = [
                                 world_mat.transform_pt(x_cur, y_cur),
                                 world_mat.transform_pt(x_cur + cw, y_cur),
@@ -714,8 +708,6 @@ fn draw_slice_cast(
                                 BlendMode::Alpha,
                             );
                         }
-                    }
-                }
             }
             x_cur += cw;
         }
@@ -753,7 +745,7 @@ fn draw_number_cast(
             }
         });
 
-    let use_comma = (num.num_flags & 0x02) != 0 && usize::try_from(num.comma_crop).ok().is_some_and(|i| i < num.crops.len());
+    let use_comma = (num.num_flags & 0x02) != 0 && usize::try_from(num.comma_crop).is_ok_and(|i| i < num.crops.len());
 
     // Build glyph sequence: `(crop_ref, width, height, is_punct)`.
     let mut glyphs: Vec<(SrdCropRef, f32, f32, bool)> = Vec::with_capacity(12);
@@ -761,13 +753,11 @@ fn draw_number_cast(
         let s = n.to_string();
         let bytes = s.as_bytes();
         for (i, &b) in bytes.iter().enumerate() {
-            if with_comma && i > 0 && (bytes.len() - i).is_multiple_of(3) {
-                if let Ok(ci) = usize::try_from(num.comma_crop) {
-                    if let Some(&cr) = num.crops.get(ci) {
+            if with_comma && i > 0 && (bytes.len() - i).is_multiple_of(3)
+                && let Ok(ci) = usize::try_from(num.comma_crop)
+                    && let Some(&cr) = num.crops.get(ci) {
                         out.push((cr, num.punct_w, num.punct_h, true));
                     }
-                }
-            }
             let d = usize::from(b.saturating_sub(b'0')).min(9);
             out.push((num.crops[d], num.digit_w, num.digit_h, false));
         }
@@ -785,11 +775,10 @@ fn draw_number_cast(
             let frac_part = scaled % div.max(1);
             push_int_digits(int_part, false, &mut glyphs);
             if frac_digits > 0 {
-                if let Ok(di) = usize::try_from(num.dot_crop) {
-                    if let Some(&cr) = num.crops.get(di) {
+                if let Ok(di) = usize::try_from(num.dot_crop)
+                    && let Some(&cr) = num.crops.get(di) {
                         glyphs.push((cr, num.punct_w, num.punct_h, true));
                     }
-                }
                 let frac_str = format!("{frac_part:0width$}", width = usize::from(frac_digits));
                 for &b in frac_str.as_bytes() {
                     let d = usize::from(b.saturating_sub(b'0')).min(9);
@@ -827,8 +816,8 @@ fn draw_number_cast(
 
     let mut cur_x = start_x;
     for (i, &(crop_ref, gw, gh, is_p)) in glyphs.iter().enumerate() {
-        if let Some((tex_name, [sx0, sy0, sx1, sy1])) = project.resolve_crop(crop_ref) {
-            if let Some(tex) = resolver.resolve_texture(tex_name) {
+        if let Some((tex_name, [sx0, sy0, sx1, sy1])) = project.resolve_crop(crop_ref)
+            && let Some(tex) = resolver.resolve_texture(tex_name) {
                 // Punctuation (dots/commas) align to the bottom baseline of digits.
                 let gy = if is_p { y_box0 + (box_h - gh) } else { y_box0 + (box_h - gh) * 0.5 };
                 let pts = [
@@ -845,7 +834,6 @@ fn draw_number_cast(
                     BlendMode::Alpha,
                 );
             }
-        }
         let next_p = glyphs.get(i + 1).is_some_and(|g| g.3);
         cur_x += gw + if is_p || next_p { num.punct_spacing } else { num.digit_spacing };
     }

@@ -75,7 +75,7 @@ impl UvcAnim {
         if yoff.checked_add(ysz).is_some_and(|e| e <= data.len())
             && let Some(db) = YabxDb::parse(&data[yoff..yoff + ysz])
         {
-            name = db.root_name.clone();
+            name.clone_from(&db.root_name);
             if let Some(sp) = db.by_class("uva::SceneProperty").next() {
                 let fc = sp.u32_field("_frameNumber");
                 if fc > 1 {
@@ -83,12 +83,12 @@ impl UvcAnim {
                 }
                 uv_count = sp.u32_field("_uvOffsetAnimationNumber") as usize;
                 trans_count = sp.u32_field("_transformAnimationNumber") as usize;
-                if let Some(q) = sp.get("_bQuaternion").and_then(|v| v.as_u32()) {
+                if let Some(q) = sp.get("_bQuaternion").and_then(super::yabx::YabxValue::as_u32) {
                     use_quaternion = q != 0;
                 }
                 let anim_name = sp.str_field("_animationName");
                 if !anim_name.is_empty() {
-                    name = anim_name.to_owned();
+                    anim_name.clone_into(&mut name);
                 }
             }
         }

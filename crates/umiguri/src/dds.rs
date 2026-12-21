@@ -296,18 +296,18 @@ fn build_mip_chain(width: u32, height: u32, base_rgba: &[u8], max_mips: usize) -
                 let p11 = row1[sx1];
                 let a_sum = u32::from(p00[3]) + u32::from(p10[3]) + u32::from(p01[3]) + u32::from(p11[3]);
                 dst[3] = ((a_sum + 2) >> 2) as u8;
-                if a_sum > 0 {
+                if a_sum == 0 {
+                    dst[0] = 0;
+                    dst[1] = 0;
+                    dst[2] = 0;
+                } else {
                     for ch in 0..3 {
                         let c_sum = u32::from(p00[ch]) * u32::from(p00[3])
                             + u32::from(p10[ch]) * u32::from(p10[3])
                             + u32::from(p01[ch]) * u32::from(p01[3])
                             + u32::from(p11[ch]) * u32::from(p11[3]);
-                        dst[ch] = ((c_sum + (a_sum >> 1)) / a_sum).min(255) as u8;
+                        dst[ch] = ((c_sum + (a_sum >> 1)).checked_div(a_sum).unwrap_or(0)).min(255) as u8;
                     }
-                } else {
-                    dst[0] = 0;
-                    dst[1] = 0;
-                    dst[2] = 0;
                 }
             }
         }

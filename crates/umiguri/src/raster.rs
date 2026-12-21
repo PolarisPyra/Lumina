@@ -369,9 +369,9 @@ impl GpuTexture {
         let base = self.mesh.load().into_iter().next()?;
         let stride = self.width.max(1) as usize * 4;
         let row = base.rgba.chunks_exact(stride).max_by_key(|row| {
-            row.chunks_exact(4).map(|pixel| u64::from(pixel[3])).sum::<u64>()
+            row.as_chunks::<4>().0.iter().map(|pixel| u64::from(pixel[3])).sum::<u64>()
         })?;
-        let peak = row.chunks_exact(4).max_by_key(|pixel| pixel[3])?;
+        let peak = row.as_chunks::<4>().0.iter().max_by_key(|pixel| pixel[3])?;
         Some(Self::from_texture(Arc::new(Texture::from_rgba_2d(1, 1, peak.to_vec()))))
     }
 
@@ -425,9 +425,9 @@ impl GpuTexture {
             decode_mips(&loader_bytes)
         };
         let predecode_slot = Arc::clone(&slot);
-        let predecode_bytes = Arc::clone(&bytes);
+        let predecode_bytes = bytes;
         let predecode: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            if predecode_slot.lock().ok().is_some_and(|g| g.is_some()) {
+            if predecode_slot.lock().is_ok_and(|g| g.is_some()) {
                 return;
             }
             let decoded = decode_mips(&predecode_bytes);
@@ -1350,7 +1350,7 @@ impl Framebuffer {
 
         let start_vert = self.mesh.vertices.len();
         let vlen = verts.len();
-        for tri in indices.chunks_exact(3) {
+        for tri in indices.as_chunks::<3>().0 {
             let i0 = tri[0] as usize;
             let i1 = tri[1] as usize;
             let i2 = tri[2] as usize;

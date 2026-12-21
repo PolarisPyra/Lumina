@@ -64,28 +64,10 @@ impl ChartBrowserDialog {
     }
 
     fn rebuild_filter(&mut self) {
-        self.filtered.clear();
-        let Some(cat) = &self.catalog else { return };
-        let q = self.query.trim().to_ascii_lowercase();
-        for (idx, song) in cat.music.iter().enumerate() {
-            if let Some(df) = self.diff_filter
-                && !song.fumens.iter().any(|f| f.difficulty == df)
-            {
-                continue;
-            }
-            if !q.is_empty() {
-                let id_str = song.num_id.to_string();
-                let matched = song.title.to_ascii_lowercase().contains(&q)
-                    || song.artist.to_ascii_lowercase().contains(&q)
-                    || song.genre.to_ascii_lowercase().contains(&q)
-                    || song.sort_name.to_ascii_lowercase().contains(&q)
-                    || id_str.contains(&q);
-                if !matched {
-                    continue;
-                }
-            }
-            self.filtered.push(idx);
-        }
+        self.filtered = self
+            .catalog
+            .as_deref()
+            .map_or_else(Vec::new, |cat| filter_catalog_songs(&cat.music, &self.query, self.diff_filter));
     }
 
     fn open_fumen(&self, song: &MusicEntry, fumen: &FumenEntry, window: &mut Window, cx: &mut Context<Self>) {
@@ -99,7 +81,7 @@ impl ChartBrowserDialog {
         }
     }
 
-    fn close(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn close(window: &mut Window, cx: &mut Context<Self>) {
         crate::design::close_dialog(window, cx);
     }
 
@@ -114,7 +96,8 @@ impl ChartBrowserDialog {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.key == "escape" {
-            self.close(window, cx);
+            let _ = &self.focus;
+            Self::close(window, cx);
             cx.stop_propagation();
         }
     }
@@ -149,6 +132,7 @@ fn diff_short(diff: Difficulty) -> &'static str {
 }
 
 impl Render for ChartBrowserDialog {
+    #[allow(clippy::too_many_lines, reason = "modal layout for search bar, difficulty filters, and scrollable song list")]
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ui();
         let total_songs = self.catalog.as_ref().map_or(0, |c| c.music.len());
@@ -355,7 +339,7 @@ impl Render for ChartBrowserDialog {
                     .child(
                         Button::new("cb-close")
                             .label(i18n::ui("Close", "閉じる"))
-                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
+                            .on_click(cx.listener(|_, _, window, cx| Self::close(window, cx))),
                     ),
             )
     }
@@ -380,51 +364,19 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Ok(bytes) = std::fs::read(&fumen.c2s_path) else {
-            self.message = format!("Cannot read {}", fumen.c2s_path.display()).into();
-            cx.notify();
-            return;
-        };
-        let text = String::from_utf8_lossy(&bytes);
-        let mut chart = match margrete_format::c2s::parse(&text) {
-            Ok(c) => c,
+        let (chart, matched_stage) = match load_chunithm_chart_entry(song, fumen, &self.settings.umiguri.chunithm_data_dir) {
+            Ok(loaded) => loaded,
             Err(err) => {
-                self.message = format!("{}: {err}", fumen.c2s_path.display()).into();
+                self.message = err.into();
                 cx.notify();
                 return;
             }
         };
 
-        chart.meta.title = song.title.clone();
-        chart.meta.sort_key = song.sort_name.clone();
-        chart.meta.artist = song.artist.clone();
-        chart.meta.genre = song.genre.clone();
-        chart.meta.difficulty = fumen.difficulty;
-        chart.meta.play_level = fumen.level_text.clone();
-        chart.meta.chart_constant = fumen.chart_constant;
-        chart.meta.song_id = format!("{:04}", song.num_id);
-        chart.meta.we_attribute = song.we_tag.clone();
-        if let Some(jacket) = &song.jacket_path {
-            chart.meta.jacket = jacket.to_string_lossy().into_owned();
-        }
-
-        // Switch stage to the song's official stage if available in the CHUNITHM catalog.
-        let data_dir = self.settings.umiguri.chunithm_data_dir.clone();
-        if let Some(catalog) = umiguri::chunithm_fs::catalog_for_dir(&data_dir)
-            && let Some(stage) = catalog.find_stage_by_num_id(song.stage_num_id)
-            && self.settings.umiguri.stage_id != stage.id
+        if let Some(stage_id) = matched_stage
+            && self.settings.umiguri.stage_id != stage_id
         {
-            self.settings.umiguri.stage_id = stage.id.clone();
-        }
-
-        // Decode BGM .awb -> cached .wav in ~/.cache/lumina/bgm/.
-        if let Some(roots) = umiguri::chunithm_fs::resolve_chunithm_roots(std::path::Path::new(&data_dir))
-            && let Some(awb_path) = umiguri::chunithm_fs::resolve_cue_awb(&roots, song.cue_id)
-        {
-            let cache_dir = bgm_cache_dir();
-            if let Some(wav_path) = umiguri::chunithm_fs::decode_chunithm_bgm_to_wav(&awb_path, &cache_dir) {
-                chart.meta.bgm_file = wav_path.to_string_lossy().into_owned();
-            }
+            self.settings.umiguri.stage_id = stage_id;
         }
 
         self.set_game(super::Game::Chunithm, window, cx);
@@ -433,6 +385,70 @@ impl Shell {
         self.message = format!("Loaded {} [{} {}]", song.title, diff_short(fumen.difficulty), fumen.level_text).into();
         cx.notify();
     }
+}
+
+fn filter_catalog_songs(music: &[MusicEntry], query: &str, diff_filter: Option<Difficulty>) -> Vec<usize> {
+    let q = query.trim().to_ascii_lowercase();
+    let mut out = Vec::new();
+    for (idx, song) in music.iter().enumerate() {
+        if let Some(df) = diff_filter
+            && !song.fumens.iter().any(|f| f.difficulty == df)
+        {
+            continue;
+        }
+        if !q.is_empty() {
+            let id_str = song.num_id.to_string();
+            let matched = song.title.to_ascii_lowercase().contains(&q)
+                || song.artist.to_ascii_lowercase().contains(&q)
+                || song.genre.to_ascii_lowercase().contains(&q)
+                || song.sort_name.to_ascii_lowercase().contains(&q)
+                || id_str.contains(&q);
+            if !matched {
+                continue;
+            }
+        }
+        out.push(idx);
+    }
+    out
+}
+
+fn load_chunithm_chart_entry(
+    song: &MusicEntry,
+    fumen: &FumenEntry,
+    data_dir: &str,
+) -> Result<(margrete_model::Chart, Option<String>), String> {
+    let bytes = std::fs::read(&fumen.c2s_path)
+        .map_err(|err| format!("Cannot read {}: {err}", fumen.c2s_path.display()))?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut chart = margrete_format::c2s::parse(&text)
+        .map_err(|err| format!("{}: {err}", fumen.c2s_path.display()))?;
+
+    chart.meta.title.clone_from(&song.title);
+    chart.meta.sort_key.clone_from(&song.sort_name);
+    chart.meta.artist.clone_from(&song.artist);
+    chart.meta.genre.clone_from(&song.genre);
+    chart.meta.difficulty = fumen.difficulty;
+    chart.meta.play_level.clone_from(&fumen.level_text);
+    chart.meta.chart_constant = fumen.chart_constant;
+    chart.meta.song_id = format!("{:04}", song.num_id);
+    chart.meta.we_attribute.clone_from(&song.we_tag);
+    if let Some(jacket) = &song.jacket_path {
+        chart.meta.jacket = jacket.to_string_lossy().into_owned();
+    }
+
+    let matched_stage = umiguri::chunithm_fs::catalog_for_dir(data_dir)
+        .and_then(|catalog| catalog.find_stage_by_num_id(song.stage_num_id).map(|s| s.id.clone()));
+
+    if let Some(roots) = umiguri::chunithm_fs::resolve_chunithm_roots(std::path::Path::new(data_dir))
+        && let Some(awb_path) = umiguri::chunithm_fs::resolve_cue_awb(&roots, song.cue_id)
+    {
+        let cache_dir = bgm_cache_dir();
+        if let Some(wav_path) = umiguri::chunithm_fs::decode_chunithm_bgm_to_wav(&awb_path, &cache_dir) {
+            chart.meta.bgm_file = wav_path.to_string_lossy().into_owned();
+        }
+    }
+
+    Ok((chart, matched_stage))
 }
 
 fn bgm_cache_dir() -> PathBuf {
@@ -447,4 +463,92 @@ fn bgm_cache_dir() -> PathBuf {
         return PathBuf::from(home).join(".cache/lumina/bgm");
     }
     PathBuf::from(".cache/lumina/bgm")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use umiguri::{CompiledChart, GameEngine, InputState, UmiguriSettings};
+
+    #[test]
+    fn chart_browser_filters_by_query_and_difficulty_and_loads_playable_chart() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test_chart_browser");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let c2s_path = dir.join("0003_03.c2s");
+        std::fs::write(
+            &c2s_path,
+            "VERSION\t1.13.00\t1.13.00\nCLK_DEF\t384\nBPM_DEF\t170.000\nMET_DEF\t4\t4\nDIFFICULT\t03\nLEVEL\t14.5\nCREATOR\tTestDesigner\nTAP\t1\t0\t4\t4\nHLD\t2\t0\t8\t4\t384\n",
+        )
+        .unwrap();
+
+        let songs = vec![
+            MusicEntry {
+                id: "music0003".into(),
+                num_id: 3,
+                title: "B.B.K.K.B.K.K.".into(),
+                sort_name: "BBKKBKK".into(),
+                artist: "nora2r".into(),
+                genre: "VARIETY".into(),
+                stage_num_id: 1,
+                cue_id: 3,
+                jacket_path: Some(dir.join("jacket.dds")),
+                we_tag: String::new(),
+                fumens: vec![FumenEntry {
+                    difficulty: Difficulty::Master,
+                    level_text: "14+".into(),
+                    chart_constant: 14.5,
+                    c2s_path: c2s_path.clone(),
+                }],
+            },
+            MusicEntry {
+                id: "music0042".into(),
+                num_id: 42,
+                title: "Grievous Lady".into(),
+                sort_name: "GRIEVOUSLADY".into(),
+                artist: "Team Grimoire vs Laur".into(),
+                genre: "GEKIMAI".into(),
+                stage_num_id: 2,
+                cue_id: 42,
+                jacket_path: None,
+                we_tag: String::new(),
+                fumens: vec![FumenEntry {
+                    difficulty: Difficulty::Expert,
+                    level_text: "13".into(),
+                    chart_constant: 13.0,
+                    c2s_path: c2s_path.clone(),
+                }],
+            },
+        ];
+
+        assert_eq!(filter_catalog_songs(&songs, "", None), vec![0, 1]);
+        assert_eq!(filter_catalog_songs(&songs, "nora2r", None), vec![0]);
+        assert_eq!(filter_catalog_songs(&songs, "42", None), vec![1]);
+        assert_eq!(filter_catalog_songs(&songs, "", Some(Difficulty::Master)), vec![0]);
+        assert_eq!(filter_catalog_songs(&songs, "BBKK", Some(Difficulty::Expert)), Vec::<usize>::new());
+
+        let (chart, _stage) = load_chunithm_chart_entry(&songs[0], &songs[0].fumens[0], "").unwrap();
+        assert_eq!(chart.meta.title, "B.B.K.K.B.K.K.");
+        assert_eq!(chart.meta.artist, "nora2r");
+        assert_eq!(chart.meta.difficulty, Difficulty::Master);
+        assert_eq!(chart.meta.play_level, "14+");
+        assert_eq!(chart.meta.song_id, "0003");
+        assert_eq!(chart.notes.len(), 2);
+
+        let compiled = CompiledChart::compile(&chart, false, true);
+        let mut engine = GameEngine::new(&compiled);
+        let settings = UmiguriSettings::default();
+        let input = InputState::default();
+        let end_time = compiled.prefix_max_end_time.last().copied().unwrap_or(0.0) + 1.0;
+        let mut t = -0.1;
+        while t <= end_time {
+            let _ = engine.update(&compiled, t, 1.0 / 60.0, &input, &settings, true);
+            t += 1.0 / 60.0;
+        }
+        assert_eq!(engine.summary.miss, 0);
+        assert_eq!(engine.summary.score, 1_010_000);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
