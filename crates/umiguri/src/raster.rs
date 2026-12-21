@@ -1089,7 +1089,9 @@ impl Framebuffer {
         };
         let q = [vert(x0, y0), vert(x1, y0), vert(x1, y1), vert(x0, y1)];
         let full_tex = sw >= tw - 1.0 && sh >= th - 1.0;
-        let max_lod = if full_tex { tex.mips } else { 0 };
+        let min_dim = sw.min(sh);
+        let safe_crop_lod = if min_dim >= 32.0 { 2 } else { u32::from(min_dim >= 12.0) };
+        let max_lod = if full_tex { tex.mips } else { tex.mips.min(safe_crop_lod) };
         self.push_quad(&q, Self::state(Some(tex), blend.mesh(), MeshShade::TexturedLinear, [MeshWrap::Clamp; 2], max_lod));
     }
 
@@ -1160,7 +1162,9 @@ impl Framebuffer {
             extra: [1.0, 0.0, 0.0, 0.0],
         });
         let full_tex = sw >= tw - 1.0 && sh >= th - 1.0;
-        let max_lod = if full_tex { tex.mips } else { 0 };
+        let min_dim = sw.min(sh);
+        let safe_crop_lod = if min_dim >= 32.0 { 2 } else { u32::from(min_dim >= 12.0) };
+        let max_lod = if full_tex { tex.mips } else { tex.mips.min(safe_crop_lod) };
         self.push_quad(&q, Self::state(Some(tex), blend.mesh(), MeshShade::TexturedLinear, [MeshWrap::Clamp; 2], max_lod));
     }
 

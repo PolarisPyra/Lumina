@@ -282,7 +282,7 @@ impl ChunithmSurfRideHud {
                 if path.is_file()
                     && let Ok(bytes) = std::fs::read(&path)
                         && Texture::dds_dimensions(&bytes).is_some() {
-                            let cpu_tex = Arc::new(Texture::from_dds_2d(&bytes));
+                            let cpu_tex = Arc::new(Texture::from_dds_mips(&bytes, 3));
                             textures.insert(tex_name.clone(), GpuTexture::from_texture(Arc::clone(&cpu_tex)));
                             cpu_textures.insert(tex_name.clone(), cpu_tex);
                             break;
