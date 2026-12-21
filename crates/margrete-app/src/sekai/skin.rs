@@ -140,6 +140,7 @@ macro_rules! sekai_keys {
 }
 
 sekai_keys! {
+    RING_2 => "tex_tap_texturesheet",
     RING => "tex_tap_texturesheet_1",
     FLASH => "tex_tap_flare",
     PERFECT => "judge_perfect",
@@ -161,6 +162,13 @@ sekai_keys! {
     LANE => "lane_base",
     DIVISIONS => "lane_line",
     JUDGE => "judgeLine",
+    SIM_LINE => "simultaneousLine",
+    LONG_LINE_NORMAL => "longNoteLine_0",
+    LONG_LINE_CRITICAL => "longNoteLine_1",
+    TRACE_EFF_0 => "traceLine_eff_0",
+    TRACE_EFF_1 => "traceLine_eff_1",
+    TRACE_EFF_2 => "traceLine_eff_2",
+    TRACE_EFF_3 => "traceLine_eff_3",
     TAP => "notes_normal",
     FLICK => "notes_flick",
     CRITICAL => "notes_crtc",
@@ -170,8 +178,11 @@ sekai_keys! {
     TRACE_CRITICAL => "notes_trace_long_crtc",
     TICK => "notes_friction_among_long",
     TICK_CRITICAL => "notes_friction_among_crtcl",
+    TICK_FLICK => "notes_friction_among_flick",
     ARROW => "notes_flick_arrow_06",
+    ARROW_DIAG => "notes_flick_arrow_06_diagonal",
     ARROW_CRITICAL => "notes_flick_arrow_crtcl_06",
+    ARROW_DIAG_CRITICAL => "notes_flick_arrow_crtcl_06_diagonal",
     HUD_SCORE_BASE => "hud_bg_scoreGauge",
     HUD_LIFE_BASE => "hud_bg_lifeGauge",
     HUD_GAUGE_BASE => "hud_gauge_base_h16_dbl",
@@ -246,11 +257,16 @@ pub(super) const COMBO_DIGITS: [&str; 10] = [
 pub(crate) struct SekaiSkin {
     sprites: HashMap<&'static str, Arc<Sprite>>,
     stage: OnceLock<Option<Arc<Sprite>>>,
+    custom_stages: std::sync::Mutex<HashMap<u64, Option<Arc<Sprite>>>>,
 }
 
 impl SekaiSkin {
     fn load_default() -> Self {
-        Self { sprites: load_default_map(), stage: OnceLock::new() }
+        Self {
+            sprites: load_default_map(),
+            stage: OnceLock::new(),
+            custom_stages: std::sync::Mutex::new(HashMap::new()),
+        }
     }
 
     fn load_external(dir: &Path) -> Self {
@@ -265,7 +281,11 @@ impl SekaiSkin {
                 sprites.insert(key, Arc::new(sp));
             }
         }
-        Self { sprites, stage: OnceLock::new() }
+        Self {
+            sprites,
+            stage: OnceLock::new(),
+            custom_stages: std::sync::Mutex::new(HashMap::new()),
+        }
     }
 
     pub(super) fn get(&self, key: &str) -> Option<&Arc<Sprite>> {
@@ -273,7 +293,33 @@ impl SekaiSkin {
     }
 
     pub(super) fn stage(&self) -> Option<&Arc<Sprite>> {
-        self.stage.get_or_init(|| super::stage::bake(self).map(|img| Arc::new(Sprite::new(img)))).as_ref()
+        self.stage.get_or_init(|| super::stage::bake(self, None).map(|img| Arc::new(Sprite::new(img)))).as_ref()
+    }
+
+    pub(super) fn stage_for(&self, jacket_bytes: Option<&[u8]>) -> Option<Arc<Sprite>> {
+        let Some(bytes) = jacket_bytes else {
+            return self.stage().cloned();
+        };
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        if let Ok(guard) = self.custom_stages.lock()
+            && let Some(cached) = guard.get(&hash)
+        {
+            return cached.clone();
+        }
+        let baked = Sprite::decode(bytes)
+            .and_then(|sp| super::stage::bake(self, Some(&sp)))
+            .map(|img| Arc::new(Sprite::new(img)));
+        if let Ok(mut guard) = self.custom_stages.lock() {
+            if guard.len() > 8 {
+                guard.clear();
+            }
+            guard.insert(hash, baked.clone());
+        }
+        baked.or_else(|| self.stage().cloned())
     }
 
     pub(super) fn body(&self, ty: NoteType) -> Option<&Arc<Sprite>> {
@@ -292,8 +338,38 @@ impl SekaiSkin {
         self.get(key)
     }
 
+    pub(super) fn tick_diamond(&self, ty: NoteType) -> Option<&Arc<Sprite>> {
+        let key = if ty.critical {
+            TICK_CRITICAL
+        } else if ty.action == Action::TraceFlick {
+            TICK_FLICK
+        } else {
+            TICK
+        };
+        self.get(key)
+    }
+
     pub(super) fn arrow(&self, critical: bool) -> Option<&Arc<Sprite>> {
         self.get(if critical { ARROW_CRITICAL } else { ARROW })
+    }
+
+    pub(super) fn arrow_for(&self, critical: bool, diagonal: bool) -> Option<&Arc<Sprite>> {
+        let key = match (critical, diagonal) {
+            (false, false) => ARROW,
+            (false, true) => ARROW_DIAG,
+            (true, false) => ARROW_CRITICAL,
+            (true, true) => ARROW_DIAG_CRITICAL,
+        };
+        self.get(key)
+    }
+
+    pub(super) fn long_line(&self, critical: bool) -> Option<&Arc<Sprite>> {
+        self.get(if critical { LONG_LINE_CRITICAL } else { LONG_LINE_NORMAL })
+    }
+
+    pub(super) fn trace_eff(&self, frame: u8) -> Option<&Arc<Sprite>> {
+        const FRAMES: [&str; 4] = [TRACE_EFF_0, TRACE_EFF_1, TRACE_EFF_2, TRACE_EFF_3];
+        self.get(FRAMES[usize::from(frame % 4)])
     }
 }
 

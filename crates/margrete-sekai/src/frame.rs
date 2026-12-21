@@ -8,7 +8,7 @@
 
 use crate::ease::lerp;
 use crate::kinds::{Action, Base, NoteType, Role, Style};
-use crate::layout::{Camera, Field, Quad, Vec2, View, preempt};
+use crate::layout::{Camera, Field, NOTE_EDGE_W, NOTE_SLIM_EDGE_W, Quad, Vec2, View, preempt};
 use crate::scene::{Mask, Note, Scene, StageState};
 use crate::slide;
 
@@ -25,16 +25,28 @@ const CONNECTOR_SLICES: usize = 24;
 const DIVIDER_HALF_W: f64 = 0.015;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoteSlice {
+    Full,
+    Left,
+    Middle,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Surface {
     Solid,
     Lane,
     Divisions,
     Judge,
+    LaneFlash,
+    Connector { critical: bool, tinted: bool },
+    SimLine,
     HitRing(u8),
     HitFlash,
+    SlideSustain { critical: bool, frame: u8 },
     Perfect,
-    Note(NoteType),
-    Arrow { critical: bool },
+    Note { ty: NoteType, slice: NoteSlice },
+    Arrow { critical: bool, lean: i8, down: bool },
 }
 
 /// One filled shape of a frame.
@@ -187,13 +199,22 @@ pub fn build(scene: &Scene, t: f64, options: Options) -> Vec<Shape> {
             continue;
         }
         if let Some(stage) = note_stage(&states, note).filter(|stage| stage.look.note_alpha > 0.0) {
-            let center = view.point(scene.lane_at(note, t), 1.0);
+            let lane = scene.lane_at(note, t);
+            let center = view.point(lane, 1.0);
             let radius = (note.size * view.w_scale).clamp(0.12, 0.48);
             let color = style_color(note.style).unwrap_or_else(|| note_color(note.ty));
             let progress = age / HIT_DURATION;
             let alpha = stage.look.note_alpha * (1.0 - progress);
+            if age < LANE_FLASH_DURATION {
+                let flash_a = stage.look.note_alpha * 0.42 * (1.0 - age / LANE_FLASH_DURATION);
+                out.push(Shape {
+                    surface: Surface::LaneFlash,
+                    quad: view.rect(lane - note.size, lane + note.size, view.lane_t, 1.0, 1.0),
+                    color: with_alpha(color, flash_a),
+                });
+            }
             out.push(Shape {
-                surface: Surface::HitRing((progress * 16.0) as u8),
+                surface: Surface::HitRing(((progress * 16.0) as u8).min(15)),
                 quad: billboard(center, radius, radius * 0.62),
                 color: with_alpha(color, alpha),
             });
@@ -205,6 +226,7 @@ pub fn build(scene: &Scene, t: f64, options: Options) -> Vec<Shape> {
             latest = latest.min(age);
         }
     }
+    push_active_slide_sustain(&mut out, scene, &view, &states, t);
     if latest < HIT_DURATION {
         let progress = latest / HIT_DURATION;
         let width = 0.34 + 0.06 * (1.0 - progress * 5.0).max(0.0);
@@ -218,6 +240,63 @@ pub fn build(scene: &Scene, t: f64, options: Options) -> Vec<Shape> {
 }
 
 const HIT_DURATION: f64 = 0.32;
+const LANE_FLASH_DURATION: f64 = 0.22;
+
+fn push_active_slide_sustain(
+    out: &mut Vec<Shape>,
+    scene: &Scene,
+    view: &View,
+    states: &[StageState],
+    t: f64,
+) {
+    for c in &scene.slides.connectors {
+        let (Some(head), Some(tail)) = (scene.note(c.head), scene.note(c.tail)) else {
+            continue;
+        };
+        if t < head.time || t >= tail.time || head.time >= tail.time {
+            continue;
+        }
+        let Some(seg_note) = scene.note(c.segment_head) else {
+            continue;
+        };
+        let segment = seg_note.segment;
+        if !segment.is_active() || segment.is_fake() || c.active.is_none() {
+            continue;
+        }
+        let Some(stage) = note_stage(states, head).filter(|s| s.look.note_alpha > 0.0) else {
+            continue;
+        };
+        let (lane_h, lane_t) = (scene.lane_at(head, t), scene.lane_at(tail, t));
+        let (_, interp) = slide::fractions(head.ease, (head.time, 0.0), (tail.time, 1.0), t);
+        let lane = lerp(lane_h, lane_t, interp);
+        let size = lerp(head.size, tail.size, interp).max(0.25);
+        let critical = matches!(segment.base(), Base::Critical);
+        let base_color = style_color(segment.style())
+            .or(segment_color(segment.base()))
+            .unwrap_or(rgb(0x4b_e38e));
+        let pulse = 0.85 + 0.15 * (t * std::f64::consts::TAU * 5.0).sin();
+        let alpha = stage.look.note_alpha * pulse;
+        out.push(Shape {
+            surface: Surface::LaneFlash,
+            quad: view.rect(lane - size, lane + size, view.lane_t, 1.0, 1.0),
+            color: with_alpha(base_color, alpha * 0.26),
+        });
+        let center = view.point(lane, 1.0);
+        let radius = (size * view.w_scale).clamp(0.14, 0.44);
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "modulo 4 frame index")]
+        let frame = ((t * 16.0).rem_euclid(4.0)) as u8;
+        out.push(Shape {
+            surface: Surface::SlideSustain { critical, frame },
+            quad: view.rect(lane - size, lane + size, 1.0 - view.note_h * 1.15, 1.0 + view.note_h * 1.15, 1.0),
+            color: with_alpha(base_color, alpha * 0.9),
+        });
+        out.push(Shape {
+            surface: Surface::HitFlash,
+            quad: billboard(center, radius * 1.45, 0.14 + 0.04 * pulse),
+            color: with_alpha(base_color, alpha * 0.65),
+        });
+    }
+}
 
 fn billboard(center: Vec2, w: f64, h: f64) -> Quad {
     let at = |x, y| Vec2::new(center.x + x, center.y + y);
@@ -319,11 +398,32 @@ fn push_connectors(
             continue;
         };
         let active = segment.is_active() && c.active.is_some();
-        let alpha = seg_note.segment_alpha
+        let is_holding = active && t >= head.time && t < tail.time;
+        let pulse = if is_holding {
+            1.0 + 0.14 * (t * std::f64::consts::TAU * 4.0).sin()
+        } else {
+            1.0
+        };
+        let alpha = (seg_note.segment_alpha
             * stage.look.note_alpha
-            * if active { 0.55 } else { 0.4 }
-            * if segment.is_fake() { 0.6 } else { 1.0 };
-        let color = with_alpha(base_color, alpha);
+            * if is_holding {
+                0.86
+            } else if active {
+                0.72
+            } else {
+                0.48
+            }
+            * if segment.is_fake() { 0.6 } else { 1.0 }
+            * pulse)
+            .clamp(0.0, 1.0);
+        let critical = matches!(segment.base(), Base::Critical);
+        let tinted = segment.style() != Style::Default
+            || !matches!(segment.base(), Base::Normal | Base::Critical);
+        let color = if tinted {
+            with_alpha(base_color, alpha)
+        } else {
+            with_alpha(rgb(0xff_ffff), alpha)
+        };
         let start = head.time.max(t);
         let (lane_h, lane_t) = (scene.lane_at(head, t), scene.lane_at(tail, t));
         let span = |time: f64| {
@@ -348,7 +448,7 @@ fn push_connectors(
                 && (a.2 - point.2).abs() > 1e-9
             {
                 out.push(Shape {
-                    surface: Surface::Solid,
+                    surface: Surface::Connector { critical, tinted },
                     quad: view.connector(a, point),
                     color,
                 });
@@ -377,9 +477,9 @@ fn push_sim_lines(
         if let (Some(pa), Some(pb)) = (place(a), place(b)) {
             let alpha = note_stage(states, a).map_or(1.0, |s| s.look.note_alpha);
             out.push(Shape {
-                surface: Surface::Solid,
+                surface: Surface::SimLine,
                 quad: view.sim_line(pa, pb),
-                color: with_alpha(rgb(0xe8_ecf4), 0.75 * alpha),
+                color: with_alpha(rgb(0xff_ffff), 0.9 * alpha),
             });
         }
     }
@@ -429,7 +529,10 @@ fn push_note(
             };
             out.push(Shape {
                 surface: if note.style == Style::Default {
-                    Surface::Note(note.ty)
+                    Surface::Note {
+                        ty: note.ty,
+                        slice: NoteSlice::Full,
+                    }
                 } else {
                     Surface::Solid
                 },
@@ -453,19 +556,63 @@ fn push_note(
             } else {
                 view.note_h
             };
-            out.push(Shape {
-                surface: if note.style == Style::Default {
-                    Surface::Note(note.ty)
-                } else {
-                    Surface::Solid
-                },
-                quad: view.rect(lane - note.size, lane + note.size, 1.0 - h, 1.0 + h, travel),
-                color,
-            });
+            let left = lane - note.size;
+            let right = lane + note.size;
+            if note.style == Style::Default {
+                push_sliced_note(out, view, note.ty, (left, right, travel, h), color, slim);
+            } else {
+                out.push(Shape {
+                    surface: Surface::Solid,
+                    quad: view.rect(left, right, 1.0 - h, 1.0 + h, travel),
+                    color,
+                });
+            }
             if action.is_flick() {
-                push_arrow(out, view, note, lane, travel, h, alpha);
+                push_arrow(out, view, note, (lane, travel, h), alpha, t);
             }
         }
+    }
+}
+
+fn push_sliced_note(
+    out: &mut Vec<Shape>,
+    view: &View,
+    ty: NoteType,
+    (left, right, travel, h): (f64, f64, f64, f64),
+    color: Rgba,
+    slim: bool,
+) {
+    let half = (right - left) * 0.5;
+    let lane = f64::midpoint(left, right);
+    let edge = (if slim { NOTE_SLIM_EDGE_W } else { NOTE_EDGE_W }).min(half);
+    out.push(Shape {
+        surface: Surface::Note { ty, slice: NoteSlice::Left },
+        quad: view.rect(left, left + edge, 1.0 - h, 1.0 + h, travel),
+        color,
+    });
+    if right - left > edge * 2.0 + 1e-6 {
+        out.push(Shape {
+            surface: Surface::Note { ty, slice: NoteSlice::Middle },
+            quad: view.rect(left + edge, right - edge, 1.0 - h, 1.0 + h, travel),
+            color,
+        });
+    }
+    out.push(Shape {
+        surface: Surface::Note { ty, slice: NoteSlice::Right },
+        quad: view.rect(right - edge, right, 1.0 - h, 1.0 + h, travel),
+        color,
+    });
+    if slim {
+        let th = view.note_h * 1.15;
+        let diamond_action = if ty.action == Action::TraceFlick { Action::TraceFlick } else { Action::Tick };
+        out.push(Shape {
+            surface: Surface::Note {
+                ty: NoteType { action: diamond_action, ..ty },
+                slice: NoteSlice::Full,
+            },
+            quad: view.rect(lane - 0.32, lane + 0.32, 1.0 - th, 1.0 + th, travel),
+            color,
+        });
     }
 }
 
@@ -473,17 +620,19 @@ fn push_arrow(
     out: &mut Vec<Shape>,
     view: &View,
     note: &Note,
-    lane: f64,
-    travel: f64,
-    h: f64,
+    (lane, travel, h): (f64, f64, f64),
     alpha: f64,
+    t: f64,
 ) {
-    let half = note.size.clamp(0.4, 1.2) * 0.5;
-    let lean = f64::from(note.direction.lean()) * half;
-    let (base_line, tip_line) = if note.direction.is_down() {
-        (1.0 - h * 4.0, 1.0 - h * 1.6)
+    let lean = note.direction.lean();
+    let down = note.direction.is_down();
+    let bob = ((t * std::f64::consts::TAU * 2.5).sin() * 0.5 + 0.5) * h * 0.65;
+    let half = note.size.clamp(0.45, 1.4) * if lean != 0 { 0.62 } else { 0.55 };
+    let shift = f64::from(lean) * half * 0.28;
+    let (base_line, tip_line) = if down {
+        (1.0 - h * 4.4 - bob, 1.0 - h * 1.3 - bob)
     } else {
-        (1.0 - h * 1.6, 1.0 - h * 4.0)
+        (1.0 - h * 1.3 - bob, 1.0 - h * 4.4 - bob)
     };
     let at = |x: f64, line: f64| {
         let depth = view.depth(line, travel);
@@ -493,12 +642,14 @@ fn push_arrow(
     out.push(Shape {
         surface: Surface::Arrow {
             critical: note.ty.critical,
+            lean,
+            down,
         },
         quad: Quad {
-            bl: at(lane - half, base_line),
-            br: at(lane + half, base_line),
-            tl: at(lane + lean - half, tip_line),
-            tr: at(lane + lean + half, tip_line),
+            bl: at(lane + shift - half, base_line),
+            br: at(lane + shift + half, base_line),
+            tl: at(lane + shift - half, tip_line),
+            tr: at(lane + shift + half, tip_line),
         },
         color: with_alpha(rgb(0xff_5a8a), alpha),
     });

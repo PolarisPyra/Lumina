@@ -14,15 +14,15 @@ const VIEW: [f32; 4] = [-1.0, 1.2, 1.0, -1.3];
 const TEXELS_PER_VIEW: f32 = 512.0;
 const FACING: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
-pub(super) fn backdrop(sk: &SekaiSkin) -> Vec<(Arc<Sprite>, [f32; 4], [f32; 4])> {
+pub(super) fn backdrop(sk: &SekaiSkin, jacket_bytes: Option<&[u8]>) -> Vec<(Arc<Sprite>, [f32; 4], [f32; 4])> {
     let backdrop = [2048.0 / BACKDROP_PPU * 0.75, 2048.0 / BACKDROP_PPU * 0.75];
     let floor = [2048.0 / BACKDROP_PPU * 0.75, 390.0 / BACKDROP_PPU * 0.75];
     let mut out = Vec::with_capacity(3);
     if let Some(bg) = sk.get(skin::BACKGROUND) {
         out.push((Arc::clone(bg), flat([0.0, 0.0], backdrop), [1.0; 4]));
     }
-    if let Some(st) = sk.stage() {
-        out.push((Arc::clone(st), VIEW, [1.0; 4]));
+    if let Some(st) = sk.stage_for(jacket_bytes) {
+        out.push((st, VIEW, [1.0; 4]));
     }
     if let Some(fl) = sk.get(skin::FLOOR) {
         out.push((Arc::clone(fl), flat([0.0, -3.91], floor), [1.0; 4]));
@@ -37,9 +37,9 @@ fn flat(centre: [f32; 2], size: [f32; 2]) -> [f32; 4] {
 }
 
 #[expect(clippy::cast_precision_loss, reason = "texel indices are far below 2^24")]
-pub(super) fn bake(sk: &SekaiSkin) -> Option<RgbaImage> {
+pub(super) fn bake(sk: &SekaiSkin, jacket_override: Option<&Sprite>) -> Option<RgbaImage> {
     let masks = masks(sk)?;
-    let layers = layers(sk)?;
+    let layers = layers(sk, jacket_override)?;
     let [left, top, right, bottom] = VIEW;
     let (width, height) = ((right - left) * TEXELS_PER_VIEW, (top - bottom) * TEXELS_PER_VIEW);
     Some(RgbaImage::from_fn(width as u32, height as u32, |x, y| {
@@ -177,8 +177,8 @@ fn masks<'a>(sk: &'a SekaiSkin) -> Option<[Mask<'a>; 6]> {
     ])
 }
 
-fn layers(sk: &SekaiSkin) -> Option<[Layer<'_>; 14]> {
-    let art = sk.get(skin::ART)?;
+fn layers<'a>(sk: &'a SekaiSkin, jacket_override: Option<&'a Sprite>) -> Option<[Layer<'a>; 14]> {
+    let art = jacket_override.or_else(|| sk.get(skin::ART).map(Arc::as_ref))?;
     let layer = |quad, alpha, order, masked| Layer { quad, tint: [1.0, 1.0, 1.0, alpha], order, masked };
     let grey = 0.77;
     Some([

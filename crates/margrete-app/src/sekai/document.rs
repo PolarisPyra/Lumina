@@ -32,6 +32,7 @@ pub(crate) struct Document {
     scene: Rc<Scene>,
     path: Option<PathBuf>,
     bgm_path: Option<PathBuf>,
+    jacket_bytes: Option<std::sync::Arc<[u8]>>,
     display_title: Option<String>,
     format: Format,
     undo: Vec<Chart>,
@@ -66,14 +67,17 @@ impl Document {
             let mut doc = Self::from_chart(chart, None);
             doc.display_title = scp.display_title;
             doc.bgm_path = scp.bgm_bytes.and_then(|audio| cache_scp_bgm(path, &audio));
+            doc.jacket_bytes = scp.cover_bytes.map(std::sync::Arc::from);
             return Ok(doc);
         }
         let sibling_bgm = find_sibling_bgm(path);
+        let sibling_jacket = find_sibling_jacket(path).and_then(|p| std::fs::read(p).ok()).map(std::sync::Arc::from);
         if bytes.starts_with(&[0x1f, 0x8b]) {
             let package = Package::<NextSekai>::read(bytes, GZIP_LIMIT).map_err(|e| not_level(&e))?;
             let mut doc = Self::from_chart(package.level().clone(), Some(path.to_owned()));
             doc.format = Format::Gzip;
             doc.bgm_path = sibling_bgm;
+            doc.jacket_bytes = sibling_jacket;
             return Ok(doc);
         }
         let text = String::from_utf8(bytes).map_err(|e| not_level(&e))?;
@@ -83,12 +87,14 @@ impl Document {
         {
             let mut doc = Self::from_chart(chart, None);
             doc.bgm_path = sibling_bgm;
+            doc.jacket_bytes = sibling_jacket;
             doc.display_title = path.file_stem().map(|s| s.to_string_lossy().into_owned());
             return Ok(doc);
         }
         let chart = Chart::parse(&text).map_err(|e| not_level(&e))?;
         let mut doc = Self::from_chart(chart, Some(path.to_owned()));
         doc.bgm_path = sibling_bgm;
+        doc.jacket_bytes = sibling_jacket;
         Ok(doc)
     }
 
@@ -99,6 +105,7 @@ impl Document {
             scene,
             path,
             bgm_path: None,
+            jacket_bytes: None,
             display_title: None,
             format: Format::Json,
             undo: Vec::new(),
@@ -154,6 +161,10 @@ impl Document {
     /// Audio file discovered alongside the level or extracted from a `.scp` package.
     pub(crate) fn bgm_path(&self) -> Option<&Path> {
         self.bgm_path.as_deref()
+    }
+
+    pub(crate) fn jacket_bytes(&self) -> Option<std::sync::Arc<[u8]>> {
+        self.jacket_bytes.clone()
     }
 
     /// The display title, file name, or "Untitled".
@@ -226,7 +237,38 @@ impl Document {
 struct ScpContents {
     level_data: Vec<u8>,
     bgm_bytes: Option<Vec<u8>>,
+    cover_bytes: Option<Vec<u8>>,
     display_title: Option<String>,
+}
+
+fn find_sibling_jacket(chart_path: &Path) -> Option<PathBuf> {
+    let dir = chart_path.parent()?;
+    let stem = chart_path.file_stem()?.to_str()?;
+    let exts = ["png", "jpg", "jpeg", "webp"];
+    let entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x)))
+        })
+        .collect();
+    if let Some(hit) = entries.iter().find(|p| {
+        p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case(stem))
+    }) {
+        return Some(hit.clone());
+    }
+    for name in ["cover", "jacket", "bg", "thumb"] {
+        if let Some(hit) = entries.iter().find(|p| {
+            p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case(name))
+        }) {
+            return Some(hit.clone());
+        }
+    }
+    None
 }
 
 fn find_sibling_bgm(path: &Path) -> Option<PathBuf> {
@@ -344,6 +386,7 @@ fn extract_scp_package(zip: &[u8]) -> Option<ScpContents> {
     let mut level_data: Option<Vec<u8>> = None;
     let mut fallback_data: Option<Vec<u8>> = None;
     let mut bgm_bytes: Option<Vec<u8>> = None;
+    let mut cover_bytes: Option<Vec<u8>> = None;
     let mut display_title: Option<String> = None;
 
     let mut visit = |name: &str, buf: Vec<u8>| {
@@ -355,6 +398,10 @@ fn extract_scp_package(zip: &[u8]) -> Option<ScpContents> {
         } else if lower.contains("/levels/") && (lower.ends_with("/bgm") || lower.contains("/bgm.")) {
             if bgm_bytes.is_none() {
                 bgm_bytes = Some(buf);
+            }
+        } else if lower.contains("/levels/") && (lower.ends_with("/cover") || lower.contains("/cover.")) {
+            if cover_bytes.is_none() {
+                cover_bytes = Some(buf);
             }
         } else if (lower.ends_with("/levels/list")
             || (lower.contains("/levels/") && lower.ends_with("/item"))
@@ -435,7 +482,7 @@ fn extract_scp_package(zip: &[u8]) -> Option<ScpContents> {
     }
 
     let level_data = level_data.or(fallback_data)?;
-    Some(ScpContents { level_data, bgm_bytes, display_title })
+    Some(ScpContents { level_data, bgm_bytes, cover_bytes, display_title })
 }
 
 /// Converts a Universal Sekai Chart (`.usc`) JSON document into a Next-SEKAI Sonolus [`Chart`].

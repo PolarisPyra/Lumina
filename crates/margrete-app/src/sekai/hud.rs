@@ -27,12 +27,14 @@ pub(super) struct Piece {
     pub rect: [f32; 4],
     pub uv: [f32; 4],
     pub color: [f32; 4],
+    pub additive: bool,
 }
 
 struct Play {
     combo: u32,
     score: u32,
     ratio: f64,
+    since_last_hit: f64,
 }
 
 pub(super) struct ScoreTable {
@@ -70,13 +72,18 @@ impl ScoreTable {
 
     fn at(&self, time: f64) -> Play {
         if self.total <= 0.0 {
-            return Play { combo: 0, score: 0, ratio: 0.0 };
+            return Play { combo: 0, score: 0, ratio: 0.0, since_last_hit: f64::INFINITY };
         }
         let count = self.entries.partition_point(|&(at, _)| at <= time);
-        let now = if count == 0 { 0.0 } else { self.entries[count - 1].1 };
+        let (now, since_last_hit) = if count == 0 {
+            (0.0, f64::INFINITY)
+        } else {
+            let (last_t, score) = self.entries[count - 1];
+            (score, (time - last_t).max(0.0))
+        };
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "score is non-negative and bounded")]
         let score = now as u32;
-        Play { combo: u32::try_from(count).unwrap_or(u32::MAX), score, ratio: now / self.total }
+        Play { combo: u32::try_from(count).unwrap_or(u32::MAX), score, ratio: now / self.total, since_last_hit }
     }
 }
 
@@ -85,7 +92,7 @@ pub(super) fn pieces(sk: &SekaiSkin, scores: &ScoreTable, time: f64, aspect: f32
     let mut out = Vec::with_capacity(80);
     life(sk, &mut out, [HALF_HEIGHT * aspect, HALF_HEIGHT]);
     score(sk, &mut out, [-HALF_HEIGHT * aspect, HALF_HEIGHT], &play);
-    combo(sk, &mut out, play.combo);
+    combo(sk, &mut out, play.combo, play.since_last_hit);
     out
 }
 
@@ -116,6 +123,7 @@ fn score(sk: &SekaiSkin, out: &mut Vec<Piece>, anchor: [f32; 2], play: &Play) {
             rect: [lx - half[0], ly + half[1], lx + half[0], ly - half[1]],
             uv: FULL,
             color: WHITE,
+            additive: false,
         });
         simple(out, sk.get(skin::HUD_MARK), at(x, -0.329_8), 1.0, WHITE);
     }
@@ -132,6 +140,7 @@ fn score(sk: &SekaiSkin, out: &mut Vec<Piece>, anchor: [f32; 2], play: &Play) {
         rect: [bx - half[0], by + half[1], bx + half[0], by - half[1]],
         uv: FULL,
         color: [0.266_7, 0.266_7, 0.4, 1.0],
+        additive: false,
     });
     let rank = THRESHOLDS.iter().filter(|&&t| play.ratio >= t).count();
     if play.score > 0 {
@@ -159,17 +168,27 @@ fn gauge_fill(ratio: f64) -> f32 {
 }
 
 #[expect(clippy::cast_precision_loss, reason = "a combo has at most ten digits")]
-fn combo(sk: &SekaiSkin, out: &mut Vec<Piece>, combo: u32) {
+fn combo(sk: &SekaiSkin, out: &mut Vec<Piece>, combo: u32, since_last_hit: f64) {
     if combo == 0 {
         return;
     }
-    simple(out, sk.get(skin::HUD_COMBO_GLOW), [6.241, 1.513], 1.0, WHITE);
+    let pop = if since_last_hit < 0.085 {
+        1.0 + 0.14 * (1.0 - (since_last_hit / 0.085) as f32)
+    } else {
+        1.0
+    };
+    let glow_a = if since_last_hit < 0.18 {
+        0.75 + 0.25 * (1.0 - (since_last_hit / 0.18) as f32)
+    } else {
+        0.75
+    };
+    simple_ppu_blend(out, sk.get(skin::HUD_COMBO_GLOW), [6.241, 1.513], pop, PPU, [1.0, 1.0, 1.0, glow_a], true);
     simple(out, sk.get(skin::HUD_COMBO), [6.241, 1.513], 1.0, WHITE);
     let text = combo.to_string();
     let count = text.len() as f32;
     for (i, ch) in text.bytes().enumerate() {
-        let x = 6.217 + (i as f32 - (count - 1.0) / 2.0) * COMBO_ADVANCE;
-        simple(out, sk.get(skin::COMBO_DIGITS[usize::from(ch - b'0')]), [x, 0.607], 1.0, WHITE);
+        let x = 6.217 + (i as f32 - (count - 1.0) / 2.0) * COMBO_ADVANCE * pop;
+        simple(out, sk.get(skin::COMBO_DIGITS[usize::from(ch - b'0')]), [x, 0.607], pop, WHITE);
     }
 }
 
@@ -215,6 +234,18 @@ fn simple_ppu(
     ppu: f32,
     color: [f32; 4],
 ) {
+    simple_ppu_blend(out, sprite, at, scale, ppu, color, false);
+}
+
+fn simple_ppu_blend(
+    out: &mut Vec<Piece>,
+    sprite: Option<&Arc<Sprite>>,
+    at: [f32; 2],
+    scale: f32,
+    ppu: f32,
+    color: [f32; 4],
+    additive: bool,
+) {
     let Some(sprite) = sprite else { return };
     let [w, h] = size(sprite).map(|s| s / ppu * scale / 2.0);
     out.push(Piece {
@@ -222,6 +253,7 @@ fn simple_ppu(
         rect: [at[0] - w, at[1] + h, at[0] + w, at[1] - h],
         uv: FULL,
         color,
+        additive,
     });
 }
 
@@ -247,6 +279,7 @@ fn sliced(
                 rect: [x0, top, x1, bottom],
                 uv: [u0, 0.0, u1, 1.0],
                 color,
+                additive: false,
             });
         }
     }
@@ -265,6 +298,7 @@ fn tiled(out: &mut Vec<Piece>, sprite: Option<&Arc<Sprite>>, at: [f32; 2], exten
             rect: [left, top, right, bottom],
             uv: [0.0, 0.0, u, 1.0],
             color: WHITE,
+            additive: false,
         });
         return;
     }
@@ -275,18 +309,21 @@ fn tiled(out: &mut Vec<Piece>, sprite: Option<&Arc<Sprite>>, at: [f32; 2], exten
         rect: [left, top, left + l, bottom],
         uv: [0.0, 0.0, ul, 1.0],
         color: WHITE,
+        additive: false,
     });
     out.push(Piece {
         sprite: Some(Arc::clone(sprite)),
         rect: [left + l, top, right - r, bottom],
         uv: [ul, 0.0, ul + middle, 1.0],
         color: WHITE,
+        additive: false,
     });
     out.push(Piece {
         sprite: Some(Arc::clone(sprite)),
         rect: [right - r, top, right, bottom],
         uv: [1.0 - caps[1] / width, 0.0, 1.0, 1.0],
         color: WHITE,
+        additive: false,
     });
 }
 
@@ -353,7 +390,7 @@ mod tests {
                 }
             }
         };
-        for (sprite, [l, t, r, b], tint) in super::super::stage::backdrop(&sk) {
+        for (sprite, [l, t, r, b], tint) in super::super::stage::backdrop(&sk, None) {
             blit(Some(&sprite), [l / aspect, t, r / aspect, b], [0.0, 0.0, 1.0, 1.0], tint);
         }
         let unit = [HALF_HEIGHT * aspect, HALF_HEIGHT];

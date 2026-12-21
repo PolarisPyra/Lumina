@@ -1285,13 +1285,22 @@ impl Workspace {
             .marks_cache
             .as_ref()
             .map_or_else(|| Rc::new(ScoreTable::build(&scene)), |c| Rc::clone(&c.scores));
+        let jacket = self.doc.jacket_bytes();
         let (time, speed) = (self.preview_time(), self.speed);
         let backdrop: Hsla = gpui::rgb(0x07_070a).into();
         canvas(
             |_, _, _| (),
             move |bounds, (), window, _| {
                 window.paint_quad(fill(bounds, backdrop));
-                preview::paint(umiguri::render::fit_16_9(bounds), &scene, &scores, time, speed, window);
+                preview::paint(
+                    umiguri::render::fit_16_9(bounds),
+                    &scene,
+                    &scores,
+                    jacket.as_deref(),
+                    time,
+                    speed,
+                    window,
+                );
             },
         )
         .size_full()

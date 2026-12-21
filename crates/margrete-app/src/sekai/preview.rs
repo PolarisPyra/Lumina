@@ -2,14 +2,17 @@ use std::sync::Arc;
 
 use super::{hud, skin, stage};
 use gpui::{Bounds, ContentMask, MeshBlend, MeshData, MeshDraw, MeshShade, MeshVertex, MeshWrap, Pixels, Window};
-use margrete_sekai::frame::Surface;
-use margrete_sekai::frame::{self, Options};
+use margrete_sekai::frame::{self, NoteSlice, Options, Surface};
 use margrete_sekai::scene::Scene;
 
+const NOTE_CAP_UV: f32 = 48.0 / 240.0;
+
+#[expect(clippy::too_many_lines, reason = "renders stage, playfield, notes, VFX, and HUD in one mesh pass")]
 pub(crate) fn paint(
     bounds: Bounds<Pixels>,
     scene: &Scene,
     scores: &hud::ScoreTable,
+    jacket_bytes: Option<&[u8]>,
     time: f64,
     speed: f64,
     window: &mut Window,
@@ -22,7 +25,7 @@ pub(crate) fn paint(
     let aspect = w / h;
     let shapes = frame::build(scene, time, Options { aspect, speed });
     let mut data = MeshData { vertices: Vec::with_capacity((shapes.len() + 1) * 6), draws: Vec::new() };
-    let mut draw = |corners: [[f32; 4]; 4], color, sprite: Option<&skin::Sprite>, uv: [[f32; 2]; 4]| {
+    let mut draw = |corners: [[f32; 4]; 4], color, sprite: Option<&skin::Sprite>, uv: [[f32; 2]; 4], blend: MeshBlend| {
         let texture = sprite.map(skin::Sprite::texture);
         let Ok(first) = u32::try_from(data.vertices.len()) else { return };
         for i in [0, 1, 2, 1, 3, 2] {
@@ -35,6 +38,7 @@ pub(crate) fn paint(
         }
         if let Some(last) = data.draws.last_mut()
             && last.texture.as_ref().map(|t| t.id()) == texture.as_ref().map(|t| t.id())
+            && last.blend == blend
         {
             last.count += 6;
             return;
@@ -44,19 +48,20 @@ pub(crate) fn paint(
             count: 6,
             shade: if texture.is_some() { MeshShade::TexturedLinear } else { MeshShade::Solid },
             texture,
-            blend: MeshBlend::Alpha,
+            blend,
             cover: false,
             wrap: [MeshWrap::Clamp; 2],
             max_lod: sprite.map_or(0, skin::Sprite::max_lod),
         });
     };
-    for (sprite, [left, top, right, bottom], tint) in stage::backdrop(&sk) {
+    for (sprite, [left, top, right, bottom], tint) in stage::backdrop(&sk, jacket_bytes) {
         let point = |x: f32, y: f32| [x / aspect as f32, y, 0.0, 1.0];
         draw(
             [point(left, bottom), point(right, bottom), point(left, top), point(right, top)],
             tint,
             Some(&sprite),
             FULL,
+            MeshBlend::Alpha,
         );
     }
     for shape in shapes {
@@ -65,28 +70,58 @@ pub(crate) fn paint(
             Surface::HitRing(_) => sk.get(skin::RING).map(Arc::as_ref),
             Surface::HitFlash => sk.get(skin::FLASH).map(Arc::as_ref),
             Surface::Perfect => sk.get(skin::PERFECT).map(Arc::as_ref),
-            Surface::Solid => None,
+            Surface::Solid | Surface::LaneFlash => None,
             Surface::Lane => sk.get(skin::LANE).map(Arc::as_ref),
             Surface::Divisions => sk.get(skin::DIVISIONS).map(Arc::as_ref),
             Surface::Judge => sk.get(skin::JUDGE).map(Arc::as_ref),
-            Surface::Note(ty) => sk.body(ty).map(Arc::as_ref),
-            Surface::Arrow { critical } => sk.arrow(critical).map(Arc::as_ref),
+            Surface::Connector { critical, .. } => sk.long_line(critical).map(Arc::as_ref),
+            Surface::SimLine => sk.get(skin::SIM_LINE).map(Arc::as_ref),
+            Surface::SlideSustain { frame, .. } => sk.trace_eff(frame).map(Arc::as_ref),
+            Surface::Note { ty, slice } => {
+                if slice == NoteSlice::Full {
+                    sk.tick_diamond(ty).map(Arc::as_ref)
+                } else {
+                    sk.body(ty).map(Arc::as_ref)
+                }
+            }
+            Surface::Arrow { critical, lean, .. } => sk.arrow_for(critical, lean != 0).map(Arc::as_ref),
         };
-        let color = if sprite.is_some() && !matches!(shape.surface, Surface::HitRing(_) | Surface::HitFlash) {
+        let keep_tint = matches!(
+            shape.surface,
+            Surface::HitRing(_)
+                | Surface::HitFlash
+                | Surface::LaneFlash
+                | Surface::SlideSustain { .. }
+                | Surface::Connector { tinted: true, .. }
+        );
+        let color = if sprite.is_some() && !keep_tint {
             [1.0, 1.0, 1.0, shape.color[3]]
         } else {
             shape.color
+        };
+        let blend = match shape.surface {
+            Surface::HitRing(_)
+            | Surface::HitFlash
+            | Surface::LaneFlash
+            | Surface::SlideSustain { .. }
+            | Surface::SimLine => MeshBlend::Additive,
+            _ => MeshBlend::Alpha,
         };
         let corners = [quad.bl, quad.br, quad.tl, quad.tr].map(|v| [(v.x / aspect) as f32, v.y as f32, 0.0, 1.0]);
         match shape.surface {
             Surface::HitRing(index) => {
                 let x = f32::from(index % 4) * 0.25;
                 let y = f32::from(index / 4) * 0.25;
-                draw(corners, color, sprite, region(x, x + 0.25, x, x + 0.25, y, y + 0.25));
+                let uv = region(x, x + 0.25, x, x + 0.25, y, y + 0.25);
+                draw(corners, color, sprite, uv, blend);
+                if let Some(ring2) = sk.get(skin::RING_2) {
+                    let c2 = [color[0], color[1], color[2], color[3] * 0.55];
+                    draw(corners, c2, Some(ring2), uv, blend);
+                }
             }
             Surface::Lane | Surface::Divisions => {
                 for (strip, uv) in lane_strips(corners) {
-                    draw(strip, color, sprite, uv);
+                    draw(strip, color, sprite, uv, blend);
                 }
             }
             Surface::Judge => draw(
@@ -94,8 +129,23 @@ pub(crate) fn paint(
                 color,
                 sprite,
                 region(12.0 / 1608.0, 1596.0 / 1608.0, 77.0 / 1608.0, 1531.0 / 1608.0, 17.0 / 114.0, 97.0 / 114.0),
+                blend,
             ),
-            _ => draw(corners, color, sprite, FULL),
+            Surface::Note { slice, .. } => {
+                let uv = match slice {
+                    NoteSlice::Full => FULL,
+                    NoteSlice::Left => region(0.0, NOTE_CAP_UV, 0.0, NOTE_CAP_UV, 0.0, 1.0),
+                    NoteSlice::Middle => region(NOTE_CAP_UV, 1.0 - NOTE_CAP_UV, NOTE_CAP_UV, 1.0 - NOTE_CAP_UV, 0.0, 1.0),
+                    NoteSlice::Right => region(1.0 - NOTE_CAP_UV, 1.0, 1.0 - NOTE_CAP_UV, 1.0, 0.0, 1.0),
+                };
+                draw(corners, color, sprite, uv, blend);
+            }
+            Surface::Arrow { lean, down, .. } => {
+                let (u0, u1) = if lean > 0 { (1.0, 0.0) } else { (0.0, 1.0) };
+                let (v0, v1) = if down { (1.0, 0.0) } else { (0.0, 1.0) };
+                draw(corners, color, sprite, region(u0, u1, u0, u1, v0, v1), blend);
+            }
+            _ => draw(corners, color, sprite, FULL, blend),
         }
     }
     let unit = [hud::HALF_HEIGHT * aspect as f32, hud::HALF_HEIGHT];
@@ -108,6 +158,7 @@ pub(crate) fn paint(
             piece.color,
             piece.sprite.as_deref(),
             region(u0, u1, u0, u1, v0, v1),
+            if piece.additive { MeshBlend::Additive } else { MeshBlend::Alpha },
         );
     }
     window.with_content_mask(Some(ContentMask { bounds }), |window| window.paint_mesh(bounds, Arc::new(data)));
