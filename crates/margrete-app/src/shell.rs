@@ -6487,6 +6487,21 @@ mod tests {
             .join(format!("../../target/test_read_chart_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
 
+        let verify_autoplay = |label: &str, chart: &margrete_model::Chart| {
+            let compiled = umiguri::CompiledChart::compile(chart, false, true);
+            let mut engine = umiguri::GameEngine::new(&compiled);
+            let settings = umiguri::UmiguriSettings::default();
+            let input = umiguri::InputState::default();
+            let end_time = compiled.prefix_max_end_time.last().copied().unwrap_or(0.0) + 1.0;
+            let mut t = -0.1;
+            while t <= end_time {
+                let _ = engine.update(&compiled, t, 1.0 / 60.0, &input, &settings, true);
+                t += 1.0 / 60.0;
+            }
+            assert_eq!(engine.summary.miss, 0, "{label} had misses");
+            assert_eq!(engine.summary.score, 1_010_000, "{label} did not score 1,010,000 AJ");
+        };
+
         // 1. CHUNITHM `.c2s`
         let c2s_path = dir.join("test.c2s");
         std::fs::write(
@@ -6497,6 +6512,7 @@ mod tests {
         let (c2s_chart, imported) = read_chart(&c2s_path).expect("read .c2s");
         assert!(imported);
         assert_eq!(c2s_chart.notes.len(), 1);
+        verify_autoplay(".c2s", &c2s_chart);
 
         // 2. SUS `.sus`
         let sus_path = dir.join("test.sus");
@@ -6504,6 +6520,7 @@ mod tests {
         let (sus_chart, imported) = read_chart(&sus_path).expect("read .sus");
         assert!(imported);
         assert_eq!(sus_chart.notes.len(), 1);
+        verify_autoplay(".sus", &sus_chart);
 
         // 3. Margrete `.mgcf`
         let mgcf_path = dir.join("test.mgcf");
@@ -6511,6 +6528,7 @@ mod tests {
         let (mgcf_chart, imported) = read_chart(&mgcf_path).expect("read .mgcf");
         assert!(imported);
         assert_eq!(mgcf_chart.notes.len(), 1);
+        verify_autoplay(".mgcf", &mgcf_chart);
 
         // 4. UMIGURI `.ugc`
         let ugc_path = dir.join("test.ugc");
@@ -6518,6 +6536,7 @@ mod tests {
         let (ugc_chart, imported) = read_chart(&ugc_path).expect("read .ugc");
         assert!(imported);
         assert_eq!(ugc_chart.notes.len(), 1);
+        verify_autoplay(".ugc", &ugc_chart);
 
         // 5. Native `.mgxc`
         let mgxc_path = dir.join("test.mgxc");
@@ -6525,6 +6544,7 @@ mod tests {
         let (mgxc_chart, imported) = read_chart(&mgxc_path).expect("read .mgxc");
         assert!(!imported);
         assert_eq!(mgxc_chart.notes.len(), 1);
+        verify_autoplay(".mgxc", &mgxc_chart);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

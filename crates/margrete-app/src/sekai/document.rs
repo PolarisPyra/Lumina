@@ -414,12 +414,14 @@ mod tests {
         std::fs::write(&usc_path, usc_json).unwrap();
         let doc = Document::open(&usc_path).expect("parse .usc");
         assert!(doc.chart().entities().len() >= 5);
+        assert_ne!(doc.scene().notes.len(), 0, ".usc scene must contain playable notes");
 
         // 2. Sonolus `.json` & `.gz`
         let json_path = dir.join("level.json");
-        let mut base_doc = Document::new();
+        let mut base_doc = doc;
         base_doc.save_to(&json_path).unwrap();
-        assert!(Document::open(&json_path).is_ok());
+        let json_doc = Document::open(&json_path).expect("open .json");
+        assert_ne!(json_doc.scene().notes.len(), 0, ".json scene must contain playable notes");
 
         let gz_path = dir.join("LevelData.gz");
         let raw_json = std::fs::read(&json_path).unwrap();
@@ -427,7 +429,8 @@ mod tests {
         gz_enc.write_all(&raw_json).unwrap();
         let gz_bytes = gz_enc.finish().unwrap();
         std::fs::write(&gz_path, &gz_bytes).unwrap();
-        assert!(Document::open(&gz_path).is_ok());
+        let gz_doc = Document::open(&gz_path).expect("open .gz");
+        assert_ne!(gz_doc.scene().notes.len(), 0, ".gz scene must contain playable notes");
 
         // 3. Sonolus `.scp` ZIP package containing `sonolus/levels/demo/data` (gzipped LevelData)
         let entry_name = b"sonolus/levels/demo/data";
@@ -446,7 +449,8 @@ mod tests {
         zip.extend_from_slice(&gz_bytes);
         let scp_path = dir.join("pack.scp");
         std::fs::write(&scp_path, &zip).unwrap();
-        assert!(Document::open(&scp_path).is_ok());
+        let scp_doc = Document::open(&scp_path).expect("open .scp");
+        assert_ne!(scp_doc.scene().notes.len(), 0, ".scp scene must contain playable notes");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
