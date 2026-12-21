@@ -1005,7 +1005,9 @@ pub(crate) fn paint_chunithm_hud(
         (settings.scroll_speed_f64() as f32).to_bits().hash(&mut h);
         settings.is_sonic().hash(&mut h);
         settings.mirror.hash(&mut h);
+        engine.summary.combo.hash(&mut h);
         engine.summary.max_combo.hash(&mut h);
+        engine.summary.total_notes.hash(&mut h);
         score.hash(&mut h);
         engine.summary.justice_critical.hash(&mut h);
         engine.summary.justice.hash(&mut h);
@@ -1072,7 +1074,9 @@ pub(crate) fn paint_chunithm_hud(
             scroll_speed: settings.scroll_speed_f64() as f32,
             is_sonic: settings.is_sonic(),
             mirror: settings.mirror,
+            current_combo: engine.summary.combo as u32,
             max_combo: engine.summary.max_combo as u32,
+            total_notes: engine.summary.total_notes as u32,
             score,
             justice_critical: engine.summary.justice_critical as u32,
             justice: engine.summary.justice as u32,

@@ -44,7 +44,9 @@ pub struct ChunithmHudState<'a> {
     pub is_sonic: bool,
     pub mirror: bool,
     /// Live gameplay counters.
+    pub current_combo: u32,
     pub max_combo: u32,
+    pub total_notes: u32,
     pub score: u32,
     pub justice_critical: u32,
     pub justice: u32,
@@ -629,8 +631,13 @@ impl ChunithmSurfRideHud {
             && let Some((scene, layer)) = p01.find_layer("L_Playing_Avatar")
         {
             let mut ov = SurfRideOverrides::default();
+            let av_layer = p01.find_layer("L_Common_Avatar_00").map(|(_, l)| l);
+            let miss_max_f = av_layer.map_or(60.0, |l| anim_max_frame(l, "017_Miss_00").max(1.0));
+            let miss_dur = miss_max_f / 60.0;
             let (avatar_motion, avatar_frame) = if let Some(finish_age) = state.song_finish_age {
-                let anim = if state.is_all_justice {
+                let anim = if state.is_all_justice_critical {
+                    "034_Play_08"
+                } else if state.is_all_justice {
                     "026_AJ_00"
                 } else if state.is_full_combo {
                     "027_FC_00"
@@ -639,55 +646,44 @@ impl ChunithmSurfRideHud {
                 } else {
                     "029_Failure_00"
                 };
-                let frame = p01.find_layer("L_Common_Avatar_00").map_or(0.0, |(_, av_layer)| {
-                    let max_f = anim_max_frame(av_layer, anim).max(1.0);
-                    if anim == "002_Joy_00" {
-                        (finish_age * 60.0).rem_euclid(max_f)
-                    } else {
-                        (finish_age * 60.0).min(max_f)
-                    }
-                });
+                let frame = if anim == "002_Joy_00" {
+                    av_layer.map_or(0.0, |l| loop_anim_frame(l, anim, finish_age))
+                } else {
+                    (finish_age * 60.0).max(0.0)
+                };
                 (anim, frame)
-            } else if !state.playing || state.song_time < 0.0 {
+            } else if !state.playing {
                 let anim = "001_Default_loop";
-                let frame = p01
-                    .find_layer("L_Common_Avatar_00")
-                    .map_or(0.0, |(_, av_layer)| loop_anim_frame(av_layer, anim, state.anim_time));
+                let frame = av_layer.map_or(0.0, |l| loop_anim_frame(l, anim, state.anim_time));
                 (anim, frame)
-            } else if state.song_time < 0.85 && state.last_hit_age > 1.5 {
-                let anim = "019_Play_Start_00";
-                let frame = p01.find_layer("L_Common_Avatar_00").map_or(0.0, |(_, av_layer)| {
-                    (state.song_time * 60.0).min(anim_max_frame(av_layer, anim).max(1.0))
-                });
-                (anim, frame)
-            } else if state.last_miss_age < 1.0 {
-                let anim = "017_Miss_00";
-                let frame = p01.find_layer("L_Common_Avatar_00").map_or(0.0, |(_, av_layer)| {
-                    (state.last_miss_age * 60.0).min(anim_max_frame(av_layer, anim).max(1.0))
-                });
-                (anim, frame)
-            } else if state.last_hit_age > 1.5 {
-                let anim = "001_Default_loop";
-                let frame = p01
-                    .find_layer("L_Common_Avatar_00")
-                    .map_or(0.0, |(_, av_layer)| loop_anim_frame(av_layer, anim, state.anim_time));
-                (anim, frame)
+            } else if state.song_time < 0.0 {
+                let intro_f = (state.song_time + 2.2) * 60.0;
+                let start_max = av_layer.map_or(50.0, |l| anim_max_frame(l, "019_Play_Start_00").max(1.0));
+                if intro_f >= 0.0 && intro_f < start_max {
+                    ("019_Play_Start_00", intro_f)
+                } else {
+                    let anim = "001_Default_loop";
+                    let frame = av_layer.map_or(0.0, |l| loop_anim_frame(l, anim, state.anim_time));
+                    (anim, frame)
+                }
+            } else if state.miss > 0 && state.last_miss_age < miss_dur {
+                ("017_Miss_00", (state.last_miss_age * 60.0).clamp(0.0, miss_max_f))
             } else {
-                // Authentic CHUNITHM score-tier gameplay glow/aura states:
-                // <500k: normal play (`030_Play_04`), >=500k: white aura (`008_Play_00`),
-                // >=900k: gold/orange pulsing aura (`013_Play_01`), >=975k (S+): gold aura + lightning (`014_Play_02`).
-                let anim = if state.score >= 975_000 {
+                let combo_pct = if state.total_notes > 0 {
+                    (u64::from(state.current_combo) * 100) / u64::from(state.total_notes)
+                } else {
+                    0
+                };
+                let anim = if combo_pct >= 75 {
                     "014_Play_02"
-                } else if state.score >= 900_000 {
+                } else if combo_pct >= 50 {
                     "013_Play_01"
-                } else if state.score >= 500_000 {
+                } else if combo_pct >= 25 {
                     "008_Play_00"
                 } else {
                     "030_Play_04"
                 };
-                let frame = p01
-                    .find_layer("L_Common_Avatar_00")
-                    .map_or(0.0, |(_, av_layer)| loop_anim_frame(av_layer, anim, state.anim_time));
+                let frame = av_layer.map_or(0.0, |l| loop_anim_frame(l, anim, state.anim_time));
                 (anim, frame)
             };
             ov.ref_anims.insert("LINK_ref_Avatar".into(), (avatar_motion.into(), avatar_frame));
