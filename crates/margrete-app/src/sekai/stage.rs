@@ -1,62 +1,48 @@
-//! The 2D stage behind the playfield, laid out as the game's `Background2DView` prefab lays it
-//! out: the jacket in tilted windows, each cut to its frame by a sprite mask and seen through the
-//! prefab's perspective camera, composited once into one image.
-
-// Rust guideline compliant 2026-12-19
-
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 
-use super::skin::{self, Sprite};
+use super::skin::{self, SekaiSkin, Sprite};
 use image::{Rgba, RgbaImage};
 
-/// How far the camera sits in front of the sprites' plane, in world units.
 const DISTANCE: f32 = 10.0;
-/// The tangent of half the camera's 42° vertical field of view.
 const TAN_HALF_FOV: f32 = 0.383_864;
-/// World units per view unit on the sprites' plane: the view spans -1 to 1 high, as the
-/// playfield's does.
 const PLANE: f32 = DISTANCE * TAN_HALF_FOV;
-/// Pixels per world unit of the 2D-mode window sprites.
 const WINDOW_PPU: f32 = 108.0;
-/// Pixels per world unit of the backdrop and the floor.
 const BACKDROP_PPU: f32 = 87.771_43;
-/// The height every window sits above the prefab's origin.
 const RISE: f32 = 0.9;
-/// The view rectangle the windows cover, as left, top, right and bottom.
 const VIEW: [f32; 4] = [-1.0, 1.2, 1.0, -1.3];
-/// Texels of the composited windows per view unit.
 const TEXELS_PER_VIEW: f32 = 512.0;
-/// The rotation that leaves a sprite facing the camera.
 const FACING: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
-/// The stage's layers back to front, as each sprite, its view rectangle (left, top, right,
-/// bottom) and its tint.
-pub(super) fn backdrop() -> [(&'static Sprite, [f32; 4], [f32; 4]); 3] {
+pub(super) fn backdrop(sk: &SekaiSkin) -> Vec<(Arc<Sprite>, [f32; 4], [f32; 4])> {
     let backdrop = [2048.0 / BACKDROP_PPU * 0.75, 2048.0 / BACKDROP_PPU * 0.75];
     let floor = [2048.0 / BACKDROP_PPU * 0.75, 390.0 / BACKDROP_PPU * 0.75];
-    [
-        // The 2D mode's stock backdrop, `live/2dmode/background/default`, drawn as the game draws it.
-        (&skin::BACKGROUND, flat([0.0, 0.0], backdrop), [1.0; 4]),
-        (&skin::STAGE, VIEW, [1.0; 4]),
-        (&skin::FLOOR, flat([0.0, -3.91], floor), [1.0; 4]),
-    ]
+    let mut out = Vec::with_capacity(3);
+    if let Some(bg) = sk.get(skin::BACKGROUND) {
+        out.push((Arc::clone(bg), flat([0.0, 0.0], backdrop), [1.0; 4]));
+    }
+    if let Some(st) = sk.stage() {
+        out.push((Arc::clone(st), VIEW, [1.0; 4]));
+    }
+    if let Some(fl) = sk.get(skin::FLOOR) {
+        out.push((Arc::clone(fl), flat([0.0, -3.91], floor), [1.0; 4]));
+    }
+    out
 }
 
-/// The view rectangle of a sprite facing the camera on the sprites' plane.
 fn flat(centre: [f32; 2], size: [f32; 2]) -> [f32; 4] {
     let [x, y] = centre.map(|c| c / PLANE);
     let [w, h] = size.map(|s| s / PLANE / 2.0);
     [x - w, y + h, x + w, y - h]
 }
 
-/// The windows over a clear background: each texel is the camera ray through it, met with every
-/// layer and mask the way the game's sprite renderer draws them.
 #[expect(clippy::cast_precision_loss, reason = "texel indices are far below 2^24")]
-pub(super) fn bake() -> RgbaImage {
-    let (masks, layers) = (masks(), layers());
+pub(super) fn bake(sk: &SekaiSkin) -> Option<RgbaImage> {
+    let masks = masks(sk)?;
+    let layers = layers(sk)?;
     let [left, top, right, bottom] = VIEW;
     let (width, height) = ((right - left) * TEXELS_PER_VIEW, (top - bottom) * TEXELS_PER_VIEW);
-    RgbaImage::from_fn(width as u32, height as u32, |x, y| {
+    Some(RgbaImage::from_fn(width as u32, height as u32, |x, y| {
         let view = [left + (x as f32 + 0.5) / TEXELS_PER_VIEW, top - (y as f32 + 0.5) / TEXELS_PER_VIEW];
         let ray = [view[0] * TAN_HALF_FOV, view[1] * TAN_HALF_FOV, 1.0];
         let mut out = [0.0_f32; 4];
@@ -76,25 +62,21 @@ pub(super) fn bake() -> RgbaImage {
             out[3] = alpha;
         }
         Rgba(out.map(|c| (c * 255.0).round() as u8))
-    })
+    }))
 }
 
-/// A sprite placed in the world: its texture region over a rectangle, moved, scaled and turned.
-struct Quad {
-    sprite: &'static Sprite,
-    /// The texture region drawn, as left, top, right and bottom in 0 to 1.
+struct Quad<'a> {
+    sprite: &'a Sprite,
     uv: [f32; 4],
     centre: [f32; 3],
-    /// The quad's right and up edges, each divided by the squared length of the quad along it,
-    /// so a point's dot product with one is its offset from the centre in quad widths or heights.
     across: [f32; 3],
     up: [f32; 3],
     normal: [f32; 3],
 }
 
-impl Quad {
+impl<'a> Quad<'a> {
     fn new(
-        sprite: &'static Sprite,
+        sprite: &'a Sprite,
         uv: [f32; 4],
         size: [f32; 2],
         centre: [f32; 3],
@@ -118,24 +100,21 @@ impl Quad {
         }
     }
 
-    /// A 2D-mode window sprite facing the camera, at its own size.
     #[expect(clippy::cast_precision_loss, reason = "texture sizes are far below 2^24")]
-    fn window(sprite: &'static Sprite, centre: [f32; 3], scale: [f32; 2]) -> Self {
+    fn window(sprite: &'a Sprite, centre: [f32; 3], scale: [f32; 2]) -> Self {
         let (width, height) = sprite.pixels().dimensions();
         let size = [width as f32 / WINDOW_PPU, height as f32 / WINDOW_PPU];
         Self::new(sprite, [0.0, 0.0, 1.0, 1.0], size, centre, scale, FACING)
     }
 
-    /// The jacket `size` units square, turned by `turn`, upside down when `flip`.
     #[expect(clippy::cast_precision_loss, reason = "texture sizes are far below 2^24")]
-    fn jacket(size: f32, centre: [f32; 3], scale: [f32; 2], turn: [f32; 4], flip: bool) -> Self {
-        let (width, height) = skin::ART.pixels().dimensions();
-        let inset = (width - height) as f32 / 2.0 / width as f32;
+    fn jacket(art: &'a Sprite, size: f32, centre: [f32; 3], scale: [f32; 2], turn: [f32; 4], flip: bool) -> Self {
+        let (width, height) = art.pixels().dimensions();
+        let inset = if width > height { (width - height) as f32 / 2.0 / width as f32 } else { 0.0 };
         let (top, bottom) = if flip { (1.0, 0.0) } else { (0.0, 1.0) };
-        Self::new(&skin::ART, [inset, top, 1.0 - inset, bottom], [size, size], centre, scale, turn)
+        Self::new(art, [inset, top, 1.0 - inset, bottom], [size, size], centre, scale, turn)
     }
 
-    /// The texel the camera ray `ray` meets, if it meets the quad.
     fn sample(&self, ray: [f32; 3]) -> Option<[f32; 4]> {
         let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
         let camera = [0.0, 0.0, -DISTANCE];
@@ -150,7 +129,6 @@ impl Quad {
     }
 }
 
-/// The texel of `image` at (`u`, `v`), from the top left, blended from its four nearest.
 #[expect(clippy::cast_precision_loss, reason = "texture sizes are far below 2^24")]
 fn bilinear(image: &RgbaImage, u: f32, v: f32) -> [f32; 4] {
     let (width, height) = image.dimensions();
@@ -164,86 +142,84 @@ fn bilinear(image: &RgbaImage, u: f32, v: f32) -> [f32; 4] {
     std::array::from_fn(|i| (nw[i] * (1.0 - fx) + ne[i] * fx) * (1.0 - fy) + (sw[i] * (1.0 - fx) + se[i] * fx) * fy)
 }
 
-/// A sprite mask: renderers in `orders` that draw inside masks show only where its alpha
-/// passes `cutoff`.
-struct Mask {
-    quad: Quad,
+struct Mask<'a> {
+    quad: Quad<'a>,
     cutoff: f32,
     orders: RangeInclusive<u8>,
 }
 
-impl Mask {
+impl Mask<'_> {
     fn covers(&self, ray: [f32; 3]) -> bool {
         self.quad.sample(ray).is_some_and(|texel| texel[3] > self.cutoff)
     }
 }
 
-/// A drawn sprite, in its sorting order, tinted and perhaps cut by the masks over that order.
-struct Layer {
-    quad: Quad,
+struct Layer<'a> {
+    quad: Quad<'a>,
     tint: [f32; 4],
     order: u8,
     masked: bool,
 }
 
-fn masks() -> [Mask; 6] {
-    let mask = |sprite: &'static Sprite, centre, scale, cutoff, orders| Mask {
+fn masks<'a>(sk: &'a SekaiSkin) -> Option<[Mask<'a>; 6]> {
+    let mask = |sprite: &'a Sprite, centre, scale, cutoff, orders| Mask {
         quad: Quad::window(sprite, centre, scale),
         cutoff,
         orders,
     };
-    [
-        mask(&skin::SCREEN_MASK, [0.002, 0.526, 0.0], [0.75, 0.75], 0.2, 2..=12),
-        mask(&skin::REFLECTION_MASK, [0.002, -3.201, 0.0], [0.753, 0.75], 0.2, 10..=11),
-        mask(&skin::LEFT, [-2.483, 0.13, 0.0], [0.75, 0.75], 0.145, 3..=4),
-        mask(&skin::LEFT_MIRROR, [-2.403, -2.839, 0.0], [0.75, 0.75], 0.058, 3..=4),
-        mask(&skin::RIGHT_MASK, [2.415, 1.985, 0.0], [0.75, 0.75], 0.2, 3..=4),
-        mask(&skin::RIGHT_MIRROR_MASK, [2.221, -4.462, 0.001], [0.75, 0.75], 0.2, 3..=4),
-    ]
+    Some([
+        mask(sk.get(skin::SCREEN_MASK)?, [0.002, 0.526, 0.0], [0.75, 0.75], 0.2, 2..=12),
+        mask(sk.get(skin::REFLECTION_MASK)?, [0.002, -3.201, 0.0], [0.753, 0.75], 0.2, 10..=11),
+        mask(sk.get(skin::LEFT)?, [-2.483, 0.13, 0.0], [0.75, 0.75], 0.145, 3..=4),
+        mask(sk.get(skin::LEFT_MIRROR)?, [-2.403, -2.839, 0.0], [0.75, 0.75], 0.058, 3..=4),
+        mask(sk.get(skin::RIGHT_MASK)?, [2.415, 1.985, 0.0], [0.75, 0.75], 0.2, 3..=4),
+        mask(sk.get(skin::RIGHT_MIRROR_MASK)?, [2.221, -4.462, 0.001], [0.75, 0.75], 0.2, 3..=4),
+    ])
 }
 
-fn layers() -> [Layer; 14] {
+fn layers(sk: &SekaiSkin) -> Option<[Layer<'_>; 14]> {
+    let art = sk.get(skin::ART)?;
     let layer = |quad, alpha, order, masked| Layer { quad, tint: [1.0, 1.0, 1.0, alpha], order, masked };
     let grey = 0.77;
-    [
+    Some([
         layer(
-            Quad::jacket(7.4, [-1.0, 0.34, -0.32], [0.65, 0.65], [-0.035, -0.071, 0.033, 0.996], false),
+            Quad::jacket(art, 7.4, [-1.0, 0.34, -0.32], [0.65, 0.65], [-0.035, -0.071, 0.033, 0.996], false),
             0.5,
             3,
             true,
         ),
         layer(
-            Quad::jacket(7.4, [-0.96, -2.8, 0.13], [0.66, 0.61], [-0.034, -0.072, 0.014, 0.997], true),
+            Quad::jacket(art, 7.4, [-0.96, -2.8, 0.13], [0.66, 0.61], [-0.034, -0.072, 0.014, 0.997], true),
             0.28,
             3,
             true,
         ),
         layer(
-            Quad::jacket(7.4, [1.3, 1.44, -0.14], [0.478, 0.478], [-0.115, 0.128, -0.003, 0.985], false),
+            Quad::jacket(art, 7.4, [1.3, 1.44, -0.14], [0.478, 0.478], [-0.115, 0.128, -0.003, 0.985], false),
             0.57,
             3,
             true,
         ),
         layer(
-            Quad::jacket(7.4, [1.15, -3.86, 0.31], [0.531, 0.531], [0.11, 0.132, -0.032, 0.985], true),
+            Quad::jacket(art, 7.4, [1.15, -3.86, 0.31], [0.531, 0.531], [0.11, 0.132, -0.032, 0.985], true),
             0.28,
             3,
             true,
         ),
-        layer(Quad::window(&skin::LEFT, [-2.483, 0.13, 0.0], [0.75, 0.75]), 0.5, 4, false),
-        layer(Quad::window(&skin::LEFT_MIRROR, [-2.403, -2.839, 0.0], [0.75, 0.75]), 0.42, 4, false),
-        layer(Quad::window(&skin::RIGHT, [2.415, 1.985, 0.0], [0.75, 0.75]), 1.0, 4, false),
-        layer(Quad::window(&skin::RIGHT_MIRROR, [2.221, -4.462, 0.001], [0.75, 0.75]), 0.23, 4, false),
-        layer(Quad::window(&skin::WINDOW_MIRROR, [0.0, -3.108, 0.0], [0.749, 0.748]), 0.4, 8, false),
-        layer(Quad::window(&skin::WINDOW, [0.0, 0.67, 0.0], [0.749, 0.748]), 1.0, 9, false),
-        layer(Quad::jacket(7.4, [0.0, -3.5, 1.46], [0.5, 0.474], [0.997, 0.0, 0.0, 0.081], false), 0.6, 10, true),
-        layer(Quad::jacket(6.85, [0.0, 0.49, 0.0], [0.455, 0.437], [-0.083, 0.0, 0.0, 0.997], false), 1.0, 10, true),
+        layer(Quad::window(sk.get(skin::LEFT)?, [-2.483, 0.13, 0.0], [0.75, 0.75]), 0.5, 4, false),
+        layer(Quad::window(sk.get(skin::LEFT_MIRROR)?, [-2.403, -2.839, 0.0], [0.75, 0.75]), 0.42, 4, false),
+        layer(Quad::window(sk.get(skin::RIGHT)?, [2.415, 1.985, 0.0], [0.75, 0.75]), 1.0, 4, false),
+        layer(Quad::window(sk.get(skin::RIGHT_MIRROR)?, [2.221, -4.462, 0.001], [0.75, 0.75]), 0.23, 4, false),
+        layer(Quad::window(sk.get(skin::WINDOW_MIRROR)?, [0.0, -3.108, 0.0], [0.749, 0.748]), 0.4, 8, false),
+        layer(Quad::window(sk.get(skin::WINDOW)?, [0.0, 0.67, 0.0], [0.749, 0.748]), 1.0, 9, false),
+        layer(Quad::jacket(art, 7.4, [0.0, -3.5, 1.46], [0.5, 0.474], [0.997, 0.0, 0.0, 0.081], false), 0.6, 10, true),
+        layer(Quad::jacket(art, 6.85, [0.0, 0.49, 0.0], [0.455, 0.437], [-0.083, 0.0, 0.0, 0.997], false), 1.0, 10, true),
         Layer {
-            quad: Quad::window(&skin::REFLECTION, [0.005, -3.192, 0.0], [0.757, 0.75]),
+            quad: Quad::window(sk.get(skin::REFLECTION)?, [0.005, -3.192, 0.0], [0.757, 0.75]),
             tint: [grey, grey, grey, 1.0],
             order: 11,
             masked: false,
         },
-        layer(Quad::window(&skin::SCREEN, [0.002, 0.526, 0.0], [0.752, 0.752]), 1.0, 11, true),
-    ]
+        layer(Quad::window(sk.get(skin::SCREEN)?, [0.002, 0.526, 0.0], [0.752, 0.752]), 1.0, 11, true),
+    ])
 }

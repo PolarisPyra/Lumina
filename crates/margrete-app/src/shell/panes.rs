@@ -1727,11 +1727,7 @@ impl Shell {
         let result_overlay = self.settings.umiguri.show_result_overlay.then(|| {
             let pane = self.panes.umiguri.borrow();
             let s = pane.engine.summary;
-            let has_native_srd_result = self.settings.umiguri.skin_mode == umiguri::SkinMode::ChunithmData
-                && umiguri::chunithm_fs::get_or_load_pack(&self.settings.umiguri.chunithm_data_dir)
-                    .and_then(|p| p.hud())
-                    .is_some_and(|h| h.has_result_srd());
-            if has_native_srd_result {
+            if self.settings.umiguri.skin_mode == umiguri::SkinMode::ChunithmData {
                 return (s.total_notes > 0 && s.judged >= s.total_notes && pane.engine.song_finish_age.is_some_and(|a| a >= 2.5)).then(|| {
                     div()
                         .absolute()

@@ -322,8 +322,12 @@ fn paint_events(p: &mut Painter<'_, '_>, marks: &Marks, r: f64) {
 pub(crate) fn paint_glyph(bounds: Bounds<Pixels>, ty: NoteType, window: &mut Window, cx: &mut App) {
     let (width, height) =
         (f64::from(f32::from(bounds.size.width)) / GLYPH_SCALE, f64::from(f32::from(bounds.size.height)) / GLYPH_SCALE);
-    // A flick's body sits lower, so the body and its arrow are centred together.
-    let rise = if ty.action.is_flick() { arrow_sprite(ty).aspect() * ARROW_WIDTH / 2.0 } else { 0.0 };
+    let sk = skin::current();
+    let rise = if ty.action.is_flick() {
+        sk.arrow(ty.critical).map_or(0.0, |a| a.aspect() * ARROW_WIDTH / 2.0)
+    } else {
+        0.0
+    };
     let grid = Grid {
         bottom: 0.0,
         beat_px: 1.0,
@@ -440,7 +444,8 @@ fn paint_note(p: &mut Painter<'_, '_>, grid: &Grid, ty: NoteType, beat: f64, lan
     let border = s.selected.then(|| bgr(palette::HIGHLIGHT));
     let (x0, x1) = (grid.x(lane - size), grid.x(lane + size));
     let xc = grid.x(lane);
-    let sprite = skin::body(ty).filter(|_| s.style.is_none());
+    let sk = skin::current();
+    let sprite = sk.body(ty).filter(|_| s.style.is_none());
     match ty.action {
         Action::Tick | Action::HiddenTick | Action::HiddenDamageTick => {
             let h = NOTE_HALF + 1.0;
@@ -468,8 +473,9 @@ fn paint_note(p: &mut Painter<'_, '_>, grid: &Grid, ty: NoteType, beat: f64, lan
             } else {
                 p.note_box(x0 + 1.0, y - h, x1 - 1.0, y + h, c, border);
             }
-            if action.is_flick() && s.direction == 0 && s.style.is_none() {
-                let arrow = arrow_sprite(ty);
+            if action.is_flick() && s.direction == 0 && s.style.is_none()
+                && let Some(arrow) = sk.arrow(ty.critical)
+            {
                 let half = ARROW_WIDTH / 2.0;
                 p.sprite(arrow, [xc - half, y - h - arrow.aspect() * ARROW_WIDTH, xc + half, y - h], s.alpha);
             } else if action.is_flick() {
@@ -477,10 +483,6 @@ fn paint_note(p: &mut Painter<'_, '_>, grid: &Grid, ty: NoteType, beat: f64, lan
             }
         }
     }
-}
-
-fn arrow_sprite(ty: NoteType) -> &'static skin::Sprite {
-    if ty.critical { &skin::ARROW_CRITICAL } else { &skin::ARROW }
 }
 
 /// A flick arrow above a note: `direction` -1/0/1 lean up, -3..-1 lean down.

@@ -1063,6 +1063,10 @@ impl Shell {
             Ok(settings) => (settings, None),
             Err(error) => (Settings::default(), Some(error)),
         };
+        crate::sekai::skin::configure(
+            crate::sekai::skin::SekaiSkinMode::from_i32(settings.sekai_skin_mode),
+            &settings.sekai_data_dir,
+        );
         // Margrete writes its preferences when its main window closes (`FUN_1400be0b0`). The
         // window may be gone before the program quits, so both write them.
         // The window sees no key going up while another one is active.

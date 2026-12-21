@@ -14,7 +14,7 @@ mod hud;
 mod inspector;
 mod library;
 mod preview;
-mod skin;
+pub(crate) mod skin;
 mod stage;
 mod timeline;
 mod workspace;

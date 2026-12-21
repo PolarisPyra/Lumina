@@ -49,8 +49,6 @@ fn tap_bomb_scale(width: f64) -> [f32; 3] {
     [x, 16.0 * TAP_BOMB_LANE_STRETCH, 16.0]
 }
 
-/// Draws the CHUNITHM playfield deck and stage-themed side rails directly from `nf_*.afb`
-/// (falling back to the extracted `NoteFieldStyle` geometry if `nf_*.afb` has no 3D scene).
 pub(crate) fn paint_chunithm_field_static(
     fb: &mut Framebuffer,
     stage: &LoadedStage,
@@ -63,70 +61,6 @@ pub(crate) fn paint_chunithm_field_static(
         if fever {
             paint_fever_rail_pulse(fb, &stage.notefield, anim_time);
         }
-        return;
-    }
-
-    let nf = &stage.notefield;
-    let z_near = CHU_FIELD_Z_NEAR;
-    let z_far = CHU_FIELD_Z_FAR;
-    let half = FIELD_HALF_WIDTH as f32;
-    let rail = FIELD_RAIL_HALF_WIDTH;
-
-    // 1. Translucent stage-tinted deck (`[-512, 512]`), darkened further by `field_color` setting.
-    let dark_extra = settings.field_darkness();
-    let deck_alpha = (nf.deck_color[3] + dark_extra * (1.0 - nf.deck_color[3])).clamp(0.42, 0.96);
-    let deck_dim = 1.0 - dark_extra * 0.65;
-    let deck_col = [
-        (nf.deck_color[0] * deck_dim).clamp(0.0, 1.0),
-        (nf.deck_color[1] * deck_dim).clamp(0.0, 1.0),
-        (nf.deck_color[2] * deck_dim).clamp(0.0, 1.0),
-        deck_alpha,
-    ];
-    let deck_quad = [
-        Vertex::with_color([-half, 0.0, z_far], [0.0, 1.0], deck_col),
-        Vertex::with_color([half, 0.0, z_far], [1.0, 1.0], deck_col),
-        Vertex::with_color([half, 0.0, z_near], [1.0, 0.0], deck_col),
-        Vertex::with_color([-half, 0.0, z_near], [0.0, 0.0], deck_col),
-    ];
-    fb.draw_quad_solid(deck_quad, BlendMode::Alpha);
-
-    // 2. Stage-themed side rails (`[-576, -512]` and `[512, 576]`).
-    let rc = [nf.rail_color[0], nf.rail_color[1], nf.rail_color[2], 1.0];
-    if let Some(rail_tex) = &nf.rail_texture {
-        let clamp = (WrapMode::Clamp, WrapMode::Repeat);
-        for (x0, x1, u0, u1) in [(-rail, -half, 0.0_f32, 1.0_f32), (half, rail, 1.0_f32, 0.0_f32)] {
-            let q = [
-                Vertex::new([x0, 0.0, z_far], [u0, 6.0]),
-                Vertex::new([x1, 0.0, z_far], [u1, 6.0]),
-                Vertex::new([x1, 0.0, z_near], [u1, 0.0]),
-                Vertex::new([x0, 0.0, z_near], [u0, 0.0]),
-            ];
-            fb.draw_quad_textured_bilinear(q, rail_tex, clamp, BlendMode::Alpha, rc);
-        }
-    } else {
-        let outer = [rc[0] * 0.55, rc[1] * 0.55, rc[2] * 0.55, 1.0];
-        let mid_hi = [(rc[0] * 1.35 + 0.12).min(1.0), (rc[1] * 1.35 + 0.12).min(1.0), (rc[2] * 1.35 + 0.12).min(1.0), 1.0];
-        let inner = [rc[0] * 0.72, rc[1] * 0.72, rc[2] * 0.72, 1.0];
-        let mid_l = -half - (rail - half) * 0.42;
-        let mid_r = half + (rail - half) * 0.42;
-
-        for (xa, xb, ca, cb) in [
-            (-rail, mid_l, outer, mid_hi),
-            (mid_l, -half, mid_hi, inner),
-            (half, mid_r, inner, mid_hi),
-            (mid_r, rail, mid_hi, outer),
-        ] {
-            let q = [
-                Vertex::with_color([xa, 0.0, z_far], [0.0, 1.0], ca),
-                Vertex::with_color([xb, 0.0, z_far], [1.0, 1.0], cb),
-                Vertex::with_color([xb, 0.0, z_near], [1.0, 0.0], cb),
-                Vertex::with_color([xa, 0.0, z_near], [0.0, 0.0], ca),
-            ];
-            fb.draw_quad_solid(q, BlendMode::Alpha);
-        }
-    }
-    if fever {
-        paint_fever_rail_pulse(fb, nf, anim_time);
     }
 }
 
@@ -238,27 +172,15 @@ pub(crate) fn paint_chunithm_bar_line(
     true
 }
 
-/// Draws CHUNITHM's golden judge line (`chu_goalline_v10.svo`, whose internal `stevia::Node`
-/// already scales `X = [-8, +8]` by `4.0` -> `[-32, +32]`, so `16.0` world scale spans `[-512, +512]`).
 pub(crate) fn paint_chunithm_judge_line(
     fb: &mut Framebuffer,
     models: &ChunithmNoteModels,
-    playfield: &ChunithmPlayfieldTex,
     anim_time: f32,
 ) -> bool {
-    if let Some(svo) = models.get("chu_goalline_v10") {
-        paint_svo_model_at(fb, &svo, None, [0.0, 0.5, 0.0], [0.0; 3], [16.0, 16.0, 16.0], [1.0; 4], anim_time);
-        return true;
-    }
-    let Some(tex) = &playfield.judge_line else { return false };
-    let half = FIELD_HALF_WIDTH as f32;
-    let quad = [
-        Vertex::new([-half, 0.5, -42.88], [0.0, 0.0]),
-        Vertex::new([half, 0.5, -42.88], [1.0, 0.0]),
-        Vertex::new([half, 0.5, 42.88], [1.0, 1.0]),
-        Vertex::new([-half, 0.5, 42.88], [0.0, 1.0]),
-    ];
-    fb.draw_quad_textured(quad, tex, (WrapMode::Clamp, WrapMode::Clamp), BlendMode::Alpha, [1.0; 4]);
+    let Some(svo) = models.get("chu_goalline_v10") else {
+        return false;
+    };
+    paint_svo_model_at(fb, &svo, None, [0.0, 0.5, 0.0], [0.0; 3], [16.0, 16.0, 16.0], [1.0; 4], anim_time);
     true
 }
 

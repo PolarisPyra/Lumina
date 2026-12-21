@@ -203,15 +203,9 @@ pub fn render_3d_scene_with_text(
                 }
             }
             fb.blit_static_field();
-        } else {
-            paint_background_sky(fb, meta.difficulty);
-            paint_field_static(fb, settings, meta.difficulty);
         }
-        let drew_chu_lines = chu_pf.as_deref().is_some_and(|pf| {
-            crate::chunithm_skin::paint_chunithm_field_lines(fb, stage_line_color, pf, settings, wall_pg)
-        });
-        if !drew_chu_lines {
-            paint_field_lines(fb, settings, meta.difficulty, wall_pg);
+        if let Some(pf) = chu_pf.as_deref() {
+            crate::chunithm_skin::paint_chunithm_field_lines(fb, stage_line_color, pf, settings, wall_pg);
         }
         if settings.field_wall > 0 {
             paint_field_wall(fb, wall_pg, z_span);
@@ -259,22 +253,16 @@ pub fn render_3d_scene_with_text(
         engine.anim_time as f32,
     );
 
-    let drew_chu_jline = match (chu_models.as_deref(), chu_pf.as_deref()) {
-        (Some(models), Some(pf)) => {
-            crate::chunithm_skin::paint_chunithm_judge_line(fb, models, pf, engine.anim_time as f32)
-        }
-        _ => false,
-    };
-    if !drew_chu_jline {
+    if let Some(models) = chu_models.as_deref() {
+        crate::chunithm_skin::paint_chunithm_judge_line(fb, models, engine.anim_time as f32);
+    } else {
         paint_judgment_line(fb, assets);
     }
-    paint_lane_glows(fb, engine, input, chu_vfx.is_some());
+    paint_lane_glows(fb, engine, input, chu_pack.is_some());
 
-    // 5. On-field combo & `fieldInfo` (CHUNITHM `chu_count_combo.afb` or UMIGURI `txComboFont.dds`).
-    let drew_chu_combo = chu_pf
-        .as_deref()
-        .is_some_and(|pf| crate::chunithm_skin::paint_chunithm_combo(fb, pf, engine, settings));
-    if !drew_chu_combo {
+    if let Some(pf) = chu_pf.as_deref() {
+        crate::chunithm_skin::paint_chunithm_combo(fb, pf, engine, settings);
+    } else {
         paint_field_combo(fb, assets, engine, settings);
     }
 
@@ -459,19 +447,17 @@ pub fn render_3d_scene_with_text(
     }
     fb.sort_scratch = air_order;
 
-    // 12. Active Slide sustain FX + Hit burst FX (`k.vc` or CHUNITHM `CHU_EF_*.afb`).
-    paint_slide_sustain_fx(fb, assets, chu_vfx.as_deref(), chart, engine, &visible, visual_time);
+    let is_chu = chu_pack.is_some();
+    paint_slide_sustain_fx(fb, assets, is_chu, chu_vfx.as_deref(), chart, engine, &visible, visual_time);
     fb.visible_scratch = visible;
-    paint_hit_effects(fb, assets, chu_vfx.as_deref(), engine);
+    paint_hit_effects(fb, assets, is_chu, chu_vfx.as_deref(), engine);
     if let Some(vfx) = chu_vfx.as_deref() {
         crate::chunithm_skin::paint_chunithm_air_line(fb, vfx, air_line_visibility(engine));
     }
 
-    // 13. Floating judgment popups (CHUNITHM `CHU_EF_Tap_text_v10.afb` or UMIGURI `txJudgeAnswer.dds`).
-    paint_judge_popups(fb, assets, chu_vfx.as_deref(), engine, settings);
+    paint_judge_popups(fb, assets, is_chu, chu_vfx.as_deref(), engine, settings);
 
-    // 13b. Air Position Line & 5-plane Air Grid (`txAirHoldPositionLine`, `txAirHoldGrid`, `k.Wl`).
-    if chu_pack.is_none() {
+    if !is_chu {
         paint_air_position_and_grid(fb, assets, engine);
     }
 
@@ -479,12 +465,10 @@ pub fn render_3d_scene_with_text(
         paint_ground_slider_led_bar(fb, engine);
     }
 
-    // 14. Play-mode HUD: official CHUNITHM SurfRide `.srd` HUD when CHUNITHM skin is active,
-    // or UMIGURI's authentic `txPlayerHeader.dds` + `frame0000.dds` HUD by default.
     if let Some(pack) = chu_pack.as_deref() {
         let jacket_clone = fb.custom_jacket.clone();
         let track_num = fb.track_number;
-        if let Some(slots) = crate::chunithm_skin::paint_chunithm_hud(
+        return crate::chunithm_skin::paint_chunithm_hud(
             fb,
             pack,
             meta,
@@ -492,9 +476,8 @@ pub fn render_3d_scene_with_text(
             settings,
             jacket_clone.as_ref(),
             track_num,
-        ) {
-            return slots;
-        }
+        )
+        .unwrap_or_default();
     }
     paint_hud_sprites(fb, assets, meta, engine, settings);
     Vec::new()
@@ -1109,10 +1092,9 @@ fn paint_bar_lines(
             continue;
         }
         let z = (-pg * z_span) as f32;
-        let drew_chu = chu_models.is_some_and(|models| {
-            crate::chunithm_skin::paint_chunithm_bar_line(fb, models, stage_line_color, settings, z, anim_time)
-        });
-        if !drew_chu {
+        if let Some(models) = chu_models {
+            crate::chunithm_skin::paint_chunithm_bar_line(fb, models, stage_line_color, settings, z, anim_time);
+        } else {
             fb.draw_3d_hline_aa(half, z, edge_c, mid_c);
         }
     }
@@ -1335,13 +1317,18 @@ fn paint_ground_long_body(
     } else {
         1.0
     };
-    let bg_tex = if is_slide {
-        chu_pf.and_then(|p| p.slide_joint.as_ref()).unwrap_or(&assets.slide_bg)
+    let (bg_tex, active_tex, center_tex) = if let Some(pf) = chu_pf {
+        let Some(bg) = (if is_slide { pf.slide_joint.as_ref() } else { pf.hold_joint.as_ref() }) else {
+            return;
+        };
+        (bg, pf.slide_joint_effect.as_ref(), pf.slide_line.as_ref())
     } else {
-        chu_pf.and_then(|p| p.hold_joint.as_ref()).unwrap_or(&assets.hold_bg)
+        (
+            if is_slide { &*assets.slide_bg } else { &*assets.hold_bg },
+            Some(&*assets.slide_active),
+            Some(&*assets.slide_center),
+        )
     };
-    let active_tex = chu_pf.and_then(|p| p.slide_joint_effect.as_ref()).unwrap_or(&assets.slide_active);
-    let center_tex = chu_pf.and_then(|p| p.slide_line.as_ref()).unwrap_or(&assets.slide_center);
     let repeat = (WrapMode::Repeat, WrapMode::Repeat);
     let clamp = (WrapMode::Clamp, WrapMode::Clamp);
     let t_start = note.path.first().map_or(0.0, |p| p.time);
@@ -1406,7 +1393,7 @@ fn paint_ground_long_body(
 
         fb.draw_quad_textured(bg_quad, bg_tex, bg_wrap, BlendMode::Alpha, [pulse, pulse, pulse, opacity]);
 
-        if is_slide && active {
+        if is_slide && active && let Some(active_tex) = active_tex {
             let act_quad = [
                 Vertex::new([x1_l, 0.0, z1], [0.0, v1]),
                 Vertex::new([x1_r, 0.0, z1], [1.0, v1]),
@@ -1421,7 +1408,7 @@ fn paint_ground_long_body(
             }
         }
 
-        if is_slide {
+        if is_slide && let Some(center_tex) = center_tex {
             let c0 = f32::midpoint(x0_l, x0_r);
             let c1 = f32::midpoint(x1_l, x1_r);
             let cquad = [
@@ -1660,13 +1647,9 @@ fn paint_ground_notes(
             7 => TapSprite::ExTap,
             _ => TapSprite::Damage,
         };
-        let drew_chu = match (chu_models, chu_pf) {
-            (Some(models), Some(pf)) => {
-                crate::chunithm_skin::draw_chunithm_tap_cap(fb, models, pf, lane, width, pg, sp_id, anim_time)
-            }
-            _ => false,
-        };
-        if !drew_chu {
+        if let (Some(models), Some(pf)) = (chu_models, chu_pf) {
+            crate::chunithm_skin::draw_chunithm_tap_cap(fb, models, pf, lane, width, pg, sp_id, anim_time);
+        } else {
             draw_tap_cap(fb, &assets.tap, lane, width, pg, z_span, sprite);
         }
     }
@@ -1944,16 +1927,15 @@ fn paint_air_long_post(
         return;
     };
     let inverted = matches!(note.kind, PlayNoteKind::AirHold { inverted: true } | PlayNoteKind::AirSlide { inverted: true });
-    let (center_tex, is_chu_line) = if inverted {
-        match chu_pf.and_then(|p| p.airhold_line_pink.as_ref()) {
-            Some(t) => (t, true),
-            None => (&*assets.air_hold_center_r, false),
-        }
+    let (center_tex, is_chu_line) = if let Some(pf) = chu_pf {
+        let Some(t) = (if inverted { pf.airhold_line_pink.as_ref() } else { pf.airhold_line.as_ref() }) else {
+            return;
+        };
+        (t, true)
+    } else if inverted {
+        (&*assets.air_hold_center_r, false)
     } else {
-        match chu_pf.and_then(|p| p.airhold_line.as_ref()) {
-            Some(t) => (t, true),
-            None => (&*assets.air_hold_center, false),
-        }
+        (&*assets.air_hold_center, false)
     };
     let line_hw = if is_chu_line { 18.0_f32 } else { 34.0_f32 };
     let clamp = (WrapMode::Clamp, WrapMode::Clamp);
@@ -2002,27 +1984,18 @@ fn paint_air_long_body(
     let cover_alpha = if active { 0.35_f32 } else if missed { 0.0 } else { 0.125 };
     let center_a = if missed { 0.5_f32 } else { 1.0 };
 
-    let (cover_tex, is_chu_cover) = if inverted {
-        match chu_pf.and_then(|p| p.airhold_roof_pink.as_ref()) {
-            Some(t) => (t, true),
-            None => (&*assets.air_hold_cover_r, false),
-        }
+    let (cover_tex, is_chu_cover, center_tex, is_chu_line) = if let Some(pf) = chu_pf {
+        let Some(cov) = (if inverted { pf.airhold_roof_pink.as_ref() } else { pf.airhold_roof.as_ref() }) else {
+            return;
+        };
+        let Some(ctr) = (if inverted { pf.airhold_line_pink.as_ref() } else { pf.airhold_line.as_ref() }) else {
+            return;
+        };
+        (cov, true, ctr, true)
+    } else if inverted {
+        (&*assets.air_hold_cover_r, false, &*assets.air_hold_center_r, false)
     } else {
-        match chu_pf.and_then(|p| p.airhold_roof.as_ref()) {
-            Some(t) => (t, true),
-            None => (&*assets.air_hold_cover, false),
-        }
-    };
-    let (center_tex, is_chu_line) = if inverted {
-        match chu_pf.and_then(|p| p.airhold_line_pink.as_ref()) {
-            Some(t) => (t, true),
-            None => (&*assets.air_hold_center_r, false),
-        }
-    } else {
-        match chu_pf.and_then(|p| p.airhold_line.as_ref()) {
-            Some(t) => (t, true),
-            None => (&*assets.air_hold_center, false),
-        }
+        (&*assets.air_hold_cover, false, &*assets.air_hold_center, false)
     };
     let line_hw = if is_chu_line { 18.0_f32 } else { 34.0_f32 };
     let cover_blend = BlendMode::Alpha;
@@ -2153,7 +2126,7 @@ fn paint_air_action_boxes(
         if pg <= PG_MIN || pg > wall_pg {
             continue;
         }
-        let drew_chu = chu_models.is_some_and(|models| {
+        if let Some(models) = chu_models {
             crate::chunithm_skin::draw_chunithm_air_action(
                 fb,
                 models,
@@ -2162,9 +2135,8 @@ fn paint_air_action_boxes(
                 node.height,
                 pg,
                 anim_time as f32,
-            )
-        });
-        if !drew_chu {
+            );
+        } else {
             paint_air_action_box(fb, assets, node, pg, z_span, anim_time);
         }
     }
@@ -2501,7 +2473,10 @@ fn paint_air_crush_trace(
         return;
     }
     let clamp = (WrapMode::Clamp, WrapMode::Clamp);
-    let (trace_tex, v_row) = if let Some(tex) = chu_pf.and_then(|p| p.airlad_line.as_ref()) {
+    let (trace_tex, v_row) = if let Some(pf) = chu_pf {
+        let Some(tex) = pf.airlad_line.as_ref() else {
+            return;
+        };
         let row: u8 = match color_idx {
             1 => 15,
             2 => 14,
@@ -2636,10 +2611,9 @@ fn paint_air_crush_boxes(
         if pg <= PG_MIN || pg > wall_pg {
             continue;
         }
-        let drew_chu = chu_models.is_some_and(|models| {
-            crate::chunithm_skin::draw_chunithm_air_crush_bar(fb, models, tk.lane, tk.width, tk.height, pg, false, anim_time)
-        });
-        if !drew_chu {
+        if let Some(models) = chu_models {
+            crate::chunithm_skin::draw_chunithm_air_crush_bar(fb, models, tk.lane, tk.width, tk.height, pg, false, anim_time);
+        } else {
             paint_air_crush_box(fb, assets, tk.lane, tk.width, tk.height, pg, z_span, false);
         }
     }
@@ -2649,10 +2623,9 @@ fn paint_air_crush_boxes(
     {
         let pg = chart.note_progress(head.timeline, head.note_speed, visual_time, head.time, hi_div);
         if pg > PG_MIN && pg <= wall_pg {
-            let drew_chu = chu_models.is_some_and(|models| {
-                crate::chunithm_skin::draw_chunithm_air_crush_bar(fb, models, head.lane, head.width, head.height, pg, true, anim_time)
-            });
-            if !drew_chu {
+            if let Some(models) = chu_models {
+                crate::chunithm_skin::draw_chunithm_air_crush_bar(fb, models, head.lane, head.width, head.height, pg, true, anim_time);
+            } else {
                 paint_air_crush_box(fb, assets, head.lane, head.width, head.height, pg, z_span, true);
             }
         }
@@ -2838,8 +2811,8 @@ fn paint_air_arrow(
     if pg <= PG_AIR_MIN || pg > wall_pg {
         return;
     }
-    if let Some(models) = chu_models
-        && crate::chunithm_skin::draw_chunithm_air_arrow(
+    if let Some(models) = chu_models {
+        crate::chunithm_skin::draw_chunithm_air_arrow(
             fb,
             models,
             f64::from(note.lane),
@@ -2850,9 +2823,9 @@ fn paint_air_arrow(
             dir,
             inverted,
             anim_time as f32,
-        ) {
-            return;
-        }
+        );
+        return;
+    }
     let w_lanes = note.width.clamp(1, 16) as usize;
     let half_w = 64.0 * w_lanes as f32 * AIR_WIDTH_RATIO[w_lanes] * 0.5;
     let cx = lane_center_x(f64::from(note.lane), f64::from(note.width)) as f32;
@@ -2977,9 +2950,11 @@ fn judge_tint(j: Judgment) -> [f32; 3] {
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "slide sustain FX parameters")]
 fn paint_slide_sustain_fx(
     fb: &mut Framebuffer,
     assets: &'static UmiguriAssets,
+    is_chu: bool,
     chu_vfx: Option<&crate::chunithm_fs::ChunithmVfxPack>,
     chart: &CompiledChart,
     engine: &GameEngine,
@@ -2987,7 +2962,6 @@ fn paint_slide_sustain_fx(
     visual_time: f64,
 ) {
     let clamp = (WrapMode::Clamp, WrapMode::Clamp);
-    // `fxSlideThunder.dds` (DXT1, 6x5): starts at bottom row (`v1 = 1 - floor(e/6)/5`).
     let frame = ((engine.anim_time * 60.0) as usize) % 30;
     let col = (frame % 6) as f32;
     let row = (frame / 6) as f32;
@@ -3005,8 +2979,8 @@ fn paint_slide_sustain_fx(
         let Some((lane, width, _)) = note.sample_path_at(visual_time) else { continue };
         let cx = lane_center_x(lane, width) as f32;
 
-        if let Some(vfx) = chu_vfx {
-            if let Some(sc) = &vfx.hold_keep {
+        if is_chu {
+            if let Some(sc) = chu_vfx.and_then(|v| v.hold_keep.as_ref()) {
                 const KEEP_CYCLE_SEC: f32 = 40.0 / 60.0;
                 let tint = if note.kind == PlayNoteKind::Slide {
                     [1.0, 1.0, 1.0, 0.85]
@@ -4250,23 +4224,26 @@ fn paint_damage_hit_fx(fb: &mut Framebuffer, assets: &'static UmiguriAssets, _f:
 fn paint_hit_effects(
     fb: &mut Framebuffer,
     assets: &'static UmiguriAssets,
+    is_chu: bool,
     chu_vfx: Option<&crate::chunithm_fs::ChunithmVfxPack>,
     engine: &GameEngine,
 ) {
     for f in &engine.flashes {
-        if let Some(vfx) = chu_vfx
-            && crate::chunithm_skin::paint_chunithm_flash_vfx(
-                fb,
-                vfx,
-                f.kind,
-                f.judgment,
-                f.lane_center,
-                f.width,
-                f.height,
-                f.age as f32,
-            ) {
-                continue;
+        if is_chu {
+            if let Some(vfx) = chu_vfx {
+                crate::chunithm_skin::paint_chunithm_flash_vfx(
+                    fb,
+                    vfx,
+                    f.kind,
+                    f.judgment,
+                    f.lane_center,
+                    f.width,
+                    f.height,
+                    f.age as f32,
+                );
             }
+            continue;
+        }
         let frames = (f.age * 60.0) as f32;
         let cx = lane_center_x(f.lane_center - f.width * 0.5, f.width) as f32;
         match f.kind {
@@ -4337,17 +4314,19 @@ fn ease_circ_out(t: f32) -> f32 {
 fn paint_judge_popups(
     fb: &mut Framebuffer,
     assets: &'static UmiguriAssets,
+    is_chu: bool,
     chu_vfx: Option<&crate::chunithm_fs::ChunithmVfxPack>,
     engine: &GameEngine,
     settings: &UmiguriSettings,
 ) {
-    // UMIGURI `Xl` draws in four passes: air behind, ground behind, air, ground.
     for (air, behind) in [(true, true), (false, true), (true, false), (false, false)] {
         for p in engine.popups.iter().filter(|p| p.is_air == air && p.behind == behind) {
-            if let Some(vfx) = chu_vfx
-                && crate::chunithm_skin::paint_chunithm_judge_popup(fb, vfx, p, settings) {
-                    continue;
+            if is_chu {
+                if let Some(vfx) = chu_vfx {
+                    crate::chunithm_skin::paint_chunithm_judge_popup(fb, vfx, p, settings);
                 }
+                continue;
+            }
             paint_judge_popup(fb, assets, p, settings);
         }
     }

@@ -112,6 +112,8 @@ pub(crate) struct Settings {
     pub chart_browser_favorites: Vec<u32>,
     pub chart_browser_recent: Vec<u32>,
     pub chart_browser_local_dir: String,
+    pub sekai_skin_mode: i32,
+    pub sekai_data_dir: String,
 }
 
 impl Default for Settings {
@@ -152,6 +154,8 @@ impl Default for Settings {
             chart_browser_favorites: Vec::new(),
             chart_browser_recent: Vec::new(),
             chart_browser_local_dir: String::new(),
+            sekai_skin_mode: 0,
+            sekai_data_dir: String::new(),
         }
     }
 }
@@ -254,6 +258,8 @@ impl Settings {
             chart_browser_favorites: parse_u32_list(&string("ChartBrowserFavorites")),
             chart_browser_recent: parse_u32_list(&string("ChartBrowserRecent")),
             chart_browser_local_dir: string("ChartBrowserLocalDir"),
+            sekai_skin_mode: int("SekaiSkinMode", defaults.sekai_skin_mode),
+            sekai_data_dir: string("SekaiDataDir"),
         }
     }
 
@@ -330,6 +336,10 @@ impl Settings {
         if !self.chart_browser_local_dir.is_empty() {
             writeln!(text, "ChartBrowserLocalDir={}", self.chart_browser_local_dir)
                 .expect("writing to a String cannot fail");
+        }
+        writeln!(text, "SekaiSkinMode={}", self.sekai_skin_mode).expect("writing to a String cannot fail");
+        if !self.sekai_data_dir.is_empty() {
+            writeln!(text, "SekaiDataDir={}", self.sekai_data_dir).expect("writing to a String cannot fail");
         }
         writeln!(text, "\n[{RECENT_FILES}]").expect("writing to a String cannot fail");
         for (n, path) in self.recent_files.iter().enumerate() {

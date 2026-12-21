@@ -1,7 +1,3 @@
-//! The perspective playfield preview, drawn as one GPU mesh.
-
-// Rust guideline compliant 2026-10-09
-
 use std::sync::Arc;
 
 use super::{hud, skin, stage};
@@ -10,7 +6,6 @@ use margrete_sekai::frame::Surface;
 use margrete_sekai::frame::{self, Options};
 use margrete_sekai::scene::Scene;
 
-/// Paints `scene` at `time` seconds into `bounds`, with notes at `speed`.
 pub(crate) fn paint(
     bounds: Bounds<Pixels>,
     scene: &Scene,
@@ -23,10 +18,11 @@ pub(crate) fn paint(
     if w < 1.0 || h < 1.0 {
         return;
     }
+    let sk = skin::current();
     let aspect = w / h;
     let shapes = frame::build(scene, time, Options { aspect, speed });
     let mut data = MeshData { vertices: Vec::with_capacity((shapes.len() + 1) * 6), draws: Vec::new() };
-    let mut draw = |corners: [[f32; 4]; 4], color, sprite: Option<&'static skin::Sprite>, uv: [[f32; 2]; 4]| {
+    let mut draw = |corners: [[f32; 4]; 4], color, sprite: Option<&skin::Sprite>, uv: [[f32; 2]; 4]| {
         let texture = sprite.map(skin::Sprite::texture);
         let Ok(first) = u32::try_from(data.vertices.len()) else { return };
         for i in [0, 1, 2, 1, 3, 2] {
@@ -54,27 +50,27 @@ pub(crate) fn paint(
             max_lod: sprite.map_or(0, skin::Sprite::max_lod),
         });
     };
-    for (sprite, [left, top, right, bottom], tint) in stage::backdrop() {
+    for (sprite, [left, top, right, bottom], tint) in stage::backdrop(&sk) {
         let point = |x: f32, y: f32| [x / aspect as f32, y, 0.0, 1.0];
         draw(
             [point(left, bottom), point(right, bottom), point(left, top), point(right, top)],
             tint,
-            Some(sprite),
+            Some(&sprite),
             FULL,
         );
     }
     for shape in shapes {
         let quad = shape.quad;
         let sprite: Option<&skin::Sprite> = match shape.surface {
-            Surface::HitRing(_) => Some(&skin::RING),
-            Surface::HitFlash => Some(&skin::FLASH),
-            Surface::Perfect => Some(&skin::PERFECT),
+            Surface::HitRing(_) => sk.get(skin::RING).map(Arc::as_ref),
+            Surface::HitFlash => sk.get(skin::FLASH).map(Arc::as_ref),
+            Surface::Perfect => sk.get(skin::PERFECT).map(Arc::as_ref),
             Surface::Solid => None,
-            Surface::Lane => Some(&skin::LANE),
-            Surface::Divisions => Some(&skin::DIVISIONS),
-            Surface::Judge => Some(&skin::JUDGE),
-            Surface::Note(ty) => skin::body(ty),
-            Surface::Arrow { critical } => Some(if critical { &skin::ARROW_CRITICAL } else { &skin::ARROW }),
+            Surface::Lane => sk.get(skin::LANE).map(Arc::as_ref),
+            Surface::Divisions => sk.get(skin::DIVISIONS).map(Arc::as_ref),
+            Surface::Judge => sk.get(skin::JUDGE).map(Arc::as_ref),
+            Surface::Note(ty) => sk.body(ty).map(Arc::as_ref),
+            Surface::Arrow { critical } => sk.arrow(critical).map(Arc::as_ref),
         };
         let color = if sprite.is_some() && !matches!(shape.surface, Surface::HitRing(_) | Surface::HitFlash) {
             [1.0, 1.0, 1.0, shape.color[3]]
@@ -103,14 +99,14 @@ pub(crate) fn paint(
         }
     }
     let unit = [hud::HALF_HEIGHT * aspect as f32, hud::HALF_HEIGHT];
-    for piece in hud::pieces(scores, time, aspect as f32) {
+    for piece in hud::pieces(&sk, scores, time, aspect as f32) {
         let [left, top, right, bottom] = piece.rect;
         let [u0, v0, u1, v1] = piece.uv;
         let point = |x: f32, y: f32| [x / unit[0], y / unit[1], 0.0, 1.0];
         draw(
             [point(left, bottom), point(right, bottom), point(left, top), point(right, top)],
             piece.color,
-            piece.sprite,
+            piece.sprite.as_deref(),
             region(u0, u1, u0, u1, v0, v1),
         );
     }
