@@ -189,6 +189,20 @@ pub fn render_3d_scene_with_text(
                 fb.capture_static_field(stage_key);
             }
             fb.blit_static_sky();
+            if engine.song_finish_age.is_some_and(|a| settings.show_result_overlay && a >= 2.5) {
+                let jacket_clone = fb.custom_jacket.clone();
+                let track_num = fb.track_number;
+                return crate::chunithm_skin::paint_chunithm_hud(
+                    fb,
+                    pack,
+                    meta,
+                    engine,
+                    settings,
+                    jacket_clone.as_ref(),
+                    track_num,
+                )
+                .unwrap_or_default();
+            }
             if let Some(vfx) = chu_vfx.as_deref() {
                 for f in &engine.flashes {
                     match f.kind {

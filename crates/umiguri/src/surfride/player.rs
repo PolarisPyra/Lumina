@@ -270,6 +270,7 @@ fn render_layer_inner(
         for mot in &anim.motions {
             let Ok(ci) = usize::try_from(mot.cast_idx) else { continue };
             let Some(ev) = evals.get_mut(ci) else { continue };
+            let mut alpha_override: Option<f32> = None;
             for trk in &mot.tracks {
                 let Some(val) = eval_track(trk, frame) else { continue };
                 match (trk.kind, val) {
@@ -287,14 +288,16 @@ fn render_layer_inner(
                     (SrdTrackKind::CropIdx0, SrdKeyValue::Float(v)) => ev.crop_idx0 = Some(v.round() as i32),
                     (SrdTrackKind::CropIdx1, SrdKeyValue::Int(v)) => ev.crop_idx1 = Some(v),
                     (SrdTrackKind::CropIdx1, SrdKeyValue::Float(v)) => ev.crop_idx1 = Some(v.round() as i32),
-                    (SrdTrackKind::RefFrame, SrdKeyValue::Float(v)) => ev.ref_frame = Some(v),
-                    (SrdTrackKind::Alpha, SrdKeyValue::Float(v)) => ev.color[3] = (v / 255.0).clamp(0.0, 1.0),
+                    (SrdTrackKind::Alpha, SrdKeyValue::Float(v)) => alpha_override = Some(v.clamp(0.0, 1.0)),
                     (SrdTrackKind::VertexColor(vi), SrdKeyValue::Color(c)) if vi < 4 => {
                         let vc = ev.vertex_colors.get_or_insert([[1.0; 4]; 4]);
                         vc[vi as usize] = c;
                     }
                     _ => {}
                 }
+            }
+            if let Some(a) = alpha_override {
+                ev.color[3] = a;
             }
         }
     }
@@ -343,6 +346,7 @@ fn render_layer_inner(
             parent_mat,
             parent_color,
             scope,
+            None,
             resolver,
             overrides,
             text_slots,
@@ -362,6 +366,7 @@ fn walk_cast(
     parent_mat: Mat2D,
     parent_color: [f32; 4],
     scope: Option<&str>,
+    parent_name: Option<&str>,
     resolver: &dyn SurfRideTextureResolver,
     overrides: &SurfRideOverrides<'_>,
     text_slots: &mut Vec<SurfRideTextSlot>,
@@ -390,7 +395,19 @@ fn walk_cast(
             draw_slice_cast(fb, project, ev, sl, world_mat, world_color, resolver);
         }
         SrdCastData::Number(num) => {
-            draw_number_cast(fb, project, cast, ev, num, world_mat, world_color, scope, resolver, overrides);
+            draw_number_cast(
+                fb,
+                project,
+                cast,
+                ev,
+                num,
+                world_mat,
+                world_color,
+                scope,
+                parent_name,
+                resolver,
+                overrides,
+            );
         }
         SrdCastData::Reference(rf) => {
             let target_proj = if rf.scene_name.is_empty() || rf.scene_name == project.name {
@@ -471,6 +488,7 @@ fn walk_cast(
             world_mat,
             world_color,
             scope,
+            Some(cast.name.as_str()),
             resolver,
             overrides,
             text_slots,
@@ -500,8 +518,18 @@ fn draw_image_cast(
         return;
     }
 
-    let x0 = -img.pivot[0];
-    let y0 = -img.pivot[1];
+    let pivot_x = match ev.width_override {
+        Some(ow) if img.width > 0.0 => img.pivot[0] * (ow / img.width),
+        Some(ow) if img.pivot[0] == 0.0 => ow * 0.5,
+        _ => img.pivot[0],
+    };
+    let pivot_y = match ev.height_override {
+        Some(oh) if img.height > 0.0 => img.pivot[1] * (oh / img.height),
+        Some(oh) if img.pivot[1] == 0.0 => oh * 0.5,
+        _ => img.pivot[1],
+    };
+    let x0 = -pivot_x;
+    let y0 = -pivot_y;
 
     // Text-placeholder `CIMG` (e.g. `T_music_title`, `T_player_name`, `T_team_name`, `T_credit_txt_00`):
     // emit a screen-space `SurfRideTextSlot` for crisp GPUI text rendering instead of drawing a white box.
@@ -588,6 +616,10 @@ fn draw_image_cast(
 
     let ci = ev.crop_idx0.unwrap_or(img.crop_idx0).clamp(0, img.crops0.len().saturating_sub(1) as i32) as usize;
     let crop_ref = img.crops0[ci];
+    if crop_ref.tex_idx < 0 || crop_ref.crop_idx < 0 {
+        fb.draw_2d_solid_quad(pts, colors, blend);
+        return;
+    }
     if let Some((tex_name, [cx0, cy0, cx1, cy1])) = project.resolve_crop(crop_ref)
         && let Some(tex) = resolver.resolve_texture(tex_name) {
             let sw = (cx1 - cx0).max(0.0) * fill_x;
@@ -725,14 +757,16 @@ fn draw_number_cast(
     world_mat: Mat2D,
     world_color: [f32; 4],
     scope: Option<&str>,
+    parent_name: Option<&str>,
     resolver: &dyn SurfRideTextureResolver,
     overrides: &SurfRideOverrides<'_>,
 ) {
     if num.crops.len() < 10 {
         return;
     }
-    let val = scope
-        .and_then(|sc| overrides.scoped_numbers.get(&(sc.to_owned(), cast.name.clone())).copied())
+    let val = parent_name
+        .and_then(|pn| overrides.scoped_numbers.get(&(pn.to_owned(), cast.name.clone())).copied())
+        .or_else(|| scope.and_then(|sc| overrides.scoped_numbers.get(&(sc.to_owned(), cast.name.clone())).copied()))
         .or_else(|| overrides.numbers.get(&cast.name).copied())
         .unwrap_or_else(|| {
             if (num.num_flags & 0x18) != 0 && num.frac_digits > 0 {
@@ -745,19 +779,33 @@ fn draw_number_cast(
             }
         });
 
-    let use_comma = (num.num_flags & 0x02) != 0 && usize::try_from(num.comma_crop).is_ok_and(|i| i < num.crops.len());
+    let comma_idx = if (num.num_flags & 0x02) != 0 {
+        usize::try_from(num.comma_crop).ok().and_then(|i| {
+            if i < num.crops.len() {
+                Some(i)
+            } else if i == num.crops.len() && num.crops.len() == 11 {
+                Some(10)
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
 
     // Build glyph sequence: `(crop_ref, width, height, is_punct)`.
     let mut glyphs: Vec<(SrdCropRef, f32, f32, bool)> = Vec::with_capacity(12);
-    let push_int_digits = |n: u64, with_comma: bool, out: &mut Vec<(SrdCropRef, f32, f32, bool)>| {
+    let push_int_digits = |n: u64, with_comma: Option<usize>, out: &mut Vec<(SrdCropRef, f32, f32, bool)>| {
         let s = n.to_string();
         let bytes = s.as_bytes();
         for (i, &b) in bytes.iter().enumerate() {
-            if with_comma && i > 0 && (bytes.len() - i).is_multiple_of(3)
-                && let Ok(ci) = usize::try_from(num.comma_crop)
-                    && let Some(&cr) = num.crops.get(ci) {
-                        out.push((cr, num.punct_w, num.punct_h, true));
-                    }
+            if let Some(ci) = with_comma
+                && i > 0
+                && (bytes.len() - i).is_multiple_of(3)
+                && let Some(&cr) = num.crops.get(ci)
+            {
+                out.push((cr, num.punct_w, num.punct_h, true));
+            }
             let d = usize::from(b.saturating_sub(b'0')).min(9);
             out.push((num.crops[d], num.digit_w, num.digit_h, false));
         }
@@ -765,7 +813,7 @@ fn draw_number_cast(
 
     match val {
         NumberOverride::Int(n) => {
-            push_int_digits(n, use_comma, &mut glyphs);
+            push_int_digits(n, comma_idx, &mut glyphs);
         }
         NumberOverride::FixedDecimal { value, frac_digits } => {
             let scale = 10_f64.powi(i32::from(frac_digits));
@@ -773,7 +821,7 @@ fn draw_number_cast(
             let div = scale as u64;
             let int_part = scaled / div.max(1);
             let frac_part = scaled % div.max(1);
-            push_int_digits(int_part, false, &mut glyphs);
+            push_int_digits(int_part, None, &mut glyphs);
             if frac_digits > 0 {
                 if let Ok(di) = usize::try_from(num.dot_crop)
                     && let Some(&cr) = num.crops.get(di) {

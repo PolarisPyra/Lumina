@@ -998,11 +998,11 @@ pub(crate) fn paint_chunithm_hud(
             || engine.clear_reached_age.is_some_and(|a| a < 1.6)
             || engine.last_skill_age.is_some_and(|a| a < 1.3)
             || engine.song_finish_age.is_some_and(|a| a < 6.5)
-            || (engine.playing && engine.current_time >= 0.0 && engine.current_time < 2.3);
+            || (engine.playing && engine.current_time < 0.0 && engine.current_time >= -2.3);
         if has_live_anim {
             anim_tick.hash(&mut h);
         }
-        if engine.playing && engine.current_time >= 0.0 && engine.current_time < 2.3 {
+        if engine.playing && engine.current_time < 0.0 && engine.current_time >= -2.3 {
             ((engine.current_time * 60.0).floor() as i64).hash(&mut h);
         }
         engine.song_finish_age.map(|a| (a * 60.0).floor() as u64).hash(&mut h);
@@ -1016,7 +1016,9 @@ pub(crate) fn paint_chunithm_hud(
         let nameplate_tex = pack.load_nameplate_tex(&settings.nameplate_id);
         let chara = pack.load_character_tex(&settings.character_id);
         let (trophy_tex, trophy_text, trophy_rare_type) = pack.load_trophy(active_trophy_id);
-        let skill_crop_idx = pack.catalog.find_skill(&settings.skill_id).and_then(|s| s.crop_idx);
+        let skill_entry = pack.catalog.find_skill(&settings.skill_id);
+        let skill_crop_idx = skill_entry.and_then(|s| s.crop_idx);
+        let skill_name = skill_entry.map_or("", |s| s.name.as_str());
         let hud_difficulty = match meta.difficulty {
             margrete_model::Difficulty::Basic => 0,
             margrete_model::Difficulty::Advanced => 1,
@@ -1049,6 +1051,7 @@ pub(crate) fn paint_chunithm_hud(
             trophy_text: &trophy_text,
             trophy_rare_type,
             skill_crop_idx,
+            skill_name,
             frame_tex: frame_tex.as_ref(),
             nameplate_tex: nameplate_tex.as_ref(),
             trophy_tex: trophy_tex.as_ref(),
@@ -1149,6 +1152,20 @@ pub(crate) fn paint_surfride_text_slots(
                 (h * 1.15).clamp(14.0, 44.0),
                 rgba_to_hsla([0.10, 0.12, 0.20, slot.color[3]]),
                 FontWeight::BOLD,
+                false,
+                false,
+            ),
+            "TXT_skill_name" => (
+                (h * 0.72).clamp(10.0, 24.0),
+                rgba_to_hsla([0.98, 0.99, 1.0, slot.color[3]]),
+                FontWeight::BOLD,
+                true,
+                true,
+            ),
+            "TXT_skill_detail" => (
+                (h * 0.64).clamp(8.0, 18.0),
+                rgba_to_hsla([0.10, 0.11, 0.15, slot.color[3]]),
+                FontWeight::MEDIUM,
                 false,
                 false,
             ),

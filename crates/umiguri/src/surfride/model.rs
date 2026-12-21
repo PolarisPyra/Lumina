@@ -260,8 +260,8 @@ pub enum SrdTrackKind {
     CropIdx0,
     IllumColor,
     CropIdx1,
-    RefFrame,
     Alpha,
+    IllumAlpha,
     Unknown(u16),
 }
 
@@ -289,8 +289,8 @@ impl SrdTrackKind {
             17 => Self::CropIdx0,
             19 => Self::IllumColor,
             20 => Self::CropIdx1,
-            21 => Self::RefFrame,
-            22 => Self::Alpha,
+            21 => Self::Alpha,
+            22 => Self::IllumAlpha,
             other => Self::Unknown(other),
         }
     }
