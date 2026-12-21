@@ -436,9 +436,8 @@ fn walk_cast(
 
     let is_3d = (layer.flags & 0x01) != 0;
     let local_mat = if is_3d {
-        let persp = (1000.0 / (1000.0 - ev.pos[2]).max(120.0)).clamp(0.1, 4.0);
-        let sx = ev.scale[0] * ev.rot[1].cos() * persp;
-        let sy = ev.scale[1] * ev.rot[0].cos() * persp;
+        let sx = ev.scale[0] * ev.rot[1].cos();
+        let sy = ev.scale[1] * ev.rot[0].cos();
         Mat2D::from_trs(ev.pos[0], -ev.pos[1], -ev.rot[2], sx, sy)
     } else {
         Mat2D::from_trs(ev.pos[0], ev.pos[1], ev.rot[2], ev.scale[0], ev.scale[1])

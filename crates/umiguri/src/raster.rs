@@ -1932,9 +1932,12 @@ pub fn rasterize_mesh_rgba(
                     }
                     let o = (py * w + pxx) * 4;
                     if multiply {
-                        buf[o] = (f32::from(buf[o]) * (sr / 255.0)).clamp(0.0, 255.0).round() as u8;
-                        buf[o + 1] = (f32::from(buf[o + 1]) * (sg / 255.0)).clamp(0.0, 255.0).round() as u8;
-                        buf[o + 2] = (f32::from(buf[o + 2]) * (sb / 255.0)).clamp(0.0, 255.0).round() as u8;
+                        let mr = 1.0 - alpha + (sr / 255.0) * alpha;
+                        let mg = 1.0 - alpha + (sg / 255.0) * alpha;
+                        let mb = 1.0 - alpha + (sb / 255.0) * alpha;
+                        buf[o] = (f32::from(buf[o]) * mr).clamp(0.0, 255.0).round() as u8;
+                        buf[o + 1] = (f32::from(buf[o + 1]) * mg).clamp(0.0, 255.0).round() as u8;
+                        buf[o + 2] = (f32::from(buf[o + 2]) * mb).clamp(0.0, 255.0).round() as u8;
                     } else if additive {
                         buf[o] = (f32::from(buf[o]) + sr * alpha).clamp(0.0, 255.0).round() as u8;
                         buf[o + 1] = (f32::from(buf[o + 1]) + sg * alpha).clamp(0.0, 255.0).round() as u8;

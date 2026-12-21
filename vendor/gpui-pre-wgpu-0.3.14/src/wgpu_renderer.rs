@@ -2223,18 +2223,19 @@ impl WgpuRendererCore {
                 };
                 let depth_test = draw.blend.uses_depth() && !draw.cover;
                 let depth_write = draw.blend.writes_depth() && !draw.cover;
+                let multiply = draw.blend.is_multiply() && !draw.cover;
                 let params_offset = params.len() as u64;
                 params.extend_from_slice(bytemuck::bytes_of(&MeshParams {
                     bounds,
                     viewport,
                     tex,
-                    mode: [shade, u32::from(draw.cover), u32::from(depth_test), 0],
+                    mode: [shade, u32::from(draw.cover), u32::from(depth_test), u32::from(multiply)],
                 }));
                 params.resize((params_offset + params_stride) as usize, 0);
                 let start = base + draw.first;
                 frame.calls.push(MeshCall {
                     additive: draw.blend.is_additive() && !draw.cover,
-                    multiply: draw.blend.is_multiply() && !draw.cover,
+                    multiply,
                     subtract: draw.blend.is_subtract() && !draw.cover,
                     depth_test,
                     depth_write,

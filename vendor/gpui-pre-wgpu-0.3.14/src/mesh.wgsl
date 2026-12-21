@@ -194,5 +194,8 @@ fn fs_mesh(in: MeshVarying) -> @location(0) vec4<f32> {
     if params.mode.y != 0u {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
+    if params.mode.w != 0u {
+        color = vec4<f32>(mix(vec3<f32>(1.0), color.rgb, color.a), 1.0);
+    }
     return color;
 }

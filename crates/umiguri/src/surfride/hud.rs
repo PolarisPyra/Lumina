@@ -1188,8 +1188,10 @@ impl ChunithmSurfRideHud {
                     ov.visible.insert("C_arrow".into(), false);
                     ov.visible.insert("NUM_chara_flvgauge_up".into(), false);
                     ov.numbers.insert("NUM_chara_flvgauge".into(), NumberOverride::Int(u64::from(state.player_level.max(1))));
-                    let bar_w = ((state.gauge_blocks / 12.0).clamp(0.15, 1.0)) * 364.0;
-                    ov.width.insert("C_chara_flvgauge_body".into(), bar_w);
+                    ov.crop_idx0.insert("C_chara_flvgauge_body".into(), 1);
+                    ov.width.insert("C_chara_flvgauge_body".into(), 364.0);
+                    ov.fill_ratio_x
+                        .insert("C_chara_flvgauge_body".into(), (state.gauge_blocks / 12.0).clamp(0.15, 1.0));
                     ov.texts.insert("TXT_charal_name".into(), String::new());
                     let max_f = anim_max_frame(layer, "A_score_in").max(150.0);
                     render_layer(
