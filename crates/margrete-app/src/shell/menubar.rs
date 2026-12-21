@@ -1381,5 +1381,10 @@ mod tests {
         assert_eq!(items[3], ("Sonolus (.json, .gz, .scp)", Some(Command::ImportFormat(ImportFormat::Sonolus))));
         assert_eq!(items[4], ("UMIGURI / Margrete (.mgxc, .mgcf, .ugc)", Some(Command::ImportFormat(ImportFormat::Umiguri))));
         assert_eq!(items[5].1, Some(Command::ImportMusic));
+
+        // Verify File menu source resource contains the replaced Import slot (32782) and dropped New Window (33024).
+        let file_items = super::main_menu()[0].items;
+        assert!(file_items.iter().any(|it| matches!(it, super::Item::Command { id: 32782, .. })));
+        assert!(file_items.iter().any(|it| matches!(it, super::Item::Command { id: 33024, .. })));
     }
 }

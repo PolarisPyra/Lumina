@@ -6528,4 +6528,37 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn import_format_extensions_and_routing_match_every_format() {
+        use std::path::Path;
+        use super::{ImportFormat, has_extension};
+
+        assert!(has_extension(Path::new("song.c2s"), ImportFormat::Chunithm.extensions()));
+        assert!(!has_extension(Path::new("song.sus"), ImportFormat::Chunithm.extensions()));
+
+        assert!(has_extension(Path::new("chart.sus"), ImportFormat::Sus.extensions()));
+        assert!(!has_extension(Path::new("chart.c2s"), ImportFormat::Sus.extensions()));
+
+        for ext in ["usc", "sus", "json", "gz"] {
+            let p = format!("chart.{ext}");
+            assert!(has_extension(Path::new(&p), ImportFormat::Sekai.extensions()), "Sekai should accept {p}");
+        }
+        assert!(!has_extension(Path::new("chart.c2s"), ImportFormat::Sekai.extensions()));
+
+        for ext in ["json", "gz", "scp"] {
+            let p = format!("level.{ext}");
+            assert!(has_extension(Path::new(&p), ImportFormat::Sonolus.extensions()), "Sonolus should accept {p}");
+            assert!(crate::sekai::is_level(Path::new(&p)), "is_level should route {p} to SEKAI/Sonolus");
+        }
+        assert!(crate::sekai::is_level(Path::new("LevelData")));
+        assert!(crate::sekai::is_level(Path::new("chart.usc")));
+        assert!(!has_extension(Path::new("level.c2s"), ImportFormat::Sonolus.extensions()));
+
+        for ext in ["mgxc", "mgcf", "ugc"] {
+            let p = format!("chart.{ext}");
+            assert!(has_extension(Path::new(&p), ImportFormat::Umiguri.extensions()), "Umiguri should accept {p}");
+        }
+        assert!(!has_extension(Path::new("chart.scp"), ImportFormat::Umiguri.extensions()));
+    }
 }
