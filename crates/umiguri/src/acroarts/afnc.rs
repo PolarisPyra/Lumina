@@ -87,6 +87,7 @@ pub struct AfncSpriteSpec {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+    pub uv_rect: [f32; 4],
     pub texture_idx: Option<usize>,
     pub wrap: (WrapMode, WrapMode),
     pub flipbook: Option<AfncFlipbook>,
@@ -238,6 +239,13 @@ pub struct AfncFollowConstraint {
 }
 
 #[derive(Debug, Clone)]
+pub struct AfncAltMotion {
+    pub mot_id: i32,
+    pub transform_channels: Vec<AfncTransformChannel>,
+    pub color_keys: Vec<AfncColorKey>,
+}
+
+#[derive(Debug, Clone)]
 pub struct AfncNode {
     pub index: u32,
     pub node_type: u32,
@@ -246,8 +254,9 @@ pub struct AfncNode {
     pub blend_hint: u32,
     pub detach_transform: bool,
     pub kind: AfncNodeKind,
+    pub primary_mot_id: i32,
     pub transform_channels: Vec<AfncTransformChannel>,
-    pub alt_motions: Vec<Vec<AfncTransformChannel>>,
+    pub alt_motions: Vec<AfncAltMotion>,
     pub transform_keys: Vec<AfncTransformKey>,
     pub follow: Option<AfncFollowConstraint>,
     pub texture_overrides: Vec<AfncTextureOverride>,
@@ -890,18 +899,22 @@ fn parse_node_recursive(
         }
     }
 
+    let mut primary_mot_id = -1_i32;
     let mut alt_motions = Vec::new();
     let mut tp = mot_p;
     let mut tseen = HashSet::new();
     let mut first_mot = true;
     while tp != 0 && tp + 0x20 <= afnc.len() && tseen.insert(tp) {
+        let mot_id = read_i32(afnc, tp);
         let trk_p = read_u32(afnc, tp + 0x14) as usize;
         let nxt_m = read_u32(afnc, tp + 0x1c) as usize;
         if first_mot {
+            primary_mot_id = mot_id;
             parse_track_list(afnc, trk_p, 64, resources, &mod_textures, split_t300, &mut tracks);
             first_mot = false;
         } else {
             let mut extra_channels = Vec::new();
+            let mut extra_colors = Vec::new();
             let mut tk = trk_p;
             let mut kseen = HashSet::new();
             while tk != 0 && tk + 0x28 <= afnc.len() && kseen.insert(tk) {
@@ -910,10 +923,19 @@ fn parse_node_recursive(
                 let pay_p = read_u32(afnc, tk + 0x24) as usize;
                 if tt == 100 {
                     parse_t100(afnc, pay_p, &mut extra_channels);
+                } else if tt == 300 {
+                    let keys = parse_t300(afnc, pay_p);
+                    if !keys.is_empty() {
+                        extra_colors = keys;
+                    }
                 }
                 tk = nxt_t;
             }
-            alt_motions.push(extra_channels);
+            alt_motions.push(AfncAltMotion {
+                mot_id,
+                transform_channels: extra_channels,
+                color_keys: extra_colors,
+            });
         }
         tp = nxt_m;
     }
@@ -939,15 +961,39 @@ fn parse_node_recursive(
     let kind = match node_type {
         2 => AfncNodeKind::Root,
         200 => {
-            let (x, y, w, h) = if data_p != 0 && data_p + 0x18 <= afnc.len() {
+            let (x, y, w, h, uv_rect) = if data_p != 0 && data_p + 0x18 <= afnc.len() {
+                let uv = if data_p + 0x28 <= afnc.len() {
+                    let u0 = read_f32(afnc, data_p + 0x18);
+                    let v0 = read_f32(afnc, data_p + 0x1c);
+                    let u1 = read_f32(afnc, data_p + 0x20);
+                    let v1 = read_f32(afnc, data_p + 0x24);
+                    if u0.is_finite()
+                        && v0.is_finite()
+                        && u1.is_finite()
+                        && v1.is_finite()
+                        && (u1 - u0).abs() > 1e-4
+                        && (v1 - v0).abs() > 1e-4
+                        && u0.abs() <= 16.0
+                        && v0.abs() <= 16.0
+                        && u1.abs() <= 16.0
+                        && v1.abs() <= 16.0
+                    {
+                        [u0, v0, u1, v1]
+                    } else {
+                        [0.0, 0.0, 1.0, 1.0]
+                    }
+                } else {
+                    [0.0, 0.0, 1.0, 1.0]
+                };
                 (
                     read_i32(afnc, data_p + 0x04) as f32,
                     read_i32(afnc, data_p + 0x08) as f32,
                     read_i32(afnc, data_p + 0x10) as f32,
                     read_i32(afnc, data_p + 0x14) as f32,
+                    uv,
                 )
             } else {
-                (0.0, 0.0, 256.0, 256.0)
+                (0.0, 0.0, 256.0, 256.0, [0.0, 0.0, 1.0, 1.0])
             };
             let is_fullscreen_bg = w >= 1200.0 && h >= 700.0;
             let mut refined_flip = flipbook;
@@ -964,6 +1010,7 @@ fn parse_node_recursive(
                 y,
                 width: w.max(1.0),
                 height: h.max(1.0),
+                uv_rect,
                 texture_idx: mod_tex,
                 wrap: mod_wrap,
                 flipbook: refined_flip,
@@ -986,6 +1033,7 @@ fn parse_node_recursive(
                 y: 0.0,
                 width: 1920.0,
                 height: 1080.0,
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
                 texture_idx: mod_tex,
                 wrap: mod_wrap,
                 flipbook: None,
@@ -1165,7 +1213,7 @@ fn parse_node_recursive(
                 (
                     mode,
                     if s.is_finite() { s } else { 10.0 },
-                    if e.is_finite() && e > s { e } else { s + 100.0 },
+                    if e.is_finite() && (e - s).abs() > 1e-3 { e } else { s + 100.0 },
                     if mn.is_finite() { mn.clamp(0.0, 1.0) } else { 0.0 },
                     if mx.is_finite() { mx.clamp(0.0, 1.0) } else { 1.0 },
                 )
@@ -1311,6 +1359,7 @@ fn parse_node_recursive(
         blend_hint,
         detach_transform,
         kind,
+        primary_mot_id,
         transform_channels,
         alt_motions,
         transform_keys,

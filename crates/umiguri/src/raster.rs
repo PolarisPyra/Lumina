@@ -190,7 +190,10 @@ impl StageLights {
         let dy = world_pos[1] - eye_pos[1];
         let dz = world_pos[2] - eye_pos[2];
         let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-        let span = (fog.end - fog.start).max(1e-3);
+        let span = fog.end - fog.start;
+        if span.abs() < 1e-3 {
+            return fog.min_alpha.clamp(0.0, 1.0);
+        }
         let t = ((dist - fog.start) / span).clamp(0.0, 1.0);
         let curve = if fog.mode == 2 { t * t } else { t };
         (fog.min_alpha + (fog.max_alpha - fog.min_alpha) * curve).clamp(0.0, 1.0)

@@ -879,10 +879,7 @@ impl ChunithmRuntimePack {
             })
         });
         if let Ok(mut guard) = self.stages.lock() {
-            // Cap stage cache so browsing many stages doesn't accumulate unbounded VRAM.
-            if guard.len() >= 8 {
-                guard.clear();
-            }
+            guard.clear();
             guard.insert(key, loaded.clone());
         }
         loaded

@@ -33,9 +33,8 @@ pub(super) struct ChartBrowserDialog {
 }
 
 impl ChartBrowserDialog {
-    fn new(shell: &Entity<Shell>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let data_dir = shell.read(cx).settings.umiguri.chunithm_data_dir.clone();
-        let catalog = umiguri::chunithm_fs::catalog_for_dir(&data_dir);
+    fn new(shell: WeakEntity<Shell>, data_dir: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let catalog = umiguri::chunithm_fs::catalog_for_dir(data_dir);
         let search = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(i18n::ui("Search by title, artist, genre, or ID...", "曲名・アーティスト・ジャンル・IDで検索..."))
@@ -49,7 +48,7 @@ impl ChartBrowserDialog {
         });
         let focus = cx.focus_handle();
         let mut dialog = Self {
-            shell: shell.downgrade(),
+            shell,
             catalog,
             search,
             _search_sub: search_sub,
@@ -73,12 +72,15 @@ impl ChartBrowserDialog {
     fn open_fumen(&self, song: &MusicEntry, fumen: &FumenEntry, window: &mut Window, cx: &mut Context<Self>) {
         let song_clone = song.clone();
         let fumen_clone = fumen.clone();
-        if let Some(shell) = self.shell.upgrade() {
-            crate::design::close_dialog(window, cx);
-            shell.update(cx, |shell, cx| {
-                shell.open_chunithm_music_chart(&song_clone, &fumen_clone, window, cx);
-            });
-        }
+        let shell = self.shell.clone();
+        crate::design::close_dialog(window, cx);
+        window.defer(cx, move |window, cx| {
+            if let Some(shell) = shell.upgrade() {
+                shell.update(cx, |shell, cx| {
+                    shell.open_chunithm_music_chart(&song_clone, &fumen_clone, window, cx);
+                });
+            }
+        });
     }
 
     fn close(window: &mut Window, cx: &mut Context<Self>) {
@@ -86,12 +88,15 @@ impl ChartBrowserDialog {
     }
 
     fn open_preferences(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(shell) = self.shell.upgrade() {
-            crate::design::close_dialog(window, cx);
-            shell.update(cx, |shell, cx| {
-                shell.open_preference_dialog(false, window, cx);
-            });
-        }
+        let shell = self.shell.clone();
+        crate::design::close_dialog(window, cx);
+        window.defer(cx, move |window, cx| {
+            if let Some(shell) = shell.upgrade() {
+                shell.update(cx, |shell, cx| {
+                    shell.open_preference_dialog(false, window, cx);
+                });
+            }
+        });
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -348,10 +353,12 @@ impl Render for ChartBrowserDialog {
 impl Shell {
     /// Opens File > Chart Browser... modal listing all CHUNITHM songs from the game directory.
     pub(super) fn open_chart_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let shell = cx.entity();
+        let shell = cx.entity().downgrade();
+        let data_dir = self.settings.umiguri.chunithm_data_dir.clone();
         let title = i18n::ui("CHUNITHM Chart Browser", "CHUNITHM 譜面ブラウザ");
-        self.open_dialog(DialogSpec::modal(title, size::DIALOG_LG), window, cx, |window, cx| {
-            cx.new(|cx| ChartBrowserDialog::new(&shell, window, cx))
+        self.open_dialog(DialogSpec::modal(title, size::DIALOG_LG), window, cx, move |window, cx| {
+            let shell = shell.clone();
+            cx.new(|cx| ChartBrowserDialog::new(shell, &data_dir, window, cx))
         });
     }
 

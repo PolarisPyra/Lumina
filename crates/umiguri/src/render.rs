@@ -147,7 +147,7 @@ pub fn render_3d_scene_with_text(
 
         if let Some(st) = &stage {
             // Sample the stage and rails at the chart position, including after seeks.
-            crate::acroarts::paint_stage_scene(fb, &st.stage_scene, engine.current_time.max(0.0) as f32);
+            crate::acroarts::paint_stage_scene(fb, &st.stage_scene, engine.anim_time.max(0.0) as f32);
             if let Some(vfx) = chu_vfx.as_deref() {
                 for f in &engine.flashes {
                     match f.kind {
@@ -162,7 +162,7 @@ pub fn render_3d_scene_with_text(
                     }
                 }
             }
-            crate::chunithm_skin::paint_chunithm_field_static(fb, st, settings, engine.current_time.max(0.0) as f32);
+            crate::chunithm_skin::paint_chunithm_field_static(fb, st, settings, engine.anim_time.max(0.0) as f32);
         } else {
             paint_background_sky(fb, meta.difficulty);
             paint_field_static(fb, settings, meta.difficulty);

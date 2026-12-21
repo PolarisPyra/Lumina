@@ -982,7 +982,8 @@ fn collect_eval_nodes(
     {
         base_world = mat4_mul(mat4_translate(offset[0], offset[1], offset[2]), base_world);
     }
-    let node_col = eval_node_color_keys(&node.color_keys, node.color, local_time, clamp_one_shot);
+    let (active_color_keys, active_default_color) = select_node_color_keys(node, motion_idx);
+    let node_col = eval_node_color_keys(active_color_keys, active_default_color, local_time, clamp_one_shot);
     let color = [
         parent_color[0] * node_col[0],
         parent_color[1] * node_col[1],
@@ -1094,6 +1095,30 @@ fn eval_node_color_keys(keys: &[AfncColorKey], default_color: [f32; 4], time_sec
     keys.last().map_or(default_color, |k| k.color)
 }
 
+fn select_node_color_keys(node: &AfncNode, motion_idx: Option<usize>) -> (&[AfncColorKey], [f32; 4]) {
+    if let Some(mi) = motion_idx
+        && !node.alt_motions.is_empty()
+    {
+        let want_id = i32::try_from(mi).unwrap_or(0);
+        if node.primary_mot_id == want_id {
+            return (&node.color_keys, node.color);
+        }
+        if let Some(alt) = node.alt_motions.iter().find(|m| m.mot_id == want_id) {
+            if !alt.color_keys.is_empty() {
+                return (&alt.color_keys, alt.color_keys[0].color);
+            }
+            return (&node.color_keys, node.color);
+        }
+        if mi > 0 {
+            let alt = &node.alt_motions[(mi - 1).min(node.alt_motions.len() - 1)];
+            if !alt.color_keys.is_empty() {
+                return (&alt.color_keys, alt.color_keys[0].color);
+            }
+        }
+    }
+    (&node.color_keys, node.color)
+}
+
 fn eval_node_local_matrix(
     node: &AfncNode,
     time_sec: f32,
@@ -1102,8 +1127,17 @@ fn eval_node_local_matrix(
     seed: u32,
 ) -> Mat4 {
     let channels: &[AfncTransformChannel] = match motion_idx {
-        Some(mi) if mi > 0 && !node.alt_motions.is_empty() => {
-            &node.alt_motions[(mi - 1).min(node.alt_motions.len() - 1)]
+        Some(mi) if !node.alt_motions.is_empty() => {
+            let want_id = i32::try_from(mi).unwrap_or(0);
+            if node.primary_mot_id == want_id {
+                &node.transform_channels
+            } else if let Some(alt) = node.alt_motions.iter().find(|m| m.mot_id == want_id) {
+                &alt.transform_channels
+            } else if mi > 0 {
+                &node.alt_motions[(mi - 1).min(node.alt_motions.len() - 1)].transform_channels
+            } else {
+                &node.transform_channels
+            }
         }
         _ => &node.transform_channels,
     };
@@ -1683,7 +1717,6 @@ fn paint_svo_direct(
         let is_trans = !mat.alpha_test
             && (mat.is_translucent
                 || blend != BlendMode::Alpha
-                || blend_hint == 3
                 || node_color[3] < 0.98);
         let p = if !is_trans {
             SvoPass::Opaque
@@ -2147,15 +2180,25 @@ fn paint_2d_sprite(
 
     let frames = time_sec * 60.0;
     let (fu0, fv0, fu1, fv1) = eval_flipbook_uv(spec.flipbook, time_sec);
-    let has_uv_anim = node.uv_scroll[0].abs() > 1e-6
+    let [ru0, rv0, ru1, rv1] = spec.uv_rect;
+    let has_uv_rect = (ru0 - 0.0).abs() > 1e-4
+        || (rv0 - 0.0).abs() > 1e-4
+        || (ru1 - 1.0).abs() > 1e-4
+        || (rv1 - 1.0).abs() > 1e-4;
+    let has_uv_anim = has_uv_rect
+        || node.uv_scroll[0].abs() > 1e-6
         || node.uv_scroll[1].abs() > 1e-6
         || (node.uv_scale[0] - 1.0).abs() > 1e-4
         || (node.uv_scale[1] - 1.0).abs() > 1e-4;
     if has_uv_anim || matches!(blend, BlendMode::Subtract | BlendMode::Multiply) {
-        let u0 = fu0 * node.uv_scale[0] + node.uv_scroll[0] * frames;
-        let v0 = fv0 * node.uv_scale[1] + node.uv_scroll[1] * frames;
-        let u1 = fu1 * node.uv_scale[0] + node.uv_scroll[0] * frames;
-        let v1 = fv1 * node.uv_scale[1] + node.uv_scroll[1] * frames;
+        let su0 = fu0 + (fu1 - fu0) * ru0;
+        let sv0 = fv0 + (fv1 - fv0) * rv0;
+        let su1 = fu0 + (fu1 - fu0) * ru1;
+        let sv1 = fv0 + (fv1 - fv0) * rv1;
+        let u0 = su0 * node.uv_scale[0] + node.uv_scroll[0] * frames;
+        let v0 = sv0 * node.uv_scale[1] + node.uv_scroll[1] * frames;
+        let u1 = su1 * node.uv_scale[0] + node.uv_scroll[0] * frames;
+        let v1 = sv1 * node.uv_scale[1] + node.uv_scroll[1] * frames;
         fb.blit_2d_quad(
             [
                 [dst_x, dst_y],
