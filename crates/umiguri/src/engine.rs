@@ -389,6 +389,14 @@ pub struct GameEngine {
     pub display_score: f64,
     /// Rolling interpolated HUD clear gauge (`0.0..=10.0` blocks).
     pub display_gauge: f64,
+    pub playing: bool,
+    pub last_gauge_stock_idx: Option<u8>,
+    pub last_gauge_stock_age: f64,
+    pub clear_reached_age: Option<f64>,
+    pub song_finish_age: Option<f64>,
+    pub last_skill_age: Option<f64>,
+    prev_gauge_blocks: u8,
+    prev_combo_milestone: usize,
     /// Monotonic lower bound of notes with unfired guide SE or guide ticks.
     guide_floor: usize,
     /// Monotonic lower bound of notes not yet permanently judged/completed.
@@ -483,6 +491,14 @@ impl GameEngine {
             active_ground_long_lanes: 0,
             display_score: 0.0,
             display_gauge: 0.0,
+            playing: false,
+            last_gauge_stock_idx: None,
+            last_gauge_stock_age: 10.0,
+            clear_reached_age: None,
+            song_finish_age: None,
+            last_skill_age: None,
+            prev_gauge_blocks: 0,
+            prev_combo_milestone: 0,
             guide_floor: 0,
             judge_floor: 0,
             autoplay_events: Vec::with_capacity(32),
@@ -572,6 +588,13 @@ impl GameEngine {
         self.display_score = f64::from(self.summary.score);
         let (gb, gp) = self.summary.clear_gauge();
         self.display_gauge = (f64::from(gb) + f64::from(gp)).min(10.0);
+        self.prev_gauge_blocks = gb;
+        self.prev_combo_milestone = self.summary.combo / 100;
+        self.last_gauge_stock_idx = None;
+        self.last_gauge_stock_age = 10.0;
+        self.clear_reached_age = (gb >= 3).then_some(10.0);
+        self.song_finish_age = (self.summary.total_notes > 0 && self.summary.judged >= self.summary.total_notes).then_some(10.0);
+        self.last_skill_age = None;
 
         self.advance_guide_floor(chart);
         self.advance_judge_floor(chart);
@@ -628,6 +651,7 @@ impl GameEngine {
         let dt = dt.clamp(0.0, 0.1);
         self.anim_time += dt;
         self.current_time = time_secs;
+        self.playing = playing;
 
         // Age popups, flashes, combo pop, and lane glows.
         self.summary.combo_pop_age += dt;
@@ -707,6 +731,39 @@ impl GameEngine {
             self.display_gauge = target_gauge;
         } else {
             self.display_gauge += (target_gauge - self.display_gauge) * lerp_t;
+        }
+
+        self.last_gauge_stock_age += dt;
+        if let Some(age) = &mut self.clear_reached_age {
+            *age += dt;
+        }
+        if let Some(age) = &mut self.song_finish_age {
+            *age += dt;
+        }
+        if let Some(age) = &mut self.last_skill_age {
+            *age += dt;
+        }
+        let cur_blocks = (self.display_gauge.floor() as u8).min(12);
+        if cur_blocks > self.prev_gauge_blocks {
+            self.last_gauge_stock_idx = Some(cur_blocks.saturating_sub(1));
+            self.last_gauge_stock_age = 0.0;
+            if cur_blocks >= 3 && self.clear_reached_age.is_none() {
+                self.clear_reached_age = Some(0.0);
+                self.last_skill_age = Some(0.0);
+            }
+        }
+        self.prev_gauge_blocks = cur_blocks;
+        let milestone = self.summary.combo / 100;
+        if milestone > self.prev_combo_milestone {
+            self.prev_combo_milestone = milestone;
+            self.last_skill_age = Some(0.0);
+        }
+        if self.summary.total_notes > 0 && self.summary.judged >= self.summary.total_notes {
+            if self.song_finish_age.is_none() {
+                self.song_finish_age = Some(0.0);
+            }
+        } else {
+            self.song_finish_age = None;
         }
 
         sounds

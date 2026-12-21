@@ -6448,9 +6448,11 @@ fn render_gameplay_clip(
     for frame_idx in 0..total_frames {
         let t = start_secs + (frame_idx as f64) * dt;
         let _ = engine.update(&compiled, t, dt, &input, settings, true);
-        umiguri::render::render_3d_scene(&mut fb, &compiled, &meta, &engine, &input, settings);
+        let text_slots = umiguri::render::render_3d_scene_with_text(&mut fb, &compiled, &meta, &engine, &input, settings);
         let mesh = fb.finish_frame();
         umiguri::raster::rasterize_mesh_rgba(&mesh, width, height, &mut rgba, &mut zbuf, &mut tex_cache);
+        umiguri::raster::apply_bloom_rgba(&mut rgba, width, height, 0.22);
+        umiguri::raster::draw_text_slots_rgba(&mut rgba, width, height, &text_slots);
         stdin.write_all(&rgba).map_err(|err| format!("ffmpeg write failed at frame {frame_idx}: {err}"))?;
     }
     drop(stdin);

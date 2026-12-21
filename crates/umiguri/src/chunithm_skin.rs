@@ -56,9 +56,13 @@ pub(crate) fn paint_chunithm_field_static(
     stage: &LoadedStage,
     settings: &UmiguriSettings,
     anim_time: f32,
+    fever: bool,
 ) {
     if let Some(nf_scene) = &stage.notefield_scene {
         paint_notefield_scene(fb, nf_scene, anim_time, settings.field_color);
+        if fever {
+            paint_fever_rail_pulse(fb, &stage.notefield, anim_time);
+        }
         return;
     }
 
@@ -120,6 +124,31 @@ pub(crate) fn paint_chunithm_field_static(
             ];
             fb.draw_quad_solid(q, BlendMode::Alpha);
         }
+    }
+    if fever {
+        paint_fever_rail_pulse(fb, nf, anim_time);
+    }
+}
+
+fn paint_fever_rail_pulse(fb: &mut Framebuffer, nf: &crate::acroarts::NoteFieldStyle, anim_time: f32) {
+    let pulse = 0.5 + 0.5 * (anim_time * std::f32::consts::TAU * 2.0).sin();
+    let alpha = 0.08 + 0.14 * pulse;
+    let glow = [
+        (nf.rail_color[0] * 1.2 + 0.25).min(1.0),
+        (nf.rail_color[1] * 1.2 + 0.25).min(1.0),
+        (nf.rail_color[2] * 1.2 + 0.25).min(1.0),
+        alpha,
+    ];
+    let half = FIELD_HALF_WIDTH as f32;
+    let rail = FIELD_RAIL_HALF_WIDTH;
+    for (x0, x1) in [(-rail, -half), (half, rail)] {
+        let q = [
+            Vertex::with_color([x0, 0.25, CHU_FIELD_Z_FAR], [0.0, 1.0], [glow[0], glow[1], glow[2], alpha * 0.3]),
+            Vertex::with_color([x1, 0.25, CHU_FIELD_Z_FAR], [1.0, 1.0], [glow[0], glow[1], glow[2], alpha * 0.3]),
+            Vertex::with_color([x1, 0.25, CHU_FIELD_Z_NEAR], [1.0, 0.0], glow),
+            Vertex::with_color([x0, 0.25, CHU_FIELD_Z_NEAR], [0.0, 0.0], glow),
+        ];
+        fb.draw_quad_solid(q, BlendMode::Additive);
     }
 }
 
@@ -250,7 +279,18 @@ pub(crate) fn paint_chunithm_combo(
             if engine.summary.combo < 5 {
                 return true;
             }
-            (engine.summary.combo.min(99_999) as u32, true, [1.0, 1.0, 1.0, 0.94])
+            let s = engine.summary;
+            let shimmer = 0.5 + 0.5 * ((engine.anim_time as f32) * std::f32::consts::TAU * 1.5).sin();
+            let combo_tint = if s.miss == 0 && s.attack == 0 && s.justice == 0 {
+                [1.0, 0.94 + 0.06 * shimmer, 0.74 + 0.20 * shimmer, 0.96]
+            } else if s.miss == 0 && s.attack == 0 {
+                [1.0, 0.92, 0.66, 0.95]
+            } else if s.miss == 0 {
+                [0.84, 0.96, 1.0, 0.95]
+            } else {
+                [1.0, 1.0, 1.0, 0.94]
+            };
+            (s.combo.min(99_999) as u32, true, combo_tint)
         }
         FieldInfo::ScorePlus => {
             return paint_chunithm_score_counter(fb, playfield, engine.display_score_u32(), CounterLabel::Score);
@@ -1027,6 +1067,23 @@ pub(crate) fn paint_chunithm_hud(
         settings.character_id.hash(&mut h);
         settings.skill_id.hash(&mut h);
         settings.show_avatar.hash(&mut h);
+        settings.show_result_overlay.hash(&mut h);
+        engine.playing.hash(&mut h);
+        let anim_tick = (engine.anim_time * 60.0).floor() as u64;
+        let has_live_anim = settings.show_avatar
+            || settings.player_rating_x100 >= 1600
+            || engine.last_gauge_stock_age < 0.5
+            || engine.clear_reached_age.is_some_and(|a| a < 1.6)
+            || engine.last_skill_age.is_some_and(|a| a < 1.3)
+            || engine.song_finish_age.is_some_and(|a| a < 6.5)
+            || (engine.playing && engine.current_time >= 0.0 && engine.current_time < 2.3);
+        if has_live_anim {
+            anim_tick.hash(&mut h);
+        }
+        if engine.playing && engine.current_time >= 0.0 && engine.current_time < 2.3 {
+            ((engine.current_time * 60.0).floor() as i64).hash(&mut h);
+        }
+        engine.song_finish_age.map(|a| (a * 60.0).floor() as u64).hash(&mut h);
         fb.jacket_key.hash(&mut h);
         h.finish().max(1)
     };
@@ -1078,6 +1135,20 @@ pub(crate) fn paint_chunithm_hud(
             skill_tex: None,
             jacket_tex: custom_jacket.or(playfield.dummy_jacket.as_ref()),
             show_avatar: settings.show_avatar,
+            show_result_overlay: settings.show_result_overlay,
+            anim_time: engine.anim_time as f32,
+            song_time: engine.current_time as f32,
+            playing: engine.playing,
+            fast: engine.summary.fast as u32,
+            late: engine.summary.late as u32,
+            is_full_combo: engine.summary.is_full_combo(),
+            is_all_justice: engine.summary.is_all_justice(),
+            is_all_justice_critical: engine.summary.is_all_justice() && engine.summary.justice == 0,
+            last_gauge_stock_idx: engine.last_gauge_stock_idx,
+            last_gauge_stock_age: engine.last_gauge_stock_age as f32,
+            clear_reached_age: engine.clear_reached_age.map(|a| a as f32),
+            song_finish_age: engine.song_finish_age.map(|a| a as f32),
+            last_skill_age: engine.last_skill_age.map(|a| a as f32),
         };
 
         let viewport = [0.0, 0.0, fb.width as f32, fb.height as f32];

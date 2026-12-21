@@ -58,6 +58,8 @@ pub struct SvoMaterial {
     pub incandescence_texture: Option<GpuTexture>,
     pub incandescence_wrap: (WrapMode, WrapMode),
     pub normal_texture: Option<GpuTexture>,
+    pub normal_cpu: Option<Arc<crate::dds::Texture>>,
+    pub normal_wrap: (WrapMode, WrapMode),
 }
 
 /// One draw batch (triangle list expanded from a `stevia::Batch` triangle strip).
@@ -294,6 +296,8 @@ impl SvoModel {
             let mut incandescence_texture = None;
             let mut incandescence_wrap = (WrapMode::Repeat, WrapMode::Repeat);
             let mut normal_texture = None;
+            let mut normal_cpu = None;
+            let mut normal_wrap = (WrapMode::Repeat, WrapMode::Repeat);
 
             let tex_refs = state.refs_field("_texture");
             let mut base_count = 0usize;
@@ -342,6 +346,10 @@ impl SvoModel {
                     incandescence_wrap = twrap;
                 } else if matches!(ttype, "normal" | "bump") && normal_texture.is_none() {
                     normal_texture = tgpu;
+                    normal_wrap = twrap;
+                    if let Some(dds_bytes) = dds_map.get(tchunk.as_str()) {
+                        normal_cpu = Some(Arc::new(crate::dds::Texture::from_dds_2d(dds_bytes)));
+                    }
                 }
             }
             if texture.is_none()
@@ -405,6 +413,8 @@ impl SvoModel {
                 incandescence_texture,
                 incandescence_wrap,
                 normal_texture,
+                normal_cpu,
+                normal_wrap,
             });
         }
 
@@ -435,6 +445,8 @@ impl SvoModel {
                 incandescence_texture: None,
                 incandescence_wrap: (WrapMode::Repeat, WrapMode::Repeat),
                 normal_texture: None,
+                normal_cpu: None,
+                normal_wrap: (WrapMode::Repeat, WrapMode::Repeat),
             });
         }
 

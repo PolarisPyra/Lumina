@@ -217,6 +217,22 @@ pub struct SrdAnimation {
     pub motions: Vec<SrdMotion>,
 }
 
+impl SrdAnimation {
+    #[must_use]
+    pub fn max_frame(&self) -> f32 {
+        let mut max_f = 0.0_f32;
+        for m in &self.motions {
+            for t in &m.tracks {
+                max_f = max_f.max(t.end_frame as f32);
+                if let Some(last) = t.keys.last() {
+                    max_f = max_f.max(last.frame);
+                }
+            }
+        }
+        max_f
+    }
+}
+
 /// One cast's motion (`MOT `) inside an animation.
 #[derive(Debug, Clone)]
 pub struct SrdMotion {

@@ -158,15 +158,22 @@ pub fn render_3d_scene_with_text(
                 sh ^= u64::from(b);
                 sh = sh.wrapping_mul(0x0100_0000_01b3);
             }
-            let stage_motion = (engine.display_gauge >= 3.0
-                && st.stage_scene.nodes.iter().any(|n| !n.alt_motions.is_empty()))
-            .then_some(1);
+            let max_alt = st.stage_scene.nodes.iter().map(|n| n.alt_motions.len()).max().unwrap_or(0);
+            let stage_motion = if engine.song_finish_age.is_some() && max_alt >= 2 {
+                Some(2)
+            } else if engine.display_gauge >= 3.0 && max_alt >= 1 {
+                Some(1)
+            } else {
+                None
+            };
+            let fever = engine.display_gauge >= 3.0;
             for v in [
                 u64::from(fb.width),
                 u64::from(fb.height),
                 u64::from(settings.field_color),
                 stage_bucket,
                 stage_motion.map_or(0_u64, |m| (m as u64) + 1),
+                u64::from(fever),
                 0x5354_4147_455f_4348,
             ] {
                 sh ^= v;
@@ -178,7 +185,7 @@ pub fn render_3d_scene_with_text(
                 crate::acroarts::paint_stage_scene(fb, &st.stage_scene, st_time, stage_motion);
                 fb.capture_static_sky();
                 fb.clear_transparent();
-                crate::chunithm_skin::paint_chunithm_field_static(fb, st, settings, st_time);
+                crate::chunithm_skin::paint_chunithm_field_static(fb, st, settings, st_time, fever);
                 fb.capture_static_field(stage_key);
             }
             fb.blit_static_sky();

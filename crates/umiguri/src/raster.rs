@@ -1940,6 +1940,196 @@ pub fn rasterize_mesh_rgba(
     }
 }
 
+pub fn apply_bloom_rgba(rgba: &mut [u8], width: u32, height: u32, strength: f32) {
+    if strength <= 1e-3 || width < 8 || height < 8 {
+        return;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let bw = (w / 4).max(1);
+    let bh = (h / 4).max(1);
+    let mut hi = vec![[0.0_f32; 3]; bw * bh];
+    for by in 0..bh {
+        let sy = (by * 4 + 2).min(h - 1);
+        for bx in 0..bw {
+            let sx = (bx * 4 + 2).min(w - 1);
+            let o = (sy * w + sx) * 4;
+            let r = f32::from(rgba[o]) / 255.0;
+            let g = f32::from(rgba[o + 1]) / 255.0;
+            let b = f32::from(rgba[o + 2]) / 255.0;
+            let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+            if luma > 0.72 {
+                let k = (luma - 0.72) / 0.28;
+                hi[by * bw + bx] = [r * k, g * k, b * k];
+            }
+        }
+    }
+    let weights = [0.12_f32, 0.22, 0.32, 0.22, 0.12];
+    let mut tmp = vec![[0.0_f32; 3]; bw * bh];
+    for by in 0..bh {
+        for bx in 0..bw {
+            let mut acc = [0.0_f32; 3];
+            for (k, &wt) in weights.iter().enumerate() {
+                let nx = (bx as isize + k as isize - 2).clamp(0, (bw - 1) as isize) as usize;
+                let p = hi[by * bw + nx];
+                acc[0] += p[0] * wt;
+                acc[1] += p[1] * wt;
+                acc[2] += p[2] * wt;
+            }
+            tmp[by * bw + bx] = acc;
+        }
+    }
+    for by in 0..bh {
+        for bx in 0..bw {
+            let mut acc = [0.0_f32; 3];
+            for (k, &wt) in weights.iter().enumerate() {
+                let ny = (by as isize + k as isize - 2).clamp(0, (bh - 1) as isize) as usize;
+                let p = tmp[ny * bw + bx];
+                acc[0] += p[0] * wt;
+                acc[1] += p[1] * wt;
+                acc[2] += p[2] * wt;
+            }
+            hi[by * bw + bx] = acc;
+        }
+    }
+    let scale = strength * 255.0;
+    for y in 0..h {
+        let by = (y / 4).min(bh - 1);
+        for x in 0..w {
+            let bx = (x / 4).min(bw - 1);
+            let b = hi[by * bw + bx];
+            if b[0] + b[1] + b[2] > 1e-4 {
+                let o = (y * w + x) * 4;
+                rgba[o] = (f32::from(rgba[o]) + b[0] * scale).clamp(0.0, 255.0).round() as u8;
+                rgba[o + 1] = (f32::from(rgba[o + 1]) + b[1] * scale).clamp(0.0, 255.0).round() as u8;
+                rgba[o + 2] = (f32::from(rgba[o + 2]) + b[2] * scale).clamp(0.0, 255.0).round() as u8;
+            }
+        }
+    }
+}
+
+pub fn draw_text_slots_rgba(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    slots: &[crate::surfride::SurfRideTextSlot],
+) {
+    let w = width as i32;
+    let h = height as i32;
+    for slot in slots {
+        if slot.text.is_empty() {
+            continue;
+        }
+        let scale = ((slot.rect[3] / 10.0).round() as i32).clamp(1, 5);
+        let cw = 6 * scale;
+        let ch = 7 * scale;
+        let chars: Vec<char> = slot.text.chars().collect();
+        let text_w = (chars.len() as i32 * cw).min(slot.rect[2].max(8.0) as i32);
+        let start_x = match slot.align {
+            crate::surfride::TextSlotAlign::Left => slot.rect[0] as i32,
+            crate::surfride::TextSlotAlign::Center => (slot.rect[0] + (slot.rect[2] - text_w as f32) * 0.5) as i32,
+            crate::surfride::TextSlotAlign::Right => (slot.rect[0] + slot.rect[2] - text_w as f32) as i32,
+        };
+        let start_y = (slot.rect[1] + (slot.rect[3] - ch as f32) * 0.5) as i32;
+        let col = [
+            (slot.color[0] * 255.0).clamp(0.0, 255.0) as u8,
+            (slot.color[1] * 255.0).clamp(0.0, 255.0) as u8,
+            (slot.color[2] * 255.0).clamp(0.0, 255.0) as u8,
+            (slot.color[3] * 255.0).clamp(0.0, 255.0) as u8,
+        ];
+        let max_x = (slot.rect[0] + slot.rect[2]) as i32;
+        for (idx, ch_val) in chars.into_iter().enumerate() {
+            let gx = start_x + idx as i32 * cw;
+            if gx + 5 * scale > max_x {
+                break;
+            }
+            let bits = glyph_5x7(ch_val);
+            for (row, &row_bits) in bits.iter().enumerate() {
+                for bit in 0..5 {
+                    if (row_bits >> (4 - bit)) & 1 == 0 {
+                        continue;
+                    }
+                    for dy in 0..scale {
+                        for dx in 0..scale {
+                            let sx = gx + bit * scale + dx + 1;
+                            let sy = start_y + row as i32 * scale + dy + 1;
+                            if sx >= 0 && sx < w && sy >= 0 && sy < h {
+                                let o = (sy as usize * width as usize + sx as usize) * 4;
+                                rgba[o] /= 3;
+                                rgba[o + 1] /= 3;
+                                rgba[o + 2] /= 3;
+                            }
+                            let px = gx + bit * scale + dx;
+                            let py = start_y + row as i32 * scale + dy;
+                            if px >= 0 && px < w && py >= 0 && py < h {
+                                let o = (py as usize * width as usize + px as usize) * 4;
+                                let a = f32::from(col[3]) / 255.0;
+                                let inv = 1.0 - a;
+                                rgba[o] = (f32::from(rgba[o]) * inv + f32::from(col[0]) * a).round() as u8;
+                                rgba[o + 1] = (f32::from(rgba[o + 1]) * inv + f32::from(col[1]) * a).round() as u8;
+                                rgba[o + 2] = (f32::from(rgba[o + 2]) * inv + f32::from(col[2]) * a).round() as u8;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+const fn glyph_5x7(c: char) -> [u8; 7] {
+    match c.to_ascii_uppercase() {
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0E],
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+        '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x0E, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x0E],
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        ',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
+        ':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
+        '/' => [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10],
+        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        '?' => [0x0E, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04],
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        ' ' => [0x00; 7],
+        _ => [0x1F, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1F],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

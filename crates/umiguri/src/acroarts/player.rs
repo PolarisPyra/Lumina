@@ -389,6 +389,15 @@ pub fn paint_stage_scene(fb: &mut Framebuffer, scene: &AfncScene, time_sec: f32,
         }
 
         fb.restore_playfield_camera();
+        if post_grade.bloom_lift > 1e-3 {
+            let a = ((post_grade.bloom_lift * 0.28).clamp(0.0, 0.09) * 255.0) as u8;
+            if a > 0 {
+                let r = (post_grade.tint[0] * (0.55 + lights.ambient[0] * 0.45) * 255.0).clamp(0.0, 255.0) as u8;
+                let g = (post_grade.tint[1] * (0.55 + lights.ambient[1] * 0.45) * 255.0).clamp(0.0, 255.0) as u8;
+                let b = (post_grade.tint[2] * (0.55 + lights.ambient[2] * 0.45) * 255.0).clamp(0.0, 255.0) as u8;
+                fb.fill_2d_rect(0, 0, fb.width as i32, fb.height as i32, [r, g, b, a], BlendMode::Additive);
+            }
+        }
     }
 
     for ev in &evals {
@@ -1809,7 +1818,7 @@ fn paint_svo_direct(
             }
 
             for v in &batch.vertices {
-                let (wp, wn) = if use_skinning {
+                let (wp, mut wn) = if use_skinning {
                     let mut p = [0.0_f32; 3];
                     let mut n = [0.0_f32; 3];
                     let mut wsum = 0.0_f32;
@@ -1839,6 +1848,21 @@ fn paint_svo_direct(
                 } else {
                     (mat4_point(m, v.pos), normalize(mat4_dir(m, v.normal)))
                 };
+                let uv = [v.uv[0] * uv_scale[0] + uv_off[0], v.uv[1] * uv_scale[1] + uv_off[1]];
+                if let Some(ncpu) = &mat.normal_cpu {
+                    let s = ncpu.sample(uv[0], uv[1], mat.normal_wrap.0, mat.normal_wrap.1);
+                    let tx = (f32::from(s[0]) / 255.0) * 2.0 - 1.0;
+                    let ty = (f32::from(s[1]) / 255.0) * 2.0 - 1.0;
+                    let tz = (f32::from(s[2]) / 255.0) * 2.0 - 1.0;
+                    let up_ref = if wn[1].abs() < 0.95 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
+                    let tangent = normalize(cross(up_ref, wn));
+                    let bitangent = cross(wn, tangent);
+                    wn = normalize([
+                        tangent[0] * tx + bitangent[0] * ty + wn[0] * tz.max(0.25),
+                        tangent[1] * tx + bitangent[1] * ty + wn[1] * tz.max(0.25),
+                        tangent[2] * tx + bitangent[2] * ty + wn[2] * tz.max(0.25),
+                    ]);
+                }
                 if need_normals {
                     world_normals.push(wn);
                 }
@@ -1853,14 +1877,6 @@ fn paint_svo_direct(
                     vc[3] * node_color[3],
                 ];
                 let mut lit = lights.shade_vertex(wp, wn, eye_pos, base_c, &mat.lighting, light_group);
-                if mat.normal_texture.is_some() {
-                    let view = normalize([eye_pos[0] - wp[0], eye_pos[1] - wp[1], eye_pos[2] - wp[2]]);
-                    let ndv = (wn[0] * view[0] + wn[1] * view[1] + wn[2] * view[2]).abs().clamp(0.0, 1.0);
-                    let micro_relief = 0.92 + 0.14 * ndv;
-                    lit[0] = (lit[0] * micro_relief).min(2.5);
-                    lit[1] = (lit[1] * micro_relief).min(2.5);
-                    lit[2] = (lit[2] * micro_relief).min(2.5);
-                }
                 if blend != BlendMode::Multiply {
                     let graded = post_grade.apply_rgb([lit[0], lit[1], lit[2]]);
                     lit[0] = graded[0];
@@ -1878,7 +1894,7 @@ fn paint_svo_direct(
                 }
                 xformed.push(Vertex {
                     pos: wp,
-                    uv: [v.uv[0] * uv_scale[0] + uv_off[0], v.uv[1] * uv_scale[1] + uv_off[1]],
+                    uv,
                     color: lit,
                 });
             }
