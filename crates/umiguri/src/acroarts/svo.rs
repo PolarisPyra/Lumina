@@ -17,25 +17,47 @@ pub struct SvoVertex {
     pub pos: [f32; 3],
     pub normal: [f32; 3],
     pub uv: [f32; 2],
+    pub uv1: [f32; 2],
     pub color: [f32; 4],
-    /// Up to 4 skeletal bone weights (sum to 1.0 when skinned).
     pub blend_weights: [f32; 4],
-    /// Up to 4 skeletal bone indices into [`SvoModel::bone_node_indices`].
     pub blend_indices: [u8; 4],
 }
 
-/// Decoded material state from `stevia::State`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SvoLayerBlend {
+    None,
+    Alpha,
+    Additive,
+    Multiply,
+}
+
 #[derive(Debug, Clone)]
 pub struct SvoMaterial {
     pub name: String,
     pub lighting: StageMaterial,
     pub blend: BlendMode,
     pub is_translucent: bool,
-    /// Back faces are culled (`_cullMode == 0`); `2` draws both sides.
+    pub alpha_test: bool,
+    pub alpha_ref: f32,
+    pub transparent_double_side: bool,
+    pub use_vertex_color: bool,
     pub cull_back: bool,
     pub wrap: (WrapMode, WrapMode),
     pub texture: Option<GpuTexture>,
     pub texture_name: String,
+    pub texture_chunk_name: String,
+    pub texture1: Option<GpuTexture>,
+    pub texture1_name: String,
+    pub texture1_chunk_name: String,
+    pub wrap1: (WrapMode, WrapMode),
+    pub layer_blend: SvoLayerBlend,
+    pub env_texture: Option<GpuTexture>,
+    pub env_wrap: (WrapMode, WrapMode),
+    pub specular_texture: Option<GpuTexture>,
+    pub specular_wrap: (WrapMode, WrapMode),
+    pub incandescence_texture: Option<GpuTexture>,
+    pub incandescence_wrap: (WrapMode, WrapMode),
+    pub normal_texture: Option<GpuTexture>,
 }
 
 /// One draw batch (triangle list expanded from a `stevia::Batch` triangle strip).
@@ -85,6 +107,12 @@ impl SvoModel {
     pub fn predecode_textures(&self) {
         for mat in &self.materials {
             if let Some(tex) = &mat.texture {
+                tex.predecode();
+            }
+            if let Some(tex) = &mat.texture1 {
+                tex.predecode();
+            }
+            if let Some(tex) = &mat.env_texture {
                 tex.predecode();
             }
         }
@@ -155,17 +183,27 @@ impl SvoModel {
             } else {
                 BlendMode::Alpha
             };
-            let alpha_sort = state.u32_field("_transparentDoubleSide") != 0;
+            let transparent_double_side = state.u32_field("_transparentDoubleSide") != 0;
+            let fill_type = state.u32_field("_fillType");
+            let alpha_test = fill_type == 1;
+            let raw_alpha_ref = state.u32_field("_alphaRef");
+            let alpha_ref = if raw_alpha_ref > 0 {
+                (raw_alpha_ref.min(255) as f32) / 255.0
+            } else {
+                0.5
+            };
 
             let mut diffuse = [1.0_f32; 4];
             let mut ambient = [0.0_f32; 3];
             let mut emissive = [0.0_f32; 3];
             let mut specular = [0.0_f32; 3];
             let mut shininess = 24.0_f32;
-            // `_fillType == 2` marks alpha-blended surfaces (every material of the
-            // cabinets' `*_model_alpha` meshes carries it).
-            let alpha_fill = state.u32_field("_fillType") == 2;
-            let mut is_translucent = blend == BlendMode::Additive || alpha_sort || alpha_fill;
+            let mut use_vertex_color = true;
+            let mut layer_blend_fn: u32 = 0;
+            let mut layer_blend_src: u32 = 2;
+            let mut layer_blend_dst: u32 = 3;
+            let alpha_fill = fill_type == 2;
+            let mut is_translucent = blend == BlendMode::Additive || transparent_double_side || alpha_fill;
 
             for &pid in state.refs_field("_userParameter") {
                 let Some(param) = db.get(pid) else { continue };
@@ -187,10 +225,14 @@ impl SvoModel {
                             ambient = [s[0], s[1], s[2]];
                         }
                     }
-                    "emissive" if vtype == 2 => {
+                    "emissive" | "incandescence" if vtype == 2 => {
                         if let Some(c) = val_obj.get("_valueColor").and_then(YabxValue::as_vec4) {
                             let s = sanitize_vec4(c, [0.0, 0.0, 0.0, 1.0]);
-                            emissive = [s[0], s[1], s[2]];
+                            emissive = [
+                                (emissive[0] + s[0]).min(2.0),
+                                (emissive[1] + s[1]).min(2.0),
+                                (emissive[2] + s[2]).min(2.0),
+                            ];
                         }
                     }
                     "specular" if vtype == 2 => {
@@ -199,7 +241,6 @@ impl SvoModel {
                             specular = [s[0], s[1], s[2]];
                         }
                     }
-                    // `stevia::Variant._variantType`: 0 = f32, 1 = s32, 2 = color.
                     "shininess" if vtype == 0 => {
                         if let Some(s) = val_obj.get("_valueF32").and_then(YabxValue::as_f32)
                             && s.is_finite()
@@ -222,23 +263,90 @@ impl SvoModel {
                             is_translucent = true;
                         }
                     }
+                    "tsEnableVertexColor" if vtype == 1 => {
+                        use_vertex_color = val_obj.get("_valueS32").and_then(YabxValue::as_u32).unwrap_or(1) != 0;
+                    }
+                    "tsLayerBlendFunction" if vtype == 1 => {
+                        layer_blend_fn = val_obj.get("_valueS32").and_then(YabxValue::as_u32).unwrap_or(0);
+                    }
+                    "tsLayerBlendFactorSrc" if vtype == 1 => {
+                        layer_blend_src = val_obj.get("_valueS32").and_then(YabxValue::as_u32).unwrap_or(2);
+                    }
+                    "tsLayerBlendFactorDst" if vtype == 1 => {
+                        layer_blend_dst = val_obj.get("_valueS32").and_then(YabxValue::as_u32).unwrap_or(3);
+                    }
                     _ => {}
                 }
             }
 
-            // Pick first base texture (prefer `_textureType == "base"` or first available).
             let mut texture = None;
             let mut texture_name = String::new();
+            let mut texture_chunk_name = String::new();
             let mut wrap = (WrapMode::Repeat, WrapMode::Repeat);
+            let mut texture1 = None;
+            let mut texture1_name = String::new();
+            let mut texture1_chunk_name = String::new();
+            let mut wrap1 = (WrapMode::Repeat, WrapMode::Repeat);
+            let mut env_texture = None;
+            let mut env_wrap = (WrapMode::Repeat, WrapMode::Repeat);
+            let mut specular_texture = None;
+            let mut specular_wrap = (WrapMode::Repeat, WrapMode::Repeat);
+            let mut incandescence_texture = None;
+            let mut incandescence_wrap = (WrapMode::Repeat, WrapMode::Repeat);
+            let mut normal_texture = None;
 
             let tex_refs = state.refs_field("_texture");
-            let chosen_tex = tex_refs
-                .iter()
-                .filter_map(|&tid| db.get(tid))
-                .find(|t| t.str_field("_textureType") == "base")
-                .or_else(|| tex_refs.first().and_then(|&tid| db.get(tid)));
-
-            if let Some(tex_obj) = chosen_tex {
+            let mut base_count = 0usize;
+            for &tid in tex_refs {
+                let Some(tex_obj) = db.get(tid) else { continue };
+                let ttype = tex_obj.str_field("_textureType");
+                let twrap = (
+                    stevia_wrap(tex_obj.u32_field("_wrapU")),
+                    stevia_wrap(tex_obj.u32_field("_wrapV")),
+                );
+                let tname = tex_obj.str_field("_name").to_owned();
+                let mut tchunk = String::new();
+                let mut tgpu = None;
+                if let Some(img_obj) = db.get(tex_obj.u16_field("_image")) {
+                    let chunk_name = img_obj.str_field("_chunkFileName");
+                    tchunk = chunk_name.to_owned();
+                    let alpha_mode = img_obj.u32_field("_alphaMode");
+                    if ttype == "base" && base_count == 0 && alpha_mode >= 2 && !alpha_test {
+                        is_translucent = true;
+                    }
+                    if let Some(dds_bytes) = dds_map.get(chunk_name) {
+                        tgpu = Some(GpuTexture::from_owned_dds(Arc::clone(dds_bytes), 4));
+                    }
+                }
+                if ttype == "base" || (ttype.is_empty() && base_count == 0) {
+                    if base_count == 0 {
+                        texture = tgpu;
+                        texture_name = tname;
+                        texture_chunk_name = tchunk;
+                        wrap = twrap;
+                    } else if base_count == 1 {
+                        texture1 = tgpu;
+                        texture1_name = tname;
+                        texture1_chunk_name = tchunk;
+                        wrap1 = twrap;
+                    }
+                    base_count += 1;
+                } else if ttype == "environment" && env_texture.is_none() {
+                    env_texture = tgpu;
+                    env_wrap = twrap;
+                } else if ttype == "specular" && specular_texture.is_none() {
+                    specular_texture = tgpu;
+                    specular_wrap = twrap;
+                } else if matches!(ttype, "incandescence" | "emissive") && incandescence_texture.is_none() {
+                    incandescence_texture = tgpu;
+                    incandescence_wrap = twrap;
+                } else if matches!(ttype, "normal" | "bump") && normal_texture.is_none() {
+                    normal_texture = tgpu;
+                }
+            }
+            if texture.is_none()
+                && let Some(tex_obj) = tex_refs.first().and_then(|&tid| db.get(tid))
+            {
                 wrap = (
                     stevia_wrap(tex_obj.u32_field("_wrapU")),
                     stevia_wrap(tex_obj.u32_field("_wrapV")),
@@ -246,15 +354,22 @@ impl SvoModel {
                 texture_name = tex_obj.str_field("_name").to_owned();
                 if let Some(img_obj) = db.get(tex_obj.u16_field("_image")) {
                     let chunk_name = img_obj.str_field("_chunkFileName");
-                    let alpha_mode = img_obj.u32_field("_alphaMode");
-                    if alpha_mode >= 2 {
-                        is_translucent = true;
-                    }
+                    texture_chunk_name = chunk_name.to_owned();
                     if let Some(dds_bytes) = dds_map.get(chunk_name) {
                         texture = Some(GpuTexture::from_owned_dds(Arc::clone(dds_bytes), 4));
                     }
                 }
             }
+
+            let layer_blend = if texture1.is_none() {
+                SvoLayerBlend::None
+            } else if layer_blend_fn == 2 || layer_blend_dst == 0 {
+                SvoLayerBlend::Multiply
+            } else if layer_blend_src == 1 && layer_blend_dst == 1 {
+                SvoLayerBlend::Additive
+            } else {
+                SvoLayerBlend::Alpha
+            };
 
             materials.push(SvoMaterial {
                 name,
@@ -269,10 +384,27 @@ impl SvoModel {
                 },
                 blend,
                 is_translucent,
+                alpha_test,
+                alpha_ref,
+                transparent_double_side,
+                use_vertex_color,
                 cull_back: state.u32_field("_cullMode") == 0,
                 wrap,
                 texture,
                 texture_name,
+                texture_chunk_name,
+                texture1,
+                texture1_name,
+                texture1_chunk_name,
+                wrap1,
+                layer_blend,
+                env_texture,
+                env_wrap,
+                specular_texture,
+                specular_wrap,
+                incandescence_texture,
+                incandescence_wrap,
+                normal_texture,
             });
         }
 
@@ -282,10 +414,27 @@ impl SvoModel {
                 lighting: StageMaterial::default(),
                 blend: BlendMode::Alpha,
                 is_translucent: false,
+                alpha_test: false,
+                alpha_ref: 0.5,
+                transparent_double_side: false,
+                use_vertex_color: true,
                 cull_back: false,
                 wrap: (WrapMode::Repeat, WrapMode::Repeat),
                 texture: None,
                 texture_name: String::new(),
+                texture_chunk_name: String::new(),
+                texture1: None,
+                texture1_name: String::new(),
+                texture1_chunk_name: String::new(),
+                wrap1: (WrapMode::Repeat, WrapMode::Repeat),
+                layer_blend: SvoLayerBlend::None,
+                env_texture: None,
+                env_wrap: (WrapMode::Repeat, WrapMode::Repeat),
+                specular_texture: None,
+                specular_wrap: (WrapMode::Repeat, WrapMode::Repeat),
+                incandescence_texture: None,
+                incandescence_wrap: (WrapMode::Repeat, WrapMode::Repeat),
+                normal_texture: None,
             });
         }
 
@@ -315,10 +464,10 @@ impl SvoModel {
                 continue;
             }
 
-            // Compute attribute byte offsets and element types from VertexDeclaration.
             let mut pos_off: Option<usize> = None;
             let mut norm_attr: Option<(usize, u32)> = None;
             let mut uv_off: Option<usize> = None;
+            let mut uv1_off: Option<usize> = None;
             let mut col_attr: Option<(usize, u32)> = None;
             let mut skin0_attr: Option<(usize, u32)> = None;
             let mut skin1_attr: Option<(usize, u32)> = None;
@@ -343,6 +492,7 @@ impl SvoModel {
                         (2, 0) => skin1_attr = Some((cur_off, etype)),
                         (3, 0) => norm_attr = Some((cur_off, etype)),
                         (5, 0) => uv_off = Some(cur_off),
+                        (5, 1) => uv1_off = Some(cur_off),
                         (10, 0) => col_attr = Some((cur_off, etype)),
                         _ => {}
                     }
@@ -441,6 +591,15 @@ impl SvoModel {
                     } else {
                         [0.0, 0.0]
                     };
+                    let uv1 = if let Some(uo) = uv1_off {
+                        if base + uo + 8 <= vb_raw.len() {
+                            [read_f32(vb_raw, base + uo), read_f32(vb_raw, base + uo + 4)]
+                        } else {
+                            uv
+                        }
+                    } else {
+                        uv
+                    };
                     let color = if let Some((co, etype)) = col_attr {
                         if etype == 3 && base + co + 16 <= vb_raw.len() {
                             let c = [
@@ -494,6 +653,7 @@ impl SvoModel {
                         pos,
                         normal,
                         uv,
+                        uv1,
                         color,
                         blend_weights,
                         blend_indices,

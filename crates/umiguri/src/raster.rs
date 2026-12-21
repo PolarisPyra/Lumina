@@ -39,12 +39,12 @@ pub enum DepthMode {
     TestOnly,
 }
 
-/// Blend mode matching UMIGURI's WebGL states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlendMode {
     Alpha,
     Additive,
     Multiply,
+    Subtract,
 }
 
 impl BlendMode {
@@ -53,6 +53,7 @@ impl BlendMode {
             Self::Alpha => MeshBlend::Alpha,
             Self::Additive => MeshBlend::Additive,
             Self::Multiply => MeshBlend::Multiply,
+            Self::Subtract => MeshBlend::Subtract,
         }
     }
 
@@ -62,30 +63,57 @@ impl BlendMode {
             (Self::Alpha, DepthMode::None) => MeshBlend::Alpha,
             (Self::Additive, DepthMode::None) => MeshBlend::Additive,
             (Self::Multiply, DepthMode::None) => MeshBlend::Multiply,
+            (Self::Subtract, DepthMode::None) => MeshBlend::Subtract,
             (Self::Alpha, DepthMode::TestWrite) => MeshBlend::AlphaDepthWrite,
             (Self::Alpha, DepthMode::TestOnly) => MeshBlend::AlphaDepthTest,
             (Self::Additive, DepthMode::TestWrite | DepthMode::TestOnly) => MeshBlend::AdditiveDepthTest,
             (Self::Multiply, DepthMode::TestWrite | DepthMode::TestOnly) => MeshBlend::MultiplyDepthTest,
+            (Self::Subtract, DepthMode::TestWrite | DepthMode::TestOnly) => MeshBlend::SubtractDepthTest,
         }
     }
 }
 
-/// Directional (parallel) light from an AcroArts `LightParallel` (`6001101`) node.
 #[derive(Debug, Clone, Copy)]
 pub struct StageLightParallel {
-    /// Unit vector pointing toward the light source.
     pub dir_to_light: [f32; 3],
-    /// RGB light color (typically `0.0..=1.5`).
     pub color: [f32; 3],
+    pub mask: u32,
 }
 
-/// View-dependent rim light from an AcroArts `LightRim` (`6001104`) node.
+#[derive(Debug, Clone, Copy)]
+pub struct StageLightPoint {
+    pub pos: [f32; 3],
+    pub color: [f32; 3],
+    pub start_radius: f32,
+    pub end_radius: f32,
+    pub mask: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct StageLightHemisphere {
+    pub up_dir: [f32; 3],
+    pub sky_color: [f32; 3],
+    pub ground_color: [f32; 3],
+    pub mask: u32,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct StageLightRim {
-    /// RGB rim highlight color.
     pub color: [f32; 3],
-    /// Rim exponent (higher = tighter edge).
     pub power: f32,
+    pub intensity: f32,
+    pub mask: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct StageLightFog {
+    pub mode: u32,
+    pub start: f32,
+    pub end: f32,
+    pub min_alpha: f32,
+    pub max_alpha: f32,
+    pub color: [f32; 3],
+    pub mask: u32,
 }
 
 /// Lighting model for a 3D `.svo` material (`stevia::State._lighting`).
@@ -125,27 +153,49 @@ impl Default for StageMaterial {
     }
 }
 
-/// Evaluated stage lighting rig for a frame (`LightAmbient` + `LightParallel` + `LightRim`).
 #[derive(Debug, Clone)]
 pub struct StageLights {
     pub ambient: [f32; 3],
+    pub ambient_lights: Vec<([f32; 3], u32)>,
     pub parallel: Vec<StageLightParallel>,
+    pub point: Vec<StageLightPoint>,
+    pub hemisphere: Vec<StageLightHemisphere>,
     pub rim: Vec<StageLightRim>,
+    pub fog: Vec<StageLightFog>,
 }
 
 impl Default for StageLights {
     fn default() -> Self {
         Self {
             ambient: [0.55, 0.55, 0.55],
+            ambient_lights: Vec::new(),
             parallel: Vec::new(),
+            point: Vec::new(),
+            hemisphere: Vec::new(),
             rim: Vec::new(),
+            fog: Vec::new(),
         }
     }
 }
 
 impl StageLights {
-    /// Evaluates Ambient + Parallel (Lambert/Phong) + Rim lighting into a vertex color tint
-    /// compatible with `mesh.wgsl` (`0.0..=2.5` RGB, `0.0..=2.0` alpha).
+    #[must_use]
+    pub fn active_fog(&self, light_group: u32) -> Option<StageLightFog> {
+        self.fog.iter().copied().find(|f| (f.mask & light_group) != 0)
+    }
+
+    #[must_use]
+    pub fn eval_fog_factor(fog: StageLightFog, world_pos: [f32; 3], eye_pos: [f32; 3]) -> f32 {
+        let dx = world_pos[0] - eye_pos[0];
+        let dy = world_pos[1] - eye_pos[1];
+        let dz = world_pos[2] - eye_pos[2];
+        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        let span = (fog.end - fog.start).max(1e-3);
+        let t = ((dist - fog.start) / span).clamp(0.0, 1.0);
+        let curve = if fog.mode == 2 { t * t } else { t };
+        (fog.min_alpha + (fog.max_alpha - fog.min_alpha) * curve).clamp(0.0, 1.0)
+    }
+
     #[must_use]
     pub fn shade_vertex(
         &self,
@@ -154,6 +204,7 @@ impl StageLights {
         eye_pos: [f32; 3],
         base_color: [f32; 4],
         mat: &StageMaterial,
+        light_group: u32,
     ) -> [f32; 4] {
         let a = (base_color[3] * mat.diffuse[3]).clamp(0.0, 2.0);
         if mat.model == StageLightingModel::Constant {
@@ -166,19 +217,41 @@ impl StageLights {
         }
         let n = normalize(world_normal);
         let v = normalize([eye_pos[0] - world_pos[0], eye_pos[1] - world_pos[1], eye_pos[2] - world_pos[2]]);
-        // stevia shading: the ambient light plus the Lambert lights scale the diffuse
-        // color, the material ambient and emissive add on top, and the summed light
-        // factor saturates at 1 before it multiplies the texture (as in the game, where
-        // lit faces never exceed the texture color).
-        let amb = if mat.additive { [0.0; 3] } else { self.ambient };
-        let mut r = amb[0];
-        let mut g = amb[1];
-        let mut b = amb[2];
+        let mut r = 0.0_f32;
+        let mut g = 0.0_f32;
+        let mut b = 0.0_f32;
+        if !mat.additive {
+            if self.ambient_lights.is_empty() {
+                r = self.ambient[0];
+                g = self.ambient[1];
+                b = self.ambient[2];
+            } else {
+                for &(c, mask) in &self.ambient_lights {
+                    if (mask & light_group) != 0 {
+                        r += c[0];
+                        g += c[1];
+                        b += c[2];
+                    }
+                }
+            }
+            for hemi in &self.hemisphere {
+                if (hemi.mask & light_group) == 0 {
+                    continue;
+                }
+                let t = (dot(n, hemi.up_dir) * 0.5 + 0.5).clamp(0.0, 1.0);
+                r += hemi.ground_color[0] + (hemi.sky_color[0] - hemi.ground_color[0]) * t;
+                g += hemi.ground_color[1] + (hemi.sky_color[1] - hemi.ground_color[1]) * t;
+                b += hemi.ground_color[2] + (hemi.sky_color[2] - hemi.ground_color[2]) * t;
+            }
+        }
         let mut sr = 0.0_f32;
         let mut sg = 0.0_f32;
         let mut sb = 0.0_f32;
 
         for light in &self.parallel {
+            if (light.mask & light_group) == 0 {
+                continue;
+            }
             let ndotl = dot(n, light.dir_to_light).max(0.0);
             r += light.color[0] * ndotl;
             g += light.color[1] * ndotl;
@@ -195,13 +268,46 @@ impl StageLights {
                 sb += light.color[2] * spec * mat.specular[2];
             }
         }
+        for light in &self.point {
+            if (light.mask & light_group) == 0 {
+                continue;
+            }
+            let lx = light.pos[0] - world_pos[0];
+            let ly = light.pos[1] - world_pos[1];
+            let lz = light.pos[2] - world_pos[2];
+            let dist = (lx * lx + ly * ly + lz * lz).sqrt();
+            if dist >= light.end_radius {
+                continue;
+            }
+            let atten = if dist <= light.start_radius {
+                1.0
+            } else {
+                (1.0 - (dist - light.start_radius) / (light.end_radius - light.start_radius).max(1e-3)).clamp(0.0, 1.0)
+            };
+            let inv_d = dist.max(1e-5).recip();
+            let ldir = [lx * inv_d, ly * inv_d, lz * inv_d];
+            let ndotl = dot(n, ldir).max(0.0) * atten;
+            r += light.color[0] * ndotl;
+            g += light.color[1] * ndotl;
+            b += light.color[2] * ndotl;
+            if mat.model == StageLightingModel::Phong && ndotl > 0.0 {
+                let h = normalize([ldir[0] + v[0], ldir[1] + v[1], ldir[2] + v[2]]);
+                let spec = dot(n, h).max(0.0).powf(mat.shininess.max(2.0)) * atten;
+                sr += light.color[0] * spec * mat.specular[0];
+                sg += light.color[1] * spec * mat.specular[1];
+                sb += light.color[2] * spec * mat.specular[2];
+            }
+        }
         if !self.rim.is_empty() {
             let ndotv = dot(n, v).abs().clamp(0.0, 1.0);
             for rim in &self.rim {
-                let factor = (1.0 - ndotv).powf(rim.power.max(1.0));
-                r += rim.color[0] * factor;
-                g += rim.color[1] * factor;
-                b += rim.color[2] * factor;
+                if (rim.mask & light_group) == 0 {
+                    continue;
+                }
+                let factor = (1.0 - ndotv).powf(rim.power.max(0.5)) * rim.intensity;
+                sr += rim.color[0] * factor;
+                sg += rim.color[1] * factor;
+                sb += rim.color[2] * factor;
             }
         }
         [
@@ -364,12 +470,13 @@ impl fmt::Debug for GpuTexture {
     }
 }
 
-/// Internal clip-space vertex.
 #[derive(Debug, Clone, Copy)]
 struct ClipVert {
     clip: [f32; 4],
     uv: [f32; 2],
+    fog: f32,
     color: [f32; 4],
+    aa: [f32; 4],
 }
 
 impl ClipVert {
@@ -384,18 +491,26 @@ impl ClipVert {
                 a.clip[3] * s + b.clip[3] * t,
             ],
             uv: [a.uv[0] * s + b.uv[0] * t, a.uv[1] * s + b.uv[1] * t],
+            fog: a.fog * s + b.fog * t,
             color: [
                 a.color[0] * s + b.color[0] * t,
                 a.color[1] * s + b.color[1] * t,
                 a.color[2] * s + b.color[2] * t,
                 a.color[3] * s + b.color[3] * t,
             ],
+            aa: a.aa,
         }
     }
 
     #[inline]
     fn mesh(self) -> MeshVertex {
-        MeshVertex { pos: self.clip, uv: [self.uv[0], self.uv[1], 0.0, 0.0], color: self.color, ..MeshVertex::default() }
+        MeshVertex {
+            pos: self.clip,
+            uv: [self.uv[0], self.uv[1], self.fog, 0.0],
+            color: self.color,
+            aa: self.aa,
+            extra: [0.0; 4],
+        }
     }
 }
 
@@ -1170,14 +1285,52 @@ impl Framebuffer {
         eye_pos: [f32; 3],
         z_clip: Option<(f32, f32)>,
     ) {
+        self.draw_indexed_mesh_3d_ex(
+            verts,
+            indices,
+            tex,
+            wrap,
+            blend,
+            depth,
+            bilinear,
+            cull_back,
+            eye_pos,
+            z_clip,
+            None,
+            [0.0; 3],
+            0.0,
+        );
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "batched 3D mesh submission with fog and alpha test")]
+    pub fn draw_indexed_mesh_3d_ex(
+        &mut self,
+        verts: &[Vertex],
+        indices: &[u32],
+        tex: Option<&GpuTexture>,
+        wrap: (WrapMode, WrapMode),
+        blend: BlendMode,
+        depth: DepthMode,
+        bilinear: bool,
+        cull_back: bool,
+        eye_pos: [f32; 3],
+        z_clip: Option<(f32, f32)>,
+        fog_factors: Option<&[f32]>,
+        fog_color: [f32; 3],
+        alpha_cutoff: f32,
+    ) {
         if verts.is_empty() || indices.len() < 3 {
             return;
         }
+        let aa = [fog_color[0], fog_color[1], fog_color[2], alpha_cutoff];
         let mut clip_buf = std::mem::take(&mut self.clip_scratch);
         clip_buf.clear();
         clip_buf.reserve(verts.len());
-        for &v in verts {
-            clip_buf.push(self.to_clip(v));
+        for (i, &v) in verts.iter().enumerate() {
+            let mut cv = self.to_clip(v);
+            cv.fog = fog_factors.and_then(|fs| fs.get(i).copied()).unwrap_or(0.0);
+            cv.aa = aa;
+            clip_buf.push(cv);
         }
 
         let d = match tex {
@@ -1430,7 +1583,7 @@ impl Framebuffer {
 
     #[inline]
     fn to_clip(&self, v: Vertex) -> ClipVert {
-        ClipVert { clip: self.mul_mvp(v.pos), uv: v.uv, color: v.color }
+        ClipVert { clip: self.mul_mvp(v.pos), uv: v.uv, fog: 0.0, color: v.color, aa: [0.0; 4] }
     }
 }
 

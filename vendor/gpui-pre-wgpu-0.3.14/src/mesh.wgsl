@@ -42,6 +42,7 @@ struct MeshVarying {
     @location(1) color: vec4<f32>,
     @location(2) @interpolate(flat) aa: vec4<f32>,
     @location(3) @interpolate(flat) extra: vec4<f32>,
+    @location(4) fog: f32,
 }
 
 @vertex
@@ -74,6 +75,7 @@ fn vs_mesh(v: MeshVertex) -> MeshVarying {
     out.color = v.color;
     out.aa = v.aa;
     out.extra = v.extra;
+    out.fog = v.uv.z;
     return out;
 }
 
@@ -179,8 +181,15 @@ fn fs_mesh(in: MeshVarying) -> @location(0) vec4<f32> {
         }
     }
 
-    if color.a <= 0.5 / 255.0 {
+    let is_3d_mode = params.mode.x == SHADE_SOLID
+        || params.mode.x == SHADE_TEXTURED
+        || params.mode.x == SHADE_TEXTURED_LINEAR;
+    let cutoff = select(0.5 / 255.0, in.aa.a, is_3d_mode && in.extra.x <= 0.5 && in.aa.a > 0.0);
+    if color.a <= cutoff {
         discard;
+    }
+    if is_3d_mode && in.extra.x <= 0.5 && in.fog > 0.0 {
+        color = vec4<f32>(mix(color.rgb, in.aa.rgb, clamp(in.fog, 0.0, 1.0)), color.a);
     }
     if params.mode.y != 0u {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);

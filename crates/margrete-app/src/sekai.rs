@@ -24,12 +24,16 @@ use std::path::Path;
 pub(crate) use timeline::{paint_glyph, trim};
 pub(crate) use workspace::{Command, DIVISIONS, SIZES, SPEED_RANGE, Tool, Workspace};
 
-/// Whether `path` names level data rather than a UMIGURI chart: `.json`, `.gz` or a file
-/// called `LevelData` as Sonolus servers name it.
+/// Whether `path` names Project SEKAI / Sonolus level data: `.json`, `.gz`, `.usc`, `.scp`, or
+/// a file called `LevelData` as Sonolus servers name it.
 #[must_use]
 pub(crate) fn is_level(path: &Path) -> bool {
     has_json_extension(path)
-        || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gz"))
+        || path.extension().is_some_and(|e| {
+            e.eq_ignore_ascii_case("gz")
+                || e.eq_ignore_ascii_case("usc")
+                || e.eq_ignore_ascii_case("scp")
+        })
         || path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("LevelData"))
 }
 

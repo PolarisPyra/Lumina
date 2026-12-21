@@ -13,6 +13,7 @@
 
 mod error;
 mod fixup;
+pub mod c2s;
 pub mod mgcf;
 pub mod mgxc;
 pub mod sus;

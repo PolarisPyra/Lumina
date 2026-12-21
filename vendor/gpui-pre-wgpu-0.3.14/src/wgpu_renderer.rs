@@ -156,6 +156,7 @@ struct MeshResources {
 struct MeshCall {
     additive: bool,
     multiply: bool,
+    subtract: bool,
     depth_test: bool,
     depth_write: bool,
     params_offset: u32,
@@ -294,6 +295,7 @@ struct WgpuPipelines {
     /// Retained meshes with `MeshBlend::Additive` / `AdditiveDepthTest`.
     mesh_additive: wgpu::RenderPipeline,
     mesh_multiply: wgpu::RenderPipeline,
+    mesh_subtract: wgpu::RenderPipeline,
     opaque_quads: wgpu::RenderPipeline,
     shadows: wgpu::RenderPipeline,
     path_tiles: wgpu::RenderPipeline,
@@ -1226,6 +1228,7 @@ impl WgpuRendererCore {
         let mesh_pipeline = |name: &str,
                              src_factor: wgpu::BlendFactor,
                              dst_factor: wgpu::BlendFactor,
+                             operation: wgpu::BlendOperation,
                              depth_write: bool| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(name),
@@ -1249,7 +1252,7 @@ impl WgpuRendererCore {
                             color: wgpu::BlendComponent {
                                 src_factor,
                                 dst_factor,
-                                operation: wgpu::BlendOperation::Add,
+                                operation,
                             },
                             alpha: wgpu::BlendComponent {
                                 src_factor: wgpu::BlendFactor::Zero,
@@ -1268,7 +1271,7 @@ impl WgpuRendererCore {
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
                     depth_write_enabled: Some(depth_write),
-                    depth_compare: Some(wgpu::CompareFunction::Greater),
+                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState::default(),
                 }),
@@ -1281,24 +1284,35 @@ impl WgpuRendererCore {
             "mesh_alpha",
             wgpu::BlendFactor::SrcAlpha,
             wgpu::BlendFactor::OneMinusSrcAlpha,
+            wgpu::BlendOperation::Add,
             false,
         );
         let mesh_alpha_depth_write = mesh_pipeline(
             "mesh_alpha_depth_write",
             wgpu::BlendFactor::SrcAlpha,
             wgpu::BlendFactor::OneMinusSrcAlpha,
+            wgpu::BlendOperation::Add,
             true,
         );
         let mesh_additive = mesh_pipeline(
             "mesh_additive",
             wgpu::BlendFactor::SrcAlpha,
             wgpu::BlendFactor::One,
+            wgpu::BlendOperation::Add,
             false,
         );
         let mesh_multiply = mesh_pipeline(
             "mesh_multiply",
             wgpu::BlendFactor::Dst,
             wgpu::BlendFactor::Zero,
+            wgpu::BlendOperation::Add,
+            false,
+        );
+        let mesh_subtract = mesh_pipeline(
+            "mesh_subtract",
+            wgpu::BlendFactor::SrcAlpha,
+            wgpu::BlendFactor::One,
+            wgpu::BlendOperation::ReverseSubtract,
             false,
         );
 
@@ -1309,6 +1323,7 @@ impl WgpuRendererCore {
             mesh_alpha_depth_write,
             mesh_additive,
             mesh_multiply,
+            mesh_subtract,
             opaque_quads,
             shadows,
             path_tiles,
@@ -2220,6 +2235,7 @@ impl WgpuRendererCore {
                 frame.calls.push(MeshCall {
                     additive: draw.blend.is_additive() && !draw.cover,
                     multiply: draw.blend.is_multiply() && !draw.cover,
+                    subtract: draw.blend.is_subtract() && !draw.cover,
                     depth_test,
                     depth_write,
                     params_offset: params_offset as u32,
@@ -2343,7 +2359,9 @@ impl WgpuRendererCore {
                         pass.set_viewport(0.0, 0.0, vw, vh, batch_depth, batch_depth);
                     }
                 }
-                let pipeline = if call.multiply {
+                let pipeline = if call.subtract {
+                    &resources.pipelines.mesh_subtract
+                } else if call.multiply {
                     &resources.pipelines.mesh_multiply
                 } else if call.additive {
                     &resources.pipelines.mesh_additive

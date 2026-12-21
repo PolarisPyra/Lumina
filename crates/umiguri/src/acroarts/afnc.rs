@@ -156,11 +156,38 @@ pub struct AfncCameraSpec {
 }
 
 /// Stage light type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AfncLightKind {
     Ambient,
     Parallel,
-    Rim,
+    Point { start_radius: f32, end_radius: f32 },
+    Fog { mode: u32, start: f32, end: f32, min_alpha: f32, max_alpha: f32 },
+    Hemisphere,
+    Rim { power: f32, intensity: f32 },
+    ShadowParallel,
+    ReflectionMap { intensity: f32 },
+}
+
+/// 3D animated ribbon/trail (`t=103`, `SglLocusBelt`).
+#[derive(Debug, Clone, Copy)]
+pub struct AfncLocusBeltSpec {
+    pub billboard: bool,
+    pub segments: u32,
+    pub duration_frames: f32,
+    pub start_width: f32,
+    pub end_width: f32,
+    pub texture_idx: Option<usize>,
+    pub wrap: (WrapMode, WrapMode),
+    pub material_color: [f32; 4],
+    pub additive: bool,
+}
+
+/// Stage post-process filter parameters (`SglFilterBloom` `6001203`/`6001213`, `SglFilterColor2` `6001205`).
+#[derive(Debug, Clone, Copy)]
+pub enum AfncFilterSpec {
+    Bloom { intensity: f32 },
+    ColorGrade { tint: [f32; 4], contrast: f32, brightness: f32, saturation: f32 },
+    Other,
 }
 
 /// 3D oriented or billboard sprite quad (`t=100`, used by `CHU_EF_Tap_reaction`, `KeyBeam`, `Tap_text`, `Slide_Keep`).
@@ -179,17 +206,28 @@ pub struct AfncSprite3DSpec {
 
 /// Node payload variant.
 #[derive(Debug, Clone)]
+pub struct AfncTextureOverride {
+    pub target_name: String,
+    pub res_idx: usize,
+}
+
+#[derive(Debug, Clone)]
 pub enum AfncNodeKind {
     Root,
     Group,
+    LightGroup(u32),
+    LightMask(u32),
     Sprite(AfncSpriteSpec),
     Sprite3D(AfncSprite3DSpec),
+    LocusBelt(AfncLocusBeltSpec),
     Quad3D(AfncQuad3DSpec),
     Model(AfncModelSpec),
     Particle(AfncParticleSpec),
     Camera(AfncCameraSpec),
     Light(AfncLightKind),
-    Filter,
+    TimeRate(f32),
+    Wind { strength: [f32; 3], period: f32 },
+    Filter(AfncFilterSpec),
 }
 
 /// One node in the `AFNC` scene tree.
@@ -212,12 +250,16 @@ pub struct AfncNode {
     pub alt_motions: Vec<Vec<AfncTransformChannel>>,
     pub transform_keys: Vec<AfncTransformKey>,
     pub follow: Option<AfncFollowConstraint>,
-    pub texture_overrides: Vec<usize>,
+    pub texture_overrides: Vec<AfncTextureOverride>,
     pub instances: Vec<AfncInstanceTransform>,
     pub color: [f32; 4],
     pub color_keys: Vec<AfncColorKey>,
+    pub color_secondary: [f32; 4],
+    pub color_keys_secondary: Vec<AfncColorKey>,
     pub uv_scroll: [f32; 2],
     pub uv_scale: [f32; 2],
+    pub uv1_scroll: [f32; 2],
+    pub uv1_scale: [f32; 2],
     pub children: Vec<usize>,
 }
 
@@ -552,12 +594,16 @@ struct ParsedTracks {
     transform_channels: Vec<AfncTransformChannel>,
     transform_keys: Vec<AfncTransformKey>,
     follow: Option<AfncFollowConstraint>,
-    texture_overrides: Vec<usize>,
+    texture_overrides: Vec<AfncTextureOverride>,
     instances: Vec<AfncInstanceTransform>,
     color: [f32; 4],
     color_keys: Vec<AfncColorKey>,
+    color_secondary: [f32; 4],
+    color_keys_secondary: Vec<AfncColorKey>,
     uv_scroll: [f32; 2],
     uv_scale: [f32; 2],
+    uv1_scroll: [f32; 2],
+    uv1_scale: [f32; 2],
     flipbook: Option<AfncFlipbook>,
     uv_crop: Option<[f32; 4]>,
 }
@@ -567,6 +613,8 @@ fn parse_track_list(
     start_tk: usize,
     max_tracks: usize,
     resources: &[AfrcResource],
+    mod_textures: &[usize],
+    split_t300: bool,
     out: &mut ParsedTracks,
 ) {
     let mut tk = start_tk;
@@ -590,6 +638,9 @@ fn parse_track_list(
                     if out.color_keys.is_empty() {
                         out.color = keys[0].color;
                         out.color_keys = keys;
+                    } else if split_t300 && out.color_keys_secondary.is_empty() {
+                        out.color_secondary = keys[0].color;
+                        out.color_keys_secondary = keys;
                     } else if out.color_keys.len() == 1 {
                         let base = out.color_keys[0].color;
                         out.color_keys = keys
@@ -627,14 +678,19 @@ fn parse_track_list(
                 }
             }
             403 => {
-                if let Some((scroll, scale)) = parse_t403(afnc, pay_p) {
-                    out.uv_scroll = scroll;
-                    out.uv_scale = scale;
+                if let Some((layer, scroll, scale)) = parse_t403(afnc, pay_p) {
+                    if layer == 1 {
+                        out.uv1_scroll = scroll;
+                        out.uv1_scale = scale;
+                    } else {
+                        out.uv_scroll = scroll;
+                        out.uv_scale = scale;
+                    }
                 }
             }
             6_002_003 => {
-                if let Some(ridx) = parse_t6002003(afnc, pay_p, resources) {
-                    out.texture_overrides.push(ridx);
+                if let Some(ov) = parse_t6002003(afnc, pay_p, resources, mod_textures) {
+                    out.texture_overrides.push(ov);
                 }
             }
             _ => {}
@@ -754,6 +810,7 @@ fn parse_node_recursive(
     let mut mod_svo: Option<usize> = None;
     let mut mod_tex: Option<usize> = None;
     let mut mod_tex_secondary: Option<usize> = None;
+    let mut mod_textures: Vec<usize> = Vec::new();
     let mut mod_uvc_anim: Option<usize> = None;
     let mut mod_uvc_uv: Option<usize> = None;
     let mut mod_wrap = (WrapMode::Clamp, WrapMode::Clamp);
@@ -784,6 +841,9 @@ fn parse_node_recursive(
             }
             200 | 6_003_013 => mod_svo = res_idx,
             300 => {
+                if let Some(ridx) = res_idx {
+                    mod_textures.push(ridx);
+                }
                 if mod_tex.is_none() {
                     mod_tex = res_idx;
                     if ext_p != 0 && ext_p + 8 <= afnc.len() {
@@ -806,6 +866,7 @@ fn parse_node_recursive(
         mp = nxt;
     }
 
+    let split_t300 = node_type == 6_001_106;
     let mut tracks = ParsedTracks {
         transform_channels: Vec::new(),
         transform_keys: Vec::new(),
@@ -814,8 +875,12 @@ fn parse_node_recursive(
         instances: Vec::new(),
         color: [1.0_f32; 4],
         color_keys: Vec::new(),
+        color_secondary: [1.0_f32; 4],
+        color_keys_secondary: Vec::new(),
         uv_scroll: [0.0_f32; 2],
         uv_scale: [1.0_f32; 2],
+        uv1_scroll: [0.0_f32; 2],
+        uv1_scale: [1.0_f32; 2],
         flipbook: None,
         uv_crop: None,
     };
@@ -824,7 +889,7 @@ fn parse_node_recursive(
         let trk_p = read_u32(afnc, init_p) as usize;
         let trk_cnt = read_u32(afnc, init_p + 4) as usize;
         if trk_p != 0 && trk_cnt > 0 && trk_cnt < 64 {
-            parse_track_list(afnc, trk_p, trk_cnt, resources, &mut tracks);
+            parse_track_list(afnc, trk_p, trk_cnt, resources, &mod_textures, split_t300, &mut tracks);
         }
     }
 
@@ -836,7 +901,7 @@ fn parse_node_recursive(
         let trk_p = read_u32(afnc, tp + 0x14) as usize;
         let nxt_m = read_u32(afnc, tp + 0x1c) as usize;
         if first_mot {
-            parse_track_list(afnc, trk_p, 64, resources, &mut tracks);
+            parse_track_list(afnc, trk_p, 64, resources, &mod_textures, split_t300, &mut tracks);
             first_mot = false;
         } else {
             let mut extra_channels = Vec::new();
@@ -864,8 +929,12 @@ fn parse_node_recursive(
         instances,
         color,
         color_keys,
+        color_secondary,
+        color_keys_secondary,
         uv_scroll,
         mut uv_scale,
+        uv1_scroll,
+        uv1_scale,
         flipbook,
         mut uv_crop,
     } = tracks;
@@ -1035,7 +1104,15 @@ fn parse_node_recursive(
                 additive: blend_hint == 4 || tex_no_alpha,
             })
         }
-        6001008 => AfncNodeKind::Particle(parse_particle_spec(
+        209 => AfncNodeKind::Particle(parse_particle_spec(
+            afnc,
+            data_p,
+            true,
+            mod_tex,
+            mod_wrap,
+            color,
+        )),
+        6_001_008 => AfncNodeKind::Particle(parse_particle_spec(
             afnc,
             data_p,
             false,
@@ -1043,7 +1120,23 @@ fn parse_node_recursive(
             mod_wrap,
             color,
         )),
-        6000001 => {
+        6_001_011 => {
+            let mask = if data_p != 0 && data_p + 4 <= afnc.len() {
+                read_u32(afnc, data_p)
+            } else {
+                u32::MAX
+            };
+            AfncNodeKind::LightGroup(mask)
+        }
+        6_001_012 => {
+            let mask = if data_p != 0 && data_p + 4 <= afnc.len() {
+                read_u32(afnc, data_p)
+            } else {
+                u32::MAX
+            };
+            AfncNodeKind::LightMask(mask)
+        }
+        6_000_001 => {
             let (fov, near, far) = if data_p != 0 && data_p + 0x18 <= afnc.len() {
                 (read_f32(afnc, data_p + 0x0c), read_f32(afnc, data_p + 0x10), read_f32(afnc, data_p + 0x14))
             } else {
@@ -1051,10 +1144,165 @@ fn parse_node_recursive(
             };
             AfncNodeKind::Camera(AfncCameraSpec { fov_deg: fov, near, far })
         }
-        6001100 => AfncNodeKind::Light(AfncLightKind::Ambient),
-        6001101 | 6001102 | 6001109 => AfncNodeKind::Light(AfncLightKind::Parallel),
-        6001104 => AfncNodeKind::Light(AfncLightKind::Rim),
-        6001203 | 6001205 => AfncNodeKind::Filter,
+        6_001_100 => AfncNodeKind::Light(AfncLightKind::Ambient),
+        6_001_101 => AfncNodeKind::Light(AfncLightKind::Parallel),
+        6_001_102 => {
+            let (start_radius, end_radius) = if data_p != 0 && data_p + 0x10 <= afnc.len() {
+                let s = read_f32(afnc, data_p + 0x08);
+                let e = read_f32(afnc, data_p + 0x0c);
+                (
+                    if s.is_finite() && s >= 0.0 { s } else { 10.0 },
+                    if e.is_finite() && e > 0.0 { e } else { 100.0 },
+                )
+            } else {
+                (10.0, 100.0)
+            };
+            AfncNodeKind::Light(AfncLightKind::Point { start_radius, end_radius })
+        }
+        6_001_104 => {
+            let (mode, start, end, min_alpha, max_alpha) = if data_p != 0 && data_p + 0x1c <= afnc.len() {
+                let mode = read_u32(afnc, data_p + 0x08);
+                let s = read_f32(afnc, data_p + 0x0c);
+                let e = read_f32(afnc, data_p + 0x10);
+                let mn = read_f32(afnc, data_p + 0x14);
+                let mx = read_f32(afnc, data_p + 0x18);
+                (
+                    mode,
+                    if s.is_finite() { s } else { 10.0 },
+                    if e.is_finite() && e > s { e } else { s + 100.0 },
+                    if mn.is_finite() { mn.clamp(0.0, 1.0) } else { 0.0 },
+                    if mx.is_finite() { mx.clamp(0.0, 1.0) } else { 1.0 },
+                )
+            } else {
+                (1, 10.0, 200.0, 0.0, 1.0)
+            };
+            AfncNodeKind::Light(AfncLightKind::Fog { mode, start, end, min_alpha, max_alpha })
+        }
+        6_001_106 => AfncNodeKind::Light(AfncLightKind::Hemisphere),
+        6_001_109 => {
+            let (power, intensity) = if data_p != 0 && data_p + 0x14 <= afnc.len() {
+                let p = read_f32(afnc, data_p + 0x0c);
+                let inten = read_f32(afnc, data_p + 0x10);
+                (
+                    if p.is_finite() && p > 0.1 { p } else { 4.0 },
+                    if inten.is_finite() && inten >= 0.0 { inten } else { 1.0 },
+                )
+            } else {
+                (4.0, 1.0)
+            };
+            AfncNodeKind::Light(AfncLightKind::Rim { power, intensity })
+        }
+        103 => {
+            let (billboard, segments, duration_frames, start_width, end_width) =
+                if data_p != 0 && data_p + 0x18 <= afnc.len() {
+                    let bb = read_u32(afnc, data_p + 0x04) != 0;
+                    let seg = read_u32(afnc, data_p + 0x08).clamp(4, 64);
+                    let dur = (read_u32(afnc, data_p + 0x0c) as f32).clamp(10.0, 360.0);
+                    let sw = read_f32(afnc, data_p + 0x10);
+                    let ew = read_f32(afnc, data_p + 0x14);
+                    (
+                        bb,
+                        seg,
+                        dur,
+                        if sw.is_finite() && sw > 0.001 && sw < 10_000.0 { sw } else { 0.5 },
+                        if ew.is_finite() && ew > 0.001 && ew < 10_000.0 { ew } else { 0.5 },
+                    )
+                } else {
+                    (true, 32, 60.0, 0.5, 0.5)
+                };
+            let tex_no_alpha = mod_tex.is_some_and(|i| {
+                matches!(resources.get(i), Some(AfrcResource::Dds { is_dxt1: true, .. }))
+            });
+            AfncNodeKind::LocusBelt(AfncLocusBeltSpec {
+                billboard,
+                segments,
+                duration_frames,
+                start_width,
+                end_width,
+                texture_idx: mod_tex,
+                wrap: mod_wrap,
+                material_color: mod_mat_color,
+                additive: blend_hint == 4 || tex_no_alpha,
+            })
+        }
+        6_001_016 => {
+            let mut rate = 1.0_f32;
+            if data_p != 0 && data_p + 0x0c <= afnc.len() {
+                let kf_ptr = read_u32(afnc, data_p + 0x08) as usize;
+                if kf_ptr != 0 && kf_ptr + 8 <= afnc.len() {
+                    let r = read_f32(afnc, kf_ptr + 4);
+                    if r.is_finite() && r > 0.01 && r < 20.0 {
+                        rate = r;
+                    }
+                }
+            }
+            AfncNodeKind::TimeRate(rate)
+        }
+        6_001_019 => {
+            let (strength, period) = if data_p != 0 && data_p + 0x18 <= afnc.len() {
+                let wx = read_f32(afnc, data_p + 0x04);
+                let wy = read_f32(afnc, data_p + 0x08);
+                let wz = read_f32(afnc, data_p + 0x0c);
+                let p = read_f32(afnc, data_p + 0x14);
+                (
+                    [
+                        if wx.is_finite() { wx.clamp(-10.0, 10.0) } else { 0.0 },
+                        if wy.is_finite() { wy.clamp(-10.0, 10.0) } else { 0.0 },
+                        if wz.is_finite() { wz.clamp(-10.0, 10.0) } else { 0.0 },
+                    ],
+                    if p.is_finite() && p > 1.0 { p } else { 200.0 },
+                )
+            } else {
+                ([0.0; 3], 200.0)
+            };
+            AfncNodeKind::Wind { strength, period }
+        }
+        6_001_107 => {
+            let intensity = if data_p != 0 && data_p + 0x1c <= afnc.len() {
+                let v = read_f32(afnc, data_p + 0x18);
+                if v.is_finite() && v > 0.0 && v <= 2.0 { v } else { 0.35 }
+            } else {
+                0.35
+            };
+            AfncNodeKind::Light(AfncLightKind::ReflectionMap { intensity })
+        }
+        6_001_114 => AfncNodeKind::Light(AfncLightKind::ShadowParallel),
+        6_001_203 | 6_001_213 => {
+            let mut intensity = 0.0_f32;
+            if data_p != 0 && data_p + 0x24 <= afnc.len() && read_u32(afnc, data_p + 0x04) != 0 {
+                let ptr_off = if node_type == 6_001_203 { 0x1c } else { 0x20 };
+                let kf_ptr = read_u32(afnc, data_p + ptr_off) as usize;
+                if kf_ptr != 0 && kf_ptr + 8 <= afnc.len() {
+                    let v = read_f32(afnc, kf_ptr + 4);
+                    if v.is_finite() && v > 0.0 && v < 10.0 {
+                        intensity = v;
+                    }
+                }
+            }
+            AfncNodeKind::Filter(AfncFilterSpec::Bloom { intensity })
+        }
+        6_001_205 => {
+            let mut spec = AfncFilterSpec::Other;
+            if data_p != 0 && data_p + 0x18 <= afnc.len() && read_u32(afnc, data_p + 0x04) != 0 {
+                let kf_ptr = read_u32(afnc, data_p + 0x14) as usize;
+                if kf_ptr != 0 && kf_ptr + 0x18 <= afnc.len() {
+                    let tint = unpack_rgba_u32(read_u32(afnc, kf_ptr + 4));
+                    let contrast = read_f32(afnc, kf_ptr + 8);
+                    let brightness = read_f32(afnc, kf_ptr + 12);
+                    let saturation = read_f32(afnc, kf_ptr + 16);
+                    if contrast.is_finite() && brightness.is_finite() && saturation.is_finite() {
+                        spec = AfncFilterSpec::ColorGrade {
+                            tint,
+                            contrast: contrast.clamp(0.5, 1.8),
+                            brightness: brightness.clamp(-0.5, 0.5),
+                            saturation: saturation.clamp(0.0, 2.0),
+                        };
+                    }
+                }
+            }
+            AfncNodeKind::Filter(spec)
+        }
+        6_001_208 | 6_001_211 | 6_001_212 => AfncNodeKind::Filter(AfncFilterSpec::Other),
         _ => AfncNodeKind::Group,
     };
 
@@ -1075,8 +1323,12 @@ fn parse_node_recursive(
         instances,
         color,
         color_keys,
+        color_secondary,
+        color_keys_secondary,
         uv_scroll,
         uv_scale,
+        uv1_scroll,
+        uv1_scale,
         children: Vec::new(),
     });
 
@@ -1186,7 +1438,12 @@ fn parse_t250(afnc: &[u8], pay_p: usize) -> Option<AfncFollowConstraint> {
     Some(AfncFollowConstraint { target_tag, mode })
 }
 
-fn parse_t6002003(afnc: &[u8], pay_p: usize, resources: &[AfrcResource]) -> Option<usize> {
+fn parse_t6002003(
+    afnc: &[u8],
+    pay_p: usize,
+    resources: &[AfrcResource],
+    mod_textures: &[usize],
+) -> Option<AfncTextureOverride> {
     if pay_p == 0 || pay_p + 8 > afnc.len() {
         return None;
     }
@@ -1194,13 +1451,21 @@ fn parse_t6002003(afnc: &[u8], pay_p: usize, resources: &[AfrcResource]) -> Opti
     if str_ptr == 0 || str_ptr >= afnc.len() {
         return None;
     }
-    let name = read_cstr(afnc, str_ptr);
-    if name.is_empty() {
+    let target_name = read_cstr(afnc, str_ptr);
+    if target_name.is_empty() {
         return None;
     }
-    resources.iter().position(|r| {
-        matches!(r, AfrcResource::Dds { name: rname, .. } if rname.eq_ignore_ascii_case(&name))
-    })
+    let slot = if pay_p + 0x14 <= afnc.len() {
+        read_u32(afnc, pay_p + 0x10) as usize
+    } else {
+        0
+    };
+    let res_idx = mod_textures.get(slot).copied().or_else(|| {
+        resources.iter().position(|r| {
+            matches!(r, AfrcResource::Dds { name: rname, .. } if rname.eq_ignore_ascii_case(&target_name))
+        })
+    })?;
+    Some(AfncTextureOverride { target_name, res_idx })
 }
 
 fn parse_t202(afnc: &[u8], pay_p: usize, out: &mut Vec<AfncInstanceTransform>) {
@@ -1276,10 +1541,11 @@ fn parse_t300(afnc: &[u8], pay_p: usize) -> Vec<AfncColorKey> {
     keys
 }
 
-fn parse_t403(afnc: &[u8], pay_p: usize) -> Option<([f32; 2], [f32; 2])> {
+fn parse_t403(afnc: &[u8], pay_p: usize) -> Option<(u32, [f32; 2], [f32; 2])> {
     if pay_p == 0 || pay_p + 0x20 > afnc.len() {
         return None;
     }
+    let layer = read_u32(afnc, pay_p + 0x04);
     let du = read_f32(afnc, pay_p + 0x10);
     let dv = read_f32(afnc, pay_p + 0x14);
     let su = read_f32(afnc, pay_p + 0x18);
@@ -1292,7 +1558,7 @@ fn parse_t403(afnc: &[u8], pay_p: usize) -> Option<([f32; 2], [f32; 2])> {
         if su.is_finite() && su.abs() > 1e-4 && su.abs() < 100.0 { su } else { 1.0 },
         if sv.is_finite() && sv.abs() > 1e-4 && sv.abs() < 100.0 { sv } else { 1.0 },
     ];
-    Some((scroll, scale))
+    Some((layer, scroll, scale))
 }
 
 fn parse_t401(afnc: &[u8], pay_p: usize) -> Option<AfncFlipbook> {

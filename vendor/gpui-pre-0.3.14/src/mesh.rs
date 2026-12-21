@@ -25,20 +25,31 @@ pub struct MeshVertex {
 }
 
 /// How fragments are combined with the target. Destination alpha is always preserved.
+/// How fragments are combined with the target. Destination alpha is always preserved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MeshBlend {
+    /// Straight-alpha blending without depth testing.
     Alpha,
+    /// Additive blending (`src * src.a + dst`) without depth testing.
     Additive,
     /// Multiplicative blending (`dst * src`) without depth testing.
     Multiply,
+    /// Subtractive blending (`dst - src * src.a`) without depth testing.
+    Subtract,
+    /// Straight-alpha blending with 3D depth test and depth write.
     AlphaDepthWrite,
+    /// Straight-alpha blending with 3D depth test only.
     AlphaDepthTest,
+    /// Additive blending with 3D depth test only.
     AdditiveDepthTest,
-    /// Multiplicative blending (`dst * src`) with depth testing.
+    /// Multiplicative blending with 3D depth test only.
     MultiplyDepthTest,
+    /// Subtractive blending with 3D depth test only.
+    SubtractDepthTest,
 }
 
 impl MeshBlend {
+    /// Returns whether this blend mode uses additive blending.
     pub const fn is_additive(self) -> bool {
         matches!(self, Self::Additive | Self::AdditiveDepthTest)
     }
@@ -48,6 +59,12 @@ impl MeshBlend {
         matches!(self, Self::Multiply | Self::MultiplyDepthTest)
     }
 
+    /// Returns whether this blend mode uses subtractive blending.
+    pub const fn is_subtract(self) -> bool {
+        matches!(self, Self::Subtract | Self::SubtractDepthTest)
+    }
+
+    /// Returns whether this blend mode enables 3D depth testing.
     pub const fn uses_depth(self) -> bool {
         matches!(
             self,
@@ -55,9 +72,11 @@ impl MeshBlend {
                 | Self::AlphaDepthTest
                 | Self::AdditiveDepthTest
                 | Self::MultiplyDepthTest
+                | Self::SubtractDepthTest
         )
     }
 
+    /// Returns whether this blend mode writes to the 3D depth buffer.
     pub const fn writes_depth(self) -> bool {
         matches!(self, Self::AlphaDepthWrite)
     }

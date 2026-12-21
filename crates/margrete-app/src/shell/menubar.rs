@@ -15,8 +15,7 @@ use margrete_edit::attributes::{self, Popup};
 use margrete_model::{NoteKind, ObjectId};
 
 use super::panes::PaneKind;
-use super::toolbar::ToolbarId;
-use super::{Command, Icon, Shell, extensions};
+use super::{Command, Icon, ImportFormat, Shell, extensions};
 use crate::design::{TypeScale as _, radius, size, ui};
 use crate::i18n;
 use crate::icons;
@@ -46,10 +45,6 @@ const RECENT_FILES_PLACEHOLDER: u16 = 57616;
 const LANGUAGES_PLACEHOLDER: u16 = 8070;
 /// Non-functional MFC `Lock Toolbars` command omitted from the streamlined View menu.
 const LOCK_TOOLBARS_ID: u16 = 33015;
-/// Unimplemented MFC debug-crash command omitted from the Help submenu.
-const CRASH_APP_ID: u16 = 33056;
-/// Preference command id in the Tools menu (kept at the bottom of Tools).
-const PREFERENCE_ID: u16 = 32904;
 
 /// Which menus are open and which trigger is under the pointer.
 #[derive(Default, Debug)]
@@ -232,7 +227,6 @@ impl Shell {
     /// Builds the rows for one of the four consolidated top-level menus.
     fn top_menu_rows(&self, which: TopMenu, cx: &App) -> Vec<Row> {
         let menus = main_menu();
-        let japanese = matches!(i18n::language(), i18n::Language::Japanese);
         let submenu = |label: &str, rows: Vec<Row>| {
             Row::Entry(Entry {
                 label: label.to_owned().into(),
@@ -246,76 +240,127 @@ impl Shell {
         };
 
         match which {
-            TopMenu::File => self.rows(menus[0].items, cx),
+            TopMenu::File => self.file_menu_rows(menus[0].items, cx),
             TopMenu::Edit => {
                 let mut rows = self.rows(menus[1].items, cx);
                 rows.push(Row::Separator);
                 rows.push(submenu(menus[2].title, self.rows(menus[2].items, cx)));
                 rows.push(submenu(menus[3].title, self.rows(menus[3].items, cx)));
+                rows.push(self.measure_row(cx));
                 rows
             }
             TopMenu::View => self.view_menu_rows(menus[4].items, cx),
             TopMenu::Tools => {
-                // Keep Preference at the bottom, placing Play, Extensions, and Help neatly right
-                // above it (legacy external UMIGURI game sync is omitted in favor of built-in
-                // UMIGURI Play under View > Panes).
-                let mut rows = Vec::new();
-                let mut preference = None;
-                for item in menus[5].items {
-                    if matches!(item, Item::Command { id: PREFERENCE_ID, .. }) {
-                        preference = Some(self.row(item, cx));
-                    } else {
-                        rows.extend(self.item_rows(item, cx));
-                    }
-                }
-                while matches!(rows.last(), Some(Row::Separator)) {
-                    rows.pop();
-                }
-                rows.push(Row::Separator);
-                rows.push(submenu(menus[6].title, self.rows(menus[6].items, cx)));
-                let ext_title = if japanese { menus[8].title } else { "Extensions" };
-                rows.push(submenu(ext_title, self.rows(menus[8].items, cx)));
-                rows.push(Row::Separator);
-                if let Some(pref) = preference {
-                    rows.push(pref);
-                }
-                rows.push(submenu(menus[9].title, self.help_menu_rows(menus[9].items, cx)));
-                rows
+                let entry = |label: &'static str, shortcut: Option<&'static str>, cmd: Command| {
+                    Row::Entry(Entry {
+                        label: label.into(),
+                        shortcut,
+                        icon: None,
+                        mark: Mark::None,
+                        enabled: self.is_enabled(cmd, cx),
+                        command: Some(cmd),
+                        nested: None,
+                    })
+                };
+                vec![
+                    submenu(menus[6].title, self.rows(menus[6].items, cx)),
+                    Row::Separator,
+                    entry(i18n::ui("Proofread", "校閲"), Some("F4"), Command::TogglePane(super::panes::PaneKind::Proofread)),
+                    entry(i18n::ui("Calculate Combo", "コンボ数計算"), None, Command::CalculateCombo),
+                    entry(i18n::ui("BPM Analyze", "BPM 解析"), None, Command::BpmAnalyze),
+                    Row::Separator,
+                    entry(i18n::ui("Preferences...", "環境設定..."), None, Command::Preferences),
+                    entry(i18n::ui("About Lumina...", "Lumina について..."), None, Command::About),
+                ]
             }
         }
+    }
+
+    /// Streamlined File menu with `Chart Browser...` and a proper format-specific `Import >` submenu.
+    fn file_menu_rows(&self, items: &[Item], cx: &App) -> Vec<Row> {
+        let mut rows = Vec::new();
+        for item in items {
+            match *item {
+                // Drop `New window` clutter from File menu.
+                Item::Command { id: 33024, .. } => {}
+                // Replace generic `Import Other Format File...` with `Chart Browser...` + `Import >` submenu.
+                Item::Command { id: 32782, .. } => {
+                    rows.push(Row::Entry(Entry {
+                        label: i18n::ui("Chart Browser...", "譜面ブラウザ...").into(),
+                        shortcut: None,
+                        icon: None,
+                        mark: Mark::None,
+                        enabled: true,
+                        command: Some(Command::ChartBrowser),
+                        nested: None,
+                    }));
+                    rows.push(Self::import_submenu_row());
+                }
+                _ => rows.push(self.row(item, cx)),
+            }
+        }
+        rows
+    }
+
+    /// `File > Import >` submenu listing each supported rhythm game format with its exact extensions.
+    fn import_submenu_row() -> Row {
+        let fmt_row = |label: &'static str, cmd: Command| {
+            Row::Entry(Entry {
+                label: label.into(),
+                shortcut: None,
+                icon: None,
+                mark: Mark::None,
+                enabled: true,
+                command: Some(cmd),
+                nested: None,
+            })
+        };
+        let nested = vec![
+            fmt_row("CHUNITHM (.c2s)", Command::ImportFormat(ImportFormat::Chunithm)),
+            fmt_row("SUS (.sus)", Command::ImportFormat(ImportFormat::Sus)),
+            fmt_row("Project SEKAI (.usc, .sus)", Command::ImportFormat(ImportFormat::Sekai)),
+            fmt_row("Sonolus (.json, .gz, .scp)", Command::ImportFormat(ImportFormat::Sonolus)),
+            fmt_row("UMIGURI / Margrete (.mgxc, .mgcf, .ugc)", Command::ImportFormat(ImportFormat::Umiguri)),
+            Row::Separator,
+            fmt_row(
+                i18n::ui(
+                    "Audio / Music (.wav, .mp3, .ogg, .m4a, .flac)",
+                    "楽曲ファイル (.wav, .mp3, .ogg, .m4a, .flac)",
+                ),
+                Command::ImportMusic,
+            ),
+        ];
+        Row::Entry(Entry {
+            label: i18n::ui("Import", "取り込み").into(),
+            shortcut: None,
+            icon: None,
+            mark: Mark::None,
+            enabled: true,
+            command: None,
+            nested: Some(nested),
+        })
     }
 
     /// View menu rows: menu resource 128 in order, with the toolbars and panes submenu in place
     /// of MFC's run-time placeholder, Lock Toolbars with its state, and the port's Theme submenu
     /// at the end.
     fn view_menu_rows(&self, items: &[Item], cx: &App) -> Vec<Row> {
-        let japanese = matches!(i18n::language(), i18n::Language::Japanese);
         let mut rows: Vec<Row> = items
             .iter()
-            .map(|item| match *item {
-                Item::Command { label, id: LOCK_TOOLBARS_ID, .. } => Row::Entry(Entry {
-                    label: label.into(),
-                    shortcut: None,
-                    icon: None,
-                    mark: if self.settings.lock_toolbars { Mark::Check } else { Mark::None },
-                    enabled: true,
-                    command: Some(Command::ToggleLockToolbars),
-                    nested: None,
-                }),
-                Item::Submenu { items: [Item::Command { id: TOOLBARS_PLACEHOLDER, .. }], .. } => Row::Entry(Entry {
-                    label: if japanese {
-                        "ツールバーとドッキング ウィンドウ".into()
-                    } else {
-                        "Toolbars and Docking Windows".into()
-                    },
-                    shortcut: None,
-                    icon: None,
-                    mark: Mark::None,
-                    enabled: true,
-                    command: None,
-                    nested: Some(self.toolbars_menu_rows()),
-                }),
-                _ => self.row(item, cx),
+            .filter_map(|item| match *item {
+                Item::Command { id: LOCK_TOOLBARS_ID, .. } => None,
+                Item::Submenu { items: [Item::Command { id: TOOLBARS_PLACEHOLDER, .. }], .. } => {
+                    Some(Row::Entry(Entry {
+                        label: i18n::ui("Panels", "パネル").into(),
+                        shortcut: None,
+                        icon: None,
+                        mark: Mark::None,
+                        enabled: true,
+                        command: None,
+                        nested: Some(self.pane_rows()),
+                    }))
+                }
+                _ => Some(self.row(item, cx)),
             })
             .collect();
         rows.push(Row::Separator);
@@ -357,51 +402,6 @@ impl Shell {
         .collect()
     }
 
-    /// Help submenu rows, omitting the unimplemented Win32 DEBUG crash submenu so submenu depth
-    /// never exceeds one level.
-    fn help_menu_rows(&self, items: &[Item], cx: &App) -> Vec<Row> {
-        items
-            .iter()
-            .filter(|item| !matches!(item, Item::Submenu { items: [Item::Command { id: CRASH_APP_ID, .. }], .. }))
-            .flat_map(|item| self.item_rows(item, cx))
-            .collect()
-    }
-
-    /// View > Toolbars and Docking Windows: the four toolbars, then the panes, then Customize….
-    ///
-    /// While `LockToolbars` is on, the toolbars cannot be hidden, as MFC's lock keeps them where
-    /// they are.
-    fn toolbars_menu_rows(&self) -> Vec<Row> {
-        let locked = self.settings.lock_toolbars;
-        let mut rows: Vec<Row> = ToolbarId::ALL
-            .into_iter()
-            .map(|toolbar| {
-                Row::Entry(Entry {
-                    label: toolbar.title().into(),
-                    shortcut: None,
-                    icon: None,
-                    mark: if self.toolbar_shown(toolbar) { Mark::Check } else { Mark::None },
-                    enabled: !locked,
-                    command: Some(Command::ToggleToolbar(toolbar)),
-                    nested: None,
-                })
-            })
-            .collect();
-        rows.push(Row::Separator);
-        rows.extend(self.pane_rows());
-        rows.push(Row::Separator);
-        rows.push(Row::Entry(Entry {
-            label: i18n::ui("Customize…", "カスタマイズ…").into(),
-            shortcut: None,
-            icon: None,
-            mark: Mark::None,
-            enabled: true,
-            command: Some(Command::CustomizeToolbars),
-            nested: None,
-        }));
-        rows
-    }
-
     /// The toggleable docking pane rows under View > Panes.
     fn pane_rows(&self) -> Vec<Row> {
         let mut rows: Vec<Row> = PaneKind::ALL
@@ -440,12 +440,6 @@ impl Shell {
                 if self.extensions.iter().any(|r| r.label().is_some()) =>
             {
                 self.extension_rows()
-            }
-            // Linux-first convenience entry right after Import Other Format File...
-            Item::Command { id: 32782, .. } => vec![self.row(item, cx), Self::import_music_row()],
-            // Preserve-timelines paste & Measure operations right after Paste Flipped
-            Item::Command { id: 32826, .. } => {
-                vec![self.row(item, cx), self.paste_exact_row(cx), Row::Separator, self.measure_row(cx)]
             }
             // Snap AIR-CRUSH Art to Divisions right after Attribute Editing Mode
             Item::Command { id: 32837, .. } => vec![self.row(item, cx), self.division_snap_row()],
@@ -738,21 +732,6 @@ impl Shell {
         })
     }
 
-    /// Paste preserving both lanes and each note's/event's original timeline.
-    fn paste_exact_row(&self, cx: &App) -> Row {
-        let japanese = matches!(i18n::language(), i18n::Language::Japanese);
-        let label = if japanese { "貼り付け (タイムライン保持)" } else { "Paste (Preserve Timelines)" };
-        Row::Entry(Entry {
-            label: label.into(),
-            shortcut: None,
-            icon: None,
-            mark: Mark::None,
-            enabled: self.is_enabled(Command::PasteExact { flipped: false }, cx),
-            command: Some(Command::PasteExact { flipped: false }),
-            nested: None,
-        })
-    }
-
     /// Tools > Snap AIR-CRUSH Art to Divisions.
     fn division_snap_row(&self) -> Row {
         let japanese = matches!(i18n::language(), i18n::Language::Japanese);
@@ -798,23 +777,6 @@ impl Shell {
             enabled,
             command: None,
             nested: Some(rows),
-        })
-    }
-
-    /// File > Import Music...
-    fn import_music_row() -> Row {
-        let label = match i18n::language() {
-            i18n::Language::English => "Import Music...",
-            i18n::Language::Japanese => "音源を読み込む...",
-        };
-        Row::Entry(Entry {
-            label: label.into(),
-            shortcut: None,
-            icon: None,
-            mark: Mark::None,
-            enabled: true,
-            command: Some(Command::ImportMusic),
-            nested: None,
         })
     }
 
@@ -1363,8 +1325,10 @@ fn heading(label: &'static str) -> Entry {
 
 #[cfg(test)]
 mod tests {
-    use super::{CRASH_APP_ID, TopMenu};
+    use super::TopMenu;
     use crate::menus::{Item, main_menu};
+
+    const CRASH_APP_ID: u16 = 33056;
 
     #[test]
     fn consolidated_top_bar_has_four_menus_without_deep_submenus() {

@@ -142,6 +142,31 @@ pub struct SkillEntry {
     pub crop_idx: Option<i32>,
 }
 
+/// One playable chart difficulty inside a CHUNITHM [`MusicEntry`].
+#[derive(Debug, Clone)]
+pub struct FumenEntry {
+    pub difficulty: margrete_model::Difficulty,
+    pub level_text: String,
+    pub chart_constant: f64,
+    pub c2s_path: PathBuf,
+}
+
+/// One discovered CHUNITHM song from `music/music*/Music.xml`.
+#[derive(Debug, Clone)]
+pub struct MusicEntry {
+    pub id: String,
+    pub num_id: u32,
+    pub title: String,
+    pub sort_name: String,
+    pub artist: String,
+    pub genre: String,
+    pub jacket_path: Option<PathBuf>,
+    pub cue_id: u32,
+    pub stage_num_id: u32,
+    pub we_tag: String,
+    pub fumens: Vec<FumenEntry>,
+}
+
 /// Full scanned metadata catalog from a CHUNITHM folder (`A000` + `options/A*`).
 #[derive(Debug, Clone)]
 pub struct ChunithmCatalog {
@@ -151,6 +176,7 @@ pub struct ChunithmCatalog {
     pub trophies: Vec<TrophyEntry>,
     pub characters: Vec<CharaEntry>,
     pub skills: Vec<SkillEntry>,
+    pub music: Vec<MusicEntry>,
 }
 
 impl ChunithmCatalog {
@@ -162,6 +188,7 @@ impl ChunithmCatalog {
         let mut nameplates: BTreeMap<u32, ImageEntry> = BTreeMap::new();
         let mut trophies: BTreeMap<u32, TrophyEntry> = BTreeMap::new();
         let mut characters: BTreeMap<u32, CharaEntry> = BTreeMap::new();
+        let mut music: BTreeMap<u32, MusicEntry> = BTreeMap::new();
 
         for pack in &roots.packs {
             scan_stages(pack, &mut stages);
@@ -169,6 +196,7 @@ impl ChunithmCatalog {
             scan_images(pack, "namePlate", "NamePlate.xml", &mut nameplates);
             scan_trophies(pack, &mut trophies);
             scan_characters(pack, &mut characters);
+            scan_music(pack, &mut music);
         }
 
         // Standard CHUNITHM skill emblem categories matching `CHU_UI_SkillData_00.dds` crop order.
@@ -181,6 +209,7 @@ impl ChunithmCatalog {
             trophies: trophies.into_values().collect(),
             characters: characters.into_values().collect(),
             skills,
+            music: music.into_values().collect(),
         }
     }
 
@@ -239,13 +268,19 @@ impl ChunithmCatalog {
     #[must_use]
     pub fn summary_text(&self) -> String {
         format!(
-            "{} stages, {} frames, {} nameplates, {} trophies, {} characters",
+            "{} songs, {} stages, {} frames, {} nameplates, {} trophies, {} characters",
+            self.music.len(),
             self.stages.len(),
             self.frames.len(),
             self.nameplates.len(),
             self.trophies.len(),
             self.characters.len(),
         )
+    }
+
+    #[must_use]
+    pub fn find_stage_by_num_id(&self, num_id: u32) -> Option<&StageEntry> {
+        self.stages.iter().find(|s| s.num_id == num_id)
     }
 }
 
@@ -1107,6 +1142,223 @@ fn scan_trophies(pack: &Path, out: &mut BTreeMap<u32, TrophyEntry>) {
             .map(|rel| item_dir.join(rel))
             .filter(|p| p.is_file());
         out.insert(num_id, TrophyEntry { id: id.to_owned(), num_id, name, rare_type, image_path });
+    }
+}
+
+fn scan_music(pack: &Path, out: &mut BTreeMap<u32, MusicEntry>) {
+    let dir = pack.join("music");
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let item_dir = entry.path();
+        if !item_dir.is_dir() {
+            continue;
+        }
+        let xml_path = item_dir.join("Music.xml");
+        let Some(xml) = read_xml_prefix(&xml_path, 8192) else { continue };
+        if extract_tag(&xml, "disableFlag") == Some("true") {
+            continue;
+        }
+        let Some(id) = extract_tag(&xml, "dataName").filter(|s| !s.is_empty()) else { continue };
+        let num_id = extract_nested_tag(&xml, "name", "id")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or_else(|| parse_trailing_u32(id));
+        let title = extract_nested_tag(&xml, "name", "str")
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id)
+            .to_owned();
+        let sort_name = extract_tag(&xml, "sortName").unwrap_or(&title).to_owned();
+        let artist = extract_nested_tag(&xml, "artistName", "str").unwrap_or("").to_owned();
+        let genre = extract_tag(&xml, "genreNames")
+            .and_then(|g| extract_nested_tag(g, "StringID", "str"))
+            .unwrap_or("")
+            .to_owned();
+        let jacket_path = extract_nested_tag(&xml, "jaketFile", "path")
+            .filter(|s| !s.is_empty())
+            .map(|rel| item_dir.join(rel))
+            .filter(|p| p.is_file());
+        let cue_id = extract_nested_tag(&xml, "cueFileName", "id")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(num_id);
+        let stage_num_id = extract_nested_tag(&xml, "stageName", "id")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(1);
+        let we_tag = extract_nested_tag(&xml, "worldsEndTagName", "str")
+            .filter(|s| !s.is_empty() && *s != "Invalid")
+            .unwrap_or("")
+            .to_owned();
+
+        let mut fumens = Vec::new();
+        if let Some(fumens_block) = extract_tag(&xml, "fumens") {
+            let mut rest = fumens_block;
+            while let Some(open) = rest.find("<MusicFumenData>") {
+                let after = &rest[open + "<MusicFumenData>".len()..];
+                let Some(close) = after.find("</MusicFumenData>") else { break };
+                let block = &after[..close];
+                rest = &after[close + "</MusicFumenData>".len()..];
+                if extract_tag(block, "enable") != Some("true") {
+                    continue;
+                }
+                let Some(file_rel) = extract_nested_tag(block, "file", "path").filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let c2s_path = item_dir.join(file_rel);
+                if !c2s_path.is_file() {
+                    continue;
+                }
+                let diff_id = extract_nested_tag(block, "type", "id")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(3);
+                let difficulty = match diff_id {
+                    0 => margrete_model::Difficulty::Basic,
+                    1 => margrete_model::Difficulty::Advanced,
+                    2 => margrete_model::Difficulty::Expert,
+                    4 => margrete_model::Difficulty::Ultima,
+                    5 => margrete_model::Difficulty::WorldsEnd,
+                    _ => margrete_model::Difficulty::Master,
+                };
+                let level = extract_tag(block, "level").and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+                let level_dec = extract_tag(block, "levelDecimal").and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+                let chart_constant = f64::from(level) + f64::from(level_dec) / 100.0;
+                let level_text = if difficulty == margrete_model::Difficulty::WorldsEnd {
+                    if we_tag.is_empty() { "WE".to_owned() } else { format!("WE {we_tag}") }
+                } else if level_dec >= 50 {
+                    format!("{level}+")
+                } else {
+                    level.to_string()
+                };
+                fumens.push(FumenEntry { difficulty, level_text, chart_constant, c2s_path });
+            }
+        }
+        if fumens.is_empty() {
+            continue;
+        }
+        out.insert(
+            num_id,
+            MusicEntry {
+                id: id.to_owned(),
+                num_id,
+                title,
+                sort_name,
+                artist,
+                genre,
+                jacket_path,
+                cue_id,
+                stage_num_id,
+                we_tag,
+                fumens,
+            },
+        );
+    }
+}
+
+/// Resolves the `.awb` BGM file for `cue_id` across `roots.packs` (newest override first).
+#[must_use]
+pub fn resolve_cue_awb(roots: &ChunithmRoots, cue_id: u32) -> Option<PathBuf> {
+    let folder = format!("cueFile{cue_id:06}");
+    let exact = format!("music{cue_id:04}.awb");
+    for pack in roots.packs.iter().rev() {
+        let dir = pack.join("cueFile").join(&folder);
+        if !dir.is_dir() {
+            continue;
+        }
+        let candidate = dir.join(&exact);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("awb")) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Decodes a CHUNITHM `.awb` (AFS2 + encrypted CRI HCA) into a cached `.wav` file inside `cache_dir`.
+///
+/// Uses the CHUNITHM HCA key (`0x0074FF1FCE264700`) extracted from `chusanApp.exe` and decodes via
+/// `ffmpeg`'s built-in CRI HCA demuxer/decoder.
+#[must_use]
+pub fn decode_chunithm_bgm_to_wav(awb_path: &Path, cache_dir: &Path) -> Option<PathBuf> {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let stem = awb_path.file_stem()?.to_string_lossy();
+    let _ = std::fs::create_dir_all(cache_dir);
+    let out_wav = cache_dir.join(format!("{stem}.wav"));
+    if out_wav.metadata().is_ok_and(|m| m.len() > 1024) {
+        return Some(out_wav);
+    }
+
+    let bytes = std::fs::read(awb_path).ok()?;
+    if bytes.len() < 16 || &bytes[..4] != b"AFS2" {
+        return None;
+    }
+    let off_sz = usize::from(bytes[5]);
+    let id_sz = usize::from(bytes[6]);
+    let count = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    let align = usize::from(u16::from_le_bytes([bytes[12], bytes[13]]));
+    let subkey = u16::from_le_bytes([bytes[14], bytes[15]]);
+    if count == 0 || align == 0 || (off_sz != 2 && off_sz != 4) {
+        return None;
+    }
+    let off_pos = 16usize.checked_add(count.checked_mul(id_sz)?)?;
+    if bytes.len() < off_pos.checked_add((count + 1).checked_mul(off_sz)?)? {
+        return None;
+    }
+    let read_off = |i: usize| -> usize {
+        let p = off_pos + i * off_sz;
+        if off_sz == 2 {
+            usize::from(u16::from_le_bytes([bytes[p], bytes[p + 1]]))
+        } else {
+            u32::from_le_bytes([bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]]) as usize
+        }
+    };
+    let o0 = read_off(0).div_ceil(align) * align;
+    let o1 = read_off(1).min(bytes.len());
+    if o0 >= o1 {
+        return None;
+    }
+    let hca = &bytes[o0..o1];
+
+    let tmp_wav = cache_dir.join(format!("{stem}.tmp.wav"));
+    let mut child = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-hca_lowkey",
+            "3458615040",
+            "-hca_highkey",
+            "7667487",
+            "-hca_subkey",
+            &subkey.to_string(),
+            "-f",
+            "hca",
+            "-i",
+            "pipe:0",
+            "-f",
+            "wav",
+            "-y",
+        ])
+        .arg(&tmp_wav)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(hca);
+    }
+    let status = child.wait().ok()?;
+    if status.success() && tmp_wav.metadata().is_ok_and(|m| m.len() > 1024) {
+        let _ = std::fs::rename(&tmp_wav, &out_wav);
+        Some(out_wav)
+    } else {
+        let _ = std::fs::remove_file(&tmp_wav);
+        None
     }
 }
 

@@ -24,7 +24,7 @@ use margrete_edit::adjust::{self, Target};
 use margrete_edit::combo::{ComboCount, Rules, combo_points};
 use margrete_edit::long::{self, Joint};
 use margrete_edit::{History, NotePath, Object, Selection, attributes, clipboard, events, ops, repeat, transform};
-use margrete_format::{FormatError, mgxc, sus, ugc};
+use margrete_format::{FormatError, c2s, mgcf, mgxc, sus, ugc};
 use margrete_model::{
     Chart, DEFAULT_BPM, FIELD_LANES, LongAttr, Note, NoteKind, ObjectId, SONG_ID_PREFIX, Tick, UNTITLED_TITLE,
 };
@@ -58,6 +58,7 @@ mod about_dialog;
 mod bookmark_dialog;
 mod bookmarks_dialog;
 mod bpm_dialog;
+mod chart_browser_dialog;
 mod compat_dialog;
 mod curve_dialog;
 mod customize_dialog;
@@ -472,12 +473,43 @@ struct Press {
     generation: u64,
 }
 
+/// Target format for `File > Import > ...` with format-specific file extensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ImportFormat {
+    /// CHUNITHM official chart (`.c2s`).
+    Chunithm,
+    /// Sliding Universal Score (`.sus`).
+    Sus,
+    /// Project SEKAI chart (`.usc`, `.sus`, `.json`, `.gz`).
+    Sekai,
+    /// Sonolus level / collection package (`.json`, `.gz`, `.scp`).
+    Sonolus,
+    /// UMIGURI / Margrete chart (`.mgxc`, `.mgcf`, `.ugc`).
+    Umiguri,
+}
+
+impl ImportFormat {
+    pub(super) const fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::Chunithm => &["c2s"],
+            Self::Sus => &["sus"],
+            Self::Sekai => &["usc", "sus", "json", "gz"],
+            Self::Sonolus => &["json", "gz", "scp"],
+            Self::Umiguri => &["mgxc", "mgcf", "ugc"],
+        }
+    }
+}
+
 /// The commands of the main menu that are implemented.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Command {
     New,
     Open,
+    /// File > Chart Browser...: browse and play all CHUNITHM game charts.
+    ChartBrowser,
     Import,
+    /// File > Import > <format>: imports a specific chart format with its extensions.
+    ImportFormat(ImportFormat),
     /// File > Import Music...: chooses an audio file, applies its path to Chart Property and
     /// fills metadata from MusicBrainz Picard / audio tags.
     ImportMusic,
@@ -543,6 +575,7 @@ enum Command {
         flipped: bool,
     },
     /// Edit > Paste (Preserve Timelines): preserves both lanes and each event's/note's timeline.
+    #[allow(dead_code)]
     PasteExact {
         flipped: bool,
     },
@@ -660,12 +693,15 @@ enum Command {
     /// the panes docked around the chart view.
     ResetLayout,
     /// View > Toolbars and Docking Windows: shows or hides one of the four toolbars.
+    #[allow(dead_code)]
     ToggleToolbar(toolbar::ToolbarId),
     /// View > Lock Toolbars: keeps the toolbars where they are, so they cannot be hidden or
     /// rearranged (`LockToolbars`).
+    #[allow(dead_code)]
     ToggleLockToolbars,
     /// View > Toolbars and Docking Windows > Customize…: the dialog that shows and hides the
     /// toolbars and panes.
+    #[allow(dead_code)]
     CustomizeToolbars,
     /// View > Theme: the dark or the light colour scheme (`Theme`).
     SetTheme(crate::design::Mode),
@@ -1577,6 +1613,37 @@ impl Shell {
         self.message = format!("Imported {name}").into();
     }
 
+    /// File > Import > <format>: picks a file matching `format`'s extensions and opens it in the
+    /// appropriate editor (CHUNITHM or Project SEKAI).
+    fn choose_and_import_format(format: ImportFormat, window: &Window, cx: &Context<Self>) {
+        let options = PathPromptOptions { files: true, directories: false, multiple: false, prompt: None };
+        let chosen = cx.prompt_for_paths(options);
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let exts = format.extensions();
+            let is_named_level = matches!(format, ImportFormat::Sonolus | ImportFormat::Sekai)
+                && path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("LevelData"));
+            if !is_named_level && !has_extension(&path, exts) {
+                let message = wrong_type(&path, exts);
+                this.update(cx, |this, cx| {
+                    this.message = message.into();
+                    cx.notify();
+                })
+                .ok();
+                return;
+            }
+            if matches!(format, ImportFormat::Sonolus)
+                || (matches!(format, ImportFormat::Sekai) && crate::sekai::is_level(&path))
+            {
+                this.update_in(cx, |this, window, cx| this.open_level(path, window, cx)).ok();
+                return;
+            }
+            Self::close_and_load(this, cx, false, &path).await;
+        })
+        .detach();
+    }
+
     /// Asks for a file to read, then closes the chart and reads it. Open asks for the file
     /// first and for the changes second, as MFC's `CWinApp::OnFileOpen` does, and so does
     /// Import (`FUN_1400ea7d0`).
@@ -1701,6 +1768,8 @@ impl Shell {
     fn is_window_command(command: Command) -> bool {
         match command {
             Command::Open
+            | Command::ChartBrowser
+            | Command::ImportFormat(_)
             | Command::OpenRecent(_)
             | Command::ChooseLanguage(_)
             | Command::Quit
@@ -1733,7 +1802,9 @@ impl Shell {
                 this.show(new_chart(&this.settings.default_notes_designer), None);
             }),
             Command::Open => Self::choose_and_load(true, window, cx),
+            Command::ChartBrowser => self.open_chart_browser(window, cx),
             Command::Import => Self::choose_and_load(false, window, cx),
+            Command::ImportFormat(format) => Self::choose_and_import_format(format, window, cx),
             Command::ImportMusic => Self::choose_and_import_music(window, cx),
             Command::OpenRecent(index) => self.open_recent(index, window, cx),
             Command::ChooseLanguage(index) => self.choose_language(index, window, cx),
@@ -5409,7 +5480,7 @@ impl Icon {
 /// The extensions each of the program's file prompts accepts, as the type filters of the
 /// original's `CFileDialog`s: a chart to open or import, music, a reference image, and an
 /// outline to trace.
-const CHART_FILES: [&str; 4] = ["mgxc", "mgcf", "ugc", "sus"];
+const CHART_FILES: [&str; 5] = ["mgxc", "mgcf", "ugc", "sus", "c2s"];
 const MUSIC_FILES: [&str; 5] = ["wav", "mp3", "ogg", "m4a", "flac"];
 const IMAGE_FILES: [&str; 7] = ["bmp", "jpg", "jpeg", "gif", "png", "tif", "tiff"];
 const OUTLINE_FILES: [&str; 4] = ["svg", "png", "jpg", "bmp"];
@@ -5793,12 +5864,14 @@ fn dropped_chart_path(paths: &[PathBuf]) -> Option<PathBuf> {
         .cloned()
 }
 
-/// Reads a chart, as `.ugc` or `.sus` when the extension says so and as `.mgxc` otherwise, and
-/// tells whether it was imported from `.ugc` or `.sus`.
+/// Reads a chart by file extension (`.c2s`, `.mgcf`, `.ugc`, `.sus`, or `.mgxc`) and reports
+/// whether it was imported rather than opened as a native `.mgxc` document.
 fn read_chart(path: &Path) -> Result<(Chart, bool), FormatError> {
     let bytes = fs::read(path)?;
     let extension = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
     match extension.as_deref() {
+        Some("c2s") => c2s::parse(&String::from_utf8_lossy(&bytes)).map(|chart| (chart, true)),
+        Some("mgcf") => mgcf::read(&String::from_utf8_lossy(&bytes)).map(|chart| (chart, true)),
         Some("ugc") => ugc::read(&bytes).map(|import| (import.chart, true)),
         Some("sus") => sus::read(&bytes).map(|import| (import.chart, true)),
         _ => mgxc::read(&bytes).map(|chart| (chart, false)),

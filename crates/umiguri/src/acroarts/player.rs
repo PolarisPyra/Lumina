@@ -10,14 +10,15 @@
 use std::f32::consts::TAU;
 
 use crate::acroarts::afnc::{
-    AfncColorKey, AfncLightKind, AfncModelSpec, AfncNode, AfncNodeKind, AfncParticleSpec,
-    AfncQuad3DSpec, AfncScene, AfncSprite3DSpec, AfncSpriteSpec, AfncTransformChannel,
-    AfncTransformKey, particle_blend,
+    AfncColorKey, AfncFilterSpec, AfncLightKind, AfncLocusBeltSpec, AfncModelSpec, AfncNode,
+    AfncNodeKind, AfncParticleSpec, AfncQuad3DSpec, AfncScene, AfncSprite3DSpec, AfncSpriteSpec,
+    AfncTransformChannel, AfncTransformKey, particle_blend,
 };
-use crate::acroarts::svo::SvoModel;
+use crate::acroarts::svo::{SvoLayerBlend, SvoModel};
 use crate::acroarts::uvc::UvcAnim;
 use crate::raster::{
-    BlendMode, DepthMode, Framebuffer, StageLightParallel, StageLightRim, StageLights, Vertex,
+    BlendMode, DepthMode, Framebuffer, GpuTexture, StageLightFog, StageLightHemisphere,
+    StageLightParallel, StageLightPoint, StageLightRim, StageLights, Vertex,
 };
 
 type Mat4 = [[f32; 4]; 4];
@@ -29,11 +30,130 @@ const IDENTITY: Mat4 = [
     [0.0, 0.0, 0.0, 1.0],
 ];
 
-/// Evaluated node transform and color collected during scene graph traversal.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SvoPass {
+    Opaque,
+    TranslucentAlpha,
+    TranslucentAdditive,
+}
+
 struct EvalNode {
     node_idx: usize,
     world: Mat4,
+    parent_world: Mat4,
     color: [f32; 4],
+    color_secondary: [f32; 4],
+    light_group: u32,
+    light_mask: u32,
+    local_time: f32,
+    node_seed: u32,
+}
+
+#[derive(Clone, Copy)]
+struct StagePostGrade {
+    tint: [f32; 3],
+    brightness: f32,
+    contrast: f32,
+    saturation: f32,
+    bloom_lift: f32,
+    env_strength: f32,
+}
+
+impl Default for StagePostGrade {
+    fn default() -> Self {
+        Self {
+            tint: [1.0, 1.0, 1.0],
+            brightness: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            bloom_lift: 0.0,
+            env_strength: 0.35,
+        }
+    }
+}
+
+impl StagePostGrade {
+    fn from_evals(scene: &AfncScene, evals: &[EvalNode]) -> Self {
+        let mut g = Self::default();
+        for ev in evals {
+            match scene.nodes[ev.node_idx].kind {
+                AfncNodeKind::Filter(AfncFilterSpec::Bloom { intensity }) if intensity > 0.0 => {
+                    g.bloom_lift = g.bloom_lift.max((intensity * 0.08).clamp(0.0, 0.28));
+                }
+                AfncNodeKind::Filter(AfncFilterSpec::ColorGrade {
+                    tint,
+                    contrast,
+                    brightness,
+                    saturation,
+                }) => {
+                    g.tint = [g.tint[0] * tint[0], g.tint[1] * tint[1], g.tint[2] * tint[2]];
+                    g.contrast = contrast;
+                    g.brightness = brightness;
+                    g.saturation = saturation;
+                }
+                AfncNodeKind::Light(AfncLightKind::ReflectionMap { intensity }) => {
+                    g.env_strength = g.env_strength.max((intensity * 1.5).clamp(0.35, 0.9));
+                }
+                _ => {}
+            }
+        }
+        g
+    }
+
+    fn apply_rgb(self, rgb: [f32; 3]) -> [f32; 3] {
+        let mut r = rgb[0] * self.tint[0];
+        let mut g = rgb[1] * self.tint[1];
+        let mut b = rgb[2] * self.tint[2];
+        if (self.contrast - 1.0).abs() > 1e-3 || self.brightness.abs() > 1e-3 {
+            // Subtle blend (35%) so unlit/emissive surfaces keep stage fidelity without crushing blacks.
+            let c = 1.0 + (self.contrast - 1.0) * 0.35;
+            let br = self.brightness * 0.25;
+            r = (r - 0.5) * c + 0.5 + br;
+            g = (g - 0.5) * c + 0.5 + br;
+            b = (b - 0.5) * c + 0.5 + br;
+        }
+        if (self.saturation - 1.0).abs() > 1e-3 {
+            let s = 1.0 + (self.saturation - 1.0) * 0.4;
+            let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+            r = luma + (r - luma) * s;
+            g = luma + (g - luma) * s;
+            b = luma + (b - luma) * s;
+        }
+        if self.bloom_lift > 1e-3 {
+            let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+            if luma > 0.65 {
+                let boost = (luma - 0.65) * self.bloom_lift;
+                r += boost;
+                g += boost;
+                b += boost;
+            }
+        }
+        [r.clamp(0.0, 2.5), g.clamp(0.0, 2.5), b.clamp(0.0, 2.5)]
+    }
+}
+
+fn collect_stage_wind(scene: &AfncScene, evals: &[EvalNode], time_sec: f32) -> [f32; 3] {
+    let mut wind = [0.0_f32; 3];
+    for ev in evals {
+        if let AfncNodeKind::Wind { strength, period } = scene.nodes[ev.node_idx].kind {
+            let phase = (time_sec * 60.0 / period.max(1.0)) * TAU;
+            let gust = 0.65 + 0.35 * phase.sin();
+            wind[0] += strength[0] * gust;
+            wind[1] += strength[1] * gust;
+            wind[2] += strength[2] * gust;
+        }
+    }
+    wind
+}
+
+fn is_2d_backdrop(node: &AfncNode, spec: AfncSpriteSpec) -> bool {
+    if node.node_type == 6_001_020 {
+        return true;
+    }
+    if matches!(node.blend_hint, 4 | 5 | 6) {
+        return false;
+    }
+    spec.is_fullscreen_bg || (spec.width >= 1200.0 && spec.flipbook.is_none())
 }
 
 /// Renders an entire AcroArts stage (`st_*.afb`) at `time_sec` into `fb`.
@@ -51,46 +171,62 @@ pub fn paint_stage_scene(fb: &mut Framebuffer, scene: &AfncScene, time_sec: f32)
     }
 
     let mut evals = Vec::with_capacity(scene.nodes.len());
-    collect_eval_nodes(scene, scene.root_idx, IDENTITY, [1.0; 3], [1.0; 4], time_sec, false, None, None, None, 0, &mut evals);
+    collect_eval_nodes(scene, scene.root_idx, IDENTITY, [1.0; 3], [1.0; 4], u32::MAX, u32::MAX, time_sec, false, None, None, None, 0, &mut evals);
     if scene.nodes.iter().any(|n| n.follow.is_some()) {
         let offsets = collect_follow_offsets(scene, &evals);
         evals.clear();
-        collect_eval_nodes(scene, scene.root_idx, IDENTITY, [1.0; 3], [1.0; 4], time_sec, false, None, None, Some(&offsets), 0, &mut evals);
+        collect_eval_nodes(scene, scene.root_idx, IDENTITY, [1.0; 3], [1.0; 4], u32::MAX, u32::MAX, time_sec, false, None, None, Some(&offsets), 0, &mut evals);
     }
 
     let lights = build_stage_lights(scene, &evals);
+    let post_grade = StagePostGrade::from_evals(scene, &evals);
+    let wind = collect_stage_wind(scene, &evals, time_sec);
 
     let has_2d_bg = evals.iter().any(|e| {
-        matches!(scene.nodes[e.node_idx].kind, AfncNodeKind::Sprite(s) if s.is_fullscreen_bg || (s.width >= 1200.0 && s.flipbook.is_none()))
+        let node = &scene.nodes[e.node_idx];
+        matches!(node.kind, AfncNodeKind::Sprite(s) if is_2d_backdrop(node, s))
     });
     if !has_2d_bg {
-        let amb = lights.ambient;
-        let bg = [
-            (amb[0] * 32.0).clamp(8.0, 48.0) as u8,
-            (amb[1] * 32.0).clamp(10.0, 52.0) as u8,
-            (amb[2] * 36.0).clamp(14.0, 64.0) as u8,
-            255,
-        ];
+        let bg = if let Some(fog) = lights.fog.first() {
+            [
+                (fog.color[0] * 255.0).clamp(0.0, 255.0) as u8,
+                (fog.color[1] * 255.0).clamp(0.0, 255.0) as u8,
+                (fog.color[2] * 255.0).clamp(0.0, 255.0) as u8,
+                255,
+            ]
+        } else {
+            let amb = lights.ambient;
+            [
+                (amb[0] * 32.0).clamp(8.0, 48.0) as u8,
+                (amb[1] * 32.0).clamp(10.0, 52.0) as u8,
+                (amb[2] * 36.0).clamp(14.0, 64.0) as u8,
+                255,
+            ]
+        };
         fb.fill_2d_rect(0, 0, fb.width as i32, fb.height as i32, bg, BlendMode::Alpha);
     }
 
     for ev in &evals {
         let node = &scene.nodes[ev.node_idx];
         if let AfncNodeKind::Sprite(spec) = node.kind
-            && (spec.is_fullscreen_bg || (spec.width >= 1200.0 && spec.flipbook.is_none()))
+            && is_2d_backdrop(node, spec)
         {
             paint_2d_sprite(fb, scene, node, spec, ev.world, ev.color, time_sec);
         }
     }
 
     let has_3d = evals.iter().any(|e| match &scene.nodes[e.node_idx].kind {
-        AfncNodeKind::Model(_) | AfncNodeKind::Quad3D(_) | AfncNodeKind::Sprite3D(_) => true,
+        AfncNodeKind::Model(_)
+        | AfncNodeKind::Quad3D(_)
+        | AfncNodeKind::Sprite3D(_)
+        | AfncNodeKind::LocusBelt(_) => true,
         AfncNodeKind::Particle(p) => !p.is_2d_emitter,
         _ => false,
     });
 
     if has_3d {
         let (eye, target) = resolve_stage_camera(scene, &evals, time_sec);
+        let (cam_right, cam_up) = camera_basis(eye, target);
         fb.set_custom_camera(eye, target, [0.0, 1.0, 0.0], scene.camera_fov, scene.camera_near, scene.camera_far);
 
         for ev in &evals {
@@ -112,10 +248,14 @@ pub fn paint_stage_scene(fb: &mut Framebuffer, scene: &AfncScene, time_sec: f32)
                     spec,
                     ev.world,
                     ev.color,
+                    ev.light_group,
                     &lights,
+                    post_grade,
                     eye,
-                    time_sec,
-                    false,
+                    cam_right,
+                    cam_up,
+                    ev.local_time,
+                    SvoPass::Opaque,
                     true,
                     None,
                 );
@@ -131,7 +271,19 @@ pub fn paint_stage_scene(fb: &mut Framebuffer, scene: &AfncScene, time_sec: f32)
             }
         }
 
-        for ev in &evals {
+        let mut trans_models: Vec<(f32, usize)> = Vec::new();
+        for (ei, ev) in evals.iter().enumerate() {
+            if matches!(scene.nodes[ev.node_idx].kind, AfncNodeKind::Model(_)) {
+                let dx = ev.world[0][3] - eye[0];
+                let dy = ev.world[1][3] - eye[1];
+                let dz = ev.world[2][3] - eye[2];
+                trans_models.push((dx * dx + dy * dy + dz * dz, ei));
+            }
+        }
+        trans_models.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+        for &(_, ei) in &trans_models {
+            let ev = &evals[ei];
             let node = &scene.nodes[ev.node_idx];
             if let AfncNodeKind::Model(spec) = node.kind {
                 paint_svo_model(
@@ -141,17 +293,45 @@ pub fn paint_stage_scene(fb: &mut Framebuffer, scene: &AfncScene, time_sec: f32)
                     spec,
                     ev.world,
                     ev.color,
+                    ev.light_group,
                     &lights,
+                    post_grade,
                     eye,
-                    time_sec,
-                    true,
+                    cam_right,
+                    cam_up,
+                    ev.local_time,
+                    SvoPass::TranslucentAlpha,
                     true,
                     None,
                 );
             }
         }
 
-        let (cam_right, cam_up) = camera_basis(eye, target);
+        for &(_, ei) in &trans_models {
+            let ev = &evals[ei];
+            let node = &scene.nodes[ev.node_idx];
+            if let AfncNodeKind::Model(spec) = node.kind {
+                paint_svo_model(
+                    fb,
+                    scene,
+                    node,
+                    spec,
+                    ev.world,
+                    ev.color,
+                    ev.light_group,
+                    &lights,
+                    post_grade,
+                    eye,
+                    cam_right,
+                    cam_up,
+                    ev.local_time,
+                    SvoPass::TranslucentAdditive,
+                    true,
+                    None,
+                );
+            }
+        }
+
         for ev in &evals {
             let node = &scene.nodes[ev.node_idx];
             match &node.kind {
@@ -165,21 +345,41 @@ pub fn paint_stage_scene(fb: &mut Framebuffer, scene: &AfncScene, time_sec: f32)
                         ev.color,
                         cam_right,
                         cam_up,
-                        time_sec,
+                        ev.local_time,
                         DepthMode::TestOnly,
                     );
                 }
+                AfncNodeKind::LocusBelt(spec) => {
+                    paint_locus_belt(
+                        fb,
+                        scene,
+                        node,
+                        *spec,
+                        ev.parent_world,
+                        ev.color,
+                        ev.local_time,
+                        ev.node_seed,
+                        eye,
+                        cam_up,
+                    );
+                }
                 AfncNodeKind::Particle(spec) if !spec.is_2d_emitter => {
+                    let mut pworld = ev.world;
+                    if wind[0].abs() + wind[1].abs() + wind[2].abs() > 1e-4 {
+                        pworld[0][3] += wind[0] * 0.5;
+                        pworld[1][3] += wind[1] * 0.5;
+                        pworld[2][3] += wind[2] * 0.5;
+                    }
                     paint_3d_particles(
                         fb,
                         scene,
                         node,
                         spec,
-                        ev.world,
+                        pworld,
                         ev.color,
                         cam_right,
                         cam_up,
-                        time_sec,
+                        ev.local_time,
                         true,
                         1.0,
                     );
@@ -194,7 +394,7 @@ pub fn paint_stage_scene(fb: &mut Framebuffer, scene: &AfncScene, time_sec: f32)
     for ev in &evals {
         let node = &scene.nodes[ev.node_idx];
         match &node.kind {
-            AfncNodeKind::Sprite(spec) if !spec.is_fullscreen_bg && !(spec.width >= 1200.0 && spec.flipbook.is_none()) => {
+            AfncNodeKind::Sprite(spec) if !is_2d_backdrop(node, *spec) => {
                 paint_2d_sprite(fb, scene, node, *spec, ev.world, ev.color, time_sec);
             }
             AfncNodeKind::Particle(spec) if spec.is_2d_emitter => {
@@ -225,6 +425,8 @@ pub fn paint_air_float_scene(
         root_world,
         [16.0; 3],
         [1.0, 1.0, 1.0, vis],
+        u32::MAX,
+        u32::MAX,
         0.0,
         true,
         None,
@@ -274,7 +476,7 @@ pub fn paint_notefield_scene(
         mat4_scale(16.0, 16.0, 16.0),
     );
     let mut evals = Vec::with_capacity(scene.nodes.len());
-    collect_eval_nodes(scene, scene.root_idx, root_world, [16.0; 3], [1.0; 4], time_sec, false, None, Some(mot_idx), None, 0, &mut evals);
+    collect_eval_nodes(scene, scene.root_idx, root_world, [16.0; 3], [1.0; 4], u32::MAX, u32::MAX, time_sec, false, None, Some(mot_idx), None, 0, &mut evals);
 
     let (eye, target) = fb.active_camera_eye_target();
     let (cam_right, cam_up) = camera_basis(eye, target);
@@ -283,8 +485,9 @@ pub fn paint_notefield_scene(
         parallel: vec![StageLightParallel {
             dir_to_light: normalize([0.0, 0.85, 0.52]),
             color: [0.55, 0.55, 0.55],
+            mask: u32::MAX,
         }],
-        rim: Vec::new(),
+        ..StageLights::default()
     };
     let deck_z_clip = Some((-6961.0, 241.0));
 
@@ -293,34 +496,26 @@ pub fn paint_notefield_scene(
         if let AfncNodeKind::Model(spec) = node.kind
             && node.duration_or_tag == 100
         {
-            paint_svo_model(
-                fb,
-                scene,
-                node,
-                spec,
-                ev.world,
-                ev.color,
-                &nf_lights,
-                eye,
-                time_sec,
-                false,
-                false,
-                deck_z_clip,
-            );
-            paint_svo_model(
-                fb,
-                scene,
-                node,
-                spec,
-                ev.world,
-                ev.color,
-                &nf_lights,
-                eye,
-                time_sec,
-                true,
-                false,
-                deck_z_clip,
-            );
+            for pass in [SvoPass::Opaque, SvoPass::TranslucentAlpha, SvoPass::TranslucentAdditive] {
+                paint_svo_model(
+                    fb,
+                    scene,
+                    node,
+                    spec,
+                    ev.world,
+                    ev.color,
+                    u32::MAX,
+                    &nf_lights,
+                    StagePostGrade::default(),
+                    eye,
+                    cam_right,
+                    cam_up,
+                    time_sec,
+                    pass,
+                    false,
+                    deck_z_clip,
+                );
+            }
         }
     }
 
@@ -329,34 +524,26 @@ pub fn paint_notefield_scene(
         if let AfncNodeKind::Model(spec) = node.kind
             && node.duration_or_tag != 100
         {
-            paint_svo_model(
-                fb,
-                scene,
-                node,
-                spec,
-                ev.world,
-                ev.color,
-                &nf_lights,
-                eye,
-                time_sec,
-                false,
-                false,
-                None,
-            );
-            paint_svo_model(
-                fb,
-                scene,
-                node,
-                spec,
-                ev.world,
-                ev.color,
-                &nf_lights,
-                eye,
-                time_sec,
-                true,
-                false,
-                None,
-            );
+            for pass in [SvoPass::Opaque, SvoPass::TranslucentAlpha, SvoPass::TranslucentAdditive] {
+                paint_svo_model(
+                    fb,
+                    scene,
+                    node,
+                    spec,
+                    ev.world,
+                    ev.color,
+                    u32::MAX,
+                    &nf_lights,
+                    StagePostGrade::default(),
+                    eye,
+                    cam_right,
+                    cam_up,
+                    time_sec,
+                    pass,
+                    false,
+                    None,
+                );
+            }
         }
     }
 
@@ -383,17 +570,43 @@ pub fn paint_svo_model_at(
         return;
     }
     let world = mat4_trs(pos, rot_rad, scale);
-    let (eye, _) = fb.active_camera_eye_target();
+    let (eye, target) = fb.active_camera_eye_target();
+    let (cam_right, cam_up) = camera_basis(eye, target);
     let note_lights = StageLights {
         ambient: [0.82, 0.82, 0.82],
         parallel: vec![StageLightParallel {
             dir_to_light: normalize([0.0, 0.85, 0.52]),
             color: [0.30, 0.30, 0.30],
+            mask: u32::MAX,
         }],
-        rim: Vec::new(),
+        ..StageLights::default()
     };
-    paint_svo_direct(fb, svo, None, uvc_uv, &[], 0, world, tint, [0.0, 0.0], [1.0, 1.0], &note_lights, eye, time_sec, false, false, None);
-    paint_svo_direct(fb, svo, None, uvc_uv, &[], 0, world, tint, [0.0, 0.0], [1.0, 1.0], &note_lights, eye, time_sec, true, false, None);
+    for pass in [SvoPass::Opaque, SvoPass::TranslucentAlpha, SvoPass::TranslucentAdditive] {
+        paint_svo_direct(
+            fb,
+            svo,
+            None,
+            uvc_uv,
+            &[],
+            0,
+            world,
+            tint,
+            [0.0, 0.0],
+            [1.0, 1.0],
+            [0.0, 0.0],
+            [1.0, 1.0],
+            u32::MAX,
+            &note_lights,
+            StagePostGrade::default(),
+            eye,
+            cam_right,
+            cam_up,
+            time_sec,
+            pass,
+            false,
+            None,
+        );
+    }
 }
 
 /// Renders one gameplay hit/hold VFX instance (`CHU_EF_*.afb`) directly inside the active
@@ -518,13 +731,11 @@ fn paint_vfx_instance_oriented(
     let rot = if lay_flat { [std::f32::consts::FRAC_PI_2, 0.0, 0.0] } else { [0.0; 3] };
     let root_world = mat4_trs(world_pos, rot, scale_xyz);
     let mut evals = Vec::with_capacity(scene.nodes.len());
-    collect_eval_nodes(scene, scene.root_idx, root_world, scale_xyz, tint, elapsed_sec, !looping, tag_filter, None, None, seed, &mut evals);
+    collect_eval_nodes(scene, scene.root_idx, root_world, scale_xyz, tint, u32::MAX, u32::MAX, elapsed_sec, !looping, tag_filter, None, None, seed, &mut evals);
 
-    // Unlit bright VFX lighting rig so hit explosions stay vivid and crisp.
     let vfx_lights = StageLights {
         ambient: [1.0, 1.0, 1.0],
-        parallel: Vec::new(),
-        rim: Vec::new(),
+        ..StageLights::default()
     };
     let (eye, target) = fb.active_camera_eye_target();
     let (cam_right, cam_up) = camera_basis(eye, target);
@@ -560,34 +771,26 @@ fn paint_vfx_instance_oriented(
         let node = &scene.nodes[ev.node_idx];
         match &node.kind {
             AfncNodeKind::Model(spec) => {
-                paint_svo_model(
-                    fb,
-                    scene,
-                    node,
-                    *spec,
-                    ev.world,
-                    col,
-                    &vfx_lights,
-                    eye,
-                    elapsed_sec,
-                    false,
-                    false,
-                    None,
-                );
-                paint_svo_model(
-                    fb,
-                    scene,
-                    node,
-                    *spec,
-                    ev.world,
-                    col,
-                    &vfx_lights,
-                    eye,
-                    elapsed_sec,
-                    true,
-                    false,
-                    None,
-                );
+                for pass in [SvoPass::Opaque, SvoPass::TranslucentAlpha, SvoPass::TranslucentAdditive] {
+                    paint_svo_model(
+                        fb,
+                        scene,
+                        node,
+                        *spec,
+                        ev.world,
+                        col,
+                        u32::MAX,
+                        &vfx_lights,
+                        StagePostGrade::default(),
+                        eye,
+                        cam_right,
+                        cam_up,
+                        elapsed_sec,
+                        pass,
+                        false,
+                        None,
+                    );
+                }
             }
             AfncNodeKind::Sprite3D(spec) => {
                 paint_sprite3d(fb, scene, *spec, node.blend_hint, ev.world, col, cam_right, cam_up, elapsed_sec, DepthMode::None);
@@ -651,6 +854,7 @@ const fn resolve_blend_hint(blend_hint: u32, fallback: BlendMode) -> BlendMode {
     match blend_hint {
         3 => BlendMode::Alpha,
         4 => BlendMode::Additive,
+        5 => BlendMode::Subtract,
         6 => BlendMode::Multiply,
         _ => fallback,
     }
@@ -736,6 +940,8 @@ fn collect_eval_nodes(
     parent_world: Mat4,
     root_scale: [f32; 3],
     parent_color: [f32; 4],
+    parent_light_group: u32,
+    parent_light_mask: u32,
     time_sec: f32,
     clamp_one_shot: bool,
     tag_filter: Option<i32>,
@@ -747,8 +953,20 @@ fn collect_eval_nodes(
     let Some(node) = scene.nodes.get(node_idx) else {
         return;
     };
+    let light_group = match node.kind {
+        AfncNodeKind::LightGroup(m) => m,
+        _ => parent_light_group,
+    };
+    let light_mask = match node.kind {
+        AfncNodeKind::LightMask(m) => m,
+        _ => parent_light_mask,
+    };
+    let local_time = match node.kind {
+        AfncNodeKind::TimeRate(rate) => time_sec * rate,
+        _ => time_sec,
+    };
     let node_seed = hash_u32(seed ^ u32::try_from(node_idx).unwrap_or(0).wrapping_mul(0x9e37_79b9));
-    let local = eval_node_local_matrix(node, time_sec, clamp_one_shot, motion_idx, node_seed);
+    let local = eval_node_local_matrix(node, local_time, clamp_one_shot, motion_idx, node_seed);
     let effective_parent = if node.detach_transform {
         let origin = mat4_point(parent_world, [0.0, 0.0, 0.0]);
         mat4_mul(
@@ -764,12 +982,19 @@ fn collect_eval_nodes(
     {
         base_world = mat4_mul(mat4_translate(offset[0], offset[1], offset[2]), base_world);
     }
-    let node_col = eval_node_color(node, time_sec, clamp_one_shot);
+    let node_col = eval_node_color_keys(&node.color_keys, node.color, local_time, clamp_one_shot);
     let color = [
         parent_color[0] * node_col[0],
         parent_color[1] * node_col[1],
         parent_color[2] * node_col[2],
         parent_color[3] * node_col[3],
+    ];
+    let node_col2 = eval_node_color_keys(&node.color_keys_secondary, node.color_secondary, local_time, clamp_one_shot);
+    let color_secondary = [
+        parent_color[0] * node_col2[0],
+        parent_color[1] * node_col2[1],
+        parent_color[2] * node_col2[2],
+        parent_color[3] * node_col2[3],
     ];
 
     let filter_children = tag_filter.is_some_and(|t| {
@@ -777,7 +1002,17 @@ fn collect_eval_nodes(
     });
 
     if node.instances.is_empty() {
-        out.push(EvalNode { node_idx, world: base_world, color });
+        out.push(EvalNode {
+            node_idx,
+            world: base_world,
+            parent_world: effective_parent,
+            color,
+            color_secondary,
+            light_group,
+            light_mask,
+            local_time,
+            node_seed,
+        });
         for &child_idx in &node.children {
             if filter_children
                 && let Some(want) = tag_filter
@@ -787,7 +1022,7 @@ fn collect_eval_nodes(
             {
                 continue;
             }
-            collect_eval_nodes(scene, child_idx, base_world, root_scale, color, time_sec, clamp_one_shot, tag_filter, motion_idx, follow_offsets, node_seed, out);
+            collect_eval_nodes(scene, child_idx, base_world, root_scale, color, light_group, light_mask, local_time, clamp_one_shot, tag_filter, motion_idx, follow_offsets, node_seed, out);
         }
     } else {
         for (inst_no, inst) in (1_u32..).zip(&node.instances) {
@@ -798,7 +1033,17 @@ fn collect_eval_nodes(
                 inst.scale,
             );
             let world = mat4_mul(base_world, inst_m);
-            out.push(EvalNode { node_idx, world, color });
+            out.push(EvalNode {
+                node_idx,
+                world,
+                parent_world: effective_parent,
+                color,
+                color_secondary,
+                light_group,
+                light_mask,
+                local_time,
+                node_seed: inst_seed,
+            });
             for &child_idx in &node.children {
                 if filter_children
                     && let Some(want) = tag_filter
@@ -808,24 +1053,22 @@ fn collect_eval_nodes(
                 {
                     continue;
                 }
-                collect_eval_nodes(scene, child_idx, world, root_scale, color, time_sec, clamp_one_shot, tag_filter, motion_idx, follow_offsets, inst_seed, out);
+                collect_eval_nodes(scene, child_idx, world, root_scale, color, light_group, light_mask, local_time, clamp_one_shot, tag_filter, motion_idx, follow_offsets, inst_seed, out);
             }
         }
     }
 }
 
-fn eval_node_color(node: &AfncNode, time_sec: f32, clamp_one_shot: bool) -> [f32; 4] {
-    if node.color_keys.is_empty() {
-        return node.color;
+fn eval_node_color_keys(keys: &[AfncColorKey], default_color: [f32; 4], time_sec: f32, clamp_one_shot: bool) -> [f32; 4] {
+    if keys.is_empty() {
+        return default_color;
     }
-    if node.color_keys.len() == 1 {
-        return node.color_keys[0].color;
+    if keys.len() == 1 {
+        return keys[0].color;
     }
-    // `T300` keyframe timing: `k[0]` is at `t = 0`, and each subsequent `k[i].frames` is the
-    // delta transition duration (at 60 fps) from `k[i - 1]` to `k[i]`.
-    let total_frames: f32 = node.color_keys.iter().skip(1).map(|k| k.frames.max(0.0)).sum();
+    let total_frames: f32 = keys.iter().skip(1).map(|k| k.frames.max(0.0)).sum();
     if total_frames <= 1e-4 {
-        return node.color_keys.last().map_or(node.color, |k| k.color);
+        return keys.last().map_or(default_color, |k| k.color);
     }
     let mut f = time_sec * 60.0;
     if clamp_one_shot {
@@ -833,11 +1076,11 @@ fn eval_node_color(node: &AfncNode, time_sec: f32, clamp_one_shot: bool) -> [f32
     } else {
         f = f.rem_euclid(total_frames);
     }
-    for i in 1..node.color_keys.len() {
-        let seg = node.color_keys[i].frames.max(0.0);
-        if f <= seg || i + 1 == node.color_keys.len() {
-            let a = node.color_keys[i - 1].color;
-            let b = node.color_keys[i].color;
+    for i in 1..keys.len() {
+        let seg = keys[i].frames.max(0.0);
+        if f <= seg || i + 1 == keys.len() {
+            let a = keys[i - 1].color;
+            let b = keys[i].color;
             let t = if seg > 1e-4 { (f / seg).clamp(0.0, 1.0) } else { 1.0 };
             return [
                 a[0] + (b[0] - a[0]) * t,
@@ -848,7 +1091,7 @@ fn eval_node_color(node: &AfncNode, time_sec: f32, clamp_one_shot: bool) -> [f32
         }
         f -= seg;
     }
-    node.color_keys.last().map_or(node.color, |k| k.color)
+    keys.last().map_or(default_color, |k| k.color)
 }
 
 fn eval_node_local_matrix(
@@ -1178,48 +1421,180 @@ fn paint_3d_quad(
 fn build_stage_lights(scene: &AfncScene, evals: &[EvalNode]) -> StageLights {
     let mut lights = StageLights {
         ambient: [0.0, 0.0, 0.0],
+        ambient_lights: Vec::new(),
         parallel: Vec::new(),
+        point: Vec::new(),
+        hemisphere: Vec::new(),
         rim: Vec::new(),
+        fog: Vec::new(),
     };
-    let mut has_ambient = false;
 
     for ev in evals {
         let AfncNodeKind::Light(kind) = scene.nodes[ev.node_idx].kind else {
             continue;
         };
         let c = [ev.color[0], ev.color[1], ev.color[2]];
+        let mask = ev.light_mask;
         match kind {
             AfncLightKind::Ambient => {
-                has_ambient = true;
+                lights.ambient_lights.push((c, mask));
                 lights.ambient[0] = (lights.ambient[0] + c[0]).clamp(0.0, 2.0);
                 lights.ambient[1] = (lights.ambient[1] + c[1]).clamp(0.0, 2.0);
                 lights.ambient[2] = (lights.ambient[2] + c[2]).clamp(0.0, 2.0);
             }
-            AfncLightKind::Parallel => {
-                // Parallel lights shine down their local +Z axis; the shader wants the
-                // direction toward the light.
+            AfncLightKind::Parallel | AfncLightKind::ShadowParallel => {
                 let dir = normalize(mat4_dir(ev.world, [0.0, 0.0, -1.0]));
-                lights.parallel.push(StageLightParallel { dir_to_light: dir, color: c });
+                lights.parallel.push(StageLightParallel { dir_to_light: dir, color: c, mask });
             }
-            AfncLightKind::Rim => {
+            AfncLightKind::Point { start_radius, end_radius } => {
+                let pos = [ev.world[0][3], ev.world[1][3], ev.world[2][3]];
+                lights.point.push(StageLightPoint { pos, color: c, start_radius, end_radius, mask });
+            }
+            AfncLightKind::Hemisphere => {
+                let up_dir = normalize(mat4_dir(ev.world, [0.0, 1.0, 0.0]));
+                let ground = [ev.color_secondary[0], ev.color_secondary[1], ev.color_secondary[2]];
+                lights.hemisphere.push(StageLightHemisphere { up_dir, sky_color: c, ground_color: ground, mask });
+            }
+            AfncLightKind::Rim { power, intensity } => {
                 lights.rim.push(StageLightRim {
-                    color: [c[0] * 0.45, c[1] * 0.45, c[2] * 0.45],
-                    power: 3.0,
+                    color: c,
+                    power,
+                    intensity: (intensity * 0.2).clamp(0.0, 2.0),
+                    mask,
                 });
             }
+            AfncLightKind::Fog { mode, start, end, min_alpha, max_alpha } => {
+                lights.fog.push(StageLightFog { mode, start, end, min_alpha, max_alpha, color: c, mask });
+            }
+            AfncLightKind::ReflectionMap { .. } => {}
         }
     }
 
-    if !has_ambient {
+    let has_any_light = !lights.ambient_lights.is_empty()
+        || !lights.hemisphere.is_empty()
+        || !lights.parallel.is_empty()
+        || !lights.point.is_empty();
+    if !has_any_light {
         lights.ambient = [0.62, 0.62, 0.65];
-    }
-    if lights.parallel.is_empty() {
         lights.parallel.push(StageLightParallel {
             dir_to_light: normalize([0.25, 0.80, 0.55]),
             color: [0.48, 0.48, 0.48],
+            mask: u32::MAX,
         });
+    } else if lights.ambient_lights.is_empty() && lights.hemisphere.is_empty() {
+        lights.ambient = [0.45, 0.45, 0.48];
     }
     lights
+}
+
+fn tex_stem(s: &str) -> &str {
+    let base = s.rsplit(['/', '\\']).next().unwrap_or(s);
+    let no_ext = base.strip_suffix(".dds").or_else(|| base.strip_suffix(".DDS")).unwrap_or(base);
+    no_ext.strip_suffix('s').or_else(|| no_ext.strip_suffix('S')).unwrap_or(no_ext)
+}
+
+fn tex_override_matches(target: &str, chunk_name: &str, mat_tex_name: &str) -> bool {
+    if target.is_empty() {
+        return false;
+    }
+    if (!chunk_name.is_empty() && chunk_name.eq_ignore_ascii_case(target))
+        || (!mat_tex_name.is_empty() && mat_tex_name.eq_ignore_ascii_case(target))
+    {
+        return true;
+    }
+    let ts = tex_stem(target);
+    (!chunk_name.is_empty() && tex_stem(chunk_name).eq_ignore_ascii_case(ts))
+        || (!mat_tex_name.is_empty() && tex_stem(mat_tex_name).eq_ignore_ascii_case(ts))
+}
+
+#[expect(clippy::too_many_arguments, reason = "3D ribbon trail parameters")]
+fn paint_locus_belt(
+    fb: &mut Framebuffer,
+    scene: &AfncScene,
+    node: &AfncNode,
+    spec: AfncLocusBeltSpec,
+    parent_world: Mat4,
+    node_color: [f32; 4],
+    time_sec: f32,
+    node_seed: u32,
+    eye_pos: [f32; 3],
+    cam_up: [f32; 3],
+) {
+    let Some(tex_idx) = spec.texture_idx else { return };
+    let Some((tex, _)) = scene.dds(tex_idx) else { return };
+    let base_alpha = node_color[3] * spec.material_color[3];
+    if base_alpha <= 0.004 {
+        return;
+    }
+
+    let steps = (spec.segments as usize).clamp(4, 24);
+    let dur_sec = (spec.duration_frames / 60.0).clamp(0.15, 4.0);
+    let mut pts = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let frac = i as f32 / steps as f32;
+        let sample_t = (time_sec - frac * dur_sec).max(0.0);
+        let local = eval_node_local_matrix(node, sample_t, false, None, node_seed);
+        let w = mat4_mul(parent_world, local);
+        pts.push(mat4_point(w, [0.0, 0.0, 0.0]));
+    }
+
+    let mut total_dist = 0.0_f32;
+    for i in 0..steps {
+        let d = [pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1], pts[i + 1][2] - pts[i][2]];
+        total_dist += (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    }
+    if total_dist <= 1e-3 {
+        return;
+    }
+
+    let blend = if spec.additive { BlendMode::Additive } else { BlendMode::Alpha };
+    let mut prev_pair: Option<(Vertex, Vertex)> = None;
+    for i in 0..=steps {
+        let frac = i as f32 / steps as f32;
+        let p = pts[i];
+        let tangent = if i == 0 {
+            [pts[1][0] - p[0], pts[1][1] - p[1], pts[1][2] - p[2]]
+        } else if i == steps {
+            [p[0] - pts[i - 1][0], p[1] - pts[i - 1][1], p[2] - pts[i - 1][2]]
+        } else {
+            [pts[i + 1][0] - pts[i - 1][0], pts[i + 1][1] - pts[i - 1][1], pts[i + 1][2] - pts[i - 1][2]]
+        };
+        let to_eye = if spec.billboard {
+            normalize([eye_pos[0] - p[0], eye_pos[1] - p[1], eye_pos[2] - p[2]])
+        } else {
+            cam_up
+        };
+        let mut side = cross(tangent, to_eye);
+        let slen = (side[0] * side[0] + side[1] * side[1] + side[2] * side[2]).sqrt();
+        if slen > 1e-5 {
+            side = [side[0] / slen, side[1] / slen, side[2] / slen];
+        } else {
+            side = cam_up;
+        }
+        let half_w = (spec.start_width + (spec.end_width - spec.start_width) * frac) * 0.5;
+        let fade = (1.0 - frac).clamp(0.0, 1.0);
+        let col = [
+            node_color[0] * spec.material_color[0],
+            node_color[1] * spec.material_color[1],
+            node_color[2] * spec.material_color[2],
+            base_alpha * fade,
+        ];
+        let v_top = Vertex::with_color(
+            [p[0] + side[0] * half_w, p[1] + side[1] * half_w, p[2] + side[2] * half_w],
+            [frac, 0.0],
+            col,
+        );
+        let v_bot = Vertex::with_color(
+            [p[0] - side[0] * half_w, p[1] - side[1] * half_w, p[2] - side[2] * half_w],
+            [frac, 1.0],
+            col,
+        );
+        if let Some((pt, pb)) = prev_pair {
+            fb.draw_tri_textured_depth([pt, v_top, v_bot], tex, spec.wrap, blend, DepthMode::TestOnly, true);
+            fb.draw_tri_textured_depth([pt, v_bot, pb], tex, spec.wrap, blend, DepthMode::TestOnly, true);
+        }
+        prev_pair = Some((v_top, v_bot));
+    }
 }
 
 #[expect(clippy::too_many_arguments, reason = "3D SVO pass parameters")]
@@ -1230,10 +1605,14 @@ fn paint_svo_model(
     spec: AfncModelSpec,
     node_world: Mat4,
     node_color: [f32; 4],
+    light_group: u32,
     lights: &StageLights,
+    post_grade: StagePostGrade,
     eye_pos: [f32; 3],
+    cam_right: [f32; 3],
+    cam_up: [f32; 3],
     time_sec: f32,
-    translucent_pass: bool,
+    pass: SvoPass,
     use_depth_buffer: bool,
     z_clip: Option<(f32, f32)>,
 ) {
@@ -1242,10 +1621,10 @@ fn paint_svo_model(
     };
     let uvc_anim = spec.uvc_anim_idx.and_then(|i| scene.uvc(i));
     let uvc_uv = spec.uvc_uv_idx.and_then(|i| scene.uvc(i));
-    let mut override_textures = Vec::new();
-    for &tidx in &node.texture_overrides {
-        if let Some((tex, _)) = scene.dds(tidx) {
-            override_textures.push(tex);
+    let mut override_textures: Vec<(&str, &GpuTexture)> = Vec::new();
+    for ov in &node.texture_overrides {
+        if let Some((tex, _)) = scene.dds(ov.res_idx) {
+            override_textures.push((ov.target_name.as_str(), tex));
         }
     }
     paint_svo_direct(
@@ -1259,10 +1638,16 @@ fn paint_svo_model(
         node_color,
         node.uv_scroll,
         node.uv_scale,
+        node.uv1_scroll,
+        node.uv1_scale,
+        light_group,
         lights,
+        post_grade,
         eye_pos,
+        cam_right,
+        cam_up,
         time_sec,
-        translucent_pass,
+        pass,
         use_depth_buffer,
         z_clip,
     );
@@ -1274,29 +1659,47 @@ fn paint_svo_direct(
     svo: &SvoModel,
     uvc_anim: Option<&UvcAnim>,
     uvc_uv: Option<&UvcAnim>,
-    override_textures: &[&crate::raster::GpuTexture],
+    override_textures: &[(&str, &GpuTexture)],
     blend_hint: u32,
     node_world: Mat4,
     node_color: [f32; 4],
     uv_scroll: [f32; 2],
     uv_scale: [f32; 2],
+    uv1_scroll: [f32; 2],
+    uv1_scale: [f32; 2],
+    light_group: u32,
     lights: &StageLights,
+    post_grade: StagePostGrade,
     eye_pos: [f32; 3],
+    cam_right: [f32; 3],
+    cam_up: [f32; 3],
     time_sec: f32,
-    translucent_pass: bool,
+    pass: SvoPass,
     use_depth_buffer: bool,
     z_clip: Option<(f32, f32)>,
 ) {
+    let classify_pass = |mat: &crate::acroarts::svo::SvoMaterial| -> (BlendMode, SvoPass) {
+        let blend = resolve_blend_hint(blend_hint, mat.blend);
+        let is_trans = !mat.alpha_test
+            && (mat.is_translucent
+                || blend != BlendMode::Alpha
+                || blend_hint == 3
+                || node_color[3] < 0.98);
+        let p = if !is_trans {
+            SvoPass::Opaque
+        } else if matches!(blend, BlendMode::Additive | BlendMode::Subtract) {
+            SvoPass::TranslucentAdditive
+        } else {
+            SvoPass::TranslucentAlpha
+        };
+        (blend, p)
+    };
+
     let has_pass_batch = svo.nodes.iter().any(|n| {
         n.batches.iter().any(|&bi| {
             let Some(batch) = svo.batches.get(bi) else { return false };
             let Some(mat) = svo.materials.get(batch.material_index) else { return false };
-            let blend = resolve_blend_hint(blend_hint, mat.blend);
-            let is_trans = mat.is_translucent
-                || blend != BlendMode::Alpha
-                || blend_hint == 3
-                || node_color[3] < 0.98;
-            is_trans == translucent_pass
+            classify_pass(mat).1 == pass
         })
     });
     if !has_pass_batch {
@@ -1323,9 +1726,14 @@ fn paint_svo_direct(
             .collect()
     };
 
+    let active_fog = lights.active_fog(light_group);
     let frames = time_sec * 60.0;
     let t403_off = [uv_scroll[0] * frames, uv_scroll[1] * frames];
+    let t403_off1 = [uv1_scroll[0] * frames, uv1_scroll[1] * frames];
     let mut xformed = Vec::new();
+    let mut world_normals = Vec::new();
+    let mut fog_factors = Vec::new();
+    let mut overlay_verts = Vec::new();
 
     for (ni, svo_node) in svo.nodes.iter().enumerate() {
         if svo_node.batches.is_empty() || !visible_flags[ni] {
@@ -1335,20 +1743,16 @@ fn paint_svo_direct(
         for &batch_idx in &svo_node.batches {
             let Some(batch) = svo.batches.get(batch_idx) else { continue };
             let Some(mat) = svo.materials.get(batch.material_index) else { continue };
-            let blend = resolve_blend_hint(blend_hint, mat.blend);
-            let is_trans = mat.is_translucent
-                || blend != BlendMode::Alpha
-                || blend_hint == 3
-                || node_color[3] < 0.98;
-            if is_trans != translucent_pass {
+            let (blend, batch_pass) = classify_pass(mat);
+            if batch_pass != pass {
                 continue;
             }
             let depth = if !use_depth_buffer {
                 DepthMode::None
-            } else if translucent_pass {
-                DepthMode::TestOnly
-            } else {
+            } else if pass == SvoPass::Opaque {
                 DepthMode::TestWrite
+            } else {
+                DepthMode::TestOnly
             };
             let uvc_off = uvc_uv
                 .map(|u| u.sample_uv_offset(&mat.name, &mat.texture_name, time_sec))
@@ -1356,9 +1760,19 @@ fn paint_svo_direct(
             let uv_off = [uvc_off[0] + t403_off[0], uvc_off[1] + t403_off[1]];
 
             let use_skinning = batch.is_skinned && !bone_skin_mats.is_empty();
+            let need_normals = mat.env_texture.is_some() || mat.specular_texture.is_some();
 
             xformed.clear();
             xformed.reserve(batch.vertices.len());
+            if need_normals {
+                world_normals.clear();
+                world_normals.reserve(batch.vertices.len());
+            }
+            if active_fog.is_some() {
+                fog_factors.clear();
+                fog_factors.reserve(batch.vertices.len());
+            }
+
             for v in &batch.vertices {
                 let (wp, wn) = if use_skinning {
                     let mut p = [0.0_f32; 3];
@@ -1390,13 +1804,34 @@ fn paint_svo_direct(
                 } else {
                     (mat4_point(m, v.pos), normalize(mat4_dir(m, v.normal)))
                 };
+                if need_normals {
+                    world_normals.push(wn);
+                }
+                if let Some(fog) = active_fog {
+                    fog_factors.push(StageLights::eval_fog_factor(fog, wp, eye_pos));
+                }
+                let vc = if mat.use_vertex_color { v.color } else { [1.0; 4] };
                 let base_c = [
-                    v.color[0] * node_color[0],
-                    v.color[1] * node_color[1],
-                    v.color[2] * node_color[2],
-                    v.color[3] * node_color[3],
+                    vc[0] * node_color[0],
+                    vc[1] * node_color[1],
+                    vc[2] * node_color[2],
+                    vc[3] * node_color[3],
                 ];
-                let mut lit = lights.shade_vertex(wp, wn, eye_pos, base_c, &mat.lighting);
+                let mut lit = lights.shade_vertex(wp, wn, eye_pos, base_c, &mat.lighting, light_group);
+                if mat.normal_texture.is_some() {
+                    let view = normalize([eye_pos[0] - wp[0], eye_pos[1] - wp[1], eye_pos[2] - wp[2]]);
+                    let ndv = (wn[0] * view[0] + wn[1] * view[1] + wn[2] * view[2]).abs().clamp(0.0, 1.0);
+                    let micro_relief = 0.92 + 0.14 * ndv;
+                    lit[0] = (lit[0] * micro_relief).min(2.5);
+                    lit[1] = (lit[1] * micro_relief).min(2.5);
+                    lit[2] = (lit[2] * micro_relief).min(2.5);
+                }
+                if blend != BlendMode::Multiply {
+                    let graded = post_grade.apply_rgb([lit[0], lit[1], lit[2]]);
+                    lit[0] = graded[0];
+                    lit[1] = graded[1];
+                    lit[2] = graded[2];
+                }
                 if blend == BlendMode::Multiply && lit[3] < 0.999 {
                     let a = lit[3].clamp(0.0, 1.0);
                     lit = [
@@ -1413,17 +1848,22 @@ fn paint_svo_direct(
                 });
             }
 
-            let tex_override = if !override_textures.is_empty() && mat.texture.is_some() {
-                if override_textures.len() == 1 {
-                    Some(override_textures[0])
-                } else {
-                    override_textures.get(batch.material_index).copied()
-                }
-            } else {
-                None
+            let tex0_override = override_textures
+                .iter()
+                .find(|&&(tname, _)| tex_override_matches(tname, &mat.texture_chunk_name, &mat.texture_name))
+                .map(|&(_, tex)| tex);
+            let tex = tex0_override.or(mat.texture.as_ref());
+
+            let fog_slice = active_fog.map(|_| fog_factors.as_slice());
+            let fog_color = match (active_fog, blend) {
+                (Some(f), BlendMode::Alpha) => f.color,
+                (Some(_), BlendMode::Multiply) => [1.0, 1.0, 1.0],
+                _ => [0.0, 0.0, 0.0],
             };
-            let tex = tex_override.or(mat.texture.as_ref());
-            fb.draw_indexed_mesh_3d(
+            let alpha_cutoff = if mat.alpha_test { mat.alpha_ref } else { 0.0 };
+            let cull = mat.cull_back && !mat.transparent_double_side;
+
+            fb.draw_indexed_mesh_3d_ex(
                 &xformed,
                 &batch.indices,
                 tex,
@@ -1431,10 +1871,166 @@ fn paint_svo_direct(
                 blend,
                 depth,
                 true,
-                mat.cull_back,
+                cull,
                 eye_pos,
                 z_clip,
+                fog_slice,
+                fog_color,
+                alpha_cutoff,
             );
+
+            let tex1_override = override_textures
+                .iter()
+                .find(|&&(tname, _)| tex_override_matches(tname, &mat.texture1_chunk_name, &mat.texture1_name))
+                .map(|&(_, tex)| tex);
+            let tex1 = tex1_override.or(mat.texture1.as_ref());
+            if let Some(tex1) = tex1
+                && mat.layer_blend != SvoLayerBlend::None
+            {
+                let layer_blend = match mat.layer_blend {
+                    SvoLayerBlend::Multiply => BlendMode::Multiply,
+                    SvoLayerBlend::Additive => BlendMode::Additive,
+                    SvoLayerBlend::Alpha | SvoLayerBlend::None => BlendMode::Alpha,
+                };
+                let layer_fog_color = match (active_fog, layer_blend) {
+                    (Some(f), BlendMode::Alpha) => f.color,
+                    (Some(_), BlendMode::Multiply) => [1.0, 1.0, 1.0],
+                    _ => [0.0, 0.0, 0.0],
+                };
+                overlay_verts.clear();
+                overlay_verts.reserve(xformed.len());
+                for (xv, bv) in xformed.iter().zip(&batch.vertices) {
+                    let col = if layer_blend == BlendMode::Multiply {
+                        [1.0, 1.0, 1.0, 1.0]
+                    } else {
+                        xv.color
+                    };
+                    overlay_verts.push(Vertex {
+                        pos: xv.pos,
+                        uv: [bv.uv1[0] * uv1_scale[0] + t403_off1[0], bv.uv1[1] * uv1_scale[1] + t403_off1[1]],
+                        color: col,
+                    });
+                }
+                let overlay_depth = if use_depth_buffer { DepthMode::TestOnly } else { DepthMode::None };
+                fb.draw_indexed_mesh_3d_ex(
+                    &overlay_verts,
+                    &batch.indices,
+                    Some(tex1),
+                    mat.wrap1,
+                    layer_blend,
+                    overlay_depth,
+                    true,
+                    cull,
+                    eye_pos,
+                    z_clip,
+                    fog_slice,
+                    layer_fog_color,
+                    0.0,
+                );
+            }
+
+            if let Some(env_tex) = &mat.env_texture {
+                overlay_verts.clear();
+                overlay_verts.reserve(xformed.len());
+                let env_alpha = (node_color[3] * mat.lighting.diffuse[3] * post_grade.env_strength).clamp(0.0, 1.0);
+                for (xv, &wn) in xformed.iter().zip(&world_normals) {
+                    let su = (wn[0] * cam_right[0] + wn[1] * cam_right[1] + wn[2] * cam_right[2]) * 0.5 + 0.5;
+                    let sv = 0.5 - (wn[0] * cam_up[0] + wn[1] * cam_up[1] + wn[2] * cam_up[2]) * 0.5;
+                    overlay_verts.push(Vertex {
+                        pos: xv.pos,
+                        uv: [su, sv],
+                        color: [1.0, 1.0, 1.0, env_alpha],
+                    });
+                }
+                let overlay_depth = if use_depth_buffer { DepthMode::TestOnly } else { DepthMode::None };
+                fb.draw_indexed_mesh_3d_ex(
+                    &overlay_verts,
+                    &batch.indices,
+                    Some(env_tex),
+                    mat.env_wrap,
+                    BlendMode::Additive,
+                    overlay_depth,
+                    true,
+                    cull,
+                    eye_pos,
+                    z_clip,
+                    fog_slice,
+                    [0.0, 0.0, 0.0],
+                    0.0,
+                );
+            }
+
+            if let Some(spec_tex) = &mat.specular_texture {
+                overlay_verts.clear();
+                overlay_verts.reserve(xformed.len());
+                let light_dir = lights
+                    .parallel
+                    .first()
+                    .map_or([0.25, 0.80, 0.55], |l| l.dir_to_light);
+                let shininess = mat.lighting.shininess.clamp(4.0, 128.0);
+                let sp_c = mat.lighting.specular;
+                let sp_scale = if sp_c[0] + sp_c[1] + sp_c[2] > 0.01 { sp_c } else { [0.55, 0.55, 0.55] };
+                for (xv, &wn) in xformed.iter().zip(&world_normals) {
+                    let vdir = normalize([eye_pos[0] - xv.pos[0], eye_pos[1] - xv.pos[1], eye_pos[2] - xv.pos[2]]);
+                    let hdir = normalize([light_dir[0] + vdir[0], light_dir[1] + vdir[1], light_dir[2] + vdir[2]]);
+                    let ndh = (wn[0] * hdir[0] + wn[1] * hdir[1] + wn[2] * hdir[2]).max(0.0);
+                    let spec_pow = ndh.powf(shininess);
+                    overlay_verts.push(Vertex {
+                        pos: xv.pos,
+                        uv: xv.uv,
+                        color: [
+                            (sp_scale[0] * spec_pow).clamp(0.0, 2.0),
+                            (sp_scale[1] * spec_pow).clamp(0.0, 2.0),
+                            (sp_scale[2] * spec_pow).clamp(0.0, 2.0),
+                            node_color[3],
+                        ],
+                    });
+                }
+                let overlay_depth = if use_depth_buffer { DepthMode::TestOnly } else { DepthMode::None };
+                fb.draw_indexed_mesh_3d_ex(
+                    &overlay_verts,
+                    &batch.indices,
+                    Some(spec_tex),
+                    mat.specular_wrap,
+                    BlendMode::Additive,
+                    overlay_depth,
+                    true,
+                    cull,
+                    eye_pos,
+                    z_clip,
+                    fog_slice,
+                    [0.0, 0.0, 0.0],
+                    0.0,
+                );
+            }
+
+            if let Some(inc_tex) = &mat.incandescence_texture {
+                overlay_verts.clear();
+                overlay_verts.reserve(xformed.len());
+                for xv in &xformed {
+                    overlay_verts.push(Vertex {
+                        pos: xv.pos,
+                        uv: xv.uv,
+                        color: [node_color[0], node_color[1], node_color[2], node_color[3]],
+                    });
+                }
+                let overlay_depth = if use_depth_buffer { DepthMode::TestOnly } else { DepthMode::None };
+                fb.draw_indexed_mesh_3d_ex(
+                    &overlay_verts,
+                    &batch.indices,
+                    Some(inc_tex),
+                    mat.incandescence_wrap,
+                    BlendMode::Additive,
+                    overlay_depth,
+                    true,
+                    cull,
+                    eye_pos,
+                    z_clip,
+                    fog_slice,
+                    [0.0, 0.0, 0.0],
+                    0.0,
+                );
+            }
         }
     }
 }
@@ -1521,7 +2117,7 @@ fn paint_2d_sprite(
     let default_blend = if is_dxt1 && !spec.is_fullscreen_bg { BlendMode::Additive } else { BlendMode::Alpha };
     let blend = resolve_blend_hint(node.blend_hint, default_blend);
 
-    if spec.is_fullscreen_bg {
+    if node.node_type == 6_001_020 || (spec.is_fullscreen_bg && spec.width >= 1900.0 && spec.height >= 1000.0) {
         let frames = time_sec * 60.0;
         let (fu0, fv0, fu1, fv1) = eval_flipbook_uv(spec.flipbook, time_sec);
         let u0 = fu0 * node.uv_scale[0] + node.uv_scroll[0] * frames;
@@ -1550,10 +2146,35 @@ fn paint_2d_sprite(
     let dst_x = (spec.x + tx + spec.width * 0.5 * (1.0 - scale_x)) * sx;
     let dst_y = (spec.y + ty + spec.height * 0.5 * (1.0 - scale_y)) * sy;
 
-    let (u0, v0, u1, v1) = eval_flipbook_uv(spec.flipbook, time_sec);
+    let frames = time_sec * 60.0;
+    let (fu0, fv0, fu1, fv1) = eval_flipbook_uv(spec.flipbook, time_sec);
+    let has_uv_anim = node.uv_scroll[0].abs() > 1e-6
+        || node.uv_scroll[1].abs() > 1e-6
+        || (node.uv_scale[0] - 1.0).abs() > 1e-4
+        || (node.uv_scale[1] - 1.0).abs() > 1e-4;
+    if has_uv_anim || matches!(blend, BlendMode::Subtract | BlendMode::Multiply) {
+        let u0 = fu0 * node.uv_scale[0] + node.uv_scroll[0] * frames;
+        let v0 = fv0 * node.uv_scale[1] + node.uv_scroll[1] * frames;
+        let u1 = fu1 * node.uv_scale[0] + node.uv_scroll[0] * frames;
+        let v1 = fv1 * node.uv_scale[1] + node.uv_scroll[1] * frames;
+        fb.blit_2d_quad(
+            [
+                [dst_x, dst_y],
+                [dst_x + w_px, dst_y],
+                [dst_x + w_px, dst_y + h_px],
+                [dst_x, dst_y + h_px],
+            ],
+            [[u0, v0], [u1, v0], [u1, v1], [u0, v1]],
+            tex,
+            spec.wrap,
+            color,
+            blend,
+        );
+        return;
+    }
     let tw = tex.width as f32;
     let th = tex.height as f32;
-    let src = (u0 * tw + 0.5, v0 * th + 0.5, ((u1 - u0) * tw - 1.0).max(1.0), ((v1 - v0) * th - 1.0).max(1.0));
+    let src = (fu0 * tw + 0.5, fv0 * th + 0.5, ((fu1 - fu0) * tw - 1.0).max(1.0), ((fv1 - fv0) * th - 1.0).max(1.0));
     fb.blit_2d_sprite(tex, src, (dst_x, dst_y, w_px, h_px), color, blend);
 }
 

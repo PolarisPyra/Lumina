@@ -845,10 +845,21 @@ fn paint_field_static(
 }
 
 fn paint_lane_glows(fb: &mut Framebuffer, engine: &GameEngine, input: &InputState, skip_judge_beam: bool) {
-    // Active key touch & judgment lane glow beams (`k.zl`, `J.Oo`/`J.Vo`: Z `[-960, +90]` touch, `[-960, 0]` judge).
-    // Suppressed on lanes covered by an active ground HOLD/SLIDE sustain (`active_ground_long_lanes`).
+    // Active key touch, hold/slide sustain LED glow, & judgment lane glow beams (`k.zl`).
     for lane in 0..16 {
+        let x0 = lane_left_x(lane as f64) as f32;
+        let x1 = x0 + FIELD_LANE_WIDTH as f32;
         if (engine.active_ground_long_lanes & (1u16 << lane)) != 0 {
+            // Subtle continuous warm LED key-beam for active ground HOLD/SLIDE sustain lanes.
+            let near_c = [1.0, 0.94, 0.62, 0.34];
+            let far_c = [1.0, 0.94, 0.62, 0.0];
+            let quad = [
+                Vertex::with_color([x0, 0.0, -320.0], [0.0, 0.0], far_c),
+                Vertex::with_color([x1, 0.0, -320.0], [1.0, 0.0], far_c),
+                Vertex::with_color([x1, 0.0, 75.0], [1.0, 1.0], near_c),
+                Vertex::with_color([x0, 0.0, 75.0], [0.0, 1.0], near_c),
+            ];
+            fb.draw_quad_solid(quad, BlendMode::Additive);
             continue;
         }
         let held = input.lane_held(lane);
@@ -877,8 +888,6 @@ fn paint_lane_glows(fb: &mut Framebuffer, engine: &GameEngine, input: &InputStat
         if alpha <= 0.002 {
             continue;
         }
-        let x0 = lane_left_x(lane as f64) as f32;
-        let x1 = x0 + FIELD_LANE_WIDTH as f32;
         let near_c = [r, g, b, alpha];
         let far_c = [r, g, b, 0.0];
         let quad = [

@@ -104,6 +104,23 @@ struct LoadedMusic {
     player: Option<Player>,
 }
 
+/// Polyphonic voice pool per CHUNITHM SE kind so rapid streams never clip or cut off tails.
+const CHU_SE_POLY: usize = 4;
+
+struct ChunithmSePool {
+    voices: [Voice; CHU_SE_POLY],
+    next: std::sync::atomic::AtomicUsize,
+}
+
+impl ChunithmSePool {
+    fn trigger(&self, gain: f32) {
+        let idx = self.next.fetch_add(1, Ordering::Relaxed) % CHU_SE_POLY;
+        let voice = &self.voices[idx];
+        voice.set_volume(gain);
+        voice.restart();
+    }
+}
+
 /// The sound output and the sounds playback uses.
 pub struct Engine {
     /// The output device; `None` when there is none, which leaves everything silent.
@@ -114,7 +131,7 @@ pub struct Engine {
     metronome_accent: Option<Voice>,
     /// Synthesized voices for UMIGURI gameplay sound effects.
     umiguri_se: [Option<Voice>; UmiguriSe::COUNT],
-    chunithm_se: [Option<Voice>; UmiguriSe::COUNT],
+    chunithm_se: [Option<ChunithmSePool>; UmiguriSe::COUNT],
     chunithm_se_dir: Option<PathBuf>,
     music: Option<LoadedMusic>,
     music_volume: f32,
@@ -270,16 +287,31 @@ impl Engine {
             return;
         };
         let bank_starts = Arc::new(AtomicU64::new(0));
-        let mut bank_voices: Vec<BankVoice> = Vec::with_capacity(UmiguriSe::COUNT);
-        let mut slots: [Option<Voice>; UmiguriSe::COUNT] = [const { None }; UmiguriSe::COUNT];
+        let mut bank_voices: Vec<BankVoice> = Vec::with_capacity(UmiguriSe::COUNT * CHU_SE_POLY);
+        let mut slots: [Option<ChunithmSePool>; UmiguriSe::COUNT] = [const { None }; UmiguriSe::COUNT];
         for (slot, dec) in slots.iter_mut().zip(bank.voices) {
             if let Some(dec) = dec {
-                let mut voice = Voice::from_pcm(dec.samples, dec.channels, dec.sample_rate, 0.0);
-                if let Some(state) = Arc::get_mut(&mut voice.state) {
-                    state.bank_starts = Some(Arc::clone(&bank_starts));
-                }
-                bank_voices.push(BankVoice::from_voice(&voice));
-                *slot = Some(voice);
+                let samples: Arc<[f32]> = dec.samples.into();
+                let channels = NonZero::new(dec.channels.max(1)).expect("non-zero channel count");
+                let rate = NonZero::new(dec.sample_rate.max(1)).expect("non-zero sample rate");
+                let voices = std::array::from_fn(|_| {
+                    let voice = Voice {
+                        samples: Arc::clone(&samples),
+                        channels,
+                        rate,
+                        state: Arc::new(VoiceState {
+                            starts: AtomicU64::new(0),
+                            volume: AtomicU32::new(0.0_f32.to_bits()),
+                            bank_starts: Some(Arc::clone(&bank_starts)),
+                        }),
+                    };
+                    bank_voices.push(BankVoice::from_voice(&voice));
+                    voice
+                });
+                *slot = Some(ChunithmSePool {
+                    voices,
+                    next: std::sync::atomic::AtomicUsize::new(0),
+                });
             }
         }
         if !bank_voices.is_empty() {
@@ -293,9 +325,8 @@ impl Engine {
         if gain <= 0.0 {
             return true;
         }
-        if let Some(voice) = &self.chunithm_se[kind.index()] {
-            voice.set_volume(gain);
-            voice.restart();
+        if let Some(pool) = &self.chunithm_se[kind.index()] {
+            pool.trigger(gain);
             return true;
         }
         false
