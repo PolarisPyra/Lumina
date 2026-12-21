@@ -151,7 +151,13 @@ pub fn render_3d_scene_with_text(
         let stage = pack.load_stage(&settings.stage_id);
 
         if let Some(st) = &stage {
-            let stage_hz = if st.stage_vert_count >= 25_000 { 30.0_f64 } else { 60.0_f64 };
+            let stage_hz = if st.stage_vert_count >= 120_000 {
+                20.0_f64
+            } else if st.stage_vert_count >= 25_000 {
+                30.0_f64
+            } else {
+                60.0_f64
+            };
             let stage_bucket = (engine.anim_time.max(0.0) * stage_hz).floor() as u64;
             let mut sh = 0xcbf2_9ce4_8422_2325_u64;
             for b in st.id.bytes() {
@@ -667,7 +673,7 @@ pub fn paint_game_view(
     let fb_w = (f32::from(fitted.size.width) * scale).round().clamp(16.0, 7680.0) as u32;
     let fb_h = (fb_w * 9 / 16).max(9);
     let bounds = snap_to_device_pixels(fitted, scale, fb_w, fb_h);
-    let (fb_w, fb_h) = if cache.freeze_size && cache.last_mesh.is_some() { cache.last_fb() } else { (fb_w, fb_h) };
+    let (fb_w, fb_h) = if cache.freeze_size && !cache.last_meshes.is_empty() { cache.last_fb() } else { (fb_w, fb_h) };
 
     let key = frame_cache_key(
         fb_w,
@@ -680,10 +686,8 @@ pub fn paint_game_view(
         cache.jacket_key,
         cache.track_number,
     );
-    let mesh = if cache.last_frame_key == key
-        && let Some(existing) = cache.last_mesh.as_ref()
-    {
-        std::sync::Arc::clone(existing)
+    let meshes = if cache.last_frame_key == key && !cache.last_meshes.is_empty() {
+        cache.last_meshes.clone()
     } else {
         let fb = cache.fb.get_or_insert_with(|| Framebuffer::new(fb_w, fb_h));
         fb.resize(fb_w, fb_h);
@@ -691,8 +695,8 @@ pub fn paint_game_view(
         fb.set_track_number(cache.track_number);
 
         let text_slots = render_3d_scene_with_text(fb, chart, meta, engine, input, settings);
-        let next = fb.finish_frame();
-        cache.last_mesh = Some(std::sync::Arc::clone(&next));
+        let next = fb.finish_layers();
+        cache.last_meshes.clone_from(&next);
         cache.last_surfride_text = text_slots;
         cache.last_frame_key = key;
         cache.set_last_fb((fb_w, fb_h));
@@ -702,7 +706,9 @@ pub fn paint_game_view(
     let (eff_w, eff_h) = cache.last_fb();
     window.paint_quad(fill(outer, gpui::black()));
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
-        window.paint_mesh(bounds, mesh);
+        for mesh in meshes {
+            window.paint_mesh(bounds, mesh);
+        }
         if settings.skin_mode == SkinMode::ChunithmData && !cache.last_surfride_text.is_empty() {
             crate::chunithm_skin::paint_surfride_text_slots(
                 bounds,

@@ -96,7 +96,7 @@ pub struct ChunithmHudState<'a> {
 #[must_use]
 pub const fn result_phase1_duration(is_all_justice: bool, is_full_combo: bool) -> f32 {
     if is_all_justice || is_full_combo {
-        3.5
+        3.6
     } else {
         0.8
     }
@@ -858,8 +858,10 @@ impl ChunithmSurfRideHud {
                 );
             }
 
-            // Phase 3 right-side character (`L_Result_chara`) fades in as `C L E A R` finishes.
-            if res_frame >= 110.0
+            // Phase 3 right-side character (`L_Result_chara`) uses its native 60fps timeline
+            // (`A_in_0` keyframes at `[0, 150, 170]`), sliding in cleanly right as `L_Result_BG`
+            // finishes expanding at frame 150.
+            if res_frame >= 150.0
                 && let Some((scene, layer)) = r00.find_layer("L_Result_chara")
             {
                 let mut ov = SurfRideOverrides::default();
@@ -868,14 +870,13 @@ impl ChunithmSurfRideHud {
                 }
                 ov.visible.insert("C_emote_body".into(), false);
                 let max_f = anim_max_frame(layer, "A_in_0").max(170.0);
-                let chara_f = ((res_frame - 110.0) + 150.0).min(max_f);
                 render_layer(
                     fb,
                     r00,
                     [scene.width, scene.height],
                     layer,
                     Some("A_in_0"),
-                    chara_f,
+                    res_frame.min(max_f),
                     viewport,
                     self,
                     &ov,
@@ -884,13 +885,14 @@ impl ChunithmSurfRideHud {
             }
         }
 
-        // Phase 3 staggered result cards (`CHU_UI_Result_01_v10`).
+        // Phase 3 staggered result cards (`CHU_UI_Result_01_v10`), paced to the arcade 60fps
+        // SurfRide timeline and evaluated smoothly at 120 FPS.
         if let Some(r01) = &self.result_01 {
-            // 1. SCORE card enters first (`res_frame >= 115`).
-            if res_frame >= 115.0
+            // 1. SCORE card enters first after `L_Result_BG` finishes expanding (`res_frame >= 155`).
+            if res_frame >= 155.0
                 && let Some((scene, layer)) = r01.find_layer("L_Result_sco_score")
             {
-                let score_f = res_frame - 115.0;
+                let score_f = res_frame - 155.0;
                 let mut ov = SurfRideOverrides::default();
                 let show_new_record = state.score > 0;
                 ov.visible.insert("C_new_base_v250".into(), show_new_record);
@@ -953,18 +955,28 @@ impl ChunithmSurfRideHud {
                 );
             }
 
-            // 2. RANK card + glowing swirl & rank stamp (`res_frame >= 145`).
-            if res_frame >= 145.0
+            // 2. RANK card + glowing swirl & rank stamp (`res_frame >= 205`), looping cleanly
+            //    after the entrance animation finishes.
+            if res_frame >= 205.0
                 && let Some((scene, layer)) = r01.find_layer("L_Result_sco_rank")
             {
-                let rank_f = res_frame - 145.0;
+                let rank_f = res_frame - 205.0;
                 let mut ov = SurfRideOverrides::default();
                 ov.visible.insert("new_base".into(), false);
                 ov.scoped_visible.insert(("LINK_ref_Result_rank".into(), "C_BG_control_00".into()), false);
                 ov.scoped_visible.insert(("LINK_ref_Result_rank".into(), "Cast_17211".into()), false);
                 let rank_anim = score_to_rank_anim(state.score);
                 let rk_max = r01.find_layer("L_Result_rank").map_or(60.0, |(_, l)| anim_max_frame(l, rank_anim).max(60.0));
-                ov.ref_anims.insert("LINK_ref_Result_rank".into(), (rank_anim.into(), rank_f.min(rk_max)));
+                if rank_f <= rk_max {
+                    ov.ref_anims.insert("LINK_ref_Result_rank".into(), (rank_anim.into(), rank_f));
+                } else {
+                    let loop_anim = score_to_rank_loop_anim(state.score);
+                    let lp_max = r01.find_layer("L_Result_rank").map_or(120.0, |(_, l)| anim_max_frame(l, loop_anim).max(1.0));
+                    ov.ref_anims.insert(
+                        "LINK_ref_Result_rank".into(),
+                        (loop_anim.into(), (rank_f - rk_max).rem_euclid(lp_max)),
+                    );
+                }
                 let max_f = anim_max_frame(layer, "A_score_in").max(5.0);
                 render_layer(
                     fb,
@@ -980,9 +992,9 @@ impl ChunithmSurfRideHud {
                 );
             }
 
-            // 3. CLEAR card (left) + MAX COMBO card (right) + AWARD badges (`res_frame >= 220`).
-            if res_frame >= 220.0 {
-                let combo_f = res_frame - 220.0;
+            // 3. CLEAR card (left) + MAX COMBO card (right) + JUDGE (`res_frame >= 290`).
+            if res_frame >= 290.0 {
+                let combo_f = res_frame - 290.0;
                 let filled_stocks = (state.gauge_blocks.floor() as u64).min(12);
                 if let Some((scene, layer)) = r01.find_layer("L_Result_sco_clear") {
                     let mut ov = SurfRideOverrides::default();
@@ -1057,7 +1069,10 @@ impl ChunithmSurfRideHud {
                     );
                 }
 
-                if let Some((scene, layer)) = r01.find_layer("L_Result_sco_award") {
+                if res_frame >= 325.0
+                    && let Some((scene, layer)) = r01.find_layer("L_Result_sco_award")
+                {
+                    let award_f = res_frame - 325.0;
                     // Left lamp: CLEAR / skill clear badge over `L_Result_sco_clear`.
                     if cleared {
                         let mut ov = SurfRideOverrides::default();
@@ -1074,7 +1089,7 @@ impl ChunithmSurfRideHud {
                             [scene.width, scene.height],
                             layer,
                             Some("A_in_clear"),
-                            combo_f.min(max_f),
+                            award_f.min(max_f),
                             viewport,
                             self,
                             &ov,
@@ -1105,7 +1120,7 @@ impl ChunithmSurfRideHud {
                             [scene.width, scene.height],
                             layer,
                             Some(award_anim),
-                            combo_f.min(max_f),
+                            award_f.min(max_f),
                             viewport,
                             self,
                             &ov,
@@ -1115,9 +1130,9 @@ impl ChunithmSurfRideHud {
                 }
             }
 
-            // 4. RATING + VERSION OVER POWER + CHARACTER RANK (`res_frame >= 245`).
-            if res_frame >= 245.0 {
-                let detail_f = res_frame - 245.0;
+            // 4. RATING + VERSION OVER POWER + CHARACTER RANK (`res_frame >= 370`).
+            if res_frame >= 370.0 {
+                let detail_f = res_frame - 370.0;
                 let active_tier = rating_to_result_cast_name(state.player_rating);
 
                 if let Some((scene, layer)) = r01.find_layer("L_Result_sco_rating") {
@@ -1287,6 +1302,16 @@ fn loop_anim_frame(layer: &super::model::SrdLayer, anim_name: &str, anim_time: f
         (anim_time * 60.0).rem_euclid(max_f)
     } else {
         0.0
+    }
+}
+
+const fn score_to_rank_loop_anim(score: u32) -> &'static str {
+    if score >= 975_000 {
+        "A_loop_sss"
+    } else if score >= 900_000 {
+        "A_loop_aaa"
+    } else {
+        "A_loop_bbb"
     }
 }
 

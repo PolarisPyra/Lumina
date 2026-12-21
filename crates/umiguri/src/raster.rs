@@ -552,12 +552,14 @@ pub struct Framebuffer {
     chunithm_camera: bool,
     /// Mesh of the frame being recorded (or of the segment being captured).
     mesh: MeshData,
+    /// Ordered mesh layers emitted for the current frame (retained static layers + dynamic chunks).
+    layers: Vec<Arc<MeshData>>,
     /// The frame mesh, parked while a static segment records into `mesh`.
     outer: Option<MeshData>,
-    /// Cached static sky segment.
-    sky: MeshData,
+    /// Cached static sky segment (retained as `Arc<MeshData>` so GPUI caches its GPU vertex buffer).
+    sky: Arc<MeshData>,
     /// Cached static field segment (field base + darkness + guide lines + wall).
-    field: MeshData,
+    field: Arc<MeshData>,
     /// Cache key for `sky` and `field`.
     static_base_key: u64,
     /// Cached top-header HUD segments: the static layer and the dynamic digits/gauge over it.
@@ -566,7 +568,7 @@ pub struct Framebuffer {
     hud_dynamic: MeshData,
     hud_cache_key: u64,
     hud_height: u32,
-    srd_hud_mesh: MeshData,
+    srd_hud_mesh: Arc<MeshData>,
     srd_hud_slots: Vec<crate::surfride::SurfRideTextSlot>,
     srd_hud_key: u64,
     /// Vertex and draw counts of the last finished frame, to presize the next one.
@@ -602,16 +604,17 @@ impl Framebuffer {
             mvp: [[0.0; 4]; 4],
             chunithm_camera: false,
             mesh: MeshData::default(),
+            layers: Vec::with_capacity(8),
             outer: None,
-            sky: MeshData::default(),
-            field: MeshData::default(),
+            sky: Arc::new(MeshData::default()),
+            field: Arc::new(MeshData::default()),
             static_base_key: 0,
             hud_static: MeshData::default(),
             hud_static_key: 0,
             hud_dynamic: MeshData::default(),
             hud_cache_key: 0,
             hud_height: 0,
-            srd_hud_mesh: MeshData::default(),
+            srd_hud_mesh: Arc::new(MeshData::default()),
             srd_hud_slots: Vec::new(),
             srd_hud_key: 0,
             last_len: (0, 0),
@@ -656,15 +659,54 @@ impl Framebuffer {
     pub fn begin_frame(&mut self) {
         let (v, d) = self.last_len;
         self.mesh = MeshData { vertices: Vec::with_capacity(v), draws: Vec::with_capacity(d) };
+        self.layers.clear();
         self.outer = None;
         self.height = self.view_height;
     }
 
-    /// Finishes the frame and returns its mesh, ready for `window.paint_mesh`.
+    fn flush_dynamic_layer(&mut self) {
+        if !self.mesh.draws.is_empty() {
+            let chunk = std::mem::take(&mut self.mesh);
+            self.layers.push(Arc::new(chunk));
+        }
+    }
+
+    /// Finishes the frame and returns its ordered mesh layers, preserving `Arc` identity on
+    /// cached static layers (`sky`, `field`, `srd_hud_mesh`) for zero-copy GPU vertex reuse.
+    pub fn finish_layers(&mut self) -> Vec<Arc<MeshData>> {
+        self.flush_dynamic_layer();
+        let dyn_v: usize = self
+            .layers
+            .iter()
+            .filter(|m| !Arc::ptr_eq(m, &self.sky) && !Arc::ptr_eq(m, &self.field) && !Arc::ptr_eq(m, &self.srd_hud_mesh))
+            .map(|m| m.vertices.len())
+            .sum();
+        let dyn_d: usize = self
+            .layers
+            .iter()
+            .filter(|m| !Arc::ptr_eq(m, &self.sky) && !Arc::ptr_eq(m, &self.field) && !Arc::ptr_eq(m, &self.srd_hud_mesh))
+            .map(|m| m.draws.len())
+            .sum();
+        self.last_len = (dyn_v, dyn_d);
+        std::mem::take(&mut self.layers)
+    }
+
+    /// Finishes the frame and returns a single merged mesh (for tests and offscreen callers).
     pub fn finish_frame(&mut self) -> Arc<MeshData> {
-        let mesh = std::mem::take(&mut self.mesh);
-        self.last_len = (mesh.vertices.len(), mesh.draws.len());
-        Arc::new(mesh)
+        let layers = self.finish_layers();
+        if let [only] = layers.as_slice() {
+            return Arc::clone(only);
+        }
+        let total_v: usize = layers.iter().map(|m| m.vertices.len()).sum();
+        let total_d: usize = layers.iter().map(|m| m.draws.len()).sum();
+        let mut merged = MeshData {
+            vertices: Vec::with_capacity(total_v),
+            draws: Vec::with_capacity(total_d),
+        };
+        for layer in &layers {
+            append_mesh(&mut merged, layer);
+        }
+        Arc::new(merged)
     }
 
     /// The mesh recorded so far in the current frame.
@@ -733,14 +775,18 @@ impl Framebuffer {
         let hud_h = self.height;
         if self.srd_hud_key != key || self.hud_height != hud_h {
             let mut slots = Vec::new();
-            self.srd_hud_mesh = self.record_segment(hud_h, |fb| {
+            let recorded = self.record_segment(hud_h, |fb| {
                 slots = paint(fb);
             });
+            self.srd_hud_mesh = Arc::new(recorded);
             self.srd_hud_slots = slots;
             self.srd_hud_key = key;
             self.hud_height = hud_h;
         }
-        append_mesh(&mut self.mesh, &self.srd_hud_mesh);
+        if !self.srd_hud_mesh.draws.is_empty() {
+            self.flush_dynamic_layer();
+            self.layers.push(Arc::clone(&self.srd_hud_mesh));
+        }
         self.srd_hud_slots.clone()
     }
 
@@ -752,7 +798,7 @@ impl Framebuffer {
 
     /// Moves everything recorded so far this frame (the sky) into the static sky cache.
     pub(crate) fn capture_static_sky(&mut self) {
-        self.sky = std::mem::take(&mut self.mesh);
+        self.sky = Arc::new(std::mem::take(&mut self.mesh));
     }
 
     /// Starts recording the static field layer.
@@ -763,20 +809,26 @@ impl Framebuffer {
     /// Ends the static field layer started by [`Self::clear_transparent`] and caches it under `key`.
     pub(crate) fn capture_static_field(&mut self, key: u64) {
         let outer = self.outer.take().unwrap_or_default();
-        self.field = std::mem::replace(&mut self.mesh, outer);
+        self.field = Arc::new(std::mem::replace(&mut self.mesh, outer));
         self.static_base_key = key;
     }
 
-    /// Draws the cached static sky.
+    /// Emits the cached static sky layer without copying vertices.
     #[inline]
     pub(crate) fn blit_static_sky(&mut self) {
-        append_mesh(&mut self.mesh, &self.sky);
+        if !self.sky.draws.is_empty() {
+            self.flush_dynamic_layer();
+            self.layers.push(Arc::clone(&self.sky));
+        }
     }
 
-    /// Draws the cached static field (alpha-blended so stage hearts & rings faintly show through the deck).
+    /// Emits the cached static field layer without copying vertices.
     #[inline]
     pub(crate) fn blit_static_field(&mut self) {
-        append_mesh(&mut self.mesh, &self.field);
+        if !self.field.draws.is_empty() {
+            self.flush_dynamic_layer();
+            self.layers.push(Arc::clone(&self.field));
+        }
     }
 
     /// Switches the playfield camera between UMIGURI (`false`: 45° FOV) and CHUNITHM (`true`:
@@ -1367,6 +1419,7 @@ impl Framebuffer {
         };
 
         let start_vert = self.mesh.vertices.len();
+        self.mesh.vertices.reserve(indices.len());
         let vlen = verts.len();
         for tri in indices.as_chunks::<3>().0 {
             let i0 = tri[0] as usize;
@@ -1695,8 +1748,8 @@ impl HudTextCache {
 #[derive(Debug)]
 pub struct RendererCache {
     pub fb: Option<Framebuffer>,
-    pub last_mesh: Option<Arc<MeshData>>,
-    /// Fingerprint of the last recorded scene so unchanged/idle frames reuse `last_mesh`.
+    pub last_meshes: Vec<Arc<MeshData>>,
+    /// Fingerprint of the last recorded scene so unchanged/idle frames reuse `last_meshes`.
     pub last_frame_key: u64,
     pub(crate) custom_jacket: Option<Arc<Texture>>,
     pub(crate) jacket_key: u64,
@@ -1716,7 +1769,7 @@ impl Default for RendererCache {
     fn default() -> Self {
         Self {
             fb: None,
-            last_mesh: None,
+            last_meshes: Vec::new(),
             last_frame_key: 0,
             custom_jacket: None,
             jacket_key: 0,

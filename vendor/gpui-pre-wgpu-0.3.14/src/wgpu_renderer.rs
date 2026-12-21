@@ -139,6 +139,12 @@ struct MeshTextureEntry {
     bind_groups: FxHashMap<MeshSamplerKey, wgpu::BindGroup>,
 }
 
+/// GPU-resident vertex buffer cached for a retained static [`gpui::MeshData`].
+struct CachedMeshBuffer {
+    owner: std::sync::Weak<gpui::MeshData>,
+    buffer: wgpu::Buffer,
+}
+
 /// GPU state for [`PrimitiveBatch::Meshes`]: textures, samplers, and the per-frame buffers.
 #[derive(Default)]
 struct MeshResources {
@@ -146,8 +152,10 @@ struct MeshResources {
     /// 1x1 white texture bound by untextured draws.
     white: Option<MeshTextureEntry>,
     samplers: FxHashMap<MeshSamplerKey, wgpu::Sampler>,
-    /// Every visible mesh's vertices for the current frame, back to back.
+    /// Every dynamic mesh's vertices for the current frame, back to back.
     vertex_buffer: Option<wgpu::Buffer>,
+    /// Cached GPU vertex buffers for retained static `Arc<MeshData>` layers (keyed by pointer).
+    cached_buffers: FxHashMap<usize, CachedMeshBuffer>,
     /// One [`MeshParams`] per draw at aligned offsets, and the bind group reading one of them.
     params_buffer: Option<(wgpu::Buffer, wgpu::BindGroup)>,
 }
@@ -164,10 +172,11 @@ struct MeshCall {
     vertices: Range<u32>,
 }
 
-/// One scene mesh: its scissor rectangle (`x, y, width, height`) and its draws in
-/// [`MeshFrame::calls`]. Meshes clipped away entirely have no draws.
+/// One scene mesh: its scissor rectangle (`x, y, width, height`), optional cached GPU buffer key,
+/// and its draws in [`MeshFrame::calls`]. Meshes clipped away entirely have no draws.
 struct MeshPlan {
     scissor: [u32; 4],
+    cached_buffer: Option<usize>,
     calls: Range<usize>,
 }
 
@@ -2090,6 +2099,9 @@ impl WgpuRendererCore {
         meshes
             .textures
             .retain(|_, entry| entry.owner.strong_count() > 0);
+        meshes
+            .cached_buffers
+            .retain(|_, entry| entry.owner.strong_count() > 0);
 
         let mut frame = MeshFrame::default();
         if scene.meshes.is_empty() {
@@ -2117,6 +2129,8 @@ impl WgpuRendererCore {
         let viewport = [size.width.0 as f32, size.height.0 as f32, 0.0, 0.0];
         let params_stride = (std::mem::size_of::<MeshParams>() as u64)
             .next_multiple_of(u64::from(device.limits().min_uniform_buffer_offset_alignment));
+        let vertex_stride = std::mem::size_of::<MeshVertex>() as u64;
+        let max_buffer_size = device.limits().max_buffer_size;
         let mut params = Vec::new();
         let mut vertex_count: u32 = 0;
         let mut vertex_bases = Vec::with_capacity(scene.meshes.len());
@@ -2125,21 +2139,48 @@ impl WgpuRendererCore {
             let data = &mesh.data;
             let scissor = mesh_scissor(mesh, size);
             let mesh_vertices = u32::try_from(data.vertices.len()).unwrap_or(u32::MAX);
+            let mesh_bytes = u64::from(mesh_vertices) * vertex_stride;
+            let can_cache = mesh_vertices >= 2048
+                && Arc::strong_count(data) >= 2
+                && mesh_bytes <= max_buffer_size;
             let Some(scissor) = scissor.filter(|_| {
                 !data.draws.is_empty()
                     && mesh_vertices > 0
-                    && vertex_count.checked_add(mesh_vertices).is_some()
+                    && (can_cache || vertex_count.checked_add(mesh_vertices).is_some())
             }) else {
                 frame.meshes.push(MeshPlan {
                     scissor: [0; 4],
+                    cached_buffer: None,
                     calls: first_call..first_call,
                 });
                 vertex_bases.push(None);
                 continue;
             };
-            let base = vertex_count;
-            vertex_count += mesh_vertices;
-            vertex_bases.push(Some(base));
+            let (base, cached_buffer) = if can_cache {
+                let ptr_key = Arc::as_ptr(data) as usize;
+                meshes.cached_buffers.entry(ptr_key).or_insert_with(|| {
+                    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("mesh_static_vertex_buffer"),
+                        size: mesh_bytes.max(64),
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    // SAFETY: `MeshVertex` is `repr(C)` and made of `f32`s only.
+                    let bytes = unsafe { Self::instance_bytes(&data.vertices) };
+                    queue.write_buffer(&buffer, 0, bytes);
+                    CachedMeshBuffer {
+                        owner: Arc::downgrade(data),
+                        buffer,
+                    }
+                });
+                vertex_bases.push(None);
+                (0u32, Some(ptr_key))
+            } else {
+                let base = vertex_count;
+                vertex_count += mesh_vertices;
+                vertex_bases.push(Some(base));
+                (base, None)
+            };
             let bounds = [
                 mesh.bounds.origin.x.0,
                 mesh.bounds.origin.y.0,
@@ -2246,6 +2287,7 @@ impl WgpuRendererCore {
             }
             frame.meshes.push(MeshPlan {
                 scissor,
+                cached_buffer,
                 calls: first_call..frame.calls.len(),
             });
         }
@@ -2253,10 +2295,8 @@ impl WgpuRendererCore {
             return frame;
         }
 
-        let vertex_stride = std::mem::size_of::<MeshVertex>() as u64;
         let vertex_bytes = u64::from(vertex_count) * vertex_stride;
         let params_bytes = params.len() as u64;
-        let max_buffer_size = device.limits().max_buffer_size;
         if vertex_bytes > max_buffer_size || params_bytes > u64::from(u32::MAX) {
             log::error!(
                 "meshes too large: {vertex_count} vertices, {} draws",
@@ -2265,10 +2305,11 @@ impl WgpuRendererCore {
             return MeshFrame::default();
         }
         let capacity = |bytes: u64| bytes.next_power_of_two().max(64 * 1024).min(max_buffer_size);
-        if meshes
-            .vertex_buffer
-            .as_ref()
-            .is_none_or(|buffer| buffer.size() < vertex_bytes)
+        if vertex_bytes > 0
+            && meshes
+                .vertex_buffer
+                .as_ref()
+                .is_none_or(|buffer| buffer.size() < vertex_bytes)
         {
             meshes.vertex_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("mesh_vertex_buffer"),
@@ -2330,27 +2371,36 @@ impl WgpuRendererCore {
         pass: &mut wgpu::RenderPass<'_>,
     ) {
         let resources = self.resources();
-        let (Some(vertex_buffer), Some((_, params_bind_group)), Some(plans)) = (
-            &resources.meshes.vertex_buffer,
+        let (Some((_, params_bind_group)), Some(plans)) = (
             &resources.meshes.params_buffer,
             frame.meshes.get(range),
         ) else {
             return;
         };
+        let dynamic_vb = resources.meshes.vertex_buffer.as_ref();
         let vw = size.width.0 as f32;
         let vh = size.height.0 as f32;
         let mut scissored = false;
         let mut depth_viewport = false;
+        let mut bound_buf: Option<Option<usize>> = None;
         for plan in plans {
             if plan.calls.is_empty() {
                 continue;
             }
+            if bound_buf != Some(plan.cached_buffer) {
+                let vb = match plan.cached_buffer {
+                    Some(key) => resources.meshes.cached_buffers.get(&key).map(|c| &c.buffer),
+                    None => dynamic_vb,
+                };
+                let Some(vb) = vb else {
+                    continue;
+                };
+                pass.set_vertex_buffer(0, vb.slice(..));
+                bound_buf = Some(plan.cached_buffer);
+            }
             let [x, y, width, height] = plan.scissor;
             pass.set_scissor_rect(x, y, width, height);
-            if !scissored {
-                pass.set_vertex_buffer(0, vertex_buffer.slice(..));
-                scissored = true;
-            }
+            scissored = true;
             for call in &frame.calls[plan.calls.clone()] {
                 if call.depth_test != depth_viewport {
                     depth_viewport = call.depth_test;

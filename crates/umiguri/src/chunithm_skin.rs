@@ -1024,21 +1024,21 @@ pub(crate) fn paint_chunithm_hud(
         settings.show_avatar.hash(&mut h);
         settings.show_result_overlay.hash(&mut h);
         engine.playing.hash(&mut h);
-        let anim_tick = (engine.anim_time * 60.0).floor() as u64;
+        let anim_tick = (engine.anim_time * 120.0).floor() as u64;
         let has_live_anim = settings.show_avatar
             || settings.player_rating_x100 >= 1600
             || engine.last_gauge_stock_age < 0.5
             || engine.clear_reached_age.is_some_and(|a| a < 1.6)
             || engine.last_skill_age.is_some_and(|a| a < 1.3)
-            || engine.song_finish_age.is_some_and(|a| settings.show_result_overlay || a < 6.5)
+            || engine.song_finish_age.is_some_and(|a| settings.show_result_overlay || a < 12.0)
             || (engine.playing && engine.current_time < 0.0 && engine.current_time >= -2.3);
         if has_live_anim {
             anim_tick.hash(&mut h);
         }
         if engine.playing && engine.current_time < 0.0 && engine.current_time >= -2.3 {
-            ((engine.current_time * 60.0).floor() as i64).hash(&mut h);
+            ((engine.current_time * 120.0).floor() as i64).hash(&mut h);
         }
-        engine.song_finish_age.map(|a| (a * 60.0).floor() as u64).hash(&mut h);
+        engine.song_finish_age.map(|a| (a * 120.0).floor() as u64).hash(&mut h);
         fb.jacket_key.hash(&mut h);
         h.finish().max(1)
     };

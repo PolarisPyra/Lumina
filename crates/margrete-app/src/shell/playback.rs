@@ -199,8 +199,9 @@ pub(super) fn speed_position(playback_rate: i32) -> i32 {
     if (SPEED_RANGE.0..=SPEED_RANGE.1).contains(&playback_rate) { playback_rate } else { SPEED_DEFAULT }
 }
 
-/// Extra tail after the last note (in seconds) when playing with audio loaded.
-const NOTE_TAIL_SECS: f64 = 4.0;
+/// Extra tail after the last note (in seconds) when playing with audio loaded, giving the full
+/// CHUNITHM celebration + result screen sequence time to play out without cutting off early.
+const NOTE_TAIL_SECS: f64 = 14.0;
 
 /// Highest tick reached by any note or child note (including unjudged `AIR-CRUSH` traces).
 fn last_note_tick(notes: &[Note]) -> i32 {

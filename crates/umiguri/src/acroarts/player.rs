@@ -73,6 +73,17 @@ impl Default for StagePostGrade {
 }
 
 impl StagePostGrade {
+    #[inline]
+    fn is_identity(self) -> bool {
+        (self.tint[0] - 1.0).abs() <= 1e-4
+            && (self.tint[1] - 1.0).abs() <= 1e-4
+            && (self.tint[2] - 1.0).abs() <= 1e-4
+            && self.brightness.abs() <= 1e-4
+            && (self.contrast - 1.0).abs() <= 1e-4
+            && (self.saturation - 1.0).abs() <= 1e-4
+            && self.bloom_lift <= 1e-4
+    }
+
     fn from_evals(scene: &AfncScene, evals: &[EvalNode]) -> Self {
         let mut g = Self::default();
         for ev in evals {
@@ -1805,6 +1816,9 @@ fn paint_svo_direct(
 
             let use_skinning = batch.is_skinned && !bone_skin_mats.is_empty();
             let need_normals = mat.env_texture.is_some() || mat.specular_texture.is_some();
+            let need_lighting_normal = mat.lighting.model != crate::raster::StageLightingModel::Constant;
+            let need_world_normal = need_lighting_normal || need_normals || mat.normal_cpu.is_some();
+            let use_post_grade = !post_grade.is_identity() && blend != BlendMode::Multiply;
 
             xformed.clear();
             xformed.reserve(batch.vertices.len());
@@ -1830,23 +1844,34 @@ fn paint_svo_direct(
                         let bidx = usize::from(v.blend_indices[k]);
                         let bm = bone_skin_mats.get(bidx).copied().unwrap_or(node_world);
                         let bp = mat4_point(bm, v.pos);
-                        let bn = mat4_dir(bm, v.normal);
                         p[0] += bp[0] * w;
                         p[1] += bp[1] * w;
                         p[2] += bp[2] * w;
-                        n[0] += bn[0] * w;
-                        n[1] += bn[1] * w;
-                        n[2] += bn[2] * w;
+                        if need_world_normal {
+                            let bn = mat4_dir(bm, v.normal);
+                            n[0] += bn[0] * w;
+                            n[1] += bn[1] * w;
+                            n[2] += bn[2] * w;
+                        }
                         wsum += w;
                     }
                     if wsum > 1e-4 {
                         let inv = wsum.recip();
-                        ([p[0] * inv, p[1] * inv, p[2] * inv], normalize(n))
+                        (
+                            [p[0] * inv, p[1] * inv, p[2] * inv],
+                            if need_world_normal { normalize(n) } else { [0.0, 1.0, 0.0] },
+                        )
                     } else {
-                        (mat4_point(m, v.pos), normalize(mat4_dir(m, v.normal)))
+                        (
+                            mat4_point(m, v.pos),
+                            if need_world_normal { normalize(mat4_dir(m, v.normal)) } else { [0.0, 1.0, 0.0] },
+                        )
                     }
                 } else {
-                    (mat4_point(m, v.pos), normalize(mat4_dir(m, v.normal)))
+                    (
+                        mat4_point(m, v.pos),
+                        if need_world_normal { normalize(mat4_dir(m, v.normal)) } else { [0.0, 1.0, 0.0] },
+                    )
                 };
                 let uv = [v.uv[0] * uv_scale[0] + uv_off[0], v.uv[1] * uv_scale[1] + uv_off[1]];
                 if let Some(ncpu) = &mat.normal_cpu {
@@ -1882,8 +1907,17 @@ fn paint_svo_direct(
                     vc[2] * node_color[2],
                     vc[3] * node_color[3],
                 ];
-                let mut lit = lights.shade_vertex(wp, wn, eye_pos, base_c, &mat.lighting, light_group);
-                if blend != BlendMode::Multiply {
+                let mut lit = if need_lighting_normal {
+                    lights.shade_vertex(wp, wn, eye_pos, base_c, &mat.lighting, light_group)
+                } else {
+                    [
+                        (base_c[0] * mat.lighting.diffuse[0] + mat.lighting.emissive[0]).clamp(0.0, 2.5),
+                        (base_c[1] * mat.lighting.diffuse[1] + mat.lighting.emissive[1]).clamp(0.0, 2.5),
+                        (base_c[2] * mat.lighting.diffuse[2] + mat.lighting.emissive[2]).clamp(0.0, 2.5),
+                        (base_c[3] * mat.lighting.diffuse[3]).clamp(0.0, 2.0),
+                    ]
+                };
+                if use_post_grade {
                     let graded = post_grade.apply_rgb([lit[0], lit[1], lit[2]]);
                     lit[0] = graded[0];
                     lit[1] = graded[1];
