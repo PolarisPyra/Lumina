@@ -395,6 +395,8 @@ pub struct GameEngine {
     pub clear_reached_age: Option<f64>,
     pub song_finish_age: Option<f64>,
     pub last_skill_age: Option<f64>,
+    pub last_hit_age: f64,
+    pub last_miss_age: f64,
     prev_gauge_blocks: u8,
     prev_combo_milestone: usize,
     /// Monotonic lower bound of notes with unfired guide SE or guide ticks.
@@ -497,6 +499,8 @@ impl GameEngine {
             clear_reached_age: None,
             song_finish_age: None,
             last_skill_age: None,
+            last_hit_age: 10.0,
+            last_miss_age: 10.0,
             prev_gauge_blocks: 0,
             prev_combo_milestone: 0,
             guide_floor: 0,
@@ -595,6 +599,8 @@ impl GameEngine {
         self.clear_reached_age = (gb >= 3).then_some(10.0);
         self.song_finish_age = (self.summary.total_notes > 0 && self.summary.judged >= self.summary.total_notes).then_some(10.0);
         self.last_skill_age = None;
+        self.last_hit_age = 10.0;
+        self.last_miss_age = 10.0;
 
         self.advance_guide_floor(chart);
         self.advance_judge_floor(chart);
@@ -734,6 +740,8 @@ impl GameEngine {
         }
 
         self.last_gauge_stock_age += dt;
+        self.last_hit_age += dt;
+        self.last_miss_age += dt;
         if let Some(age) = &mut self.clear_reached_age {
             *age += dt;
         }
@@ -1727,20 +1735,24 @@ impl GameEngine {
                 self.summary.justice_critical += 1;
                 self.summary.combo += 1;
                 self.summary.combo_pop_age = 0.0;
+                self.last_hit_age = 0.0;
             }
             Judgment::Justice => {
                 self.summary.justice += 1;
                 self.summary.combo += 1;
                 self.summary.combo_pop_age = 0.0;
+                self.last_hit_age = 0.0;
             }
             Judgment::Attack => {
                 self.summary.attack += 1;
                 self.summary.combo += 1;
                 self.summary.combo_pop_age = 0.0;
+                self.last_hit_age = 0.0;
             }
             Judgment::Miss => {
                 self.summary.miss += 1;
                 self.summary.combo = 0;
+                self.last_miss_age = 0.0;
             }
         }
         self.summary.max_combo = self.summary.max_combo.max(self.summary.combo);

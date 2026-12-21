@@ -152,6 +152,17 @@ pub fn eval_track(track: &SrdTrack, frame: f32) -> Option<SrdKeyValue> {
     if track.keys.is_empty() {
         return None;
     }
+    let start_f = track.start_frame as f32;
+    let span = if track.end_frame != u32::MAX && track.end_frame > track.start_frame {
+        (track.end_frame - track.start_frame) as f32
+    } else {
+        0.0
+    };
+    let frame = if track.is_loop() && span > 0.0 && frame > start_f {
+        start_f + (frame - start_f).rem_euclid(span)
+    } else {
+        frame
+    };
     if track.keys.len() == 1 || frame <= track.keys[0].frame {
         return Some(track.keys[0].value);
     }

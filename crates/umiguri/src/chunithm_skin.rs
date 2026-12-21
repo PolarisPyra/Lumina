@@ -1109,6 +1109,8 @@ pub(crate) fn paint_chunithm_hud(
             clear_reached_age: engine.clear_reached_age.map(|a| a as f32),
             song_finish_age: engine.song_finish_age.map(|a| a as f32),
             last_skill_age: engine.last_skill_age.map(|a| a as f32),
+            last_hit_age: engine.last_hit_age as f32,
+            last_miss_age: engine.last_miss_age as f32,
         };
 
         let viewport = [0.0, 0.0, fb.width as f32, fb.height as f32];

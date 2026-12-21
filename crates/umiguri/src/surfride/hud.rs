@@ -89,6 +89,8 @@ pub struct ChunithmHudState<'a> {
     pub clear_reached_age: Option<f32>,
     pub song_finish_age: Option<f32>,
     pub last_skill_age: Option<f32>,
+    pub last_hit_age: f32,
+    pub last_miss_age: f32,
 }
 
 /// Duration (in seconds) of Phase 1 (in-gameplay `FULL COMBO` / `ALL JUSTICE` banner) before
@@ -627,34 +629,80 @@ impl ChunithmSurfRideHud {
             && let Some((scene, layer)) = p01.find_layer("L_Playing_Avatar")
         {
             let mut ov = SurfRideOverrides::default();
-            let avatar_motion = if state.song_finish_age.is_some() {
-                if state.is_all_justice {
+            let (avatar_motion, avatar_frame) = if let Some(finish_age) = state.song_finish_age {
+                let anim = if state.is_all_justice {
                     "026_AJ_00"
                 } else if state.is_full_combo {
                     "027_FC_00"
-                } else {
+                } else if state.gauge_blocks >= 3.0 {
                     "002_Joy_00"
-                }
-            } else if !state.playing {
-                "001_Default_loop"
-            } else if state.song_time < 2.0 {
-                "019_Play_Start_00"
-            } else if state.gauge_blocks >= 3.0 {
-                "033_Play_SSS_00"
+                } else {
+                    "029_Failure_00"
+                };
+                let frame = p01.find_layer("L_Common_Avatar_00").map_or(0.0, |(_, av_layer)| {
+                    let max_f = anim_max_frame(av_layer, anim).max(1.0);
+                    if anim == "002_Joy_00" {
+                        (finish_age * 60.0).rem_euclid(max_f)
+                    } else {
+                        (finish_age * 60.0).min(max_f)
+                    }
+                });
+                (anim, frame)
+            } else if !state.playing || state.song_time < 0.0 {
+                let anim = "001_Default_loop";
+                let frame = p01
+                    .find_layer("L_Common_Avatar_00")
+                    .map_or(0.0, |(_, av_layer)| loop_anim_frame(av_layer, anim, state.anim_time));
+                (anim, frame)
+            } else if state.song_time < 0.85 && state.last_hit_age > 1.5 {
+                let anim = "019_Play_Start_00";
+                let frame = p01.find_layer("L_Common_Avatar_00").map_or(0.0, |(_, av_layer)| {
+                    (state.song_time * 60.0).min(anim_max_frame(av_layer, anim).max(1.0))
+                });
+                (anim, frame)
+            } else if state.last_miss_age < 1.0 {
+                let anim = "017_Miss_00";
+                let frame = p01.find_layer("L_Common_Avatar_00").map_or(0.0, |(_, av_layer)| {
+                    (state.last_miss_age * 60.0).min(anim_max_frame(av_layer, anim).max(1.0))
+                });
+                (anim, frame)
+            } else if state.last_hit_age > 1.5 {
+                let anim = "001_Default_loop";
+                let frame = p01
+                    .find_layer("L_Common_Avatar_00")
+                    .map_or(0.0, |(_, av_layer)| loop_anim_frame(av_layer, anim, state.anim_time));
+                (anim, frame)
             } else {
-                "008_Play_00"
+                // Authentic CHUNITHM score-tier gameplay glow/aura states:
+                // <500k: normal play (`030_Play_04`), >=500k: white aura (`008_Play_00`),
+                // >=900k: gold/orange pulsing aura (`013_Play_01`), >=975k (S+): gold aura + lightning (`014_Play_02`).
+                let anim = if state.score >= 975_000 {
+                    "014_Play_02"
+                } else if state.score >= 900_000 {
+                    "013_Play_01"
+                } else if state.score >= 500_000 {
+                    "008_Play_00"
+                } else {
+                    "030_Play_04"
+                };
+                let frame = p01
+                    .find_layer("L_Common_Avatar_00")
+                    .map_or(0.0, |(_, av_layer)| loop_anim_frame(av_layer, anim, state.anim_time));
+                (anim, frame)
             };
-            let avatar_frame = p01
-                .find_layer("L_Common_Avatar_00")
-                .map_or(0.0, |(_, av_layer)| loop_anim_frame(av_layer, avatar_motion, state.anim_time));
             ov.ref_anims.insert("LINK_ref_Avatar".into(), (avatar_motion.into(), avatar_frame));
-            let wrapper_frame = loop_anim_frame(layer, "A_Avatar_loop", state.anim_time);
+            let (wrapper_anim, wrapper_frame) = if state.playing && state.song_time < 0.0 && state.song_time >= -2.2 {
+                let max_f = anim_max_frame(layer, "A_Avatar_in").max(35.0);
+                ("A_Avatar_in", ((state.song_time + 2.2) * 60.0).min(max_f))
+            } else {
+                ("A_Avatar_loop", loop_anim_frame(layer, "A_Avatar_loop", state.anim_time))
+            };
             render_layer(
                 fb,
                 p01,
                 [scene.width, scene.height],
                 layer,
-                Some("A_Avatar_loop"),
+                Some(wrapper_anim),
                 wrapper_frame,
                 viewport,
                 self,

@@ -350,9 +350,18 @@ pub struct SrdKey {
 #[derive(Debug, Clone)]
 pub struct SrdTrack {
     pub kind: SrdTrackKind,
+    pub flags: u32,
     pub start_frame: u32,
     pub end_frame: u32,
     pub keys: Vec<SrdKey>,
+}
+
+impl SrdTrack {
+    /// Returns whether this track has SurfRide's per-track repeat/loop flag (`tag 84 & 0x100`).
+    #[must_use]
+    pub const fn is_loop(&self) -> bool {
+        (self.flags & 0x100) != 0
+    }
 }
 
 impl SrdProject {
@@ -726,6 +735,7 @@ fn parse_animation(node: &VtbfNode) -> SrdAnimation {
 
 fn parse_track(node: &VtbfNode) -> SrdTrack {
     let kind = SrdTrackKind::from_raw(node.u32_field(83) as u16);
+    let flags = node.u32_field(84);
     let start_frame = node.u32_field(88);
     let end_frame = node.u32_field(89);
     let mut keys = Vec::new();
@@ -805,5 +815,5 @@ fn parse_track(node: &VtbfNode) -> SrdTrack {
         }
     }
 
-    SrdTrack { kind, start_frame, end_frame, keys }
+    SrdTrack { kind, flags, start_frame, end_frame, keys }
 }
