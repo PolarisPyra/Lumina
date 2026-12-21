@@ -249,7 +249,15 @@ impl UvcAnim {
             .uv_tracks
             .iter()
             .find(|t| t.target_name == material_name || t.target_name == texture_name)
-            .or_else(|| self.uv_tracks.first());
+            .or_else(|| {
+                if texture_name.starts_with("ntt_airupadd_") || texture_name.starts_with("ntt_airdwadd_") {
+                    self.uv_tracks.iter().find(|t| t.target_name.starts_with("ntt_airupadd_"))
+                } else if texture_name.starts_with("ntt_airup_") || texture_name.starts_with("ntt_airdw_") {
+                    self.uv_tracks.iter().find(|t| t.target_name.starts_with("ntt_airup_"))
+                } else {
+                    None
+                }
+            });
         let Some(t) = track else {
             return [0.0, 0.0];
         };

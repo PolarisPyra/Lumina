@@ -1869,7 +1869,13 @@ fn paint_svo_direct(
                 if let Some(fog) = active_fog {
                     fog_factors.push(StageLights::eval_fog_factor(fog, wp, eye_pos));
                 }
-                let vc = if mat.use_vertex_color { v.color } else { [1.0; 4] };
+                let vc = if mat.use_vertex_color {
+                    v.color
+                } else if mat.is_translucent {
+                    [1.0, 1.0, 1.0, v.color[3]]
+                } else {
+                    [1.0; 4]
+                };
                 let base_c = [
                     vc[0] * node_color[0],
                     vc[1] * node_color[1],

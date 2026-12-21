@@ -391,7 +391,19 @@ pub fn render_3d_scene_with_text(
         let note = &chart.notes[idx];
         let st = &engine.states[idx];
         if matches!(note.kind, PlayNoteKind::AirHold { .. } | PlayNoteKind::AirSlide { .. }) && st.long_state < 5 {
-            paint_air_action_ground(fb, assets, chart, note, st, visual_time, hi_div, wall_pg, z_span, engine.anim_time);
+            paint_air_action_ground(
+                fb,
+                assets,
+                chu_models.as_deref(),
+                chart,
+                note,
+                st,
+                visual_time,
+                hi_div,
+                wall_pg,
+                z_span,
+                engine.anim_time,
+            );
         }
     }
     for &(_, idx) in &air_order {
@@ -1864,6 +1876,7 @@ fn paint_air_slide_shadows(
 fn paint_air_action_ground(
     fb: &mut Framebuffer,
     assets: &'static UmiguriAssets,
+    chu_models: Option<&crate::chunithm_fs::ChunithmNoteModels>,
     chart: &CompiledChart,
     note: &CompiledNote,
     st: &NoteState,
@@ -1882,6 +1895,18 @@ fn paint_air_action_ground(
         }
         let pg = chart.note_progress(node.timeline, node.note_speed, visual_time, node.time, hi_div);
         if pg <= PG_MIN || pg > wall_pg {
+            continue;
+        }
+        if let Some(models) = chu_models {
+            crate::chunithm_skin::draw_chunithm_air_action_shadow(
+                fb,
+                models,
+                node.lane,
+                node.width,
+                node.height,
+                pg,
+                anim_time as f32,
+            );
             continue;
         }
         let w_lanes = node.width.round() as i32;
@@ -1951,7 +1976,7 @@ fn paint_air_long_post(
     } else {
         (&*assets.air_hold_center, false)
     };
-    let line_hw = if is_chu_line { 18.0_f32 } else { 34.0_f32 };
+    let line_hw = if is_chu_line { 31.36_f32 } else { 34.0_f32 };
     let clamp = (WrapMode::Clamp, WrapMode::Clamp);
 
     // Ground post (`k.uc`, `J.$o`, `txAirHoldCenter/R` or CHUNITHM `ntt_ahline*.dds`, Alpha only, alpha 1.0):
@@ -1961,7 +1986,7 @@ fn paint_air_long_post(
         let cx = lane_center_x(first.lane, first.width) as f32;
         let z = (-pg * z_span) as f32;
         let y_top = air_height_to_y(first.height) as f32;
-        let z_top = z + slant_j(f64::from(y_top)) as f32;
+        let z_top = if is_chu_line { z } else { z + slant_j(f64::from(y_top)) as f32 };
         let post = [
             Vertex::new([cx - line_hw, y_top, z_top], [0.0, 0.0]),
             Vertex::new([cx + line_hw, y_top, z_top], [1.0, 0.0]),
@@ -2011,7 +2036,7 @@ fn paint_air_long_body(
     } else {
         (&*assets.air_hold_cover, false, &*assets.air_hold_center, false)
     };
-    let line_hw = if is_chu_line { 18.0_f32 } else { 34.0_f32 };
+    let line_hw = if is_chu_line { 31.36_f32 } else { 34.0_f32 };
     let cover_blend = BlendMode::Alpha;
     let eff_cover_alpha = if is_chu_cover {
         if active { 0.46_f32 } else if missed { 0.0 } else { 0.24_f32 }
@@ -2056,8 +2081,8 @@ fn paint_air_long_body(
             continue;
         }
 
-        let z0 = (-pg0 * z_span + slant_j(y0)) as f32;
-        let z1 = (-pg1 * z_span + slant_j(y1)) as f32;
+        let z0 = if is_chu_line { (-pg0 * z_span) as f32 } else { (-pg0 * z_span + slant_j(y0)) as f32 };
+        let z1 = if is_chu_line { (-pg1 * z_span) as f32 } else { (-pg1 * z_span + slant_j(y1)) as f32 };
         let c0 = lane_center_x(l0, w0) as f32;
         let c1 = lane_center_x(l1, w1) as f32;
 
@@ -2107,8 +2132,9 @@ fn paint_air_long_body(
             fb.draw_quad_textured(cquad, center_tex, clamp, BlendMode::Alpha, [1.0, 1.0, 1.0, center_a]);
         };
 
-        // Exact UMIGURI draw order: AirSlide (`t0`) draws Cover then Center; AirHold (`ue`) draws Center then Cover.
-        if is_slide {
+        // CHUNITHM & UMIGURI AirSlide draw Cover then Center so the glowing center beam stays crisp on top;
+        // UMIGURI AirHold (`ue`) draws Center then Cover.
+        if is_slide || is_chu_line {
             draw_cover(fb);
             draw_center(fb);
         } else {
@@ -2562,8 +2588,16 @@ fn paint_air_crush_trace(
             y0 += (y1 - y0) * t;
             pg0 = clip_hi;
         }
-        let p0 = [lane_center_x(l0, w0) as f32, y0 as f32, (-pg0 * z_span + slant_j(y0)) as f32];
-        let p1 = [lane_center_x(l1, w1) as f32, y1 as f32, (-pg1 * z_span + slant_j(y1)) as f32];
+        let p0 = [
+            lane_center_x(l0, w0) as f32,
+            y0 as f32,
+            if chu_pf.is_some() { (-pg0 * z_span) as f32 } else { (-pg0 * z_span + slant_j(y0)) as f32 },
+        ];
+        let p1 = [
+            lane_center_x(l1, w1) as f32,
+            y1 as f32,
+            if chu_pf.is_some() { (-pg1 * z_span) as f32 } else { (-pg1 * z_span + slant_j(y1)) as f32 },
+        ];
         if dist_sq3(p0, p1) < 1e-4 {
             continue;
         }

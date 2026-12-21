@@ -595,6 +595,7 @@ pub struct ChunithmNoteModels {
     pub uvc_damage: Option<Arc<UvcAnim>>,
     pub uvc_airup: Option<Arc<UvcAnim>>,
     pub uvc_ahact: Option<Arc<UvcAnim>>,
+    pub uvc_ahsdw: Option<Arc<UvcAnim>>,
     pub uvc_airlad: Option<Arc<UvcAnim>>,
 }
 
@@ -610,6 +611,7 @@ impl ChunithmNoteModels {
             uvc_damage: load_uvc_anim(&uvc_dir.join("ntt_dmg.uvc")).map(Arc::new),
             uvc_airup: load_uvc_anim(&uvc_dir.join("ntt_airup.uvc")).map(Arc::new),
             uvc_ahact: load_uvc_anim(&uvc_dir.join("ntt_ahact.uvc")).map(Arc::new),
+            uvc_ahsdw: load_uvc_anim(&uvc_dir.join("ntt_ahsdw.uvc")).map(Arc::new),
             uvc_airlad: load_uvc_anim(&uvc_dir.join("ntt_airlad.uvc")).map(Arc::new),
         }
     }
@@ -704,6 +706,14 @@ pub fn collect_chart_prewarm_plan(chart: &CompiledChart) -> ChartPrewarmPlan {
                 plan.has_air = true;
                 plan.has_air_long = true;
                 stems.insert(format!("ntt_ahact_{iw:02}"));
+                stems.insert(format!("ntt_ahsdw_{iw:02}"));
+                for node in note.path.iter().skip(1) {
+                    if node.is_action_or_relay && !node.hidden_tail {
+                        let nw = (node.width.round() as u32).clamp(1, 16);
+                        stems.insert(format!("ntt_ahact_{nw:02}"));
+                        stems.insert(format!("ntt_ahsdw_{nw:02}"));
+                    }
+                }
             }
             PlayNoteKind::AirCrush { .. } => {
                 plan.has_air = true;

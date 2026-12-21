@@ -15,7 +15,7 @@ use crate::acroarts::{
     paint_vfx_instance_seeded, paint_vfx_instance_tagged,
 };
 use crate::camera::{
-    FIELD_HALF_WIDTH, air_height_to_y, lane_center_x, lane_left_x, slant_j,
+    FIELD_HALF_WIDTH, air_height_to_y, lane_center_x, lane_left_x,
 };
 use crate::chunithm_fs::{
     ChunithmNoteModels, ChunithmPlayfieldTex, ChunithmRuntimePack, ChunithmVfxPack, LoadedStage,
@@ -531,6 +531,39 @@ pub(crate) fn draw_chunithm_air_arrow(
     true
 }
 
+/// Draws an authentic CHUNITHM 3D `.svo` AirAction ground shadow & vertical purple ladder
+/// (`ntt_ahsdw_{01..16}.svo` + `ntt_ahsdw.uvc`).
+pub(crate) fn draw_chunithm_air_action_shadow(
+    fb: &mut Framebuffer,
+    models: &ChunithmNoteModels,
+    lane: f64,
+    width: f64,
+    height: i32,
+    pg: f64,
+    anim_time: f32,
+) -> bool {
+    let iw = (width.round() as u32).clamp(1, 16);
+    let Some(svo) = models.get(&format!("ntt_ahsdw_{iw:02}")) else {
+        return false;
+    };
+    let cx = lane_center_x(lane, width) as f32;
+    let y = air_height_to_y(height) as f32;
+    let z = (-pg * CHU_FIELD_Z_SPAN) as f32;
+    let sx = 16.0 * (width as f32 / iw as f32);
+    let sy = (y / 15.45).max(0.01);
+    paint_svo_model_at(
+        fb,
+        &svo,
+        models.uvc_ahsdw.as_deref(),
+        [cx, y, z],
+        [0.0; 3],
+        [sx, sy, 16.0],
+        [1.0; 4],
+        anim_time,
+    );
+    true
+}
+
 /// Draws an authentic CHUNITHM 3D `.svo` AirAction step (`ntt_ahact_{01..16}.svo`).
 pub(crate) fn draw_chunithm_air_action(
     fb: &mut Framebuffer,
@@ -547,7 +580,7 @@ pub(crate) fn draw_chunithm_air_action(
     };
     let cx = lane_center_x(lane, width) as f32;
     let y = air_height_to_y(height) as f32;
-    let z = (-pg * CHU_FIELD_Z_SPAN + slant_j(f64::from(y))) as f32;
+    let z = (-pg * CHU_FIELD_Z_SPAN) as f32;
     let sx = 16.0 * (width as f32 / iw as f32);
     paint_svo_model_at(
         fb,
@@ -588,7 +621,7 @@ pub(crate) fn draw_chunithm_air_crush_bar(
     };
     let cx = lane_center_x(lane, width) as f32;
     let y = air_height_to_y(height) as f32;
-    let z = (-pg * CHU_FIELD_Z_SPAN + slant_j(f64::from(y))) as f32;
+    let z = (-pg * CHU_FIELD_Z_SPAN) as f32;
     let sx = 16.0 * (width as f32 / iw as f32);
     paint_svo_model_at(
         fb,
