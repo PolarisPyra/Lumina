@@ -92,11 +92,13 @@ pub struct SrdCropRef {
     pub crop_idx: i16,
 }
 
-/// Blend mode encoded in `CIMG` flags (`tag 73`).
+/// Blend mode encoded in `CIMG` flags (`tag 73`, bits `0..=1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SrdBlendMode {
     Alpha,
     Additive,
+    Subtract,
+    Multiply,
 }
 
 /// Type-specific cast payload from `DATA`.
@@ -129,11 +131,22 @@ pub struct SrdImageData {
 impl SrdImageData {
     #[must_use]
     pub const fn blend_mode(&self) -> SrdBlendMode {
-        if (self.flags & 0x01) != 0 {
-            SrdBlendMode::Additive
-        } else {
-            SrdBlendMode::Alpha
+        match self.flags & 0x03 {
+            1 => SrdBlendMode::Additive,
+            2 => SrdBlendMode::Subtract,
+            3 => SrdBlendMode::Multiply,
+            _ => SrdBlendMode::Alpha,
         }
+    }
+
+    #[must_use]
+    pub const fn flip_x(&self) -> bool {
+        (self.flags & 0x10) != 0
+    }
+
+    #[must_use]
+    pub const fn flip_y(&self) -> bool {
+        (self.flags & 0x20) != 0
     }
 
     #[must_use]
@@ -706,6 +719,9 @@ fn parse_track(node: &VtbfNode) -> SrdTrack {
     let end_frame = node.u32_field(89);
     let mut keys = Vec::new();
 
+    let is_rot = matches!(kind, SrdTrackKind::RotX | SrdTrackKind::RotY | SrdTrackKind::RotZ);
+    let slope_scale = if is_rot { std::f32::consts::PI / 180.0 } else { 1.0 };
+
     for ch in &node.children {
         if &ch.tag != b"KEY " {
             continue;
@@ -717,7 +733,12 @@ fn parse_track(node: &VtbfNode) -> SrdTrack {
                     if let Some(k) = cur.take() {
                         keys.push(k);
                     }
-                    let frame = f.value.as_f32().unwrap_or(0.0);
+                    let frame = f
+                        .value
+                        .as_i32()
+                        .map(|v| v as f32)
+                        .or_else(|| f.value.as_f32())
+                        .unwrap_or(0.0);
                     cur = Some(SrdKey {
                         frame,
                         value: SrdKeyValue::Float(0.0),
@@ -732,10 +753,7 @@ fn parse_track(node: &VtbfNode) -> SrdTrack {
                             VtbfValue::Color(_) => SrdKeyValue::Color(f.value.as_rgba_f32().unwrap_or([1.0; 4])),
                             VtbfValue::F32(v) => SrdKeyValue::Float(v),
                             _ => {
-                                if matches!(
-                                    kind,
-                                    SrdTrackKind::RotX | SrdTrackKind::RotY | SrdTrackKind::RotZ
-                                ) {
+                                if is_rot {
                                     SrdKeyValue::Float(srd_angle_to_rad(f.value.as_i32().unwrap_or(0)))
                                 } else if matches!(
                                     kind,
@@ -760,12 +778,12 @@ fn parse_track(node: &VtbfNode) -> SrdTrack {
                 }
                 93 => {
                     if let Some(k) = cur.as_mut() {
-                        k.in_slope = f.value.as_f32().unwrap_or(0.0);
+                        k.in_slope = f.value.as_f32().unwrap_or(0.0) * slope_scale;
                     }
                 }
                 94 => {
                     if let Some(k) = cur.as_mut() {
-                        k.out_slope = f.value.as_f32().unwrap_or(0.0);
+                        k.out_slope = f.value.as_f32().unwrap_or(0.0) * slope_scale;
                     }
                 }
                 _ => {}

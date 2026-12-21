@@ -1126,16 +1126,27 @@ impl Framebuffer {
         colors: [[f32; 4]; 4],
         blend: BlendMode,
     ) {
+        self.blit_2d_quad_clamped_flipped(pts, tex, src, colors, blend, false, false);
+    }
+
+    pub fn blit_2d_quad_clamped_flipped(
+        &mut self,
+        pts: [[f32; 2]; 4],
+        tex: &GpuTexture,
+        src: (f32, f32, f32, f32),
+        colors: [[f32; 4]; 4],
+        blend: BlendMode,
+        flip_x: bool,
+        flip_y: bool,
+    ) {
         let (sx, sy, sw, sh) = src;
         if sw <= 0.0 || sh <= 0.0 || colors.iter().all(|c| c[3] <= 0.001) {
             return;
         }
         let tw = tex.width as f32;
         let th = tex.height as f32;
-        let u0 = sx / tw;
-        let v0 = sy / th;
-        let u1 = (sx + sw) / tw;
-        let v1 = (sy + sh) / th;
+        let (u0, u1) = if flip_x { ((sx + sw) / tw, sx / tw) } else { (sx / tw, (sx + sw) / tw) };
+        let (v0, v1) = if flip_y { ((sy + sh) / th, sy / th) } else { (sy / th, (sy + sh) / th) };
         let uvs = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
         let x_min = sx.floor().clamp(0.0, tw - 1.0);
         let x_max = (sx + sw - 1.0).ceil().clamp(x_min, tw - 1.0);

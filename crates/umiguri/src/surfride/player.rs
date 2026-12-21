@@ -63,6 +63,7 @@ pub struct SurfRideOverrides<'a> {
     pub crop_idx0: HashMap<String, i32>,
     pub crop_idx1: HashMap<String, i32>,
     pub fill_ratio_x: HashMap<String, f32>,
+    pub width: HashMap<String, f32>,
     pub color: HashMap<String, [f32; 4]>,
     pub textures: HashMap<String, TextureOverride<'a>>,
     pub numbers: HashMap<String, NumberOverride>,
@@ -72,6 +73,7 @@ pub struct SurfRideOverrides<'a> {
     /// Optional per-reference-cast scoped overrides (keyed by parent `CRFD` cast name).
     pub scoped_visible: HashMap<(String, String), bool>,
     pub scoped_crop_idx0: HashMap<(String, String), i32>,
+    pub scoped_color: HashMap<(String, String), [f32; 4]>,
     pub scoped_numbers: HashMap<(String, String), NumberOverride>,
     pub scoped_textures: HashMap<(String, String), TextureOverride<'a>>,
 }
@@ -209,7 +211,19 @@ pub fn render_layer(
         .and_then(|i| layer.animations.get(i));
     let scale_x = viewport[2] / scene_size[0].max(1.0);
     let scale_y = viewport[3] / scene_size[1].max(1.0);
-    let root_mat = Mat2D { a: scale_x, b: 0.0, c: 0.0, d: scale_y, tx: viewport[0], ty: viewport[1] };
+    let is_3d = (layer.flags & 0x01) != 0;
+    let root_mat = if is_3d {
+        Mat2D {
+            a: scale_x,
+            b: 0.0,
+            c: 0.0,
+            d: scale_y,
+            tx: viewport[0] + scene_size[0] * 0.5 * scale_x,
+            ty: viewport[1] + scene_size[1] * 0.5 * scale_y,
+        }
+    } else {
+        Mat2D { a: scale_x, b: 0.0, c: 0.0, d: scale_y, tx: viewport[0], ty: viewport[1] }
+    };
 
     render_layer_inner(
         fb,
@@ -312,6 +326,9 @@ fn render_layer_inner(
             if let Some(&c) = overrides.scoped_crop_idx0.get(&(sc.to_owned(), cast.name.clone())) {
                 ev.crop_idx0 = Some(c);
             }
+            if let Some(&col) = overrides.scoped_color.get(&(sc.to_owned(), cast.name.clone())) {
+                ev.color = col;
+            }
         }
         if let Some(&v) = overrides.visible.get(&cast.name) {
             ev.visible = v;
@@ -328,6 +345,9 @@ fn render_layer_inner(
         if let Some(&off) = overrides.pos_offset.get(&cast.name) {
             ev.pos[0] += off[0];
             ev.pos[1] += off[1];
+        }
+        if let Some(&w) = overrides.width.get(&cast.name) {
+            ev.width_override = Some(w);
         }
     }
 
@@ -383,7 +403,12 @@ fn walk_cast(
         return;
     }
 
-    let local_mat = Mat2D::from_trs(ev.pos[0], ev.pos[1], ev.rot_z, ev.scale[0], ev.scale[1]);
+    let is_3d = (layer.flags & 0x01) != 0;
+    let local_mat = if is_3d {
+        Mat2D::from_trs(ev.pos[0], -ev.pos[1], -ev.rot_z, ev.scale[0], ev.scale[1])
+    } else {
+        Mat2D::from_trs(ev.pos[0], ev.pos[1], ev.rot_z, ev.scale[0], ev.scale[1])
+    };
     let world_mat = parent_mat.mul(local_mat);
 
     match &cast.data {
@@ -582,14 +607,32 @@ fn draw_image_cast(
         world_mat.transform_pt(x0, y0 + h),
     ];
 
-    let vcols = ev.vertex_colors.unwrap_or(img.vertex_colors);
+    let raw_vcols = ev.vertex_colors.unwrap_or(img.vertex_colors);
+    // SurfRide stores CIMG vertex colors in `[TL, BL, TR, BR]` order; map to clockwise `[TL, TR, BR, BL]`.
+    let vcols = [raw_vcols[0], raw_vcols[2], raw_vcols[3], raw_vcols[1]];
     let colors: [[f32; 4]; 4] = std::array::from_fn(|i| {
         std::array::from_fn(|ch| (world_color[ch] * vcols[i][ch]).clamp(0.0, 1.0))
     });
     let blend = match img.blend_mode() {
         SrdBlendMode::Alpha => BlendMode::Alpha,
         SrdBlendMode::Additive => BlendMode::Additive,
+        SrdBlendMode::Subtract => BlendMode::Subtract,
+        SrdBlendMode::Multiply => BlendMode::Multiply,
     };
+    let flip_x = img.flip_x();
+    let flip_y = img.flip_y();
+
+    // If the cast has a secondary mask crop list (`crops1`) and the active `crop_idx1` points to
+    // the disabled sentinel `(-1, -1)`, the cast is masked off completely (e.g. `C_add_ef_ptn*`).
+    if !img.crops1.is_empty() {
+        let c1i = ev.crop_idx1.unwrap_or(img.crop_idx1);
+        if c1i >= 0
+            && let Some(c1_ref) = img.crops1.get(c1i as usize)
+            && (c1_ref.tex_idx < 0 || c1_ref.crop_idx < 0)
+        {
+            return;
+        }
+    }
 
     // 1. Check scoped or global runtime texture override (Frame, Nameplate, Trophy, Character, Skill, Jacket).
     let tex_override = scope
@@ -603,7 +646,7 @@ fn draw_image_cast(
             .src
             .or_else(|| placeholder_crop_on(project, img, ov.tex))
             .unwrap_or((0.0, 0.0, ov.tex.width as f32, ov.tex.height as f32));
-        fb.blit_2d_quad_clamped(pts, ov.tex, (sx, sy, sw * fill_x, sh), colors, blend);
+        fb.blit_2d_quad_clamped_flipped(pts, ov.tex, (sx, sy, sw * fill_x, sh), colors, blend, flip_x, flip_y);
         return;
     }
 
@@ -625,7 +668,7 @@ fn draw_image_cast(
             let sw = (cx1 - cx0).max(0.0) * fill_x;
             let sh = (cy1 - cy0).max(0.0);
             if sw > 0.0 && sh > 0.0 {
-                fb.blit_2d_quad_clamped(pts, tex, (cx0, cy0, sw, sh), colors, blend);
+                fb.blit_2d_quad_clamped_flipped(pts, tex, (cx0, cy0, sw, sh), colors, blend, flip_x, flip_y);
             }
         }
 }
