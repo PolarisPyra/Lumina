@@ -227,6 +227,7 @@ impl ChunithmSurfRideHud {
                 "L_Playing_music",
                 "L_Playing_start",
                 "L_Playing_clear",
+                "L_Common_Avatar_00",
             ],
             &mut needed,
         );
@@ -332,10 +333,11 @@ impl ChunithmSurfRideHud {
                 "L_Playing_music",
                 "L_Playing_start",
                 "L_Playing_clear",
+                "L_Common_Avatar_00",
             ],
         );
         if let Some(p01) = &playing_01 {
-            bake_layer_masks(p01, &["L_Playing_character", "L_SkillData", "L_Playing_Avatar"]);
+            bake_layer_masks(p01, &["L_Playing_character", "L_SkillData", "L_Playing_Avatar", "L_Common_Avatar_00"]);
         }
         if let Some(pd) = &player_data {
             bake_layer_masks(pd, &["L_Playing_player", "L_CHU_UI_Common_Rating_00"]);
@@ -625,7 +627,11 @@ impl ChunithmSurfRideHud {
                 );
             }
 
+        let in_clear_celebration = state.song_finish_age.is_some_and(|a| a < phase1_dur)
+            && (state.is_all_justice || state.is_full_combo);
+
         if !in_result
+            && !in_clear_celebration
             && state.show_avatar
             && let Some(p01) = &self.playing_01
             && let Some((scene, layer)) = p01.find_layer("L_Playing_Avatar")
@@ -635,9 +641,7 @@ impl ChunithmSurfRideHud {
             let miss_max_f = av_layer.map_or(60.0, |l| anim_max_frame(l, "017_Miss_00").max(1.0));
             let miss_dur = miss_max_f / 60.0;
             let (avatar_motion, avatar_frame) = if let Some(finish_age) = state.song_finish_age {
-                let anim = if state.is_all_justice_critical {
-                    "034_Play_08"
-                } else if state.is_all_justice {
+                let anim = if state.is_all_justice {
                     "026_AJ_00"
                 } else if state.is_full_combo {
                     "027_FC_00"
@@ -687,7 +691,10 @@ impl ChunithmSurfRideHud {
                 (anim, frame)
             };
             ov.ref_anims.insert("LINK_ref_Avatar".into(), (avatar_motion.into(), avatar_frame));
-            let (wrapper_anim, wrapper_frame) = if state.playing && state.song_time < 0.0 && state.song_time >= -2.2 {
+            let (wrapper_anim, wrapper_frame) = if let Some(finish_age) = state.song_finish_age {
+                let max_f = anim_max_frame(layer, "A_Avatar_out").max(80.0);
+                ("A_Avatar_out", (finish_age * 60.0).min(max_f))
+            } else if state.playing && state.song_time < 0.0 && state.song_time >= -2.2 {
                 let max_f = anim_max_frame(layer, "A_Avatar_in").max(35.0);
                 ("A_Avatar_in", ((state.song_time + 2.2) * 60.0).min(max_f))
             } else {
@@ -822,20 +829,24 @@ impl ChunithmSurfRideHud {
             && (state.is_all_justice || state.is_full_combo)
             && let Some((scene, layer)) = self.playing_00.find_layer("L_Playing_clear")
         {
-            let ov = SurfRideOverrides::default();
-            let anim = if state.is_all_justice {
-                "A_perfect_action"
+            let mut ov = SurfRideOverrides::default();
+            let (anim, av_motion) = if state.is_all_justice {
+                ("A_perfect_action", "026_AJ_00")
             } else {
-                "A_fullcombo_action"
+                ("A_fullcombo_action", "027_FC_00")
             };
-            let max_f = anim_max_frame(layer, anim).max(120.0);
+            let clear_frame = (finish_age * 60.0).min(anim_max_frame(layer, anim).max(120.0));
+            ov.ref_anims.insert("LINK_ref_Avatar_00".into(), (av_motion.into(), (finish_age * 60.0).max(0.0)));
+            if !state.show_avatar {
+                ov.visible.insert("Avatar_POS_head".into(), false);
+            }
             render_layer(
                 fb,
                 &self.playing_00,
                 [scene.width, scene.height],
                 layer,
                 Some(anim),
-                (finish_age * 60.0).min(max_f),
+                clear_frame,
                 viewport,
                 self,
                 &ov,
