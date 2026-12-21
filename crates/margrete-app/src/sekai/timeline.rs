@@ -94,9 +94,9 @@ pub(crate) struct Marks {
     /// Resolved level.
     pub scene: Rc<Scene>,
     /// Timescale changes of every group.
-    pub scales: Vec<ScaleMark>,
+    pub scales: Rc<Vec<ScaleMark>>,
     /// Camera keys: entity index and beat.
-    pub cameras: Vec<(usize, f64)>,
+    pub cameras: Rc<Vec<(usize, f64)>>,
     /// Pixel mapping.
     pub grid: Grid,
     /// Selected entity indices.
@@ -301,7 +301,7 @@ fn paint_events(p: &mut Painter<'_, '_>, marks: &Marks, r: f64) {
         p.text(label, left + EVENT_LABEL_WIDTH, y, bgr(palette::SCROLL_SPEED), true);
         p.rect(r, y, right, y + 1.0, bgr(palette::SCROLL_SPEED));
     }
-    for &(c, beat) in &marks.cameras {
+    for &(c, beat) in marks.cameras.iter() {
         if !visible(beat) {
             continue;
         }

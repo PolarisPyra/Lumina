@@ -10,6 +10,7 @@
 mod document;
 mod form;
 mod grid;
+mod hud;
 mod inspector;
 mod library;
 mod preview;

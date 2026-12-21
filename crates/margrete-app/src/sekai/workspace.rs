@@ -29,10 +29,15 @@ use margrete_sekai::kinds::{Action, NoteType, Role};
 use super::document::Document;
 use super::form::{Form, Target};
 use super::grid::{Grid, snap_beat, snap_lane};
+use super::hud::ScoreTable;
 use super::library::{self, Add};
 use super::timeline::{self, Ghost, Marks, ScaleMark, measure_at, trim};
 use super::{is_level, preview};
 use crate::i18n;
+use crate::shell::FrameClock;
+
+const PLAYBACK_TIMER_INTERVAL: Duration = Duration::from_micros(8_333);
+const VSYNC_GRACE: Duration = Duration::from_millis(60);
 
 /// Snap divisions per measure of 4/4 the Division selector offers.
 pub(crate) const DIVISIONS: [u32; 9] = [4, 8, 12, 16, 24, 32, 48, 64, 192];
@@ -138,22 +143,29 @@ enum Drag {
     Scrub,
 }
 
-/// Running playback.
 struct Play {
     started: Instant,
-    /// Level time playback started from.
     from: f64,
-    /// Hit times still to sound, ascending.
+    frame_clock: FrameClock,
+    last_vsync: Option<Instant>,
+    time: f64,
     taps: Vec<f64>,
     next: usize,
-    /// Starts the music late when it begins after the playhead.
     _music: Option<Task<()>>,
+    _timer: Task<()>,
 }
 
 impl Play {
-    fn now(&self) -> f64 {
+    fn real_now(&self) -> f64 {
         self.from + self.started.elapsed().as_secs_f64()
     }
+}
+
+struct CachedMarks {
+    revision: u64,
+    scales: Rc<Vec<ScaleMark>>,
+    cameras: Rc<Vec<(usize, f64)>>,
+    scores: Rc<ScoreTable>,
 }
 
 /// The Project SEKAI editor: its level and the editing state of its timeline.
@@ -186,6 +198,7 @@ pub(crate) struct Workspace {
     speed: f64,
     status: SharedString,
     form: Option<Form>,
+    marks_cache: Option<CachedMarks>,
 }
 
 impl Focusable for Workspace {
@@ -198,6 +211,18 @@ impl Workspace {
     /// A workspace on the level at `path`, or on a new level.
     pub(crate) fn new(path: Option<&Path>, cx: &mut Context<'_, Self>) -> Self {
         cx.background_spawn(async { super::skin::preload() }).detach();
+        let prewarm = cx
+            .background_executor()
+            .spawn(async move { Engine::open(Volumes { music: 0.8, tap: 0.6, metronome: 0.5 }) });
+        cx.spawn(async move |this, cx| {
+            let engine = prewarm.await;
+            let _ = this.update(cx, |this, _| {
+                if this.engine.is_none() {
+                    this.engine = Some(engine);
+                }
+            });
+        })
+        .detach();
         let mut status = SharedString::from("New level");
         let doc = match path.map(Document::open) {
             Some(Ok(doc)) => {
@@ -233,6 +258,7 @@ impl Workspace {
             speed: DEFAULT_SPEED,
             status,
             form: None,
+            marks_cache: None,
         }
     }
 
@@ -578,7 +604,26 @@ impl Workspace {
         } else {
             self.engine();
         }
-        self.play = Some(Play { started: Instant::now(), from, taps, next: 0, _music: music });
+        let timer = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PLAYBACK_TIMER_INTERVAL).await;
+                let keep_going = this.update(cx, Self::advance_timer).unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        });
+        self.play = Some(Play {
+            started: Instant::now(),
+            from,
+            frame_clock: FrameClock::new(0.0),
+            last_vsync: None,
+            time: from,
+            taps,
+            next: 0,
+            _music: music,
+            _timer: timer,
+        });
         self.selection.clear();
         cx.notify();
     }
@@ -593,12 +638,47 @@ impl Workspace {
         }
     }
 
+    fn advance_timer(&mut self, cx: &mut Context<'_, Self>) -> bool {
+        let Some(play) = &mut self.play else { return false };
+        let vsync_driving = play.last_vsync.is_some_and(|t| t.elapsed() < VSYNC_GRACE);
+        let real = play.real_now();
+        let mut crossed = false;
+        while play.taps.get(play.next).is_some_and(|&t| t <= real) {
+            play.next += 1;
+            crossed = true;
+        }
+        if !vsync_driving {
+            play.time = real.max(play.time);
+        }
+        let shown = play.time;
+        if crossed && let Some(engine) = &self.engine {
+            engine.tap();
+        }
+        let scene = self.doc.scene();
+        if real > scene.end_time() + TAIL {
+            self.stop(cx);
+            return false;
+        }
+        if !vsync_driving {
+            self.cursor = scene.tempo.beat(shown);
+            let span = self.visible_beats();
+            self.bottom = self.cursor - span * FOLLOW;
+            cx.notify();
+        }
+        true
+    }
+
     /// Advances playback to now: sounds crossed notes, moves the playhead, follows it.
     fn advance(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         let Some(play) = &mut self.play else { return };
-        let now = play.now();
+        let now_instant = Instant::now();
+        play.last_vsync = Some(now_instant);
+        let elapsed = now_instant.duration_since(play.started).as_secs_f64();
+        let real = play.from + elapsed;
+        let shown = (play.from + play.frame_clock.tick(elapsed)).max(play.time);
+        play.time = shown;
         let mut crossed = false;
-        while play.taps.get(play.next).is_some_and(|&t| t <= now) {
+        while play.taps.get(play.next).is_some_and(|&t| t <= real) {
             play.next += 1;
             crossed = true;
         }
@@ -606,8 +686,8 @@ impl Workspace {
             engine.tap();
         }
         let scene = self.doc.scene();
-        self.cursor = scene.tempo.beat(now);
-        if now > scene.end_time() + TAIL {
+        self.cursor = scene.tempo.beat(shown);
+        if real > scene.end_time() + TAIL {
             self.stop(cx);
             return;
         }
@@ -618,7 +698,7 @@ impl Workspace {
 
     /// Level time the preview shows.
     fn preview_time(&self) -> f64 {
-        self.play.as_ref().map_or_else(|| self.doc.scene().tempo.time(self.cursor), Play::now)
+        self.play.as_ref().map_or_else(|| self.doc.scene().tempo.time(self.cursor), |play| play.time)
     }
 
     // The timeline.
@@ -1098,6 +1178,36 @@ impl Workspace {
     /// shell calls it before it draws the editor.
     pub(crate) fn prepare(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.advance(window, cx);
+        if self.marks_cache.as_ref().is_none_or(|c| c.revision != self.revision) {
+            let scene = self.doc.scene();
+            let entities = self.doc.chart().entities();
+            let many = scene.groups.len() > 1;
+            let mut scales: Vec<ScaleMark> = scene
+                .groups
+                .iter()
+                .enumerate()
+                .flat_map(|(g, group)| group.changes.iter().map(move |&c| (g, c)))
+                .filter_map(|(g, c)| {
+                    let e = entities.get(c)?;
+                    let scale = e.num_or("#TIMESCALE", 1.0);
+                    let label = if many { format!("G{} {scale:.3}", g + 1) } else { format!("{scale:.3}") };
+                    Some(ScaleMark { entity: c, beat: e.num_or("#BEAT", 0.0), label })
+                })
+                .collect();
+            scales.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+            let cameras = scene
+                .camera_entities
+                .iter()
+                .map(|&c| (c, entities.get(c).map_or(0.0, |e| e.num_or("#BEAT", 0.0))))
+                .collect();
+            let scores = Rc::new(ScoreTable::build(scene));
+            self.marks_cache = Some(CachedMarks {
+                revision: self.revision,
+                scales: Rc::new(scales),
+                cameras: Rc::new(cameras),
+                scores,
+            });
+        }
         let target = self.target();
         if self.form.as_ref().is_none_or(|f| f.key() != (target, self.revision)) {
             let scene = Rc::clone(self.doc.scene());
@@ -1108,26 +1218,10 @@ impl Workspace {
     /// The timeline, which takes the chart slot of the main window.
     pub(crate) fn timeline(&self, cx: &mut Context<'_, Self>) -> AnyElement {
         let scene = Rc::clone(self.doc.scene());
-        let entities = self.doc.chart().entities();
-        let many = scene.groups.len() > 1;
-        let mut scales: Vec<ScaleMark> = scene
-            .groups
-            .iter()
-            .enumerate()
-            .flat_map(|(g, group)| group.changes.iter().map(move |&c| (g, c)))
-            .filter_map(|(g, c)| {
-                let e = entities.get(c)?;
-                let scale = e.num_or("#TIMESCALE", 1.0);
-                let label = if many { format!("G{} {scale:.3}", g + 1) } else { format!("{scale:.3}") };
-                Some(ScaleMark { entity: c, beat: e.num_or("#BEAT", 0.0), label })
-            })
-            .collect();
-        scales.sort_by(|a, b| a.beat.total_cmp(&b.beat));
-        let cameras = scene
-            .camera_entities
-            .iter()
-            .map(|&c| (c, entities.get(c).map_or(0.0, |e| e.num_or("#BEAT", 0.0))))
-            .collect();
+        let (scales, cameras) = self
+            .marks_cache
+            .as_ref()
+            .map_or_else(|| (Rc::new(Vec::new()), Rc::new(Vec::new())), |c| (Rc::clone(&c.scales), Rc::clone(&c.cameras)));
         let (bottom, beat_px) = (self.bottom, self.beat_px);
         let parts = Marks {
             scene,
@@ -1181,13 +1275,17 @@ impl Workspace {
     /// The Preview pane: the playfield in perspective at the playhead, filling the pane.
     pub(crate) fn preview(&self) -> AnyElement {
         let scene = Rc::clone(self.doc.scene());
+        let scores = self
+            .marks_cache
+            .as_ref()
+            .map_or_else(|| Rc::new(ScoreTable::build(&scene)), |c| Rc::clone(&c.scores));
         let (time, speed) = (self.preview_time(), self.speed);
         let backdrop: Hsla = gpui::rgb(0x07_070a).into();
         canvas(
             |_, _, _| (),
             move |bounds, (), window, _| {
                 window.paint_quad(fill(bounds, backdrop));
-                preview::paint(umiguri::render::fit_16_9(bounds), &scene, time, speed, window);
+                preview::paint(umiguri::render::fit_16_9(bounds), &scene, &scores, time, speed, window);
             },
         )
         .size_full()

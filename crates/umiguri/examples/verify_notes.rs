@@ -6,6 +6,7 @@
 //! Records deterministic 1280x720 meshes (vertex/draw stats per scene) across all note types and lifecycle stages,
 //! then runs a 120-frame dense multi-Air stress benchmark at 1280x720.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -16,8 +17,8 @@ use margrete_model::{
 use umiguri::raster::Framebuffer;
 use umiguri::render::{ChartMeta, render_3d_scene};
 use umiguri::{
-    CompiledChart, FieldBgTheme, FieldLineColor, FieldLines, GameEngine, InputState, Texture,
-    UmiguriSettings,
+    CompiledChart, FieldBgTheme, FieldLineColor, FieldLines, GameEngine, InputState, SkinMode,
+    Texture, UmiguriSettings,
 };
 
 const WIDTH: u32 = 1280;
@@ -227,6 +228,34 @@ fn push_section_d_staggered_air_holds(chart: &mut Chart) {
 }
 
 /// Builds a comprehensive deterministic test chart at 120 BPM (480 ticks = 0.5s, 1920 ticks = 2.0s).
+/// One ExTAP per direction, one second apart from 1.0s (lane 6, width 4), plus a width 16 UP at 9.0s.
+fn build_extap_lab() -> Chart {
+    let mut chart = Chart::default();
+    let dirs = [
+        Direction::Up,
+        Direction::Down,
+        Direction::Center,
+        Direction::Left,
+        Direction::Right,
+        Direction::RotateLeft,
+        Direction::RotateRight,
+        Direction::InOut,
+    ];
+    for (i, dir) in dirs.into_iter().enumerate() {
+        let tick = 960 * (1 + i32::try_from(i).unwrap_or(0));
+        let mut n = mk_note(NoteKind::ExTap, LongAttr::None, tick, 6, 4);
+        n.direction = dir;
+        chart.notes.push(n);
+    }
+    let mut wide = mk_note(NoteKind::ExTap, LongAttr::None, 960 * 9, 0, 16);
+    wide.direction = Direction::Up;
+    chart.notes.push(wide);
+    let mut narrow = mk_note(NoteKind::ExTap, LongAttr::None, 960 * 10, 2, 1);
+    narrow.direction = Direction::Up;
+    chart.notes.push(narrow);
+    chart
+}
+
 fn build_showcase_chart() -> Chart {
     let mut chart = Chart::default();
     chart.meta.difficulty = Difficulty::Master;
@@ -410,7 +439,8 @@ fn build_stress_chart() -> Chart {
 }
 
 /// Writes the recorded mesh's vertex and draw counts next to `path` (the scene is drawn by the GPU,
-/// so there are no CPU pixels to save).
+/// so there are no CPU pixels to save). Also rasterizes the recorded mesh to a PNG preview so the
+/// HUD and note layout can be checked by eye.
 fn save_fb_png(fb: &Framebuffer, path: &Path) {
     let mesh = fb.mesh();
     let textured = mesh.draws.iter().filter(|d| d.texture.is_some()).count();
@@ -422,6 +452,232 @@ fn save_fb_png(fb: &Framebuffer, path: &Path) {
         mesh.draws.len()
     );
     std::fs::write(path.with_extension("txt"), stats).expect("failed to write mesh stats");
+    rasterize_mesh_png(mesh, fb.width, fb.height, &path.with_extension("png"));
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn png_chunk(kind: [u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 12);
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(&kind);
+    out.extend_from_slice(data);
+    let mut crc_input = Vec::with_capacity(kind.len() + data.len());
+    crc_input.extend_from_slice(&kind);
+    crc_input.extend_from_slice(data);
+    out.extend_from_slice(crc32(&crc_input).to_be_bytes().as_slice());
+    out
+}
+
+/// Rasterizes a recorded mesh (clip-space triangles, nearest texel sampling, alpha blending)
+/// into a PNG preview at the mesh's resolution.
+#[expect(
+    clippy::too_many_lines,
+    clippy::cast_precision_loss,
+    clippy::many_single_char_names,
+    reason = "single-pass software rasterizer for the preview harness; preview resolution fits f32 exactly"
+)]
+fn rasterize_mesh_png(mesh: &gpui::MeshData, width: u32, height: u32, path: &Path) {
+    let w = width as usize;
+    let h = height as usize;
+    let mut buf = vec![0u8; w * h * 4];
+    let mut zbuf = vec![0.0_f32; w * h];
+    // Pre-decode each texture's base level once.
+    let mut tex_cache: Vec<(u64, usize, usize, Vec<[u8; 4]>)> = Vec::new();
+    for d in &mesh.draws {
+        let tex_info = d.texture.as_ref().map(|tex| {
+            let key = tex.id();
+            let idx = if let Some(i) = tex_cache.iter().position(|(k, _, _, _)| *k == key) {
+                i
+            } else {
+                let mips = tex.load();
+                let m = &mips[0];
+                let px: Vec<[u8; 4]> =
+                    m.rgba.as_chunks::<4>().0.iter().map(|c| [c[0], c[1], c[2], c[3]]).collect();
+                tex_cache.push((key, tex.width as usize, tex.height as usize, px));
+                tex_cache.len() - 1
+            };
+            idx
+        });
+        let additive = d.blend.is_additive();
+        let multiply = d.blend.is_multiply();
+        let depth_test = d.blend.uses_depth();
+        let depth_write = d.blend.writes_depth();
+        let rep_u = matches!(d.wrap[0], gpui::MeshWrap::Repeat);
+        let rep_v = matches!(d.wrap[1], gpui::MeshWrap::Repeat);
+        let end = (d.first + d.count) as usize;
+        let mut vi = d.first as usize;
+        // Field-line vertices describe a padded bounding box, not textured triangles.
+        if d.shade == gpui::MeshShade::FieldLine && let Some(index) = tex_info {
+            let (_, tw, th, pixels) = &tex_cache[index];
+            for quad in mesh.vertices[vi..end].chunks_exact(6) {
+                let [top, dy, fl, fr] = quad[0].aa;
+                let [nl, nr, far, near] = quad[0].extra;
+                for y in 0..h {
+                    let t = ((y as f32 + 0.5) / height as f32 - top) / dy;
+                    if !(0.0..=1.0).contains(&t) { continue; }
+                    let v = near * t / (far * (1.0 - t) + near * t);
+                    let row = ((v * *th as f32) as usize).min(th - 1);
+                    let l = (fl + (nl - fl) * t) * width as f32;
+                    let r = (fr + (nr - fr) * t) * width as f32;
+                    let center = (l + r) * 0.5;
+                    let span = (r - l).abs();
+                    let radius = (span * 0.5).max(0.65);
+                    let weight = (span / (2.0 * radius)).clamp(0.22, 1.0);
+                    for x in (center - radius) as usize..w.min((center + radius).ceil() as usize) {
+                        let px = x as f32;
+                        let coverage = (px + 1.0).min(center + radius) - px.max(center - radius);
+                        let u = if span < 1.5 { 0.5 } else { (px + 0.5 - l) / span };
+                        let color = pixels[row * tw + ((u * *tw as f32) as usize).min(tw - 1)];
+                        let alpha = coverage * weight * f32::from(color[3]) / 255.0;
+                        let i = (y * w + x) * 4;
+                        for c in 0..3 {
+                            buf[i+c] = (f32::from(buf[i+c]) * (1.0-alpha) + f32::from(color[c]) * alpha) as u8;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        while vi + 2 < end {
+            let tri = [vi, vi + 1, vi + 2];
+            vi += 3;
+            let mut corners: Option<[([f32; 2], [f32; 2], [f32; 4], f32, f32); 3]> = None;
+            for slot in 0..3usize {
+                let v = &mesh.vertices[tri[slot]];
+                let ww = v.pos[3];
+                if ww <= 0.0 {
+                    corners = None;
+                    break;
+                }
+                let inv_w = 1.0 / ww;
+                let sx = (v.pos[0] * inv_w * 0.5 + 0.5) * width as f32;
+                let sy = (1.0 - (v.pos[1] * inv_w * 0.5 + 0.5)) * height as f32;
+                let rz = (0.5 - 0.499 * (v.pos[2] * inv_w)).clamp(0.001, 0.999);
+                let corner = ([sx, sy], [v.uv[0], v.uv[1]], v.color, inv_w, rz);
+                if let Some(c) = &mut corners {
+                    c[slot] = corner;
+                } else {
+                    corners = Some([corner, corner, corner]);
+                }
+            }
+            let Some(c) = corners else { continue };
+            let min_x = c.iter().map(|p| p.0[0]).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
+            let max_x = c.iter().map(|p| p.0[0]).fold(f32::MIN, f32::max).ceil().min(width as f32) as usize;
+            let min_y = c.iter().map(|p| p.0[1]).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
+            let max_y = c.iter().map(|p| p.0[1]).fold(f32::MIN, f32::max).ceil().min(height as f32) as usize;
+            let edge = |a: [f32; 2], b: [f32; 2], p: [f32; 2]| {
+                (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+            };
+            let denom = edge(c[0].0, c[1].0, c[2].0);
+            if denom.abs() < 1e-9 {
+                continue;
+            }
+            for py in min_y..max_y {
+                for pxx in min_x..max_x {
+                    let center = [pxx as f32 + 0.5, py as f32 + 0.5];
+                    let d0 = edge(c[0].0, c[1].0, center);
+                    let d1 = edge(c[1].0, c[2].0, center);
+                    let d2 = edge(c[2].0, c[0].0, center);
+                    let inside = (d0 >= 0.0 && d1 >= 0.0 && d2 >= 0.0) || (d0 <= 0.0 && d1 <= 0.0 && d2 <= 0.0);
+                    if !inside {
+                        continue;
+                    }
+                    let l0 = edge(c[1].0, c[2].0, center) / denom;
+                    let l1 = edge(c[2].0, c[0].0, center) / denom;
+                    let l2 = 1.0 - l0 - l1;
+                    let w_sum = l0 * c[0].3 + l1 * c[1].3 + l2 * c[2].3;
+                    let (b0, b1, b2) = if w_sum > 1e-8 {
+                        (l0 * c[0].3 / w_sum, l1 * c[1].3 / w_sum, l2 * c[2].3 / w_sum)
+                    } else {
+                        (l0, l1, l2)
+                    };
+                    let rz = l0 * c[0].4 + l1 * c[1].4 + l2 * c[2].4;
+                    let z_idx = py * w + pxx;
+                    if depth_test && rz <= zbuf[z_idx] {
+                        continue;
+                    }
+                    let vr = (b0 * c[0].2[0] + b1 * c[1].2[0] + b2 * c[2].2[0]).clamp(0.0, 2.5);
+                    let vg = (b0 * c[0].2[1] + b1 * c[1].2[1] + b2 * c[2].2[1]).clamp(0.0, 2.5);
+                    let vb = (b0 * c[0].2[2] + b1 * c[1].2[2] + b2 * c[2].2[2]).clamp(0.0, 2.5);
+                    let va = (b0 * c[0].2[3] + b1 * c[1].2[3] + b2 * c[2].2[3]).clamp(0.0, 2.0);
+                    let (sr, sg, sb, alpha) = if let Some(idx) = tex_info {
+                        let (_, tw, th, ref px) = tex_cache[idx];
+                        let mut u = b0 * c[0].1[0] + b1 * c[1].1[0] + b2 * c[2].1[0];
+                        let mut v = b0 * c[0].1[1] + b1 * c[1].1[1] + b2 * c[2].1[1];
+                        if rep_u {
+                            u = u.rem_euclid(1.0);
+                        }
+                        if rep_v {
+                            v = v.rem_euclid(1.0);
+                        }
+                        let tx = (u * tw as f32).floor().clamp(0.0, tw as f32 - 1.0) as usize;
+                        let ty = (v * th as f32).floor().clamp(0.0, th as f32 - 1.0) as usize;
+                        let [r, g, b, a] = px[ty * tw + tx];
+                        (
+                            (f32::from(r) * vr).min(255.0),
+                            (f32::from(g) * vg).min(255.0),
+                            (f32::from(b) * vb).min(255.0),
+                            ((f32::from(a) / 255.0) * va).min(1.0),
+                        )
+                    } else {
+                        ((vr * 255.0).min(255.0), (vg * 255.0).min(255.0), (vb * 255.0).min(255.0), va.min(1.0))
+                    };
+                    if alpha <= 0.003 {
+                        continue;
+                    }
+                    if depth_write {
+                        zbuf[z_idx] = rz;
+                    }
+                    let o = (py * w + pxx) * 4;
+                    if multiply {
+                        buf[o] = (f32::from(buf[o]) * (sr / 255.0)).clamp(0.0, 255.0).round() as u8;
+                        buf[o + 1] = (f32::from(buf[o + 1]) * (sg / 255.0)).clamp(0.0, 255.0).round() as u8;
+                        buf[o + 2] = (f32::from(buf[o + 2]) * (sb / 255.0)).clamp(0.0, 255.0).round() as u8;
+                        buf[o + 3] = 255;
+                    } else if additive {
+                        buf[o] = (f32::from(buf[o]) + sr * alpha).min(255.0).round() as u8;
+                        buf[o + 1] = (f32::from(buf[o + 1]) + sg * alpha).min(255.0).round() as u8;
+                        buf[o + 2] = (f32::from(buf[o + 2]) + sb * alpha).min(255.0).round() as u8;
+                        buf[o + 3] = 255;
+                    } else {
+                        buf[o] = (sr * alpha + f32::from(buf[o]) * (1.0 - alpha)).clamp(0.0, 255.0).round() as u8;
+                        buf[o + 1] = (sg * alpha + f32::from(buf[o + 1]) * (1.0 - alpha)).clamp(0.0, 255.0).round() as u8;
+                        buf[o + 2] = (sb * alpha + f32::from(buf[o + 2]) * (1.0 - alpha)).clamp(0.0, 255.0).round() as u8;
+                        buf[o + 3] = 255;
+                    }
+                }
+            }
+        }
+    }
+    let mut raw = Vec::with_capacity(h * (w * 4 + 1));
+    for row in buf.chunks(w * 4) {
+        raw.push(0);
+        raw.extend_from_slice(row);
+    }
+    let mut png = Vec::new();
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    png.extend_from_slice(&png_chunk(*b"IHDR", &ihdr));
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(&raw).expect("flate");
+    let z = enc.finish().expect("flate finish");
+    png.extend_from_slice(&png_chunk(*b"IDAT", &z));
+    png.extend_from_slice(&png_chunk(*b"IEND", &[]));
+    std::fs::write(path, png).expect("failed to write preview png");
 }
 
 fn step_engine_to(
@@ -655,6 +911,22 @@ fn capture_parity_scenes(showcase: &CompiledChart, input: &InputState, out_dir: 
         seek_path.display()
     );
 
+    // 15b: CHUNITHM HUD counter check — mid-combo (CHAIN digits) and score digits.
+    let hud_path = out_dir.join("15b_hud_chunithm_counters.png");
+    {
+        let mut hud_engine = GameEngine::new(showcase);
+        hud_engine.seek(showcase, 3.20);
+        let mut hud_fb = Framebuffer::new(WIDTH, HEIGHT);
+        render_3d_scene(&mut hud_fb, showcase, &seek_meta, &hud_engine, input, &seek_settings);
+        save_fb_png(&hud_fb, &hud_path);
+        println!(
+            "Screenshot: {} | CHUNITHM COMBO/CHAIN + SCORE counters (combo={}, score={})",
+            hud_path.display(),
+            hud_engine.summary.combo,
+            hud_engine.display_score_u32()
+        );
+    }
+
     // 16: Upgraded Air Hit VFX showcase (AirUp aurora/orbs + AirAction feedback/end rays + AirCrush shards)
     let mut vfx_chart = Chart::default();
     vfx_chart.meta.difficulty = Difficulty::Master;
@@ -816,13 +1088,137 @@ fn capture_air_shape_presets(input: &InputState, out_dir: &Path) {
     }
 }
 
+fn capture_all_chunithm_stages(
+    showcase: &CompiledChart,
+    meta: &ChartMeta,
+    input: &InputState,
+    chunithm_dir: &str,
+    out_dir: &Path,
+) {
+    let mut fb = Framebuffer::new(WIDTH, HEIGHT);
+
+    // 0: Pure default UMIGURI skin (no CHUNITHM assets).
+    {
+        let settings = UmiguriSettings {
+            skin_mode: SkinMode::Umiguri,
+            auto_play: true,
+            scroll_speed: 650,
+            ..UmiguriSettings::default()
+        };
+        let mut engine = GameEngine::new(showcase);
+        step_engine_to(&mut engine, showcase, 3.20, input, &settings);
+        render_3d_scene(&mut fb, showcase, meta, &engine, input, &settings);
+        let path = out_dir.join("00_umiguri_default.png");
+        save_fb_png(&fb, &path);
+        println!("Skin screenshot: {}", path.display());
+    }
+
+    // External CHUNITHM skins loaded from `chunithm_dir`.
+    let cases = [
+        ("01_chunithm_zunda_t0.png", "stage027001", "frame00000005", "namePlate00010338", "trophy010925", "trophy010905", "chara025270", "unlimited", FieldLines::Div8, 0.05),
+        ("02_chunithm_zunda_mid.png", "stage027001", "frame00000005", "namePlate00010338", "trophy010925", "trophy010905", "chara025270", "unlimited", FieldLines::Div8, 3.20),
+        ("03_chunithm_mate_t0.png", "stage000012", "frame00000005", "namePlate00030007", "", "", "chara000000", "boost", FieldLines::Div4, 0.05),
+        ("04_chunithm_mate_t25.png", "stage000012", "frame00000005", "namePlate00030007", "", "", "chara000000", "boost", FieldLines::Div4, 2.50),
+        ("05_chunithm_stage000001.png", "stage000001", "frame00000001", "namePlate00030005", "", "", "chara000020", "brave", FieldLines::Div4, 3.20),
+        ("06_chunithm_notes_approach.png", "stage000001", "frame00000001", "namePlate00030005", "", "", "chara000020", "brave", FieldLines::Div4, 1.12),
+        ("07_chunithm_hit_vfx.png", "stage027001", "frame00000005", "namePlate00010338", "trophy010925", "trophy010905", "chara025270", "unlimited", FieldLines::Div8, 1.32),
+    ];
+    let pack = umiguri::chunithm_fs::get_or_load_pack(chunithm_dir)
+        .expect("Pass a valid game folder with --chunithm-dir");
+    assert!(pack.hud().is_some(), "External HUD failed to load");
+    if let Ok(sweep) = std::env::var("LUMINA_SWEEP_STAGE") {
+        let sweep_dir = out_dir.join("sweep");
+        let _ = std::fs::create_dir_all(&sweep_dir);
+        let step: f64 = std::env::var("LUMINA_SWEEP_STEP").ok().and_then(|s| s.parse().ok()).unwrap_or(0.5);
+        let count: u32 = std::env::var("LUMINA_SWEEP_COUNT").ok().and_then(|s| s.parse().ok()).unwrap_or(14);
+        for i in 0..count {
+            let start: f64 = std::env::var("LUMINA_SWEEP_START").ok().and_then(|s| s.parse().ok()).unwrap_or(0.05);
+            let ts = start + f64::from(i) * step;
+            let settings = UmiguriSettings {
+                skin_mode: SkinMode::ChunithmData,
+                chunithm_data_dir: chunithm_dir.to_owned(),
+                auto_play: true,
+                scroll_speed: 650,
+                field_lines: FieldLines::Div4,
+                stage_id: sweep.clone(),
+                frame_id: "frame00000005".to_owned(),
+                character_id: "chara000000".to_owned(),
+                acro_vfx_enabled: true,
+                field_info: match std::env::var("LUMINA_FIELD_INFO").as_deref() {
+                    Ok("score") => umiguri::settings::FieldInfo::ScorePlus,
+                    Ok("score-") => umiguri::settings::FieldInfo::ScoreMinus,
+                    Ok("border") => umiguri::settings::FieldInfo::BorderSSS,
+                    _ => UmiguriSettings::default().field_info,
+                },
+                ..UmiguriSettings::default()
+            };
+            let mut engine = GameEngine::new(showcase);
+            step_engine_to(&mut engine, showcase, ts, input, &settings);
+            render_3d_scene(&mut fb, showcase, meta, &engine, input, &settings);
+            let path = sweep_dir.join(format!("{sweep}_{i:02}.png"));
+            save_fb_png(&fb, &path);
+            println!("sweep {} t={ts:.2}", path.display());
+        }
+        return;
+    }
+    for (filename, stage_id, frame_id, plate_id, trophy1, trophy2, chara_id, skill_id, lines, ts) in cases {
+        assert!(pack.catalog.stages.iter().any(|s| s.id == stage_id), "Missing {stage_id}");
+        assert!(pack.load_stage(stage_id).is_some(), "Could not parse {stage_id}");
+        let settings = UmiguriSettings {
+            skin_mode: SkinMode::ChunithmData,
+            chunithm_data_dir: chunithm_dir.to_owned(),
+            auto_play: true,
+            scroll_speed: 650,
+            field_lines: lines,
+            stage_id: stage_id.to_owned(),
+            frame_id: frame_id.to_owned(),
+            nameplate_id: plate_id.to_owned(),
+            trophy_primary_id: trophy1.to_owned(),
+            trophy_secondary_id: trophy2.to_owned(),
+            character_id: chara_id.to_owned(),
+            skill_id: skill_id.to_owned(),
+            acro_vfx_enabled: true,
+            ..UmiguriSettings::default()
+        };
+        let mut engine = GameEngine::new(showcase);
+        step_engine_to(&mut engine, showcase, ts, input, &settings);
+        render_3d_scene(&mut fb, showcase, meta, &engine, input, &settings);
+        let path = out_dir.join(filename);
+        save_fb_png(&fb, &path);
+        println!(
+            "CHUNITHM screenshot: {} (t={:.2}s, combo={}, score={})",
+            path.display(),
+            ts,
+            engine.summary.combo,
+            engine.display_score_u32()
+        );
+    }
+}
+
 fn main() {
-    let out_dir = std::env::args()
-        .nth(1)
-        .map_or_else(|| PathBuf::from(DEFAULT_OUT_DIR), PathBuf::from);
+    let args: Vec<String> = std::env::args().collect();
+    let stages_only = args.iter().any(|a| a == "--stages-only");
+    let chunithm_dir = args
+        .windows(2)
+        .find(|w| w[0] == "--chunithm-dir")
+        .map(|w| w[1].clone())
+        .unwrap_or_default();
+    let mut out_dir = PathBuf::from(DEFAULT_OUT_DIR);
+    let mut idx = 1;
+    while idx < args.len() {
+        if args[idx] == "--chunithm-dir" {
+            idx += 2;
+            continue;
+        }
+        if !args[idx].starts_with("--") {
+            out_dir = PathBuf::from(&args[idx]);
+            break;
+        }
+        idx += 1;
+    }
     std::fs::create_dir_all(&out_dir).expect("failed to create output directory");
 
-    let showcase_raw = build_showcase_chart();
+    let showcase_raw = if std::env::var("LUMINA_LAB").as_deref() == Ok("extap") { build_extap_lab() } else { build_showcase_chart() };
     let showcase = CompiledChart::compile(&showcase_raw, false, true);
     let meta = ChartMeta {
         title: showcase_raw.meta.title.clone(),
@@ -830,10 +1226,16 @@ fn main() {
         difficulty: showcase_raw.meta.difficulty,
         level: String::from("14+"),
     };
+    let input = InputState::default();
+
+    if stages_only {
+        capture_all_chunithm_stages(&showcase, &meta, &input, &chunithm_dir, &out_dir);
+        return;
+    }
+
     let settings = UmiguriSettings { auto_play: true, scroll_speed: 600, ..UmiguriSettings::default() };
 
     let mut engine = GameEngine::new(&showcase);
-    let input = InputState::default();
     let mut fb = Framebuffer::new(WIDTH, HEIGHT);
 
     let captures: &[(&str, f64, &str)] = &[

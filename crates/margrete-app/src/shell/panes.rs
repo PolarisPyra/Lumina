@@ -1671,7 +1671,7 @@ impl Shell {
                     .ghost()
                     .small()
                     .icon(IconName::Settings)
-                    .tooltip(i18n::ui("UMIGURI settings", "UMIGURI の設定"))
+                    .tooltip(i18n::ui("Playback settings", "プレイバック設定"))
                     .on_click(cx.listener(|this, _, window, cx| this.open_umiguri_preferences(window, cx))),
             )
             .child(

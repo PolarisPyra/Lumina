@@ -22,7 +22,7 @@ struct MeshParams {
     viewport: vec4<f32>,
     // Texture base size xy, max mip level z.
     tex: vec4<f32>,
-    // x: shade, y: cover flag.
+    // x: shade, y: cover flag, z: 3D depth-test flag.
     mode: vec4<u32>,
 }
 
@@ -53,10 +53,14 @@ fn vs_mesh(v: MeshVertex) -> MeshVarying {
     let ox = 2.0 * params.bounds.x / params.viewport.x - 1.0;
     let sy = 2.0 * params.bounds.w / params.viewport.y;
     let oy = 1.0 - 2.0 * params.bounds.y / params.viewport.y;
+    var z = 0.0;
+    if params.mode.z != 0u {
+        z = clamp(0.5 * p.w - 0.499 * p.z, 0.001 * p.w, 0.999 * p.w);
+    }
     var pos = vec4<f32>(
         p.x * 0.5 * sx + p.w * (0.5 * sx + ox),
         p.y * 0.5 * sy + p.w * (oy - 0.5 * sy),
-        0.0,
+        z,
         p.w,
     );
     if params.mode.x == SHADE_FIELD_LINE || params.mode.x == SHADE_HLINE {
@@ -146,8 +150,8 @@ fn fs_mesh(in: MeshVarying) -> @location(0) vec4<f32> {
     let dv = dpdy(in.uv.y) * size.y;
     let rho = max(abs(du), abs(dv));
     var lod = 0.0;
-    if rho > 1.5 {
-        lod = min(floor(log2(rho)), params.tex.z);
+    if rho > 1.0 {
+        lod = clamp(log2(rho) - 0.25, 0.0, params.tex.z);
     }
     let local = in.position.xy - params.bounds.xy;
 
@@ -157,7 +161,8 @@ fn fs_mesh(in: MeshVarying) -> @location(0) vec4<f32> {
             var uv = in.uv;
             // `extra.x` flags a texel clamp rectangle in `aa` (inclusive texel indices, base level).
             if in.extra.x > 0.5 {
-                uv = clamp(uv, (in.aa.xy + 0.5) / size, (in.aa.zw + 0.5) / size);
+                let half_tex = min(vec2<f32>(0.5 * exp2(lod)), 0.5 * (in.aa.zw - in.aa.xy + 1.0));
+                uv = clamp(uv, (in.aa.xy + half_tex) / size, (in.aa.zw + 1.0 - half_tex) / size);
             }
             let texel = textureSampleLevel(t_mesh, s_mesh, uv, lod);
             let m = clamp(in.color, vec4<f32>(0.0), vec4<f32>(2.5, 2.5, 2.5, 2.0));

@@ -4,7 +4,7 @@ use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use collections::FxHashMap;
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, MeshBlend, MeshMip, MeshShade, MeshTexture,
+    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, MeshMip, MeshShade, MeshTexture,
     MeshVertex, MeshWrap, PaintMesh, PaintedPath, PrimitiveBatch, ScaledPixels, Scene, Size,
     get_gamma_correction_ratios, quad_depth, quad_depth_scale,
 };
@@ -155,6 +155,9 @@ struct MeshResources {
 /// One recorded mesh draw.
 struct MeshCall {
     additive: bool,
+    multiply: bool,
+    depth_test: bool,
+    depth_write: bool,
     params_offset: u32,
     texture: wgpu::BindGroup,
     vertices: Range<u32>,
@@ -284,10 +287,13 @@ struct WgpuPipelines {
     quads: wgpu::RenderPipeline,
     /// Quads with `invert_background()`: `src * (1 - dst)` (margrete invert patch).
     invert_quads: wgpu::RenderPipeline,
-    /// Retained meshes with `MeshBlend::Alpha`, also used for cover draws (margrete mesh patch).
+    /// Retained meshes with `MeshBlend::Alpha` / `AlphaDepthTest`, also used for cover draws (margrete mesh patch).
     mesh_alpha: wgpu::RenderPipeline,
-    /// Retained meshes with `MeshBlend::Additive`.
+    /// Retained meshes with `MeshBlend::AlphaDepthWrite` (3D depth test + write).
+    mesh_alpha_depth_write: wgpu::RenderPipeline,
+    /// Retained meshes with `MeshBlend::Additive` / `AdditiveDepthTest`.
     mesh_additive: wgpu::RenderPipeline,
+    mesh_multiply: wgpu::RenderPipeline,
     opaque_quads: wgpu::RenderPipeline,
     shadows: wgpu::RenderPipeline,
     path_tiles: wgpu::RenderPipeline,
@@ -1217,7 +1223,10 @@ impl WgpuRendererCore {
         ];
         // Both mesh pipelines blend straight-alpha color on the stored surface values and keep
         // the destination alpha, whatever the surface's alpha mode.
-        let mesh_pipeline = |name: &str, dst_factor: wgpu::BlendFactor| {
+        let mesh_pipeline = |name: &str,
+                             src_factor: wgpu::BlendFactor,
+                             dst_factor: wgpu::BlendFactor,
+                             depth_write: bool| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(name),
                 layout: Some(&mesh_layout),
@@ -1238,7 +1247,7 @@ impl WgpuRendererCore {
                         format: surface_format,
                         blend: Some(wgpu::BlendState {
                             color: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::SrcAlpha,
+                                src_factor,
                                 dst_factor,
                                 operation: wgpu::BlendOperation::Add,
                             },
@@ -1256,11 +1265,9 @@ impl WgpuRendererCore {
                     topology: wgpu::PrimitiveTopology::TriangleList,
                     ..Default::default()
                 },
-                // Like every batch but quads, meshes test against the depth that the viewport
-                // pins to their draw order, so later opaque quads still cover them.
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(false),
+                    depth_write_enabled: Some(depth_write),
                     depth_compare: Some(wgpu::CompareFunction::Greater),
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState::default(),
@@ -1270,14 +1277,38 @@ impl WgpuRendererCore {
                 cache: None,
             })
         };
-        let mesh_alpha = mesh_pipeline("mesh_alpha", wgpu::BlendFactor::OneMinusSrcAlpha);
-        let mesh_additive = mesh_pipeline("mesh_additive", wgpu::BlendFactor::One);
+        let mesh_alpha = mesh_pipeline(
+            "mesh_alpha",
+            wgpu::BlendFactor::SrcAlpha,
+            wgpu::BlendFactor::OneMinusSrcAlpha,
+            false,
+        );
+        let mesh_alpha_depth_write = mesh_pipeline(
+            "mesh_alpha_depth_write",
+            wgpu::BlendFactor::SrcAlpha,
+            wgpu::BlendFactor::OneMinusSrcAlpha,
+            true,
+        );
+        let mesh_additive = mesh_pipeline(
+            "mesh_additive",
+            wgpu::BlendFactor::SrcAlpha,
+            wgpu::BlendFactor::One,
+            false,
+        );
+        let mesh_multiply = mesh_pipeline(
+            "mesh_multiply",
+            wgpu::BlendFactor::Dst,
+            wgpu::BlendFactor::Zero,
+            false,
+        );
 
         WgpuPipelines {
             quads,
             invert_quads,
             mesh_alpha,
+            mesh_alpha_depth_write,
             mesh_additive,
+            mesh_multiply,
             opaque_quads,
             shadows,
             path_tiles,
@@ -1853,7 +1884,16 @@ impl WgpuRendererCore {
                         )?;
                     }
                     PrimitiveBatch::Meshes(range) => {
-                        self.draw_meshes(&mesh_frame, range, size, &mut pass);
+                        let prev_depth = (quad_cursor as f32 * depth_scale).min(1.0);
+                        let batch_depth = quad_depth(quad_cursor, depth_scale);
+                        self.draw_meshes(
+                            &mesh_frame,
+                            range,
+                            size,
+                            prev_depth,
+                            batch_depth,
+                            &mut pass,
+                        );
                     }
                     // Surfaces are macOS-only for video playback and are not
                     // implemented by the WGPU renderer.
@@ -2131,7 +2171,11 @@ impl WgpuRendererCore {
                         address_mode_w: wgpu::AddressMode::ClampToEdge,
                         mag_filter: filter,
                         min_filter: filter,
-                        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+                        mipmap_filter: if linear {
+                            wgpu::MipmapFilterMode::Linear
+                        } else {
+                            wgpu::MipmapFilterMode::Nearest
+                        },
                         ..Default::default()
                     })
                 });
@@ -2162,17 +2206,22 @@ impl WgpuRendererCore {
                     MeshShade::FieldLine => 3,
                     MeshShade::HLine => 4,
                 };
+                let depth_test = draw.blend.uses_depth() && !draw.cover;
+                let depth_write = draw.blend.writes_depth() && !draw.cover;
                 let params_offset = params.len() as u64;
                 params.extend_from_slice(bytemuck::bytes_of(&MeshParams {
                     bounds,
                     viewport,
                     tex,
-                    mode: [shade, u32::from(draw.cover), 0, 0],
+                    mode: [shade, u32::from(draw.cover), u32::from(depth_test), 0],
                 }));
                 params.resize((params_offset + params_stride) as usize, 0);
                 let start = base + draw.first;
                 frame.calls.push(MeshCall {
-                    additive: draw.blend == MeshBlend::Additive && !draw.cover,
+                    additive: draw.blend.is_additive() && !draw.cover,
+                    multiply: draw.blend.is_multiply() && !draw.cover,
+                    depth_test,
+                    depth_write,
                     params_offset: params_offset as u32,
                     texture,
                     vertices: start..start + draw.count,
@@ -2259,6 +2308,8 @@ impl WgpuRendererCore {
         frame: &MeshFrame,
         range: Range<usize>,
         size: Size<DevicePixels>,
+        prev_depth: f32,
+        batch_depth: f32,
         pass: &mut wgpu::RenderPass<'_>,
     ) {
         let resources = self.resources();
@@ -2269,7 +2320,10 @@ impl WgpuRendererCore {
         ) else {
             return;
         };
+        let vw = size.width.0 as f32;
+        let vh = size.height.0 as f32;
         let mut scissored = false;
+        let mut depth_viewport = false;
         for plan in plans {
             if plan.calls.is_empty() {
                 continue;
@@ -2281,15 +2335,31 @@ impl WgpuRendererCore {
                 scissored = true;
             }
             for call in &frame.calls[plan.calls.clone()] {
-                pass.set_pipeline(if call.additive {
+                if call.depth_test != depth_viewport {
+                    depth_viewport = call.depth_test;
+                    if depth_viewport {
+                        pass.set_viewport(0.0, 0.0, vw, vh, prev_depth, batch_depth);
+                    } else {
+                        pass.set_viewport(0.0, 0.0, vw, vh, batch_depth, batch_depth);
+                    }
+                }
+                let pipeline = if call.multiply {
+                    &resources.pipelines.mesh_multiply
+                } else if call.additive {
                     &resources.pipelines.mesh_additive
+                } else if call.depth_write {
+                    &resources.pipelines.mesh_alpha_depth_write
                 } else {
                     &resources.pipelines.mesh_alpha
-                });
+                };
+                pass.set_pipeline(pipeline);
                 pass.set_bind_group(1, params_bind_group, &[call.params_offset]);
                 pass.set_bind_group(2, &call.texture, &[]);
                 pass.draw(call.vertices.clone(), 0..1);
             }
+        }
+        if depth_viewport {
+            pass.set_viewport(0.0, 0.0, vw, vh, batch_depth, batch_depth);
         }
         if scissored {
             pass.set_scissor_rect(0, 0, size.width.0 as u32, size.height.0 as u32);

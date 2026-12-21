@@ -27,10 +27,40 @@ pub struct MeshVertex {
 /// How fragments are combined with the target. Destination alpha is always preserved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MeshBlend {
-    /// `src * a + dst * (1 - a)`.
     Alpha,
-    /// `src * a + dst`.
     Additive,
+    /// Multiplicative blending (`dst * src`) without depth testing.
+    Multiply,
+    AlphaDepthWrite,
+    AlphaDepthTest,
+    AdditiveDepthTest,
+    /// Multiplicative blending (`dst * src`) with depth testing.
+    MultiplyDepthTest,
+}
+
+impl MeshBlend {
+    pub const fn is_additive(self) -> bool {
+        matches!(self, Self::Additive | Self::AdditiveDepthTest)
+    }
+
+    /// Returns whether this blend mode uses multiplicative blending.
+    pub const fn is_multiply(self) -> bool {
+        matches!(self, Self::Multiply | Self::MultiplyDepthTest)
+    }
+
+    pub const fn uses_depth(self) -> bool {
+        matches!(
+            self,
+            Self::AlphaDepthWrite
+                | Self::AlphaDepthTest
+                | Self::AdditiveDepthTest
+                | Self::MultiplyDepthTest
+        )
+    }
+
+    pub const fn writes_depth(self) -> bool {
+        matches!(self, Self::AlphaDepthWrite)
+    }
 }
 
 /// Fragment shading mode of a draw.

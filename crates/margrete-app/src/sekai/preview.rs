@@ -4,14 +4,21 @@
 
 use std::sync::Arc;
 
-use super::{skin, stage};
+use super::{hud, skin, stage};
 use gpui::{Bounds, ContentMask, MeshBlend, MeshData, MeshDraw, MeshShade, MeshVertex, MeshWrap, Pixels, Window};
 use margrete_sekai::frame::Surface;
 use margrete_sekai::frame::{self, Options};
 use margrete_sekai::scene::Scene;
 
 /// Paints `scene` at `time` seconds into `bounds`, with notes at `speed`.
-pub(crate) fn paint(bounds: Bounds<Pixels>, scene: &Scene, time: f64, speed: f64, window: &mut Window) {
+pub(crate) fn paint(
+    bounds: Bounds<Pixels>,
+    scene: &Scene,
+    scores: &hud::ScoreTable,
+    time: f64,
+    speed: f64,
+    window: &mut Window,
+) {
     let (w, h) = (f64::from(f32::from(bounds.size.width)), f64::from(f32::from(bounds.size.height)));
     if w < 1.0 || h < 1.0 {
         return;
@@ -94,6 +101,18 @@ pub(crate) fn paint(bounds: Bounds<Pixels>, scene: &Scene, time: f64, speed: f64
             ),
             _ => draw(corners, color, sprite, FULL),
         }
+    }
+    let unit = [hud::HALF_HEIGHT * aspect as f32, hud::HALF_HEIGHT];
+    for piece in hud::pieces(scores, time, aspect as f32) {
+        let [left, top, right, bottom] = piece.rect;
+        let [u0, v0, u1, v1] = piece.uv;
+        let point = |x: f32, y: f32| [x / unit[0], y / unit[1], 0.0, 1.0];
+        draw(
+            [point(left, bottom), point(right, bottom), point(left, top), point(right, top)],
+            piece.color,
+            piece.sprite,
+            region(u0, u1, u0, u1, v0, v1),
+        );
     }
     window.with_content_mask(Some(ContentMask { bounds }), |window| window.paint_mesh(bounds, Arc::new(data)));
 }

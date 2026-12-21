@@ -29,9 +29,11 @@ const SIDE_BAND: f32 = 0.3;
 const FLOAT_SIZE: (f32, f32) = (360.0, 280.0);
 /// Offset of a floated stack's corner from the pointer, so its tab strip sits under it.
 const FLOAT_GRAB: (f32, f32) = (24.0, 16.0);
-const DEFAULT: &str =
+const DEFAULT: &str = "row(0.3700:[0:chart],0.6300:[0:umiguri])";
+const SEKAI_DEFAULT: &str = "row(0.3700:[0:chart],0.6300:[0:preview])";
+const PREV_DEFAULT: &str =
     "col(0.7800:row(0.3000:[0:chart],0.4800:[0:umiguri],0.2200:[0:notes,wave]),0.2200:[0:front,proofread])";
-const SEKAI_DEFAULT: &str = "row(0.3000:[0:chart],0.4800:[0:preview],0.2200:[0:inspector,library])";
+const PREV_SEKAI_DEFAULT: &str = "row(0.3000:[0:chart],0.4800:[0:preview],0.2200:[0:inspector,library])";
 const OLD_SEKAI_DEFAULT: &str =
     "col(0.7800:row(0.3000:[0:chart],0.4800:[0:preview],0.2200:[0:inspector]),0.2200:[0:library])";
 const OLD_DEFAULT: &str = "col(0.7800:row(0.7800:[0:chart],0.2200:[0:notes,wave]),0.2200:[0:front,proofread])";
@@ -366,8 +368,11 @@ impl Layout {
     }
 
     pub(super) fn restore_pair(chunithm: &str, sekai: &str) -> (Self, Self) {
-        let mut main = Self::decode(chunithm).unwrap_or_default();
-        let saved = Self::decode(sekai).filter(|layout| layout.encode() != OLD_SEKAI_DEFAULT);
+        let mut main = Self::decode(chunithm)
+            .filter(|layout| layout.encode() != PREV_DEFAULT && layout.encode() != OLD_DEFAULT)
+            .unwrap_or_default();
+        let saved = Self::decode(sekai)
+            .filter(|layout| layout.encode() != PREV_SEKAI_DEFAULT && layout.encode() != OLD_SEKAI_DEFAULT);
         let migrate = saved.as_ref().is_none_or(Self::legacy_preview);
         if migrate && chunithm == OLD_DEFAULT {
             main = Self::default();
@@ -402,7 +407,11 @@ impl Layout {
                 (Axis::Row, _) => root,
                 _ => return None,
             };
-            let [Node::Stack(chart), Node::Stack(field), Node::Stack(_)] = row.children.as_slice() else { return None };
+            let ([Node::Stack(chart), Node::Stack(field)]
+            | [Node::Stack(chart), Node::Stack(field), Node::Stack(_)]) = row.children.as_slice()
+            else {
+                return None;
+            };
             (row.axis == Axis::Row
                 && chart.holds_chart()
                 && matches!(field.active(), Item::Pane(PaneKind::Umiguri | PaneKind::SekaiPreview)))
@@ -410,6 +419,7 @@ impl Layout {
         }
         if let (Some(from), Some(id)) = (columns(source), columns(self).map(|row| row.id))
             && let Some(target) = split_mut(&mut self.root, id)
+            && from.weights.len() == target.weights.len()
         {
             target.weights.clone_from(&from.weights);
         }
@@ -1014,29 +1024,29 @@ mod tests {
     fn default_layout_docks_the_panes_around_the_chart_view() {
         let layout = Layout::default();
         assert_eq!(layout.encode(), DEFAULT);
+        assert!(layout.is_visible(Item::Chart));
+        assert!(layout.is_visible(Item::Pane(PaneKind::Umiguri)));
         for item in [NOTES, WAVE, PROOF, Item::Pane(PaneKind::FrontView)] {
-            assert!(layout.contains(item));
+            assert!(!layout.contains(item));
         }
-        assert!(layout.is_visible(NOTES) && layout.is_visible(Item::Pane(PaneKind::FrontView)));
-        assert!(!layout.is_visible(WAVE) && !layout.is_visible(PROOF));
+        assert_eq!(Layout::restore_pair(PREV_DEFAULT, PREV_SEKAI_DEFAULT), (Layout::default(), Layout::sekai()));
     }
 
     #[test]
     fn sekai_layout_docks_its_panes_around_the_timeline() {
         let layout = Layout::sekai();
         assert_eq!(layout.encode(), SEKAI_DEFAULT);
-        for pane in [PaneKind::SekaiPreview, PaneKind::SekaiInspector] {
-            assert!(layout.is_visible(Item::Pane(pane)));
-        }
-        assert!(layout.contains(Item::Pane(PaneKind::SekaiLibrary)));
-        assert!(!layout.is_visible(Item::Pane(PaneKind::SekaiLibrary)));
+        assert!(layout.is_visible(Item::Chart));
+        assert!(layout.is_visible(Item::Pane(PaneKind::SekaiPreview)));
+        assert!(!layout.contains(Item::Pane(PaneKind::SekaiInspector)));
+        assert!(!layout.contains(Item::Pane(PaneKind::SekaiLibrary)));
         assert_eq!(Layout::restore_pair(DEFAULT, OLD_SEKAI_DEFAULT).1, layout);
         assert!(!layout.contains(NOTES) && !layout.contains(PROOF));
     }
 
     #[test]
     fn floating_library_joins_inspector_even_at_the_top_edge() {
-        let mut layout = Layout::sekai();
+        let mut layout = Layout::decode(PREV_SEKAI_DEFAULT).unwrap();
         let library = Item::Pane(PaneKind::SekaiLibrary);
         let inspector = Item::Pane(PaneKind::SekaiInspector);
         let group = layout.stack_of(inspector).unwrap().id();
@@ -1065,15 +1075,10 @@ mod tests {
         assert_eq!(other.encode(), SEKAI_DEFAULT);
         other.resize(other.root.id(), 0, 0.5);
         main.follow_playfield(&other);
-        assert!(main.encode().contains("row(0.3900:"));
-        let notes = main.stack_of(NOTES).unwrap().id();
-        main.activate(notes, 1);
+        assert!(main.encode().starts_with("row(0.5000:"));
         other.follow_playfield(&main);
-        assert!(other.encode().starts_with("row(0.3900:"));
-        main.follow_playfield(&other);
-        assert!(main.is_visible(WAVE));
-        let library = Item::Pane(PaneKind::SekaiLibrary);
-        other.move_item(library, Target::Edge(Zone::Bottom), SIDE_SHARE);
+        assert!(other.encode().starts_with("row(0.5000:"));
+        other.show(Item::Pane(PaneKind::SekaiLibrary), Target::Edge(Zone::Bottom), SIDE_SHARE);
         let custom = other.clone();
         other.follow_playfield(&main);
         assert_eq!(other, custom);
@@ -1110,7 +1115,7 @@ mod tests {
 
     #[test]
     fn a_section_splits_in_half_once() {
-        let mut layout = Layout::sekai();
+        let mut layout = Layout::decode(PREV_SEKAI_DEFAULT).unwrap();
         let preview = layout.stack_of(Item::Pane(PaneKind::SekaiPreview)).map(Stack::id).unwrap();
         let library = Item::Pane(PaneKind::SekaiLibrary);
         assert!(layout.move_item(library, Target::Stack(preview, Zone::Right), SIDE_SHARE));

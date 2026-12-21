@@ -11,6 +11,7 @@
 // Rust guideline compliant 2026-10-09
 
 pub mod bpm;
+mod chunithm_se;
 mod engine;
 mod schedule;
 mod session;
@@ -18,6 +19,7 @@ mod tags;
 mod waveform;
 
 pub use bpm::{BpmAnalysis, BpmOptions};
+pub use chunithm_se::ChunithmSeBank;
 pub use engine::{Engine, UmiguriSe, Volumes};
 pub use schedule::{Action, Cue, Music, Schedule};
 pub use session::{Session, Status, Step};

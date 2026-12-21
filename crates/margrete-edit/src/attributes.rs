@@ -17,6 +17,7 @@ pub const FIRST: u16 = 8000;
 /// "Head Only" of an AIR-CRUSH begin.
 pub const HEAD_ONLY: u16 = 8002;
 /// "AIR-CRUSH interval": asks for the interval in dialog 571; see [`set_crush_interval`].
+/// Only in [`Popup::AirCrush`]: other popups use the same id for other entries.
 pub const CRUSH_INTERVAL: u16 = 8003;
 /// "Invert" of an AIR.
 pub const INVERT: u16 = 8009;

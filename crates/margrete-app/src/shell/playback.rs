@@ -71,32 +71,34 @@ const FRAME_SNAP_PERIODS: f64 = 4.0;
 /// that delivery jitter into uneven motion; this clock instead steps by the measured refresh
 /// period and only drifts gently toward the real clock, so it stays in sync with the audio.
 #[derive(Debug, Clone, Copy)]
-struct FrameClock {
-    /// The measured refresh period, in seconds.
+pub(crate) struct FrameClock {
     period: f64,
-    /// The smoothed time, in seconds.
     time: f64,
-    /// The real time of the previous frame, in seconds.
     last_real: f64,
+    primed: bool,
 }
 
 impl FrameClock {
-    /// A clock starting at `real` seconds.
-    fn new(real: f64) -> Self {
-        Self { period: DEFAULT_FRAME_PERIOD, time: real, last_real: real }
+    pub(crate) fn new(real: f64) -> Self {
+        Self { period: DEFAULT_FRAME_PERIOD, time: real, last_real: real, primed: false }
     }
 
-    /// Advances by one frame shown at `real` seconds and returns the smoothed time.
-    fn tick(&mut self, real: f64) -> f64 {
+    pub(crate) fn tick(&mut self, real: f64) -> f64 {
         let interval = real - self.last_real;
         self.last_real = real;
-        if interval > self.period * FRAME_SNAP_PERIODS {
-            // Frames stopped for a while (a hidden window, a stall): start over from the real clock.
+        let (shortest, longest) = FRAME_PERIOD_RANGE;
+        if !self.primed {
+            self.primed = true;
+            if interval >= shortest && interval <= longest {
+                self.period = interval;
+            }
             self.time = real;
             return self.time;
         }
-        // Early and late callbacks average out, so the mean interval is the refresh period.
-        let (shortest, longest) = FRAME_PERIOD_RANGE;
+        if interval > self.period * FRAME_SNAP_PERIODS {
+            self.time = real;
+            return self.time;
+        }
         self.period = (self.period + (interval - self.period) * FRAME_PERIOD_GAIN).clamp(shortest, longest);
         self.time += self.period;
         let error = real - self.time;
@@ -274,6 +276,58 @@ impl Shell {
         resolve_music_path(self.path.as_deref(), &self.chart.meta.bgm_file)
     }
 
+    pub(super) fn prewarm_audio(&mut self, cx: &mut Context<Self>) {
+        if self.engine.is_some() {
+            self.ensure_chunithm_se(cx);
+            return;
+        }
+        let vols = volumes(&self.settings);
+        let chu_dir = (self.settings.umiguri.skin_mode == umiguri::SkinMode::ChunithmData
+            && !self.settings.umiguri.chunithm_data_dir.is_empty())
+        .then(|| PathBuf::from(&self.settings.umiguri.chunithm_data_dir));
+        let task = cx.background_executor().spawn(async move {
+            let mut engine = Engine::open(vols);
+            if let Some(dir) = chu_dir
+                && let Some(bank) = margrete_audio::ChunithmSeBank::load(&dir)
+            {
+                engine.install_chunithm_se(bank);
+            }
+            engine
+        });
+        cx.spawn(async move |this, cx| {
+            let engine = task.await;
+            let _ = this.update(cx, |this, _| {
+                if this.engine.is_none() {
+                    this.engine = Some(engine);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn ensure_chunithm_se(&mut self, cx: &mut Context<Self>) {
+        if self.settings.umiguri.skin_mode != umiguri::SkinMode::ChunithmData
+            || self.settings.umiguri.chunithm_data_dir.is_empty()
+        {
+            return;
+        }
+        let dir = PathBuf::from(&self.settings.umiguri.chunithm_data_dir);
+        if self.engine.as_ref().is_some_and(|e| e.has_chunithm_se_for(&dir)) {
+            return;
+        }
+        let task = cx.background_executor().spawn(async move { margrete_audio::ChunithmSeBank::load(&dir) });
+        cx.spawn(async move |this, cx| {
+            if let Some(bank) = task.await {
+                let _ = this.update(cx, |this, _| {
+                    if let Some(engine) = &mut this.engine {
+                        engine.install_chunithm_se(bank);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     /// Starts playing (`FUN_1400d18f0`, `FUN_14000a830`); Play from Start first stops a
     /// playback in progress.
     ///
@@ -318,6 +372,28 @@ impl Shell {
             _timer: timer,
         });
         self.sync_umiguri_seek(start_secs);
+        self.ensure_chunithm_se(cx);
+        self.prewarm_chunithm_chart_assets(cx);
+    }
+
+    fn prewarm_chunithm_chart_assets(&self, cx: &mut Context<Self>) {
+        if self.settings.umiguri.skin_mode != umiguri::SkinMode::ChunithmData
+            || self.settings.umiguri.chunithm_data_dir.is_empty()
+        {
+            return;
+        }
+        let dir = self.settings.umiguri.chunithm_data_dir.clone();
+        let plan = {
+            let pane = self.panes.umiguri.borrow();
+            umiguri::chunithm_fs::collect_chart_prewarm_plan(&pane.compiled)
+        };
+        cx.background_executor()
+            .spawn(async move {
+                if let Some(pack) = umiguri::chunithm_fs::get_or_load_pack(&dir) {
+                    pack.prewarm_plan(&plan);
+                }
+            })
+            .detach();
     }
 
     /// Stops the playback in progress, if any (`FUN_1400d1a40`, notification 2).
@@ -338,7 +414,7 @@ impl Shell {
                 .playback
                 .as_ref()
                 .and_then(|p| p.last_vsync)
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(25));
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(60));
         let repaint = self.step_playback(!vsync_driving, false);
         if repaint && (!vsync_driving || self.playback.is_none()) {
             cx.notify();
@@ -397,7 +473,7 @@ impl Shell {
             (step, dt, visual_time)
         };
         if let Some(engine) = &self.engine {
-            if step.tap {
+            if step.tap && !umiguri_open {
                 engine.tap();
             }
             if step.metronome {
@@ -408,14 +484,49 @@ impl Shell {
             }
         }
         if umiguri_open && update_umiguri {
-            let _ = self.step_umiguri(visual_time, dt);
-        }
-        if step.refresh {
-            let tick = self.chart.events.tick_at_seconds(step.time).0;
-            if let Some(playback) = &mut self.playback {
-                playback.tick = tick;
+            let sounds = self.step_umiguri(visual_time, dt);
+            if !sounds.is_empty()
+                && let Some(engine) = &self.engine
+            {
+                let master = volumes(&self.settings).tap;
+                let u = &self.settings.umiguri;
+                let use_chunithm = u.skin_mode == umiguri::SkinMode::ChunithmData;
+                for ev in sounds {
+                    let (kind, vol) = match ev {
+                        umiguri::SoundEvent::Guide | umiguri::SoundEvent::JudgeAlert => {
+                            (margrete_audio::UmiguriSe::Guide, u.vol_guide)
+                        }
+                        umiguri::SoundEvent::Tap => (margrete_audio::UmiguriSe::Tap, u.vol_tap),
+                        umiguri::SoundEvent::ExTap => (margrete_audio::UmiguriSe::ExTap, u.vol_extap),
+                        umiguri::SoundEvent::Flick => (margrete_audio::UmiguriSe::Flick, u.vol_flick),
+                        umiguri::SoundEvent::SlideStep => (margrete_audio::UmiguriSe::SlideStep, u.vol_slide),
+                        umiguri::SoundEvent::AirUp => (margrete_audio::UmiguriSe::Air, u.vol_air),
+                        umiguri::SoundEvent::AirDown => (margrete_audio::UmiguriSe::AirDown, u.vol_air),
+                        umiguri::SoundEvent::AirHold => (margrete_audio::UmiguriSe::AirHold, u.vol_air),
+                        umiguri::SoundEvent::AirAction => (margrete_audio::UmiguriSe::AirAction, u.vol_air),
+                        umiguri::SoundEvent::AirCrush => (margrete_audio::UmiguriSe::AirCrush, u.vol_air),
+                        umiguri::SoundEvent::Attack => (margrete_audio::UmiguriSe::Attack, u.vol_tap),
+                        umiguri::SoundEvent::Miss => (margrete_audio::UmiguriSe::Miss, u.vol_tap),
+                        umiguri::SoundEvent::Damage => (margrete_audio::UmiguriSe::Damage, u.vol_tap),
+                    };
+                    let gain = master * (f32::from(vol) / 10.0);
+                    if !use_chunithm || !engine.play_chunithm_se(kind, gain) {
+                        engine.play_umiguri_se(kind, gain);
+                    }
+                }
             }
-            self.each_view(|this| this.follow(tick));
+        }
+        if step.refresh || (umiguri_open && update_umiguri) {
+            let tick_time = if umiguri_open && update_umiguri { visual_time } else { step.time };
+            let tick = self.chart.events.tick_at_seconds(tick_time).0;
+            let changed = self.playback.as_mut().is_some_and(|playback| {
+                let diff = playback.tick != tick;
+                playback.tick = tick;
+                diff
+            });
+            if changed || step.refresh {
+                self.each_view(|this| this.follow(tick));
+            }
         }
         if step.finished {
             self.stop_playback();

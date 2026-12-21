@@ -345,7 +345,7 @@ impl JudgeSeCond {
     }
 }
 
-/// Playfield lane divider line color (`txFieldLine*.dds`).
+/// Playfield lane divider line color (`chuFieldLine*.dds`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FieldLineColor {
     /// Default UMIGURI color (`Purple` for standard difficulties, `Blue` for World's End).
@@ -478,9 +478,51 @@ impl FieldBgTheme {
     }
 }
 
+/// Active gameplay preview visual skin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SkinMode {
+    /// Built-in original UMIGURI skin (default, zero external files required).
+    #[default]
+    Umiguri = 0,
+    /// Load stages, SurfRide HUD, notes, and VFX directly from a local CHUNITHM game folder.
+    ChunithmData = 1,
+}
+
+impl SkinMode {
+    pub const ALL: [Self; 2] = [Self::Umiguri, Self::ChunithmData];
+
+    #[must_use]
+    pub const fn from_code(code: i32) -> Self {
+        match code {
+            1 => Self::ChunithmData,
+            _ => Self::Umiguri,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Umiguri => "UMIGURI (Default)",
+            Self::ChunithmData => "CHUNITHM (Game Folder)",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Umiguri => Self::ChunithmData,
+            Self::ChunithmData => Self::Umiguri,
+        }
+    }
+}
+
 /// Complete UMIGURI in-game settings persisted by the chart editor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UmiguriSettings {
+    /// Active visual skin (`Umiguri` default, or `ChunithmData` loaded from `chunithm_data_dir`).
+    pub skin_mode: SkinMode,
+    /// Path to a local CHUNITHM game folder (e.g. `<root>` or `<root>/App/data`).
+    pub chunithm_data_dir: String,
     /// Hi-speed in hundredths (`100..=1600` in 25 steps, or `2000` for Sonic).
     pub scroll_speed: u16,
     /// Horizontal mirror of lanes and directional notes (`mirror`).
@@ -523,17 +565,43 @@ pub struct UmiguriSettings {
     pub field_wall: u8,
     /// On-field secondary info display (`fieldInfo`).
     pub field_info: FieldInfo,
-    /// Lane divider line color (`txFieldLine*.dds`).
+    /// Lane divider line color (`chuFieldLine*.dds`).
     pub field_line_color: FieldLineColor,
     /// Playfield surface texture theme (`fieldBgNext/Blue/Dark`).
     pub field_bg_theme: FieldBgTheme,
     /// 38-key keyboard layout (`keymap.current`).
     pub keymap: String,
+    /// Active CHUNITHM stage ID (e.g. `"stage027001"`, `"stage000012"`, or external stage dir).
+    pub stage_id: String,
+    /// Active CHUNITHM HUD header frame ID (e.g. `"frame00000005"`).
+    pub frame_id: String,
+    /// Active CHUNITHM nameplate ID (e.g. `"namePlate00010338"`).
+    pub nameplate_id: String,
+    /// Primary trophy ID displayed on the nameplate (cycles with secondary trophy).
+    pub trophy_primary_id: String,
+    /// Secondary trophy ID displayed on the nameplate.
+    pub trophy_secondary_id: String,
+    /// Active character ID for the SELECT CHARACTER card & nameplate icon.
+    pub character_id: String,
+    /// Active skill emblem ID next to the character card (`"unlimited"`, `"none"`, etc.).
+    pub skill_id: String,
+    /// Player team name shown in the top-left team bar.
+    pub player_team: String,
+    /// Player display name shown on the nameplate.
+    pub player_name: String,
+    /// Player level shown on the nameplate (`1..=999`).
+    pub player_level: u16,
+    /// Player rating in hundredths (`989` = `9.89`, `1650` = `16.50`).
+    pub player_rating_x100: u16,
+    /// Enable authentic AcroArts gameplay hit/hold VFX (`CHU_EF_*.afb`).
+    pub acro_vfx_enabled: bool,
 }
 
 impl Default for UmiguriSettings {
     fn default() -> Self {
         Self {
+            skin_mode: SkinMode::Umiguri,
+            chunithm_data_dir: String::new(),
             scroll_speed: 700,
             mirror: false,
             auto_play: true,
@@ -558,6 +626,18 @@ impl Default for UmiguriSettings {
             field_line_color: FieldLineColor::Auto,
             field_bg_theme: FieldBgTheme::Auto,
             keymap: DEFAULT_KEYMAP.to_owned(),
+            stage_id: "stage000012".to_owned(),
+            frame_id: "frame00000005".to_owned(),
+            nameplate_id: "namePlate00010338".to_owned(),
+            trophy_primary_id: String::new(),
+            trophy_secondary_id: String::new(),
+            character_id: "chara000000".to_owned(),
+            skill_id: "unlimited".to_owned(),
+            player_team: String::new(),
+            player_name: "Polaris".to_owned(),
+            player_level: 71,
+            player_rating_x100: 989,
+            acro_vfx_enabled: true,
         }
     }
 }
@@ -694,6 +774,8 @@ impl UmiguriSettings {
     #[must_use]
     pub fn to_ini_section(&self) -> String {
         let mut out = String::from("[Umiguri]\n");
+        let _ = writeln!(out, "SkinMode={}", self.skin_mode as i32);
+        let _ = writeln!(out, "ChunithmDataDir={}", self.chunithm_data_dir);
         let _ = writeln!(out, "ScrollSpeed={}", self.scroll_speed);
         let _ = writeln!(out, "Mirror={}", i32::from(self.mirror));
         let _ = writeln!(out, "AutoPlay={}", i32::from(self.auto_play));
@@ -718,6 +800,18 @@ impl UmiguriSettings {
         let _ = writeln!(out, "FieldLineColor={}", self.field_line_color as i32);
         let _ = writeln!(out, "FieldBgTheme={}", self.field_bg_theme as i32);
         let _ = writeln!(out, "Keymap={}", self.keymap);
+        let _ = writeln!(out, "StageId={}", self.stage_id);
+        let _ = writeln!(out, "FrameId={}", self.frame_id);
+        let _ = writeln!(out, "NameplateId={}", self.nameplate_id);
+        let _ = writeln!(out, "TrophyPrimaryId={}", self.trophy_primary_id);
+        let _ = writeln!(out, "TrophySecondaryId={}", self.trophy_secondary_id);
+        let _ = writeln!(out, "CharacterId={}", self.character_id);
+        let _ = writeln!(out, "SkillId={}", self.skill_id);
+        let _ = writeln!(out, "PlayerTeam={}", self.player_team);
+        let _ = writeln!(out, "PlayerName={}", self.player_name);
+        let _ = writeln!(out, "PlayerLevel={}", self.player_level);
+        let _ = writeln!(out, "PlayerRatingX100={}", self.player_rating_x100);
+        let _ = writeln!(out, "AcroVfxEnabled={}", i32::from(self.acro_vfx_enabled));
         out
     }
 
@@ -731,6 +825,12 @@ impl UmiguriSettings {
         let int = |key: &str, def: i32| get(key).and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(def);
         let flag = |key: &str, def: bool| int(key, i32::from(def)) != 0;
         let vol = |key: &str, def: u8| int(key, i32::from(def)).clamp(0, 10) as u8;
+        let str_or = |key: &str, def: &str| {
+            get(key)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map_or_else(|| def.to_owned(), str::to_owned)
+        };
         let timing = |key: &str, def: i16| {
             let clamped = int(key, i32::from(def)).clamp(i32::from(TIMING_OFFSET_MIN), i32::from(TIMING_OFFSET_MAX));
             ((clamped / i32::from(TIMING_OFFSET_STEP)) * i32::from(TIMING_OFFSET_STEP)) as i16
@@ -740,6 +840,10 @@ impl UmiguriSettings {
             .filter(|s| s.chars().count() == 38)
             .map_or_else(|| defaults.keymap.clone(), str::to_owned);
         Self {
+            skin_mode: SkinMode::from_code(int("SkinMode", defaults.skin_mode as i32)),
+            chunithm_data_dir: get("ChunithmDataDir")
+                .map(str::trim)
+                .map_or_else(|| defaults.chunithm_data_dir.clone(), str::to_owned),
             scroll_speed: Self::clamp_scroll_speed(int("ScrollSpeed", i32::from(defaults.scroll_speed)).max(0) as u16),
             mirror: flag("Mirror", defaults.mirror),
             auto_play: flag("AutoPlay", defaults.auto_play),
@@ -764,6 +868,22 @@ impl UmiguriSettings {
             field_line_color: FieldLineColor::from_code(int("FieldLineColor", defaults.field_line_color as i32)),
             field_bg_theme: FieldBgTheme::from_code(int("FieldBgTheme", defaults.field_bg_theme as i32)),
             keymap,
+            stage_id: str_or("StageId", &defaults.stage_id),
+            frame_id: str_or("FrameId", &defaults.frame_id),
+            nameplate_id: str_or("NameplateId", &defaults.nameplate_id),
+            trophy_primary_id: get("TrophyPrimaryId")
+                .map(str::trim)
+                .map_or_else(|| defaults.trophy_primary_id.clone(), str::to_owned),
+            trophy_secondary_id: get("TrophySecondaryId")
+                .map(str::trim)
+                .map_or_else(|| defaults.trophy_secondary_id.clone(), str::to_owned),
+            character_id: str_or("CharacterId", &defaults.character_id),
+            skill_id: str_or("SkillId", &defaults.skill_id),
+            player_team: get("PlayerTeam").map(str::trim).map_or_else(|| defaults.player_team.clone(), str::to_owned),
+            player_name: str_or("PlayerName", &defaults.player_name),
+            player_level: int("PlayerLevel", i32::from(defaults.player_level)).clamp(1, 999) as u16,
+            player_rating_x100: int("PlayerRatingX100", i32::from(defaults.player_rating_x100)).clamp(0, 2500) as u16,
+            acro_vfx_enabled: flag("AcroVfxEnabled", defaults.acro_vfx_enabled),
         }
     }
 }
@@ -797,6 +917,8 @@ mod tests {
     #[test]
     fn ini_round_trip_preserves_all_fields() {
         let orig = UmiguriSettings {
+            skin_mode: SkinMode::ChunithmData,
+            chunithm_data_dir: "/opt/chunithm".to_owned(),
             scroll_speed: SCROLL_SPEED_SONIC,
             mirror: true,
             auto_play: false,
@@ -821,6 +943,18 @@ mod tests {
             field_line_color: FieldLineColor::Skyblue,
             field_bg_theme: FieldBgTheme::Blue,
             keymap: DEFAULT_KEYMAP.to_owned(),
+            stage_id: "stage000012".to_owned(),
+            frame_id: "frame00000004".to_owned(),
+            nameplate_id: "namePlate00030007".to_owned(),
+            trophy_primary_id: "trophy009715".to_owned(),
+            trophy_secondary_id: "trophy010510".to_owned(),
+            character_id: "chara000000".to_owned(),
+            skill_id: "brave".to_owned(),
+            player_team: "TestTeam".to_owned(),
+            player_name: "Alice".to_owned(),
+            player_level: 99,
+            player_rating_x100: 1650,
+            acro_vfx_enabled: false,
         };
         let ini = orig.to_ini_section();
         let parsed = UmiguriSettings::parse_from(|key| {

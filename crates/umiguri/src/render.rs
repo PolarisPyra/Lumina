@@ -31,7 +31,8 @@ use crate::engine::{
 };
 use crate::input::InputState;
 use crate::raster::{BlendMode, Framebuffer, GpuTexture, HudTextCache, RendererCache, TraceSeg, Vertex};
-use crate::settings::{FieldInfo, UmiguriSettings};
+use crate::settings::{FieldInfo, SkinMode, UmiguriSettings};
+use crate::surfride::SurfRideTextSlot;
 
 /// Visible scroll progress range (`Pg ∈ [-0.0625, 0.84]`, `game_pretty.js` line 178806).
 const PG_MIN: f64 = -0.0625;
@@ -89,7 +90,6 @@ fn static_base_key(fb: &Framebuffer, settings: &UmiguriSettings, difficulty: Dif
 }
 
 /// Renders UMIGURI's complete 3D playfield into `fb` without touching GPUI.
-#[expect(clippy::too_many_lines, reason = "orchestrates UMIGURI's exact 3D scene pass draw order")]
 pub fn render_3d_scene(
     fb: &mut Framebuffer,
     chart: &CompiledChart,
@@ -98,47 +98,145 @@ pub fn render_3d_scene(
     input: &InputState,
     settings: &UmiguriSettings,
 ) {
+    let _ = render_3d_scene_with_text(fb, chart, meta, engine, input, settings);
+}
+
+/// Renders the complete 3D playfield + HUD into `fb` and returns any SurfRide GPUI text slots
+/// (empty when using the built-in UMIGURI skin).
+#[expect(clippy::too_many_lines, reason = "orchestrates UMIGURI and CHUNITHM 3D scene pass draw order")]
+pub fn render_3d_scene_with_text(
+    fb: &mut Framebuffer,
+    chart: &CompiledChart,
+    meta: &ChartMeta,
+    engine: &GameEngine,
+    input: &InputState,
+    settings: &UmiguriSettings,
+) -> Vec<SurfRideTextSlot> {
     let assets = UmiguriAssets::get();
     fb.begin_frame();
     let hi_div = settings.hi_speed_divisor();
     let visual_time = engine.current_time + settings.visual_offset_secs();
     let wall_pg = settings.field_wall_progress();
 
-    // 1–4. Cached static sky gradient + static field base/lines/wall, with live animated sky plates & 3D grid.
-    let base_key = static_base_key(fb, settings, meta.difficulty);
-    if !fb.has_static_base(base_key) {
-        paint_background_sky(fb, meta.difficulty);
-        fb.capture_static_sky();
+    let chu_pack = if settings.skin_mode == SkinMode::ChunithmData {
+        crate::chunithm_fs::get_or_load_pack(&settings.chunithm_data_dir)
+    } else {
+        None
+    };
+    fb.set_chunithm_playfield_mode(chu_pack.is_some());
+    let chu_pf = chu_pack.as_ref().map(|p| p.playfield_tex());
+    let chu_models = chu_pack.as_ref().map(|p| p.note_models());
+    let chu_vfx = if settings.acro_vfx_enabled {
+        chu_pack.as_ref().map(|p| p.vfx())
+    } else {
+        None
+    };
+    let z_span = if chu_pack.is_some() {
+        crate::chunithm_skin::CHU_FIELD_Z_SPAN
+    } else {
+        FIELD_Z_SPAN
+    };
+    let stage_line_color = chu_pack
+        .as_deref()
+        .and_then(|p| p.catalog.find_stage(&settings.stage_id))
+        .map_or("White", |e| e.line_color.as_str());
 
-        fb.clear_transparent();
-        paint_field_static(fb, settings, meta.difficulty);
-        paint_field_lines(fb, settings, meta.difficulty, wall_pg);
-        if settings.field_wall > 0 {
-            paint_field_wall(fb, wall_pg);
+    // 1–4. Stage backdrop, playfield base/rails, and lane divider lines.
+    if let Some(pack) = chu_pack.as_deref() {
+        let stage = pack.load_stage(&settings.stage_id);
+
+        if let Some(st) = &stage {
+            // Sample the stage and rails at the chart position, including after seeks.
+            crate::acroarts::paint_stage_scene(fb, &st.stage_scene, engine.current_time.max(0.0) as f32);
+            if let Some(vfx) = chu_vfx.as_deref() {
+                for f in &engine.flashes {
+                    match f.kind {
+                        HitEffectKind::ExTap(dir) => {
+                            // Seed by spawn time and place so each hit scatters its streaks anew.
+                            let spawn_ms = ((engine.current_time - f.age) * 1000.0).round() as i64 as u32;
+                            let seed = spawn_ms ^ (f.lane_center * 16.0) as i32 as u32;
+                            crate::chunithm_skin::paint_chunithm_extap_bg(fb, vfx, dir, f.judgment, f.age as f32, seed);
+                        }
+                        HitEffectKind::Damage => crate::chunithm_skin::paint_chunithm_damage_bg(fb, vfx, f.age as f32),
+                        _ => {}
+                    }
+                }
+            }
+            crate::chunithm_skin::paint_chunithm_field_static(fb, st, settings, engine.current_time.max(0.0) as f32);
+        } else {
+            paint_background_sky(fb, meta.difficulty);
+            paint_field_static(fb, settings, meta.difficulty);
         }
-        fb.capture_static_field(base_key);
+        let drew_chu_lines = chu_pf.as_deref().is_some_and(|pf| {
+            crate::chunithm_skin::paint_chunithm_field_lines(fb, stage_line_color, pf, settings, wall_pg)
+        });
+        if !drew_chu_lines {
+            paint_field_lines(fb, settings, meta.difficulty, wall_pg);
+        }
+        if settings.field_wall > 0 {
+            paint_field_wall(fb, wall_pg, z_span);
+        }
+    } else {
+        // Pure built-in UMIGURI sky + plates + 3D tile grid + static field cache.
+        let base_key = static_base_key(fb, settings, meta.difficulty);
+        if !fb.has_static_base(base_key) {
+            paint_background_sky(fb, meta.difficulty);
+            fb.capture_static_sky();
+
+            fb.clear_transparent();
+            paint_field_static(fb, settings, meta.difficulty);
+            paint_field_lines(fb, settings, meta.difficulty, wall_pg);
+            if settings.field_wall > 0 {
+                paint_field_wall(fb, wall_pg, z_span);
+            }
+            fb.capture_static_field(base_key);
+        }
+        fb.blit_static_sky();
+        paint_background_plates(fb, meta.difficulty, engine.anim_time as f32);
+
+        // Behind-field pass (rendered BEFORE `blit_static_field()` so the playfield occludes it, matching
+        // UMIGURI's stencil `NOTEQUAL 1` for the 24x24 3D background tile grid + `k.gc` ExTAP/Damage VFX).
+        fb.set_bg_camera(true);
+        paint_background_tile_grid(fb, meta.difficulty, engine.anim_time as f32);
+        fb.set_bg_camera(false);
+        paint_behind_field_fx(fb, assets, engine);
+
+        fb.blit_static_field();
     }
-    fb.blit_static_sky();
-    paint_background_plates(fb, meta.difficulty, engine.anim_time as f32);
-
-    // Behind-field pass (rendered BEFORE `blit_static_field()` so the playfield occludes it, matching
-    // UMIGURI's stencil `NOTEQUAL 1` for the 24x24 3D background tile grid + `k.gc` ExTAP/Damage VFX).
-    fb.set_bg_camera(true);
-    paint_background_tile_grid(fb, meta.difficulty, engine.anim_time as f32);
-    fb.set_bg_camera(false);
-    paint_behind_field_fx(fb, assets, engine);
-
-    fb.blit_static_field();
 
     // Exact UMIGURI playfield draw order (`6889-6895`):
-    // divider lines (in `static_field`) -> measure lines (`k.Dl`) -> judgment line (`k.Ul`) -> lane glows (`k.zl`) -> combo (`k.Ol`).
-    paint_bar_lines(fb, chart, visual_time, hi_div, wall_pg);
+    // divider lines -> measure lines (`k.Dl`) -> judgment line (`k.Ul`) -> lane glows (`k.zl`) -> combo (`k.Ol`).
+    paint_bar_lines(
+        fb,
+        chart,
+        visual_time,
+        hi_div,
+        wall_pg,
+        z_span,
+        chu_models.as_deref(),
+        stage_line_color,
+        settings,
+        engine.anim_time as f32,
+    );
 
-    paint_judgment_line(fb, assets);
-    paint_lane_glows(fb, engine, input);
+    let drew_chu_jline = match (chu_models.as_deref(), chu_pf.as_deref()) {
+        (Some(models), Some(pf)) => {
+            crate::chunithm_skin::paint_chunithm_judge_line(fb, models, pf, engine.anim_time as f32)
+        }
+        _ => false,
+    };
+    if !drew_chu_jline {
+        paint_judgment_line(fb, assets);
+    }
+    paint_lane_glows(fb, engine, input, chu_vfx.is_some());
 
-    // 5. On-field combo & `fieldInfo` (`txComboFont.dds`, flat on Y=0).
-    paint_field_combo(fb, assets, engine, settings);
+    // 5. On-field combo & `fieldInfo` (CHUNITHM `chu_count_combo.afb` or UMIGURI `txComboFont.dds`).
+    let drew_chu_combo = chu_pf
+        .as_deref()
+        .is_some_and(|pf| crate::chunithm_skin::paint_chunithm_combo(fb, pf, engine, settings));
+    if !drew_chu_combo {
+        paint_field_combo(fb, assets, engine, settings);
+    }
 
     // Visibility culling into reusable `visible_scratch`:
     // - Standard charts: O(log N + visible) via `active_note_range` (uses `prefix_max_end_time`).
@@ -188,21 +286,37 @@ pub fn render_3d_scene(
     for &idx in &visible {
         let note = &chart.notes[idx];
         if note.kind == PlayNoteKind::Hold {
-            paint_ground_long_body(fb, assets, chart, note, engine.states[idx].long_state, visual_time, hi_div, wall_pg, engine.anim_time);
+            paint_ground_long_body(fb, assets, chu_pf.as_deref(), chart, note, engine.states[idx].long_state, visual_time, hi_div, wall_pg, z_span, engine.anim_time);
         }
     }
     for &idx in &visible {
         let note = &chart.notes[idx];
         if note.kind == PlayNoteKind::Slide {
-            paint_ground_long_body(fb, assets, chart, note, engine.states[idx].long_state, visual_time, hi_div, wall_pg, engine.anim_time);
+            paint_ground_long_body(fb, assets, chu_pf.as_deref(), chart, note, engine.states[idx].long_state, visual_time, hi_div, wall_pg, z_span, engine.anim_time);
         }
     }
 
-    // 7. Ground note caps (`txTap.dds` 2048x1024, exact `k.$l()` draw order).
-    paint_ground_notes(fb, assets, chart, engine, &visible, visual_time, hi_div, wall_pg);
+    // 7. Ground note caps (CHUNITHM 3D `ntt_*_{01..16}.svo` + `.uvc`, or UMIGURI `txTap.dds`).
+    paint_ground_notes(
+        fb,
+        assets,
+        chu_models.as_deref(),
+        chu_pf.as_deref(),
+        chart,
+        engine,
+        &visible,
+        visual_time,
+        hi_div,
+        wall_pg,
+        z_span,
+        engine.anim_time as f32,
+    );
 
-    // 8. ExTAP idle aura (`txExTapEffect.dds`) & DAMAGE thunder (`fxDamageThunder.dds`).
-    paint_ground_idle_fx(fb, assets, chart, engine, &visible, visual_time, hi_div, wall_pg);
+    // 8. ExTAP idle aura (`txExTapEffect.dds`) & DAMAGE thunder (`fxDamageThunder.dds`) for UMIGURI skin
+    // (CHUNITHM 3D `.svo` models already include animated ExTap aura and Damage sparks via `.uvc`).
+    if chu_models.is_none() {
+        paint_ground_idle_fx(fb, assets, chart, engine, &visible, visual_time, hi_div, wall_pg);
+    }
 
     // Sort visible notes back-to-front by head `Pg` descending for painter's-order 3D Air passes.
     let mut air_order = std::mem::take(&mut fb.sort_scratch);
@@ -228,51 +342,55 @@ pub fn render_3d_scene(
         let note = &chart.notes[idx];
         let st = &engine.states[idx];
         if matches!(note.kind, PlayNoteKind::AirSlide { .. }) && st.long_state < 5 {
-            paint_air_slide_shadows(fb, chart, note, visual_time, hi_div, wall_pg);
+            paint_air_slide_shadows(fb, chart, note, visual_time, hi_div, wall_pg, z_span);
         }
     }
     for &(_, idx) in &air_order {
         let note = &chart.notes[idx];
         let st = &engine.states[idx];
         if matches!(note.kind, PlayNoteKind::AirHold { .. } | PlayNoteKind::AirSlide { .. }) && st.long_state < 5 {
-            paint_air_action_ground(fb, assets, chart, note, st, visual_time, hi_div, wall_pg, engine.anim_time);
+            paint_air_action_ground(fb, assets, chart, note, st, visual_time, hi_div, wall_pg, z_span, engine.anim_time);
         }
     }
     for &(_, idx) in &air_order {
         let note = &chart.notes[idx];
         let st = &engine.states[idx];
         if matches!(note.kind, PlayNoteKind::AirSlide { .. }) && st.long_state < 5 {
-            paint_air_long_body(fb, assets, chart, note, st.long_state, visual_time, hi_div, wall_pg);
+            paint_air_long_body(fb, assets, chu_pf.as_deref(), chart, note, st.long_state, visual_time, hi_div, wall_pg, z_span);
         }
     }
     for &(_, idx) in &air_order {
         let note = &chart.notes[idx];
         let st = &engine.states[idx];
         if matches!(note.kind, PlayNoteKind::AirHold { .. } | PlayNoteKind::AirSlide { .. }) && st.long_state < 5 {
-            paint_air_long_post(fb, assets, chart, note, visual_time, hi_div, wall_pg);
+            paint_air_long_post(fb, assets, chu_pf.as_deref(), chart, note, visual_time, hi_div, wall_pg, z_span);
         }
     }
 
-    // 9b. Active Air-Hold judge line (`txAirHoldJudgeLine.dds`, `k.Jl`).
+    // 9b. Active Air-Hold judge line (`txAirHoldJudgeLine.dds`, `k.Jl`, or CHUNITHM `CHU_EF_Airhold_Keep_v10.afb`).
     if engine.air_hold_active {
-        paint_air_hold_judge_line(fb, assets);
+        if let Some(vfx) = chu_vfx.as_deref() {
+            crate::chunithm_skin::paint_chunithm_air_hold_bar(fb, vfx, engine.anim_time as f32);
+        } else if chu_pack.is_none() {
+            paint_air_hold_judge_line(fb, assets);
+        }
     }
 
     // 10a. Air-Crush traces (`txAirTrace.dds`).
     for &(_, idx) in &air_order {
         let note = &chart.notes[idx];
         if let PlayNoteKind::AirCrush { color, .. } = note.kind {
-            paint_air_crush_trace(fb, assets, chart, note, color, visual_time, hi_div, wall_pg);
+            paint_air_crush_trace(fb, assets, chart, note, color, visual_time, hi_div, wall_pg, z_span);
         }
     }
 
-    // 11. Air Arrows (`txAirUp/Down/R` + additive `txAirUpFx/DownFx/R`, animated roll).
+    // 11. Air Arrows (CHUNITHM `ntt_air*.svo` + `.uvc`, or UMIGURI `txAirUp/Down/R`).
     for &(_, idx) in &air_order {
         let note = &chart.notes[idx];
         if let PlayNoteKind::Air { down, dir, inverted, .. } = note.kind
             && engine.states[idx].judgment.is_none()
         {
-            paint_air_arrow(fb, assets, chart, note, down, dir, inverted, visual_time, hi_div, wall_pg, engine.anim_time);
+            paint_air_arrow(fb, assets, chu_models.as_deref(), chart, note, down, dir, inverted, visual_time, hi_div, wall_pg, z_span, engine.anim_time);
         }
     }
 
@@ -281,39 +399,61 @@ pub fn render_3d_scene(
         let note = &chart.notes[idx];
         let st = &engine.states[idx];
         if matches!(note.kind, PlayNoteKind::AirHold { .. }) && st.long_state < 5 {
-            paint_air_long_body(fb, assets, chart, note, st.long_state, visual_time, hi_div, wall_pg);
+            paint_air_long_body(fb, assets, chu_pf.as_deref(), chart, note, st.long_state, visual_time, hi_div, wall_pg, z_span);
         }
     }
     for &(_, idx) in &air_order {
         let note = &chart.notes[idx];
         let st = &engine.states[idx];
         if matches!(note.kind, PlayNoteKind::AirHold { .. } | PlayNoteKind::AirSlide { .. }) && st.long_state < 5 {
-            paint_air_action_boxes(fb, assets, chart, note, st, visual_time, hi_div, wall_pg, engine.anim_time);
+            paint_air_action_boxes(fb, assets, chu_models.as_deref(), chart, note, st, visual_time, hi_div, wall_pg, z_span, engine.anim_time);
         }
     }
 
-    // 10b. Air-Crush 3D beveled boxes & head glow frustum (`txAirCrushBox`, `txAirCrushTop0/1`, `txAirCrushEffect`).
+    // 10b. Air-Crush 3D beveled boxes / CHUNITHM `ntt_airlad_*.svo` ladder steps.
     for &(_, idx) in &air_order {
         let note = &chart.notes[idx];
         if let PlayNoteKind::AirCrush { head_judged, .. } = note.kind {
-            paint_air_crush_boxes(fb, assets, chart, note, &engine.states[idx], head_judged, visual_time, hi_div, wall_pg);
+            paint_air_crush_boxes(fb, assets, chu_models.as_deref(), chart, note, &engine.states[idx], head_judged, visual_time, hi_div, wall_pg, z_span, engine.anim_time as f32);
         }
     }
     fb.sort_scratch = air_order;
 
-    // 12. Active Slide sustain FX + Hit burst FX (`k.vc`).
-    paint_slide_sustain_fx(fb, assets, chart, engine, &visible, visual_time);
+    // 12. Active Slide sustain FX + Hit burst FX (`k.vc` or CHUNITHM `CHU_EF_*.afb`).
+    paint_slide_sustain_fx(fb, assets, chu_vfx.as_deref(), chart, engine, &visible, visual_time);
     fb.visible_scratch = visible;
-    paint_hit_effects(fb, assets, engine);
+    paint_hit_effects(fb, assets, chu_vfx.as_deref(), engine);
+    if let Some(vfx) = chu_vfx.as_deref() {
+        crate::chunithm_skin::paint_chunithm_air_line(fb, vfx, air_line_visibility(engine));
+    }
 
-    // 13. Floating judgment popups (`txJudgeAnswer.dds` 1024x1024).
-    paint_judge_popups(fb, assets, engine, settings);
+    // 13. Floating judgment popups (CHUNITHM `CHU_EF_Tap_text_v10.afb` or UMIGURI `txJudgeAnswer.dds`).
+    paint_judge_popups(fb, assets, chu_vfx.as_deref(), engine, settings);
 
     // 13b. Air Position Line & 5-plane Air Grid (`txAirHoldPositionLine`, `txAirHoldGrid`, `k.Wl`).
-    paint_air_position_and_grid(fb, assets, engine);
+    if chu_pack.is_none() {
+        paint_air_position_and_grid(fb, assets, engine);
+    }
 
-    // 14. Cached authentic UMIGURI play-mode top header HUD sprites (`txPlayerHeader.dds`, `frame0000.dds`).
+    // 14. Play-mode HUD: official CHUNITHM SurfRide `.srd` HUD when CHUNITHM skin is active,
+    // or UMIGURI's authentic `txPlayerHeader.dds` + `frame0000.dds` HUD by default.
+    if let Some(pack) = chu_pack.as_deref() {
+        let jacket_clone = fb.custom_jacket.clone();
+        let track_num = fb.track_number;
+        if let Some(slots) = crate::chunithm_skin::paint_chunithm_hud(
+            fb,
+            pack,
+            meta,
+            engine,
+            settings,
+            jacket_clone.as_ref(),
+            track_num,
+        ) {
+            return slots;
+        }
+    }
     paint_hud_sprites(fb, assets, meta, engine, settings);
+    Vec::new()
 }
 
 fn frame_cache_key(
@@ -365,6 +505,29 @@ fn frame_cache_key(
     mix(settings.judge_pos as u64);
     mix(u64::from(settings.mirror));
     mix(u64::from(settings.auto_play));
+    mix(settings.skin_mode as u64);
+    mix(u64::from(settings.acro_vfx_enabled));
+    mix(u64::from(settings.player_level));
+    mix(u64::from(settings.player_rating_x100));
+    for s in [
+        settings.chunithm_data_dir.as_str(),
+        settings.stage_id.as_str(),
+        settings.frame_id.as_str(),
+        settings.nameplate_id.as_str(),
+        settings.trophy_primary_id.as_str(),
+        settings.trophy_secondary_id.as_str(),
+        settings.character_id.as_str(),
+        settings.skill_id.as_str(),
+        settings.player_team.as_str(),
+        settings.player_name.as_str(),
+        meta.title.as_str(),
+        meta.artist.as_str(),
+    ] {
+        for b in s.bytes() {
+            mix(u64::from(b));
+        }
+        mix(0xff);
+    }
     mix(u64::from(engine.active_ground_long_lanes));
     let mut lane_mask = 0u32;
     for lane in 0..16 {
@@ -384,6 +547,30 @@ fn frame_cache_key(
     h | 1
 }
 
+/// Visibility of CHUNITHM's green AIR string line: full while an AIR long is held, and after any
+/// AIR hit it stays up briefly and then fades over the scene's 5-frame color ramp.
+fn air_line_visibility(engine: &GameEngine) -> f32 {
+    const HOLD_SEC: f64 = 0.1;
+    const FADE_SEC: f64 = 5.0 / 60.0;
+    let held = if engine.air_hold_active { engine.air_line_alpha.max(0.0) } else { 0.0 };
+    engine
+        .flashes
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.kind,
+                HitEffectKind::AirUp
+                    | HitEffectKind::AirDown
+                    | HitEffectKind::AirAction
+                    | HitEffectKind::AirActionEnd
+                    | HitEffectKind::AirHoldEnd
+                    | HitEffectKind::AirCrush
+            )
+        })
+        .map(|f| (1.0 - (f.age - HOLD_SEC).max(0.0) / FADE_SEC).clamp(0.0, 1.0) as f32)
+        .fold(held, f32::max)
+}
+
 /// The centered 16:9 playfield inside the available panel bounds.
 #[must_use]
 pub fn fit_16_9(bounds: Bounds<Pixels>) -> Bounds<Pixels> {
@@ -394,8 +581,16 @@ pub fn fit_16_9(bounds: Bounds<Pixels>) -> Bounds<Pixels> {
     Bounds::new(origin, gpui::size(gpui::px(w), gpui::px(h)))
 }
 
-/// Paints UMIGURI's complete textured 3D game view and play-mode HUD into `bounds`, at exact
-/// 16:9 centred on black, with UMIGURI's fixed 45° vertical FOV.
+fn snap_to_device_pixels(fitted: Bounds<Pixels>, scale: f32, fb_w: u32, fb_h: u32) -> Bounds<Pixels> {
+    let scale = scale.max(f32::EPSILON);
+    let (w, h) = (fb_w as f32, fb_h as f32);
+    let cx = (f32::from(fitted.origin.x) + f32::from(fitted.size.width) * 0.5) * scale;
+    let cy = (f32::from(fitted.origin.y) + f32::from(fitted.size.height) * 0.5) * scale;
+    let (x0, y0) = ((cx - w * 0.5).round(), (cy - h * 0.5).round());
+    let origin = gpui::point(gpui::px(x0 / scale), gpui::px(y0 / scale));
+    Bounds::new(origin, gpui::size(gpui::px(w / scale), gpui::px(h / scale)))
+}
+
 pub fn paint_game_view(
     bounds: Bounds<Pixels>,
     chart: &CompiledChart,
@@ -409,11 +604,11 @@ pub fn paint_game_view(
     cx: &mut App,
 ) {
     let outer = bounds;
-    let bounds = fit_16_9(outer);
-    // Record in device pixels so the GPU draws the scene at native resolution.
+    let fitted = fit_16_9(outer);
     let scale = window.scale_factor();
-    let fb_w = (f32::from(bounds.size.width) * scale).round().clamp(16.0, 7680.0) as u32;
+    let fb_w = (f32::from(fitted.size.width) * scale).round().clamp(16.0, 7680.0) as u32;
     let fb_h = (fb_w * 9 / 16).max(9);
+    let bounds = snap_to_device_pixels(fitted, scale, fb_w, fb_h);
     let (fb_w, fb_h) = if cache.freeze_size && cache.last_mesh.is_some() { cache.last_fb() } else { (fb_w, fb_h) };
 
     let key = frame_cache_key(
@@ -437,18 +632,33 @@ pub fn paint_game_view(
         fb.set_jacket(cache.custom_jacket.clone(), cache.jacket_key);
         fb.set_track_number(cache.track_number);
 
-        render_3d_scene(fb, chart, meta, engine, input, settings);
+        let text_slots = render_3d_scene_with_text(fb, chart, meta, engine, input, settings);
         let next = fb.finish_frame();
         cache.last_mesh = Some(std::sync::Arc::clone(&next));
+        cache.last_surfride_text = text_slots;
         cache.last_frame_key = key;
         cache.set_last_fb((fb_w, fb_h));
         next
     };
 
+    let (eff_w, eff_h) = cache.last_fb();
     window.paint_quad(fill(outer, gpui::black()));
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
         window.paint_mesh(bounds, mesh);
-        paint_play_header_hud(bounds, meta, chart.end_time, engine, settings, focused, &mut cache.hud_text_cache, window, cx);
+        if settings.skin_mode == SkinMode::ChunithmData && !cache.last_surfride_text.is_empty() {
+            crate::chunithm_skin::paint_surfride_text_slots(
+                bounds,
+                eff_w,
+                eff_h,
+                &cache.last_surfride_text,
+                engine.anim_time as f32,
+                &mut cache.hud_text_cache,
+                window,
+                cx,
+            );
+        } else {
+            paint_play_header_hud(bounds, meta, chart.end_time, engine, settings, focused, &mut cache.hud_text_cache, window, cx);
+        }
     });
 }
 
@@ -634,7 +844,7 @@ fn paint_field_static(
     }
 }
 
-fn paint_lane_glows(fb: &mut Framebuffer, engine: &GameEngine, input: &InputState) {
+fn paint_lane_glows(fb: &mut Framebuffer, engine: &GameEngine, input: &InputState, skip_judge_beam: bool) {
     // Active key touch & judgment lane glow beams (`k.zl`, `J.Oo`/`J.Vo`: Z `[-960, +90]` touch, `[-960, 0]` judge).
     // Suppressed on lanes covered by an active ground HOLD/SLIDE sustain (`active_ground_long_lanes`).
     for lane in 0..16 {
@@ -649,20 +859,20 @@ fn paint_lane_glows(fb: &mut Framebuffer, engine: &GameEngine, input: &InputStat
                 let ramp = (glow.age as f32 / 0.05).clamp(0.0, 1.0);
                 (1.0, 1.0, 1.0, 0.5 * ramp, 90.0_f32)
             }
-            LaneGlowKind::JusticeCritical => {
+            LaneGlowKind::JusticeCritical if !skip_judge_beam => {
                 let fade = (1.0 - glow.age as f32 / 0.14).clamp(0.0, 1.0);
                 (1.0, 0.88, 0.35, 0.48 * fade, 0.0)
             }
-            LaneGlowKind::Justice => {
+            LaneGlowKind::Justice if !skip_judge_beam => {
                 let fade = (1.0 - glow.age as f32 / 0.14).clamp(0.0, 1.0);
                 (1.0, 0.58, 0.16, 0.42 * fade, 0.0)
             }
-            LaneGlowKind::Attack => {
+            LaneGlowKind::Attack if !skip_judge_beam => {
                 let fade = (1.0 - glow.age as f32 / 0.14).clamp(0.0, 1.0);
                 (0.22, 0.86, 0.32, 0.38 * fade, 0.0)
             }
-            LaneGlowKind::None if held => (1.0, 1.0, 1.0, 0.5, 90.0),
-            LaneGlowKind::None => continue,
+            _ if held => (1.0, 1.0, 1.0, 0.5, 90.0),
+            _ => continue,
         };
         if alpha <= 0.002 {
             continue;
@@ -708,12 +918,24 @@ fn paint_field_lines(
     }
 }
 
-fn paint_bar_lines(fb: &mut Framebuffer, chart: &CompiledChart, visual_time: f64, hi_div: f64, wall_pg: f64) {
+#[expect(clippy::too_many_arguments, reason = "barline rendering supports both UMIGURI AA lines and CHUNITHM SVO barlines")]
+fn paint_bar_lines(
+    fb: &mut Framebuffer,
+    chart: &CompiledChart,
+    visual_time: f64,
+    hi_div: f64,
+    wall_pg: f64,
+    z_span: f64,
+    chu_models: Option<&crate::chunithm_fs::ChunithmNoteModels>,
+    stage_line_color: &str,
+    settings: &UmiguriSettings,
+    anim_time: f32,
+) {
     let half = FIELD_HALF_WIDTH as f32;
     let bars = if chart.has_scroll_mods {
         chart.bar_lines.as_slice()
     } else {
-        let min_t = visual_time + PG_MIN * hi_div - 0.05;
+        let min_t = visual_time - 0.05;
         let max_t = visual_time + wall_pg.min(PG_MAX) * hi_div + 0.05;
         let start = chart.bar_lines.partition_point(|b| b.time < min_t);
         let end = chart.bar_lines.partition_point(|b| b.time <= max_t);
@@ -723,11 +945,16 @@ fn paint_bar_lines(fb: &mut Framebuffer, chart: &CompiledChart, visual_time: f64
     let mid_c = [0.92, 0.90, 1.0, 0.85];
     for bar in bars {
         let pg = chart.bar_progress(bar.time, visual_time, hi_div);
-        if pg <= PG_MIN || pg >= PG_MAX || pg > wall_pg {
+        if pg <= 0.004 || pg >= PG_MAX || pg > wall_pg {
             continue;
         }
-        let z = (-pg * FIELD_Z_SPAN) as f32;
-        fb.draw_3d_hline_aa(half, z, edge_c, mid_c);
+        let z = (-pg * z_span) as f32;
+        let drew_chu = chu_models.is_some_and(|models| {
+            crate::chunithm_skin::paint_chunithm_bar_line(fb, models, stage_line_color, settings, z, anim_time)
+        });
+        if !drew_chu {
+            fb.draw_3d_hline_aa(half, z, edge_c, mid_c);
+        }
     }
 }
 
@@ -917,15 +1144,18 @@ fn paint_field_combo(fb: &mut Framebuffer, assets: &'static UmiguriAssets, engin
 // 3. HOLD & SLIDE Long Bodies (`txHoldBg`, `txSlideBg`, `txSlideActive`, `txSlideCenter`)
 // ---------------------------------------------------------------------------
 
+#[expect(clippy::too_many_arguments, reason = "ground long-note ribbon rendering across UMIGURI and CHUNITHM skins")]
 fn paint_ground_long_body(
     fb: &mut Framebuffer,
     assets: &'static UmiguriAssets,
+    chu_pf: Option<&crate::chunithm_fs::ChunithmPlayfieldTex>,
     chart: &CompiledChart,
     note: &CompiledNote,
     long_state: u8,
     visual_time: f64,
     hi_div: f64,
     wall_pg: f64,
+    z_span: f64,
     anim_time: f64,
 ) {
     if note.path.len() < 2 {
@@ -934,7 +1164,7 @@ fn paint_ground_long_body(
     let is_slide = note.kind == PlayNoteKind::Slide;
     let active = long_state == 1;
     let opacity = if active || long_state == 0 {
-        1.0_f32
+        if chu_pf.is_some() { 0.74_f32 } else { 1.0_f32 }
     } else if long_state == 2 || long_state == 3 {
         0.375_f32
     } else {
@@ -945,7 +1175,13 @@ fn paint_ground_long_body(
     } else {
         1.0
     };
-    let bg_tex = if is_slide { &assets.slide_bg } else { &assets.hold_bg };
+    let bg_tex = if is_slide {
+        chu_pf.and_then(|p| p.slide_joint.as_ref()).unwrap_or(&assets.slide_bg)
+    } else {
+        chu_pf.and_then(|p| p.hold_joint.as_ref()).unwrap_or(&assets.hold_bg)
+    };
+    let active_tex = chu_pf.and_then(|p| p.slide_joint_effect.as_ref()).unwrap_or(&assets.slide_active);
+    let center_tex = chu_pf.and_then(|p| p.slide_line.as_ref()).unwrap_or(&assets.slide_center);
     let repeat = (WrapMode::Repeat, WrapMode::Repeat);
     let clamp = (WrapMode::Clamp, WrapMode::Clamp);
     let t_start = note.path.first().map_or(0.0, |p| p.time);
@@ -988,26 +1224,26 @@ fn paint_ground_long_body(
             continue;
         }
 
-        let z0 = (-pg0 * FIELD_Z_SPAN) as f32;
-        let z1 = (-pg1 * FIELD_Z_SPAN) as f32;
+        let z0 = (-pg0 * z_span) as f32;
+        let z1 = (-pg1 * z_span) as f32;
         let x0_l = lane_left_x(l0) as f32;
         let x0_r = lane_left_x(l0 + w0) as f32;
         let x1_l = lane_left_x(l1) as f32;
         let x1_r = lane_left_x(l1 + w1) as f32;
         let v0 = (1.0 - (t0 - t_start) / total_dur).clamp(0.0, 1.0) as f32;
         let v1 = (1.0 - (t1 - t_start) / total_dur).clamp(0.0, 1.0) as f32;
-        // `txHoldBg` & `txSlideBg` are uncompressed DDS (`UNPACK_FLIP_Y_WEBGL = true` -> `v_dds = 1.0 - v_js`).
+        // UMIGURI `txHoldBg`/`txSlideBg` are uncompressed DDS (V-flipped); CHUNITHM `chu_notes_*joint_v10.dds` are DXT5 (`v_dds = v_js`).
+        let (bv0, bv1) = if chu_pf.is_some() { (v0, v1) } else { (1.0 - v0, 1.0 - v1) };
         let bg_quad = [
-            Vertex::new([x1_l, 0.0, z1], [0.0, 1.0 - v1]),
-            Vertex::new([x1_r, 0.0, z1], [1.0, 1.0 - v1]),
-            Vertex::new([x0_r, 0.0, z0], [1.0, 1.0 - v0]),
-            Vertex::new([x0_l, 0.0, z0], [0.0, 1.0 - v0]),
+            Vertex::new([x1_l, 0.0, z1], [0.0, bv1]),
+            Vertex::new([x1_r, 0.0, z1], [1.0, bv1]),
+            Vertex::new([x0_r, 0.0, z0], [1.0, bv0]),
+            Vertex::new([x0_l, 0.0, z0], [0.0, bv0]),
         ];
 
         // Pass 1: Smooth full-duration gradient body (`txHoldBg` / `txSlideBg`, Repeat wrap, Alpha).
         fb.draw_quad_textured(bg_quad, bg_tex, repeat, BlendMode::Alpha, [pulse, pulse, pulse, opacity]);
 
-        // Pass 2: Active SLIDE bright sheen (`txSlideActive`, DXT5 compressed -> `v_dds = v_js`, alpha 1.0).
         if is_slide && active {
             let act_quad = [
                 Vertex::new([x1_l, 0.0, z1], [0.0, v1]),
@@ -1015,10 +1251,14 @@ fn paint_ground_long_body(
                 Vertex::new([x0_r, 0.0, z0], [1.0, v0]),
                 Vertex::new([x0_l, 0.0, z0], [0.0, v0]),
             ];
-            fb.draw_quad_textured(act_quad, &assets.slide_active, clamp, BlendMode::Alpha, [1.0; 4]);
+            if chu_pf.is_some() {
+                let eff_a = 0.42 + 0.14 * (anim_time as f32 * PI * 5.0).sin();
+                fb.draw_quad_textured(act_quad, active_tex, clamp, BlendMode::Additive, [1.0, 1.0, 1.0, eff_a]);
+            } else {
+                fb.draw_quad_textured(act_quad, active_tex, clamp, BlendMode::Alpha, [1.0; 4]);
+            }
         }
 
-        // Pass 3: SLIDE center guide rail (`txSlideCenter`, fixed 68-unit width `centerX ± 34`, alpha 1.0).
         if is_slide {
             let c0 = f32::midpoint(x0_l, x0_r);
             let c1 = f32::midpoint(x1_l, x1_r);
@@ -1028,7 +1268,8 @@ fn paint_ground_long_body(
                 Vertex::new([c0 + 34.0, 0.0, z0], [1.0, 1.0]),
                 Vertex::new([c0 - 34.0, 0.0, z0], [0.0, 1.0]),
             ];
-            fb.draw_quad_textured(cquad, &assets.slide_center, clamp, BlendMode::Alpha, [1.0; 4]);
+            let line_blend = if chu_pf.is_some() { BlendMode::Additive } else { BlendMode::Alpha };
+            fb.draw_quad_textured(cquad, center_tex, clamp, line_blend, [1.0; 4]);
         }
     }
 }
@@ -1129,10 +1370,10 @@ fn tap_atlas_uv(sprite: TapSprite, lane_width: i32) -> [f32; 4] {
     [px / 2048.0, (py + 1.0) / 1024.0, (px + pw) / 2048.0, (py + 64.0) / 1024.0]
 }
 
-fn draw_tap_cap(fb: &mut Framebuffer, tex: &'static GpuTexture, lane: f64, width: f64, pg: f64, sprite: TapSprite) {
+fn draw_tap_cap(fb: &mut Framebuffer, tex: &'static GpuTexture, lane: f64, width: f64, pg: f64, z_span: f64, sprite: TapSprite) {
     let x0 = lane_left_x(lane) as f32;
     let x1 = lane_left_x(lane + width) as f32;
-    let z = (-pg * FIELD_Z_SPAN) as f32;
+    let z = (-pg * z_span) as f32;
     let [u0, v0, u1, v1] = tap_atlas_uv(sprite, width.round() as i32);
     let quad = [
         Vertex::new([x0, 0.0, z - NOTE_HALF_Z], [u0, v0]),
@@ -1143,15 +1384,20 @@ fn draw_tap_cap(fb: &mut Framebuffer, tex: &'static GpuTexture, lane: f64, width
     fb.draw_quad_textured(quad, tex, (WrapMode::Clamp, WrapMode::Clamp), BlendMode::Alpha, [1.0; 4]);
 }
 
+#[expect(clippy::too_many_arguments, reason = "ground note caps support CHUNITHM 3D SVOs and UMIGURI atlas fallback")]
 fn paint_ground_notes(
     fb: &mut Framebuffer,
     assets: &'static UmiguriAssets,
+    chu_models: Option<&crate::chunithm_fs::ChunithmNoteModels>,
+    chu_pf: Option<&crate::chunithm_fs::ChunithmPlayfieldTex>,
     chart: &CompiledChart,
     engine: &GameEngine,
     visible: &[usize],
     visual_time: f64,
     hi_div: f64,
     wall_pg: f64,
+    z_span: f64,
+    anim_time: f32,
 ) {
     // Collect visible ground caps with exact `k.$l()` layer priority (0..7), width (16..1), and sub-order.
     let mut caps = std::mem::take(&mut fb.caps_scratch);
@@ -1252,7 +1498,15 @@ fn paint_ground_notes(
             7 => TapSprite::ExTap,
             _ => TapSprite::Damage,
         };
-        draw_tap_cap(fb, &assets.tap, lane, width, pg, sprite);
+        let drew_chu = match (chu_models, chu_pf) {
+            (Some(models), Some(pf)) => {
+                crate::chunithm_skin::draw_chunithm_tap_cap(fb, models, pf, lane, width, pg, sp_id, anim_time)
+            }
+            _ => false,
+        };
+        if !drew_chu {
+            draw_tap_cap(fb, &assets.tap, lane, width, pg, z_span, sprite);
+        }
     }
     fb.caps_scratch = caps;
 }
@@ -1393,6 +1647,7 @@ fn paint_air_slide_shadows(
     visual_time: f64,
     hi_div: f64,
     wall_pg: f64,
+    z_span: f64,
 ) {
     if note.path.len() < 2 {
         return;
@@ -1437,15 +1692,16 @@ fn paint_air_slide_shadows(
         let hw0 = (w0 as f32 * 64.0 * 0.734_375 * taper0) * 0.5;
         let hw1 = (w1 as f32 * 64.0 * 0.734_375 * taper1) * 0.5;
         let sq = [
-            Vertex::with_color([c1 - hw1, 0.0, (-pg1 * FIELD_Z_SPAN) as f32], [0.0, 0.0], sh),
-            Vertex::with_color([c1 + hw1, 0.0, (-pg1 * FIELD_Z_SPAN) as f32], [1.0, 0.0], sh),
-            Vertex::with_color([c0 + hw0, 0.0, (-pg0 * FIELD_Z_SPAN) as f32], [1.0, 1.0], sh),
-            Vertex::with_color([c0 - hw0, 0.0, (-pg0 * FIELD_Z_SPAN) as f32], [0.0, 1.0], sh),
+            Vertex::with_color([c1 - hw1, 0.0, (-pg1 * z_span) as f32], [0.0, 0.0], sh),
+            Vertex::with_color([c1 + hw1, 0.0, (-pg1 * z_span) as f32], [1.0, 0.0], sh),
+            Vertex::with_color([c0 + hw0, 0.0, (-pg0 * z_span) as f32], [1.0, 1.0], sh),
+            Vertex::with_color([c0 - hw0, 0.0, (-pg0 * z_span) as f32], [0.0, 1.0], sh),
         ];
         fb.draw_quad_solid(sq, BlendMode::Alpha);
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "air action ground shadow and glow beam parameters")]
 fn paint_air_action_ground(
     fb: &mut Framebuffer,
     assets: &'static UmiguriAssets,
@@ -1455,6 +1711,7 @@ fn paint_air_action_ground(
     visual_time: f64,
     hi_div: f64,
     wall_pg: f64,
+    z_span: f64,
     anim_time: f64,
 ) {
     let roll = -(anim_time as f32 * 0.5).rem_euclid(1.0);
@@ -1474,7 +1731,7 @@ fn paint_air_action_ground(
         let x1 = lane_left_x(node.lane + node.width) as f32 - 4.0;
         let y_mid = air_height_to_y(node.height) as f32;
         let y_bot = y_mid - 6.0;
-        let z_base = (-pg * FIELD_Z_SPAN) as f32;
+        let z_base = (-pg * z_span) as f32;
         let z_bot = z_base + slant_j(f64::from(y_bot)) as f32;
 
         // Ground shadow (`J.Yo`: width `64 * Le * Kt[Le]`, `Z ∈ [-23, +23]`, `[0, 0, 0, 0.75]`).
@@ -1509,49 +1766,66 @@ fn paint_air_action_ground(
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "air hold/slide ground post supports UMIGURI and CHUNITHM textures")]
 fn paint_air_long_post(
     fb: &mut Framebuffer,
     assets: &'static UmiguriAssets,
+    chu_pf: Option<&crate::chunithm_fs::ChunithmPlayfieldTex>,
     chart: &CompiledChart,
     note: &CompiledNote,
     visual_time: f64,
     hi_div: f64,
     wall_pg: f64,
+    z_span: f64,
 ) {
     let Some(first) = note.path.first() else {
         return;
     };
     let inverted = matches!(note.kind, PlayNoteKind::AirHold { inverted: true } | PlayNoteKind::AirSlide { inverted: true });
-    let center_tex = if inverted { &assets.air_hold_center_r } else { &assets.air_hold_center };
+    let (center_tex, is_chu_line) = if inverted {
+        match chu_pf.and_then(|p| p.airhold_line_pink.as_ref()) {
+            Some(t) => (t, true),
+            None => (&*assets.air_hold_center_r, false),
+        }
+    } else {
+        match chu_pf.and_then(|p| p.airhold_line.as_ref()) {
+            Some(t) => (t, true),
+            None => (&*assets.air_hold_center, false),
+        }
+    };
+    let line_hw = if is_chu_line { 18.0_f32 } else { 34.0_f32 };
     let clamp = (WrapMode::Clamp, WrapMode::Clamp);
 
-    // Ground post (`k.uc`, `J.$o`, `txAirHoldCenter/R`, Alpha only, alpha 1.0):
-    // ALWAYS at head `(first.lane, first.width, transZ = -(Pg|Og)*5120)`.
+    // Ground post (`k.uc`, `J.$o`, `txAirHoldCenter/R` or CHUNITHM `ntt_ahline*.dds`, Alpha only, alpha 1.0):
+    // ALWAYS at head `(first.lane, first.width, transZ = -(Pg|Og)*z_span)`.
     let pg = chart.note_progress(first.timeline, first.note_speed, visual_time, first.time, hi_div);
     if pg > PG_AIR_MIN && pg < PG_MAX && pg <= wall_pg {
         let cx = lane_center_x(first.lane, first.width) as f32;
-        let z = (-pg * FIELD_Z_SPAN) as f32;
+        let z = (-pg * z_span) as f32;
         let y_top = air_height_to_y(first.height) as f32;
         let z_top = z + slant_j(f64::from(y_top)) as f32;
         let post = [
-            Vertex::new([cx - 34.0, y_top, z_top], [0.0, 0.0]),
-            Vertex::new([cx + 34.0, y_top, z_top], [1.0, 0.0]),
-            Vertex::new([cx + 34.0, 0.0, z], [1.0, 1.0]),
-            Vertex::new([cx - 34.0, 0.0, z], [0.0, 1.0]),
+            Vertex::new([cx - line_hw, y_top, z_top], [0.0, 0.0]),
+            Vertex::new([cx + line_hw, y_top, z_top], [1.0, 0.0]),
+            Vertex::new([cx + line_hw, 0.0, z], [1.0, 1.0]),
+            Vertex::new([cx - line_hw, 0.0, z], [0.0, 1.0]),
         ];
         fb.draw_quad_textured(post, center_tex, clamp, BlendMode::Alpha, [1.0; 4]);
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "air hold/slide 3D ribbon supports UMIGURI and CHUNITHM textures")]
 fn paint_air_long_body(
     fb: &mut Framebuffer,
     assets: &'static UmiguriAssets,
+    chu_pf: Option<&crate::chunithm_fs::ChunithmPlayfieldTex>,
     chart: &CompiledChart,
     note: &CompiledNote,
     long_state: u8,
     visual_time: f64,
     hi_div: f64,
     wall_pg: f64,
+    z_span: f64,
 ) {
     if note.path.len() < 2 {
         return;
@@ -1566,8 +1840,31 @@ fn paint_air_long_body(
     let cover_alpha = if active { 0.35_f32 } else if missed { 0.0 } else { 0.125 };
     let center_a = if missed { 0.5_f32 } else { 1.0 };
 
-    let cover_tex = if inverted { &assets.air_hold_cover_r } else { &assets.air_hold_cover };
-    let center_tex = if inverted { &assets.air_hold_center_r } else { &assets.air_hold_center };
+    let (cover_tex, is_chu_cover) = if inverted {
+        match chu_pf.and_then(|p| p.airhold_roof_pink.as_ref()) {
+            Some(t) => (t, true),
+            None => (&*assets.air_hold_cover_r, false),
+        }
+    } else {
+        match chu_pf.and_then(|p| p.airhold_roof.as_ref()) {
+            Some(t) => (t, true),
+            None => (&*assets.air_hold_cover, false),
+        }
+    };
+    let (center_tex, is_chu_line) = if inverted {
+        match chu_pf.and_then(|p| p.airhold_line_pink.as_ref()) {
+            Some(t) => (t, true),
+            None => (&*assets.air_hold_center_r, false),
+        }
+    } else {
+        match chu_pf.and_then(|p| p.airhold_line.as_ref()) {
+            Some(t) => (t, true),
+            None => (&*assets.air_hold_center, false),
+        }
+    };
+    let line_hw = if is_chu_line { 18.0_f32 } else { 34.0_f32 };
+    let cover_blend = if is_chu_cover { BlendMode::Additive } else { BlendMode::Alpha };
+    let eff_cover_alpha = if is_chu_cover { cover_alpha * 0.65 } else { cover_alpha };
     let clamp = (WrapMode::Clamp, WrapMode::Clamp);
     let repeat = (WrapMode::Repeat, WrapMode::Repeat);
     let clip_hi = wall_pg.min(PG_MAX);
@@ -1606,13 +1903,13 @@ fn paint_air_long_body(
             continue;
         }
 
-        let z0 = (-pg0 * FIELD_Z_SPAN + slant_j(y0)) as f32;
-        let z1 = (-pg1 * FIELD_Z_SPAN + slant_j(y1)) as f32;
+        let z0 = (-pg0 * z_span + slant_j(y0)) as f32;
+        let z1 = (-pg1 * z_span + slant_j(y1)) as f32;
         let c0 = lane_center_x(l0, w0) as f32;
         let c1 = lane_center_x(l1, w1) as f32;
 
         let draw_cover = |fb: &mut Framebuffer| {
-            if cover_alpha <= 0.01 {
+            if eff_cover_alpha <= 0.01 {
                 return;
             }
             let cover_hw = |w: f64| -> f32 {
@@ -1627,7 +1924,7 @@ fn paint_air_long_body(
             let hw1 = cover_hw(w1);
             // UMIGURI `J.wl.colors`: AirHold start-segment cover tapers alpha from `0.0` at the head edge.
             if !is_slide && seg_idx == 0 {
-                let far_c = [1.0, 1.0, 1.0, cover_alpha];
+                let far_c = [1.0, 1.0, 1.0, eff_cover_alpha];
                 let near_c = [1.0, 1.0, 1.0, 0.0];
                 let quad = [
                     Vertex::with_color([c1 - hw1, y1 as f32, z1], [0.0, 0.0], far_c),
@@ -1635,7 +1932,7 @@ fn paint_air_long_body(
                     Vertex::with_color([c0 + hw0, y0 as f32, z0], [1.0, 1.0], near_c),
                     Vertex::with_color([c0 - hw0, y0 as f32, z0], [0.0, 1.0], near_c),
                 ];
-                fb.draw_quad_textured(quad, cover_tex, repeat, BlendMode::Alpha, [1.0; 4]);
+                fb.draw_quad_textured(quad, cover_tex, repeat, cover_blend, [1.0; 4]);
             } else {
                 let quad = [
                     Vertex::new([c1 - hw1, y1 as f32, z1], [0.0, 0.0]),
@@ -1643,16 +1940,16 @@ fn paint_air_long_body(
                     Vertex::new([c0 + hw0, y0 as f32, z0], [1.0, 1.0]),
                     Vertex::new([c0 - hw0, y0 as f32, z0], [0.0, 1.0]),
                 ];
-                fb.draw_quad_textured(quad, cover_tex, repeat, BlendMode::Alpha, [1.0, 1.0, 1.0, cover_alpha]);
+                fb.draw_quad_textured(quad, cover_tex, repeat, cover_blend, [1.0, 1.0, 1.0, eff_cover_alpha]);
             }
         };
 
         let draw_center = |fb: &mut Framebuffer| {
             let cquad = [
-                Vertex::new([c1 - 34.0, y1 as f32, z1], [0.0, 0.0]),
-                Vertex::new([c1 + 34.0, y1 as f32, z1], [1.0, 0.0]),
-                Vertex::new([c0 + 34.0, y0 as f32, z0], [1.0, 1.0]),
-                Vertex::new([c0 - 34.0, y0 as f32, z0], [0.0, 1.0]),
+                Vertex::new([c1 - line_hw, y1 as f32, z1], [0.0, 0.0]),
+                Vertex::new([c1 + line_hw, y1 as f32, z1], [1.0, 0.0]),
+                Vertex::new([c0 + line_hw, y0 as f32, z0], [1.0, 1.0]),
+                Vertex::new([c0 - line_hw, y0 as f32, z0], [0.0, 1.0]),
             ];
             fb.draw_quad_textured(cquad, center_tex, clamp, BlendMode::Alpha, [1.0, 1.0, 1.0, center_a]);
         };
@@ -1668,15 +1965,18 @@ fn paint_air_long_body(
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "air action boxes support CHUNITHM 3D SVOs and UMIGURI box fallback")]
 fn paint_air_action_boxes(
     fb: &mut Framebuffer,
     assets: &'static UmiguriAssets,
+    chu_models: Option<&crate::chunithm_fs::ChunithmNoteModels>,
     chart: &CompiledChart,
     note: &CompiledNote,
     st: &NoteState,
     visual_time: f64,
     hi_div: f64,
     wall_pg: f64,
+    z_span: f64,
     anim_time: f64,
 ) {
     for node in note.path.iter().skip(1).rev() {
@@ -1687,12 +1987,25 @@ fn paint_air_action_boxes(
         if pg <= PG_MIN || pg >= PG_MAX || pg > wall_pg {
             continue;
         }
-        paint_air_action_box(fb, assets, node, pg, anim_time);
+        let drew_chu = chu_models.is_some_and(|models| {
+            crate::chunithm_skin::draw_chunithm_air_action(
+                fb,
+                models,
+                node.lane,
+                node.width,
+                node.height,
+                pg,
+                anim_time as f32,
+            )
+        });
+        if !drew_chu {
+            paint_air_action_box(fb, assets, node, pg, z_span, anim_time);
+        }
     }
 }
 
 #[expect(clippy::too_many_lines, reason = "draws 4 textured 3D box faces plus 4 scrolling aura walls")]
-fn paint_air_action_box(fb: &mut Framebuffer, assets: &'static UmiguriAssets, node: &PathNode, pg: f64, anim_time: f64) {
+fn paint_air_action_box(fb: &mut Framebuffer, assets: &'static UmiguriAssets, node: &PathNode, pg: f64, z_span: f64, anim_time: f64) {
     let w_lanes = node.width.round() as i32;
     let bucket = WIDTH_BUCKET[w_lanes.clamp(1, 16) as usize];
     let (px0, py0, px1, py1): (f32, f32, f32, f32) = match bucket {
@@ -1716,7 +2029,7 @@ fn paint_air_action_box(fb: &mut Framebuffer, assets: &'static UmiguriAssets, no
     let y_mid = air_height_to_y(node.height) as f32;
     let y_top = y_mid + 12.0;
     let y_bot = y_mid - 6.0;
-    let z_base = (-pg * FIELD_Z_SPAN) as f32;
+    let z_base = (-pg * z_span) as f32;
     let z_top = z_base + slant_j(f64::from(y_top)) as f32;
     let z_bot = z_base + slant_j(f64::from(y_bot)) as f32;
     let clamp = (WrapMode::Clamp, WrapMode::Clamp);
@@ -2005,6 +2318,7 @@ fn apply_trace_miters(
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "air crush trace ribbon parameters")]
 fn paint_air_crush_trace(
     fb: &mut Framebuffer,
     assets: &'static UmiguriAssets,
@@ -2014,6 +2328,7 @@ fn paint_air_crush_trace(
     visual_time: f64,
     hi_div: f64,
     wall_pg: f64,
+    z_span: f64,
 ) {
     if color_idx == CRUSH_COLOUR_NONE || note.path.len() < 2 {
         return;
@@ -2070,8 +2385,8 @@ fn paint_air_crush_trace(
             y0 += (y1 - y0) * t;
             pg0 = clip_hi;
         }
-        let p0 = [lane_center_x(l0, w0) as f32, y0 as f32, (-pg0 * FIELD_Z_SPAN + slant_j(y0)) as f32];
-        let p1 = [lane_center_x(l1, w1) as f32, y1 as f32, (-pg1 * FIELD_Z_SPAN + slant_j(y1)) as f32];
+        let p0 = [lane_center_x(l0, w0) as f32, y0 as f32, (-pg0 * z_span + slant_j(y0)) as f32];
+        let p1 = [lane_center_x(l1, w1) as f32, y1 as f32, (-pg1 * z_span + slant_j(y1)) as f32];
         if dist_sq3(p0, p1) < 1e-4 {
             continue;
         }
@@ -2109,9 +2424,11 @@ fn paint_air_crush_trace(
     fb.trace_segs_scratch = segs;
 }
 
+#[expect(clippy::too_many_arguments, reason = "air crush boxes support CHUNITHM SVOs and UMIGURI box fallback")]
 fn paint_air_crush_boxes(
     fb: &mut Framebuffer,
     assets: &'static UmiguriAssets,
+    chu_models: Option<&crate::chunithm_fs::ChunithmNoteModels>,
     chart: &CompiledChart,
     note: &CompiledNote,
     st: &NoteState,
@@ -2119,6 +2436,8 @@ fn paint_air_crush_boxes(
     visual_time: f64,
     hi_div: f64,
     wall_pg: f64,
+    z_span: f64,
+    anim_time: f32,
 ) {
     // Draw interval ticks back-to-front, then head box (`note.path[0]`).
     for (ti, tk) in note.ticks.iter().enumerate().rev() {
@@ -2129,7 +2448,12 @@ fn paint_air_crush_boxes(
         if pg <= PG_MIN || pg >= PG_MAX || pg > wall_pg {
             continue;
         }
-        paint_air_crush_box(fb, assets, tk.lane, tk.width, tk.height, pg, false);
+        let drew_chu = chu_models.is_some_and(|models| {
+            crate::chunithm_skin::draw_chunithm_air_crush_bar(fb, models, tk.lane, tk.width, tk.height, pg, anim_time)
+        });
+        if !drew_chu {
+            paint_air_crush_box(fb, assets, tk.lane, tk.width, tk.height, pg, z_span, false);
+        }
     }
     if head_judged
         && st.judgment.is_none()
@@ -2137,12 +2461,17 @@ fn paint_air_crush_boxes(
     {
         let pg = chart.note_progress(head.timeline, head.note_speed, visual_time, head.time, hi_div);
         if pg > PG_MIN && pg < PG_MAX && pg <= wall_pg {
-            paint_air_crush_box(fb, assets, head.lane, head.width, head.height, pg, true);
+            let drew_chu = chu_models.is_some_and(|models| {
+                crate::chunithm_skin::draw_chunithm_air_crush_bar(fb, models, head.lane, head.width, head.height, pg, anim_time)
+            });
+            if !drew_chu {
+                paint_air_crush_box(fb, assets, head.lane, head.width, head.height, pg, z_span, true);
+            }
         }
     }
 }
 
-#[expect(clippy::too_many_lines, reason = "draws UMIGURI's 16-vert chamfered AirCrush box, top overlay, and 4-wall head glow frustum")]
+#[expect(clippy::too_many_lines, clippy::too_many_arguments, reason = "draws UMIGURI's 16-vert chamfered AirCrush box, top overlay, and 4-wall head glow frustum")]
 fn paint_air_crush_box(
     fb: &mut Framebuffer,
     assets: &'static UmiguriAssets,
@@ -2150,6 +2479,7 @@ fn paint_air_crush_box(
     width: f64,
     height: i32,
     pg: f64,
+    z_span: f64,
     is_head: bool,
 ) {
     let clamp = (WrapMode::Clamp, WrapMode::Clamp);
@@ -2160,7 +2490,7 @@ fn paint_air_crush_box(
     let y_mid = air_height_to_y(height) as f32;
     let y_top = y_mid + 5.333_36;
     let y_bot = y_mid - 2.666_64;
-    let z_base = (-pg * FIELD_Z_SPAN) as f32;
+    let z_base = (-pg * z_span) as f32;
     let z_top = z_base + slant_j(f64::from(y_top)) as f32;
     let z_bot = z_base + slant_j(f64::from(y_bot)) as f32;
 
@@ -2298,9 +2628,11 @@ fn paint_air_crush_box(
 // 7. AIR Arrows (`txAirUp/Down/R` + additive `txAirUpFx/DownFx/R`)
 // ---------------------------------------------------------------------------
 
+#[expect(clippy::too_many_arguments, reason = "air arrow rendering supports CHUNITHM 3D SVOs and UMIGURI chevron fallback")]
 fn paint_air_arrow(
     fb: &mut Framebuffer,
     assets: &'static UmiguriAssets,
+    chu_models: Option<&crate::chunithm_fs::ChunithmNoteModels>,
     chart: &CompiledChart,
     note: &CompiledNote,
     down: bool,
@@ -2309,6 +2641,7 @@ fn paint_air_arrow(
     visual_time: f64,
     hi_div: f64,
     wall_pg: f64,
+    z_span: f64,
     anim_time: f64,
 ) {
     const YT_HALF: f32 = 445.44;
@@ -2317,10 +2650,26 @@ fn paint_air_arrow(
     if pg <= PG_AIR_MIN || pg >= PG_MAX || pg > wall_pg {
         return;
     }
+    if let Some(models) = chu_models {
+        if crate::chunithm_skin::draw_chunithm_air_arrow(
+            fb,
+            models,
+            f64::from(note.lane),
+            f64::from(note.width),
+            note.height,
+            pg,
+            down,
+            dir,
+            inverted,
+            anim_time as f32,
+        ) {
+            return;
+        }
+    }
     let w_lanes = note.width.clamp(1, 16) as usize;
     let half_w = 64.0 * w_lanes as f32 * AIR_WIDTH_RATIO[w_lanes] * 0.5;
     let cx = lane_center_x(f64::from(note.lane), f64::from(note.width)) as f32;
-    let base_z = (-pg * FIELD_Z_SPAN) as f32;
+    let base_z = (-pg * z_span) as f32;
 
     // Exact UMIGURI diagonal slant (`177783..177839`):
     // UpRight | DownLeft => +150, UpLeft | DownRight => -150 (DownLeft leans top-right so bottom points down-left).
@@ -2413,10 +2762,10 @@ fn paint_air_arrow(
 // 8. Field Wall Shutter (`txFieldWall.dds`, `J.Hs`)
 // ---------------------------------------------------------------------------
 
-fn paint_field_wall(fb: &mut Framebuffer, wall_pg: f64) {
+fn paint_field_wall(fb: &mut Framebuffer, wall_pg: f64, z_span: f64) {
     let field_wall = UmiguriAssets::decode_field_wall();
     let rail = FIELD_RAIL_HALF_WIDTH as f32;
-    let z_wall = (-wall_pg * FIELD_Z_SPAN) as f32;
+    let z_wall = (-wall_pg * z_span) as f32;
     let y_top = 1158.0_f32;
     let z_top = z_wall + slant_j(f64::from(y_top)) as f32;
     let quad = [
@@ -2444,6 +2793,7 @@ fn judge_tint(j: Judgment) -> [f32; 3] {
 fn paint_slide_sustain_fx(
     fb: &mut Framebuffer,
     assets: &'static UmiguriAssets,
+    chu_vfx: Option<&crate::chunithm_fs::ChunithmVfxPack>,
     chart: &CompiledChart,
     engine: &GameEngine,
     visible: &[usize],
@@ -2462,11 +2812,40 @@ fn paint_slide_sustain_fx(
     for &idx in visible {
         let note = &chart.notes[idx];
         let st = &engine.states[idx];
-        if note.kind != PlayNoteKind::Slide || st.long_state != 1 {
+        if !matches!(note.kind, PlayNoteKind::Slide | PlayNoteKind::Hold) || st.long_state != 1 {
             continue;
         }
         let Some((lane, width, _)) = note.sample_path_at(visual_time) else { continue };
         let cx = lane_center_x(lane, width) as f32;
+
+        if let Some(vfx) = chu_vfx {
+            if let Some(sc) = &vfx.hold_keep {
+                const KEEP_CYCLE_SEC: f32 = 40.0 / 60.0;
+                let tint = if note.kind == PlayNoteKind::Slide {
+                    [1.0, 1.0, 1.0, 0.85]
+                } else {
+                    [1.0, 0.85, 0.45, 0.65]
+                };
+                for phase in [0.0_f32, KEEP_CYCLE_SEC * 0.5] {
+                    let t = (engine.anim_time as f32 + phase).rem_euclid(KEEP_CYCLE_SEC);
+                    crate::acroarts::paint_vfx_instance_tagged(
+                        fb,
+                        sc,
+                        [cx, 4.0, 0.0],
+                        [16.0, 16.0, 16.0],
+                        t,
+                        tint,
+                        true,
+                        None,
+                        None,
+                    );
+                }
+            }
+            continue;
+        }
+        if note.kind != PlayNoteKind::Slide {
+            continue;
+        }
 
         // Blue sustain glow ball (`fxBall.dds`, `[0.09804, 0.27059, 0.54118]`, `1024x640` footprint).
         let ball_half_x = 360.0_f32;
@@ -3681,8 +4060,27 @@ fn paint_damage_hit_fx(fb: &mut Framebuffer, assets: &'static UmiguriAssets, _f:
     );
 }
 
-fn paint_hit_effects(fb: &mut Framebuffer, assets: &'static UmiguriAssets, engine: &GameEngine) {
+fn paint_hit_effects(
+    fb: &mut Framebuffer,
+    assets: &'static UmiguriAssets,
+    chu_vfx: Option<&crate::chunithm_fs::ChunithmVfxPack>,
+    engine: &GameEngine,
+) {
     for f in &engine.flashes {
+        if let Some(vfx) = chu_vfx {
+            if crate::chunithm_skin::paint_chunithm_flash_vfx(
+                fb,
+                vfx,
+                f.kind,
+                f.judgment,
+                f.lane_center,
+                f.width,
+                f.height,
+                f.age as f32,
+            ) {
+                continue;
+            }
+        }
         let frames = (f.age * 60.0) as f32;
         let cx = lane_center_x(f.lane_center - f.width * 0.5, f.width) as f32;
         match f.kind {
@@ -3695,6 +4093,8 @@ fn paint_hit_effects(fb: &mut Framebuffer, assets: &'static UmiguriAssets, engin
             HitEffectKind::AirDown => paint_air_arrow_hit_fx(fb, assets, f, cx, frames, true),
             HitEffectKind::AirAction => paint_air_action_hit_fx(fb, assets, f, cx, frames, false),
             HitEffectKind::AirActionEnd => paint_air_action_hit_fx(fb, assets, f, cx, frames, true),
+            // UMIGURI draws nothing when an AIR long ends without an AIR-ACTION.
+            HitEffectKind::AirHoldEnd => {}
             HitEffectKind::AirHoldTick => paint_air_hold_tick_fx(fb, assets, f, cx, frames),
             HitEffectKind::AirCrush => paint_air_crush_hit_fx(fb, assets, f, cx, frames),
             HitEffectKind::Damage => paint_damage_hit_fx(fb, assets, f, cx, frames),
@@ -3748,10 +4148,21 @@ fn ease_circ_out(t: f32) -> f32 {
     (1.0 - u * u).max(0.0).sqrt()
 }
 
-fn paint_judge_popups(fb: &mut Framebuffer, assets: &'static UmiguriAssets, engine: &GameEngine, settings: &UmiguriSettings) {
+fn paint_judge_popups(
+    fb: &mut Framebuffer,
+    assets: &'static UmiguriAssets,
+    chu_vfx: Option<&crate::chunithm_fs::ChunithmVfxPack>,
+    engine: &GameEngine,
+    settings: &UmiguriSettings,
+) {
     // UMIGURI `Xl` draws in four passes: air behind, ground behind, air, ground.
     for (air, behind) in [(true, true), (false, true), (true, false), (false, false)] {
         for p in engine.popups.iter().filter(|p| p.is_air == air && p.behind == behind) {
+            if let Some(vfx) = chu_vfx {
+                if crate::chunithm_skin::paint_chunithm_judge_popup(fb, vfx, p, settings) {
+                    continue;
+                }
+            }
             paint_judge_popup(fb, assets, p, settings);
         }
     }
@@ -4417,7 +4828,7 @@ fn hud_text_key(text: &str, font_size: f32, color: Hsla, weight: FontWeight) -> 
 }
 
 /// Paints left-aligned text, smoothly scrolling horizontally in a seamless marquee loop when wider than `max_w`.
-fn paint_marquee_text(
+pub(crate) fn paint_marquee_text(
     text_cache: &mut HudTextCache,
     window: &mut Window,
     cx: &mut App,
@@ -4481,7 +4892,7 @@ fn ui_font(weight: FontWeight) -> Font {
     Font { weight, ..font(".SystemUIFont") }
 }
 
-fn paint_left_text(
+pub(crate) fn paint_left_text(
     text_cache: &mut HudTextCache,
     window: &mut Window,
     cx: &mut App,
@@ -4499,7 +4910,7 @@ fn paint_left_text(
     let _ = shaped.paint(pos, px(font_size * 1.2), gpui::TextAlign::Left, None, window, cx);
 }
 
-fn paint_centered_text(
+pub(crate) fn paint_centered_text(
     text_cache: &mut HudTextCache,
     window: &mut Window,
     cx: &mut App,

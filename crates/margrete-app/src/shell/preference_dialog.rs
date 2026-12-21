@@ -11,11 +11,12 @@
 // Rust guideline compliant 2026-11-28
 
 use std::fmt;
+use std::sync::Arc;
 
 use crate::button::Button;
 use crate::icons::IconName;
 use crate::input::{Input, InputEvent, InputState};
-use crate::select::{Select, SelectState, Selected};
+use crate::select::{Select, SelectItem, SelectState, Selected};
 use crate::slider::Slider;
 use crate::toggle::Toggle;
 use crate::update;
@@ -23,7 +24,8 @@ use gpui::{
     AnyElement, App, Div, Entity, FocusHandle, Focusable, KeyDownEvent, SharedString, Subscription, WeakEntity, Window,
     div, prelude::*, px,
 };
-use umiguri::{FieldInfo, FieldLines, JudgeDetail, JudgePos, JudgeSeCond, UmiguriSettings};
+use umiguri::chunithm_fs::{self, ChunithmCatalog};
+use umiguri::{FieldInfo, FieldLines, JudgeDetail, JudgePos, JudgeSeCond, SkinMode, UmiguriSettings};
 
 use super::Shell;
 use super::playback::{VOLUME_RANGE, volume_position};
@@ -71,6 +73,38 @@ enum VolumeKind {
     Metronome,
 }
 
+/// Maximum number of items displayed inside any dynamic CHUNITHM catalog dropdown.
+/// Prevents GPUI from building thousands of elements per render for huge catalogs (e.g., 8,000+ trophies).
+const MAX_CATALOG_ITEMS: usize = 120;
+
+/// One dynamic CHUNITHM catalog dropdown entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CatalogOption {
+    id: String,
+    label: SharedString,
+}
+
+impl CatalogOption {
+    fn new(id: impl Into<String>, label: impl Into<SharedString>) -> Self {
+        Self { id: id.into(), label: label.into() }
+    }
+}
+
+impl SelectItem for CatalogOption {
+    type Value = String;
+
+    fn value(&self) -> &Self::Value {
+        &self.id
+    }
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+}
+
+/// A select's state over dynamic CHUNITHM catalog entries.
+type CatalogSelect = Entity<SelectState<CatalogOption>>;
+
 /// A select's state over static labels.
 type LabelSelect = Entity<SelectState<&'static str>>;
 
@@ -89,8 +123,8 @@ struct Choice {
     set: fn(&mut UmiguriSettings, &str),
 }
 
-/// The UMIGURI list options; the first two are field settings, the rest judge display.
-fn umiguri_choices() -> [Choice; 7] {
+/// The UMIGURI list options: `0..2` field settings, `2..7` judge display, `7` skin selector.
+fn umiguri_choices() -> [Choice; 8] {
     [
         Choice {
             id: "umi-pref-lines",
@@ -141,7 +175,141 @@ fn umiguri_choices() -> [Choice; 7] {
             get: |s| s.judge_se_cond.label(),
             set: |s, l| s.judge_se_cond = cycle_value(JudgeSeCond::next, JudgeSeCond::label, l),
         },
+        Choice {
+            id: "umi-skin-mode",
+            label: "Playfield Skin:",
+            labels: || SkinMode::ALL.map(SkinMode::label).to_vec(),
+            get: |s| s.skin_mode.label(),
+            set: |s, l| s.skin_mode = SkinMode::ALL.into_iter().find(|v| v.label() == l).unwrap_or_default(),
+        },
     ]
+}
+
+fn format_catalog_label(id: &str, name: &str) -> SharedString {
+    if name.is_empty() || name == id {
+        id.to_owned().into()
+    } else {
+        format!("{name} ({id})").into()
+    }
+}
+
+fn matches_catalog_filter(filter: &str, id: &str, name: &str) -> bool {
+    if filter.is_empty() {
+        return true;
+    }
+    id.to_ascii_lowercase().contains(filter) || name.to_lowercase().contains(filter)
+}
+
+fn build_stage_options(catalog: Option<&ChunithmCatalog>, filter: &str, current: &str) -> Vec<CatalogOption> {
+    let Some(cat) = catalog else {
+        return vec![CatalogOption::new(current, if current.is_empty() { "(No CHUNITHM folder)" } else { current })];
+    };
+    let mut out = Vec::new();
+    for entry in &cat.stages {
+        if entry.id == current || matches_catalog_filter(filter, &entry.id, &entry.name) {
+            if out.len() < MAX_CATALOG_ITEMS || entry.id == current {
+                out.push(CatalogOption::new(entry.id.clone(), format_catalog_label(&entry.id, &entry.name)));
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(CatalogOption::new("", "(No matching stages)"));
+    }
+    out
+}
+
+fn build_image_options(
+    entries: &[chunithm_fs::ImageEntry],
+    filter: &str,
+    current: &str,
+    include_none: bool,
+) -> Vec<CatalogOption> {
+    let mut out = Vec::new();
+    if include_none {
+        out.push(CatalogOption::new("", "None"));
+    }
+    for entry in entries {
+        if entry.id == current || matches_catalog_filter(filter, &entry.id, &entry.name) {
+            if out.len() < MAX_CATALOG_ITEMS || entry.id == current {
+                out.push(CatalogOption::new(entry.id.clone(), format_catalog_label(&entry.id, &entry.name)));
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(CatalogOption::new("", "(None available)"));
+    }
+    out
+}
+
+fn build_trophy_options(catalog: Option<&ChunithmCatalog>, filter: &str, current: &str) -> Vec<CatalogOption> {
+    let mut out = vec![CatalogOption::new("", "None")];
+    let Some(cat) = catalog else { return out };
+    // Always preserve current selection even if it lies past the dropdown cap.
+    if !current.is_empty() {
+        if let Some(cur) = cat.trophies.iter().find(|e| e.id == current) {
+            out.push(CatalogOption::new(cur.id.clone(), format_catalog_label(&cur.id, &cur.name)));
+        }
+    }
+    // When unfiltered, prioritize custom-art image trophies first so visual trophies are easy to pick.
+    let mut push_matching = |want_image: bool| {
+        for entry in &cat.trophies {
+            if out.len() >= MAX_CATALOG_ITEMS {
+                break;
+            }
+            if entry.id == current {
+                continue;
+            }
+            if filter.is_empty() && entry.image_path.is_some() != want_image {
+                continue;
+            }
+            if matches_catalog_filter(filter, &entry.id, &entry.name) {
+                out.push(CatalogOption::new(entry.id.clone(), format_catalog_label(&entry.id, &entry.name)));
+            }
+        }
+    };
+    if filter.is_empty() {
+        push_matching(true);
+        push_matching(false);
+    } else {
+        push_matching(true);
+    }
+    out
+}
+
+fn build_chara_options(catalog: Option<&ChunithmCatalog>, filter: &str, current: &str) -> Vec<CatalogOption> {
+    let mut out = vec![CatalogOption::new("", "None")];
+    let Some(cat) = catalog else { return out };
+    if !current.is_empty() {
+        if let Some(cur) = cat.characters.iter().find(|e| e.id == current) {
+            out.push(CatalogOption::new(cur.id.clone(), format_catalog_label(&cur.id, &cur.name)));
+        }
+    }
+    for entry in &cat.characters {
+        if out.len() >= MAX_CATALOG_ITEMS {
+            break;
+        }
+        if entry.id == current {
+            continue;
+        }
+        if matches_catalog_filter(filter, &entry.id, &entry.name) {
+            out.push(CatalogOption::new(entry.id.clone(), format_catalog_label(&entry.id, &entry.name)));
+        }
+    }
+    out
+}
+
+fn build_skill_options(catalog: Option<&ChunithmCatalog>) -> Vec<CatalogOption> {
+    if let Some(cat) = catalog {
+        return cat.skills.iter().map(|s| CatalogOption::new(s.id.clone(), s.name.clone())).collect();
+    }
+    vec![CatalogOption::new("none", "None")]
+}
+
+fn select_index_for(options: &[CatalogOption], current: &str) -> Option<usize> {
+    options
+        .iter()
+        .position(|opt| opt.id == current)
+        .or_else(|| if options.is_empty() { None } else { Some(0) })
 }
 
 /// Labels of a cyclic option in the order `next` visits its values from the default.
@@ -265,11 +433,24 @@ pub(super) struct PreferenceDialog {
     mru_input: Entity<InputState>,
     designer_input: Entity<InputState>,
     keymap_input: Entity<InputState>,
+    chunithm_dir_input: Entity<InputState>,
+    catalog_filter_input: Entity<InputState>,
+    team_input: Entity<InputState>,
+    player_name_input: Entity<InputState>,
     convert_select: LabelSelect,
     /// The update channel, which applies as soon as it is picked.
     channel_select: LabelSelect,
     /// Selects for [`umiguri_choices`], in that order.
     choice_selects: Vec<(Choice, LabelSelect)>,
+    /// Scanned external CHUNITHM catalog (when `chunithm_data_dir` points to a valid game folder).
+    catalog: Option<Arc<ChunithmCatalog>>,
+    stage_select: CatalogSelect,
+    frame_select: CatalogSelect,
+    nameplate_select: CatalogSelect,
+    trophy1_select: CatalogSelect,
+    trophy2_select: CatalogSelect,
+    chara_select: CatalogSelect,
+    skill_select: CatalogSelect,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -288,6 +469,7 @@ impl PreferenceDialog {
     fn new(
         shell: WeakEntity<Shell>,
         settings: Settings,
+        update_channel: update::Channel,
         tab: Tab,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -304,11 +486,22 @@ impl PreferenceDialog {
         let mru_input = text_input(&settings.mru_files.to_string(), window, cx);
         let designer_input = text_input(&settings.default_notes_designer, window, cx);
         let keymap_input = text_input(&settings.umiguri.keymap, window, cx);
-        let mut subscriptions = vec![cx.subscribe_in(&keymap_input, window, |_, _, event: &InputEvent, _, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
-        })];
+        let chunithm_dir_input = text_input(&settings.umiguri.chunithm_data_dir, window, cx);
+        let catalog_filter_input = text_input("", window, cx);
+        let team_input = text_input(&settings.umiguri.player_team, window, cx);
+        let player_name_input = text_input(&settings.umiguri.player_name, window, cx);
+        let mut subscriptions = vec![
+            cx.subscribe_in(&keymap_input, window, |_, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&catalog_filter_input, window, |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.refresh_catalog_selects(cx);
+                }
+            }),
+        ];
         // The Updates tab follows the shell's updater as it checks and downloads.
         if let Some(entity) = shell.upgrade() {
             subscriptions.push(cx.observe(&entity, |_, _, cx| cx.notify()));
@@ -330,8 +523,7 @@ impl PreferenceDialog {
         ));
 
         let channel_labels: Vec<&'static str> = update::Channel::ALL.into_iter().map(channel_label).collect();
-        let current_channel = shell.upgrade().map_or_else(update::channel, |entity| entity.read(cx).update_channel);
-        let channel_ix = update::Channel::ALL.iter().position(|&channel| channel == current_channel);
+        let channel_ix = update::Channel::ALL.iter().position(|&channel| channel == update_channel);
         let channel_select = cx.new(|cx| SelectState::new(channel_labels, channel_ix, cx));
         subscriptions.push(cx.subscribe_in(
             &channel_select,
@@ -366,6 +558,90 @@ impl PreferenceDialog {
             })
             .collect();
 
+        let catalog = chunithm_fs::catalog_for_dir(&settings.umiguri.chunithm_data_dir);
+        let cat_ref = catalog.as_deref();
+        let make_catalog_select = |options: Vec<CatalogOption>,
+                                   current: &str,
+                                   assign: fn(&mut UmiguriSettings, String),
+                                   subscriptions: &mut Vec<Subscription>,
+                                   window: &mut Window,
+                                   cx: &mut Context<Self>|
+         -> CatalogSelect {
+            let ix = select_index_for(&options, current);
+            let select = cx.new(|cx| SelectState::new(options, ix, cx));
+            subscriptions.push(cx.subscribe_in(
+                &select,
+                window,
+                move |this, _, event: &Selected<String>, _, cx| {
+                    assign(&mut this.draft.umiguri, event.0.clone());
+                    cx.notify();
+                },
+            ));
+            select
+        };
+
+        let stage_select = make_catalog_select(
+            build_stage_options(cat_ref, "", &settings.umiguri.stage_id),
+            &settings.umiguri.stage_id,
+            |s, id| s.stage_id = id,
+            &mut subscriptions,
+            window,
+            cx,
+        );
+        let frame_select = make_catalog_select(
+            build_image_options(cat_ref.map_or(&[], |c| c.frames.as_slice()), "", &settings.umiguri.frame_id, false),
+            &settings.umiguri.frame_id,
+            |s, id| s.frame_id = id,
+            &mut subscriptions,
+            window,
+            cx,
+        );
+        let nameplate_select = make_catalog_select(
+            build_image_options(
+                cat_ref.map_or(&[], |c| c.nameplates.as_slice()),
+                "",
+                &settings.umiguri.nameplate_id,
+                true,
+            ),
+            &settings.umiguri.nameplate_id,
+            |s, id| s.nameplate_id = id,
+            &mut subscriptions,
+            window,
+            cx,
+        );
+        let trophy1_select = make_catalog_select(
+            build_trophy_options(cat_ref, "", &settings.umiguri.trophy_primary_id),
+            &settings.umiguri.trophy_primary_id,
+            |s, id| s.trophy_primary_id = id,
+            &mut subscriptions,
+            window,
+            cx,
+        );
+        let trophy2_select = make_catalog_select(
+            build_trophy_options(cat_ref, "", &settings.umiguri.trophy_secondary_id),
+            &settings.umiguri.trophy_secondary_id,
+            |s, id| s.trophy_secondary_id = id,
+            &mut subscriptions,
+            window,
+            cx,
+        );
+        let chara_select = make_catalog_select(
+            build_chara_options(cat_ref, "", &settings.umiguri.character_id),
+            &settings.umiguri.character_id,
+            |s, id| s.character_id = id,
+            &mut subscriptions,
+            window,
+            cx,
+        );
+        let skill_select = make_catalog_select(
+            build_skill_options(cat_ref),
+            &settings.umiguri.skill_id,
+            |s, id| s.skill_id = id,
+            &mut subscriptions,
+            window,
+            cx,
+        );
+
         // Closing the dialog any other way than OK or Cancel (its close button) still puts the
         // previewed volumes back.
         cx.on_release(|this, cx| {
@@ -385,12 +661,86 @@ impl PreferenceDialog {
             mru_input,
             designer_input,
             keymap_input,
+            chunithm_dir_input,
+            catalog_filter_input,
+            team_input,
+            player_name_input,
             convert_select,
             channel_select,
             choice_selects,
+            catalog,
+            stage_select,
+            frame_select,
+            nameplate_select,
+            trophy1_select,
+            trophy2_select,
+            chara_select,
+            skill_select,
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         }
+    }
+
+    fn refresh_catalog_selects(&mut self, cx: &mut Context<Self>) {
+        let filter = self.catalog_filter_input.read(cx).value().trim().to_lowercase();
+        let cat = self.catalog.as_deref();
+        let u = &self.draft.umiguri;
+
+        let update_select = |select: &CatalogSelect, options: Vec<CatalogOption>, current: &str, cx: &mut Context<Self>| {
+            let target = current.to_owned();
+            select.update(cx, |state, cx| {
+                state.set_items(options, cx);
+                state.set_selected_value(&target, cx);
+            });
+        };
+
+        update_select(&self.stage_select, build_stage_options(cat, &filter, &u.stage_id), &u.stage_id, cx);
+        update_select(
+            &self.frame_select,
+            build_image_options(cat.map_or(&[], |c| c.frames.as_slice()), &filter, &u.frame_id, false),
+            &u.frame_id,
+            cx,
+        );
+        update_select(
+            &self.nameplate_select,
+            build_image_options(cat.map_or(&[], |c| c.nameplates.as_slice()), &filter, &u.nameplate_id, true),
+            &u.nameplate_id,
+            cx,
+        );
+        update_select(
+            &self.trophy1_select,
+            build_trophy_options(cat, &filter, &u.trophy_primary_id),
+            &u.trophy_primary_id,
+            cx,
+        );
+        update_select(
+            &self.trophy2_select,
+            build_trophy_options(cat, &filter, &u.trophy_secondary_id),
+            &u.trophy_secondary_id,
+            cx,
+        );
+        update_select(&self.chara_select, build_chara_options(cat, &filter, &u.character_id), &u.character_id, cx);
+        update_select(&self.skill_select, build_skill_options(cat), &u.skill_id, cx);
+        cx.notify();
+    }
+
+    fn rescan_chunithm_folder(&mut self, cx: &mut Context<Self>) {
+        let dir = self.chunithm_dir_input.read(cx).value().trim().to_owned();
+        self.draft.umiguri.chunithm_data_dir = dir.clone();
+        self.catalog = chunithm_fs::rescan_pack(&dir).map(|pack| Arc::clone(&pack.catalog));
+        if let Some(cat) = self.catalog.as_deref() {
+            if self.draft.umiguri.stage_id.is_empty() || !cat.stages.iter().any(|s| s.id == self.draft.umiguri.stage_id) {
+                if let Some(first) = cat.stages.first() {
+                    self.draft.umiguri.stage_id = first.id.clone();
+                }
+            }
+            if self.draft.umiguri.frame_id.is_empty() || !cat.frames.iter().any(|f| f.id == self.draft.umiguri.frame_id) {
+                if let Some(first) = cat.frames.first() {
+                    self.draft.umiguri.frame_id = first.id.clone();
+                }
+            }
+        }
+        self.refresh_catalog_selects(cx);
     }
 
     fn volume(&self, kind: VolumeKind) -> i32 {
@@ -437,10 +787,16 @@ impl PreferenceDialog {
                 &self.designer_input.read(cx).value(),
                 &self.keymap_input.read(cx).value(),
             );
+            self.draft.umiguri.chunithm_data_dir = self.chunithm_dir_input.read(cx).value().trim().to_owned();
+            self.draft.umiguri.player_team = self.team_input.read(cx).value().trim().to_owned();
+            let pname = self.player_name_input.read(cx).value().trim().to_owned();
+            if !pname.is_empty() {
+                self.draft.umiguri.player_name = pname;
+            }
             let settings = self.draft.clone();
             self.shell
                 .update(cx, |shell, cx| {
-                    shell.apply_preferences(settings);
+                    shell.apply_preferences(settings, cx);
                     cx.notify();
                 })
                 .ok();
@@ -473,7 +829,12 @@ impl PreferenceDialog {
     fn render_tabs(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         crate::chrome::tabs(
             "pref-tabs",
-            &[i18n::dialog(330, "General"), i18n::dialog(331, "Play"), "UMIGURI", i18n::ui("Updates", "アップデート")],
+            &[
+                i18n::dialog(330, "General"),
+                i18n::dialog(331, "Play"),
+                i18n::ui("Playback", "プレイバック"),
+                i18n::ui("Updates", "アップデート"),
+            ],
             self.tab.index(),
             cx.listener(|this, ix: &usize, _, cx| {
                 if let Some(&tab) = Tab::ORDER.get(*ix) {
@@ -660,9 +1021,21 @@ impl PreferenceDialog {
     }
 
     /// The UMIGURI list option at `ix` of [`umiguri_choices`] as a select row.
-    fn choice_row(&self, ix: usize, cx: &App) -> Option<Div> {
+    fn choice_row(&self, ix: usize, width: f32, cx: &App) -> Option<Div> {
         let (choice, select) = self.choice_selects.get(ix)?;
-        Some(setting_row(choice.label, None, div().w(px(VALUE_WIDTH)).child(Select::new(select, cx).id(choice.id))))
+        Some(setting_row(
+            choice.label,
+            None,
+            div().w(px(width)).child(Select::new(select, cx).id(choice.id).menu_min_w(px(width))),
+        ))
+    }
+
+    fn catalog_row(id: &'static str, label: &'static str, select: &CatalogSelect, cx: &App) -> Div {
+        setting_row(
+            label,
+            None,
+            div().w(px(NAME_WIDTH)).child(Select::new(select, cx).id(id).menu_min_w(px(NAME_WIDTH))),
+        )
     }
 
     #[expect(clippy::too_many_lines, reason = "lays out every UMIGURI preference row")]
@@ -676,6 +1049,84 @@ impl PreferenceDialog {
              dec: fn(&mut UmiguriSettings),
              inc: fn(&mut UmiguriSettings),
              cx: &mut Context<Self>| { Self::step_row(id, label, format!("{value}"), dec, inc, cx) };
+
+        let catalog_status: SharedString = match self.catalog.as_deref() {
+            Some(cat) => format!(
+                "Loaded: {} stages, {} frames, {} nameplates, {} trophies, {} characters",
+                cat.stages.len(),
+                cat.frames.len(),
+                cat.nameplates.len(),
+                cat.trophies.len(),
+                cat.characters.len(),
+            )
+            .into(),
+            None => "Point to a local CHUNITHM folder (containing App/data). Falls back to UMIGURI if unset or invalid."
+                .into(),
+        };
+
+        let rescan_btn = Button::new("umi-chu-rescan").action().label("Rescan").on_click(
+            cx.listener(|this, _, _, cx| {
+                this.rescan_chunithm_folder(cx);
+            }),
+        );
+
+        let skin_section = section("Skin & External Game Assets")
+            .children(self.choice_row(7, NAME_WIDTH, cx))
+            .child(labeled_row(
+                "CHUNITHM Folder".into(),
+                Some(catalog_status),
+                crate::chrome::row()
+                    .w(px(NAME_WIDTH + 88.0))
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.chunithm_dir_input)))
+                    .child(rescan_btn),
+            ));
+
+        let chunithm_scene = (u.skin_mode == SkinMode::ChunithmData).then(|| {
+            section("CHUNITHM Scene & Profile")
+                .child(setting_row(
+                    "Filter Catalog:",
+                    Some("Filter stages, nameplates, trophies, and characters by name or ID."),
+                    div().w(px(NAME_WIDTH)).child(Input::new(&self.catalog_filter_input)),
+                ))
+                .child(Self::catalog_row("umi-scene-stage", "Stage:", &self.stage_select, cx))
+                .child(Self::catalog_row("umi-scene-frame", "HUD Art Version:", &self.frame_select, cx))
+                .child(Self::catalog_row("umi-scene-plate", "Nameplate:", &self.nameplate_select, cx))
+                .child(Self::catalog_row("umi-scene-trophy1", "Trophy (Primary):", &self.trophy1_select, cx))
+                .child(Self::catalog_row("umi-scene-trophy2", "Trophy (Secondary):", &self.trophy2_select, cx))
+                .child(Self::catalog_row("umi-scene-chara", "Character:", &self.chara_select, cx))
+                .child(Self::catalog_row("umi-scene-skill", "Skill Emblem:", &self.skill_select, cx))
+                .child(Self::switch_row(
+                    "umi-scene-vfx",
+                    u.acro_vfx_enabled,
+                    "CHUNITHM Hit & Hold Animations",
+                    Some("Render authentic per-note CHUNITHM hit explosions, flick sweeps, and hold auras."),
+                    |this| this.draft.umiguri.acro_vfx_enabled = !this.draft.umiguri.acro_vfx_enabled,
+                    cx,
+                ))
+                .child(setting_row("Team Name:", None, div().w(px(NAME_WIDTH)).child(Input::new(&self.team_input))))
+                .child(setting_row(
+                    "Player Name:",
+                    None,
+                    div().w(px(NAME_WIDTH)).child(Input::new(&self.player_name_input)),
+                ))
+                .child(Self::step_row(
+                    "umi-scene-lv",
+                    "Player Level:",
+                    format!("Lv. {}", u.player_level),
+                    |s| s.player_level = s.player_level.saturating_sub(1).max(1),
+                    |s| s.player_level = (s.player_level + 1).min(999),
+                    cx,
+                ))
+                .child(Self::step_row(
+                    "umi-scene-rat",
+                    "Player Rating:",
+                    format!("{:.2}", f64::from(u.player_rating_x100) / 100.0),
+                    |s| s.player_rating_x100 = s.player_rating_x100.saturating_sub(5),
+                    |s| s.player_rating_x100 = (s.player_rating_x100 + 5).min(2500),
+                    cx,
+                ))
+        });
 
         let gameplay = section("Gameplay & Timing")
             .child(Self::step_row(
@@ -744,9 +1195,9 @@ impl PreferenceDialog {
                 |s| s.field_color = (s.field_color + 1).min(5),
                 cx,
             ))
-            .children((0..2).filter_map(|ix| self.choice_row(ix, cx)));
+            .children((0..2).filter_map(|ix| self.choice_row(ix, VALUE_WIDTH, cx)));
 
-        let judge = section("Judge Display").children((2..7).filter_map(|ix| self.choice_row(ix, cx)));
+        let judge = section("Judge Display").children((2..7).filter_map(|ix| self.choice_row(ix, VALUE_WIDTH, cx)));
 
         let volumes = section("SE Volumes (0..10)")
             .child(volume(
@@ -800,6 +1251,8 @@ impl PreferenceDialog {
 
         crate::chrome::column()
             .gap_6()
+            .child(skin_section)
+            .children(chunithm_scene)
             .child(gameplay)
             .child(field)
             .child(judge)
@@ -848,7 +1301,14 @@ impl PreferenceDialog {
     fn render_updates_tab(&self, cx: &mut Context<Self>) -> Div {
         let english = matches!(i18n::language(), Language::English);
         let check: SharedString = i18n::ui("Check for updates", "アップデートを確認").into();
-        let (status, label, enabled): (SharedString, SharedString, bool) = {
+        let (status, label, enabled): (SharedString, SharedString, bool) = if update::is_development() {
+            (
+                i18n::ui("Updates are disabled in development builds.", "開発ビルドではアップデートは無効です。")
+                    .into(),
+                check,
+                false,
+            )
+        } else {
             let Some(shell) = self.shell.upgrade() else { return crate::chrome::column() };
             let state = &shell.read(cx).update;
             match state {
@@ -1016,9 +1476,10 @@ impl Shell {
             return;
         }
         let settings = self.settings.clone();
+        let update_channel = self.update_channel;
         let shell = cx.entity().downgrade();
         self.open_dialog(crate::design::DialogSpec::panel(title(), size::DIALOG_LG), window, cx, |window, cx| {
-            cx.new(|cx| PreferenceDialog::new(shell, settings, tab, window, cx))
+            cx.new(|cx| PreferenceDialog::new(shell, settings, update_channel, tab, window, cx))
         });
     }
 
@@ -1031,9 +1492,10 @@ impl Shell {
     }
 
     /// Commits edited preferences and updates live playback volumes.
-    pub(super) fn apply_preferences(&mut self, settings: Settings) {
+    pub(super) fn apply_preferences(&mut self, settings: Settings, cx: &mut Context<Self>) {
         self.settings = settings;
         self.apply_volumes();
+        self.ensure_chunithm_se(cx);
     }
 }
 

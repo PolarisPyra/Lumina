@@ -19,7 +19,7 @@ const PLANE: f32 = DISTANCE * TAN_HALF_FOV;
 /// Pixels per world unit of the 2D-mode window sprites.
 const WINDOW_PPU: f32 = 108.0;
 /// Pixels per world unit of the backdrop and the floor.
-const BACKDROP_PPU: f32 = 87.75;
+const BACKDROP_PPU: f32 = 87.771_43;
 /// The height every window sits above the prefab's origin.
 const RISE: f32 = 0.9;
 /// The view rectangle the windows cover, as left, top, right and bottom.
@@ -32,12 +32,11 @@ const FACING: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 /// The stage's layers back to front, as each sprite, its view rectangle (left, top, right,
 /// bottom) and its tint.
 pub(super) fn backdrop() -> [(&'static Sprite, [f32; 4], [f32; 4]); 3] {
-    let backdrop = [2048.0 / BACKDROP_PPU * 0.75, 1170.0 / BACKDROP_PPU * 0.75];
+    let backdrop = [2048.0 / BACKDROP_PPU * 0.75, 2048.0 / BACKDROP_PPU * 0.75];
     let floor = [2048.0 / BACKDROP_PPU * 0.75, 390.0 / BACKDROP_PPU * 0.75];
     [
-        // The game shows each song's own backdrop here, which the stock one, darkened to the
-        // game's night tones, stands in for.
-        (&skin::BACKGROUND, flat([0.0, 0.0], backdrop), [0.038, 0.066, 0.23, 1.0]),
+        // The 2D mode's stock backdrop, `live/2dmode/background/default`, drawn as the game draws it.
+        (&skin::BACKGROUND, flat([0.0, 0.0], backdrop), [1.0; 4]),
         (&skin::STAGE, VIEW, [1.0; 4]),
         (&skin::FLOOR, flat([0.0, -3.91], floor), [1.0; 4]),
     ]

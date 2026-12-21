@@ -617,6 +617,7 @@ impl Shell {
                 div()
                     .flex()
                     .flex_col()
+                    .pt(px(GROUP_GAP))
                     .gap(px(GROUP_GAP))
                     .child(self.render_toolbar_row(cx))
                     .children(self.render_note_row(cx)),

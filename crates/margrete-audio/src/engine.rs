@@ -48,6 +48,7 @@ pub enum UmiguriSe {
     SlideStep,
     Air,
     AirDown,
+    AirHold,
     AirAction,
     AirCrush,
     Attack,
@@ -56,7 +57,7 @@ pub enum UmiguriSe {
 }
 
 impl UmiguriSe {
-    const COUNT: usize = 12;
+    pub(crate) const COUNT: usize = 13;
 
     const ALL: [Self; Self::COUNT] = [
         Self::Guide,
@@ -66,6 +67,7 @@ impl UmiguriSe {
         Self::SlideStep,
         Self::Air,
         Self::AirDown,
+        Self::AirHold,
         Self::AirAction,
         Self::AirCrush,
         Self::Attack,
@@ -86,7 +88,7 @@ impl UmiguriSe {
             Self::SlideStep => include_bytes!("../assets/umiguri_se/SlideStep.wav"),
             Self::Air => include_bytes!("../assets/umiguri_se/Air.wav"),
             Self::AirDown => include_bytes!("../assets/umiguri_se/AirDown.wav"),
-            Self::AirAction => include_bytes!("../assets/umiguri_se/AirAction.wav"),
+            Self::AirHold | Self::AirAction => include_bytes!("../assets/umiguri_se/AirAction.wav"),
             Self::AirCrush => include_bytes!("../assets/umiguri_se/AirCrush.wav"),
             Self::Attack => include_bytes!("../assets/umiguri_se/Attack.wav"),
             Self::Miss => include_bytes!("../assets/umiguri_se/Miss.wav"),
@@ -112,6 +114,8 @@ pub struct Engine {
     metronome_accent: Option<Voice>,
     /// Synthesized voices for UMIGURI gameplay sound effects.
     umiguri_se: [Option<Voice>; UmiguriSe::COUNT],
+    chunithm_se: [Option<Voice>; UmiguriSe::COUNT],
+    chunithm_se_dir: Option<PathBuf>,
     music: Option<LoadedMusic>,
     music_volume: f32,
 }
@@ -187,7 +191,17 @@ impl Engine {
         {
             output.mixer().add(VoiceBankSource::new(bank_voices, bank_starts));
         }
-        Self { output, tap, metronome, metronome_accent, umiguri_se, music: None, music_volume: volumes.music }
+        Self {
+            output,
+            tap,
+            metronome,
+            metronome_accent,
+            umiguri_se,
+            chunithm_se: [const { None }; UmiguriSe::COUNT],
+            chunithm_se_dir: None,
+            music: None,
+            music_volume: volumes.music,
+        }
     }
 
     /// Whether there is an output device.
@@ -244,6 +258,47 @@ impl Engine {
             voice.set_volume(gain);
             voice.restart();
         }
+    }
+
+    #[must_use]
+    pub fn has_chunithm_se_for(&self, dir: &Path) -> bool {
+        self.chunithm_se_dir.as_deref() == Some(dir)
+    }
+
+    pub fn install_chunithm_se(&mut self, bank: crate::ChunithmSeBank) {
+        let Some(output) = self.output.as_ref() else {
+            return;
+        };
+        let bank_starts = Arc::new(AtomicU64::new(0));
+        let mut bank_voices: Vec<BankVoice> = Vec::with_capacity(UmiguriSe::COUNT);
+        let mut slots: [Option<Voice>; UmiguriSe::COUNT] = [const { None }; UmiguriSe::COUNT];
+        for (slot, dec) in slots.iter_mut().zip(bank.voices) {
+            if let Some(dec) = dec {
+                let mut voice = Voice::from_pcm(dec.samples, dec.channels, dec.sample_rate, 0.0);
+                if let Some(state) = Arc::get_mut(&mut voice.state) {
+                    state.bank_starts = Some(Arc::clone(&bank_starts));
+                }
+                bank_voices.push(BankVoice::from_voice(&voice));
+                *slot = Some(voice);
+            }
+        }
+        if !bank_voices.is_empty() {
+            output.mixer().add(VoiceBankSource::new(bank_voices, bank_starts));
+        }
+        self.chunithm_se = slots;
+        self.chunithm_se_dir = Some(bank.source_dir);
+    }
+
+    pub fn play_chunithm_se(&self, kind: UmiguriSe, gain: f32) -> bool {
+        if gain <= 0.0 {
+            return true;
+        }
+        if let Some(voice) = &self.chunithm_se[kind.index()] {
+            voice.set_volume(gain);
+            voice.restart();
+            return true;
+        }
+        false
     }
 
     /// Stops the music and makes `path` the music, giving its length in seconds, or `None`
@@ -370,8 +425,7 @@ impl Voice {
         Some(Self { samples, channels, rate, state })
     }
 
-    /// A mono voice built from in-memory PCM samples.
-    fn from_mono(samples: Vec<f32>, rate: u32, volume: f32) -> Self {
+    fn from_pcm(samples: Vec<f32>, channels: u16, rate: u32, volume: f32) -> Self {
         let state = Arc::new(VoiceState {
             starts: AtomicU64::new(0),
             volume: AtomicU32::new(volume.to_bits()),
@@ -379,10 +433,15 @@ impl Voice {
         });
         Self {
             samples: samples.into(),
-            channels: NonZero::new(1).expect("1 channel"),
-            rate: NonZero::new(rate).expect("non-zero sample rate"),
+            channels: NonZero::new(channels.max(1)).expect("non-zero channel count"),
+            rate: NonZero::new(rate.max(1)).expect("non-zero sample rate"),
             state,
         }
+    }
+
+    /// A mono voice built from in-memory PCM samples.
+    fn from_mono(samples: Vec<f32>, rate: u32, volume: f32) -> Self {
+        Self::from_pcm(samples, 1, rate, volume)
     }
 
     /// The endless source to add to the mixer: silence until the sound is started.
@@ -412,13 +471,15 @@ impl Voice {
 }
 
 /// One voice pre-converted to interleaved stereo at [`SYNTH_RATE`] inside [`VoiceBankSource`].
+const BANK_VOICE_POLYPHONY: usize = 6;
+
 struct BankVoice {
-    /// Interleaved stereo samples at [`SYNTH_RATE`].
     stereo: Box<[f32]>,
     state: Arc<VoiceState>,
     starts: u64,
-    at: usize,
-    vol: f32,
+    cursors: [usize; BANK_VOICE_POLYPHONY],
+    vols: [f32; BANK_VOICE_POLYPHONY],
+    next_slot: usize,
 }
 
 impl BankVoice {
@@ -472,21 +533,18 @@ impl BankVoice {
             stereo,
             state: Arc::clone(&voice.state),
             starts: voice.state.starts.load(Ordering::Relaxed),
-            at: len,
-            vol: f32::from_bits(voice.state.volume.load(Ordering::Relaxed)),
+            cursors: [len; BANK_VOICE_POLYPHONY],
+            vols: [0.0; BANK_VOICE_POLYPHONY],
+            next_slot: 0,
         }
     }
 }
 
-/// Mixes all SE voices into a single stereo [`Source`], skipping idle voices in $O(1)$ so the
-/// audio callback thread does not poll and resample 15 silent streams every sample.
 struct VoiceBankSource {
     voices: Vec<BankVoice>,
     bank_starts: Arc<AtomicU64>,
     last_bank_starts: u64,
-    /// Bitmask of voices currently producing audio (up to 32 voices).
-    active_mask: u32,
-    /// Pending right-channel sample for the current stereo frame.
+    active_mask: u64,
     pending_r: Option<f32>,
 }
 
@@ -494,6 +552,16 @@ impl VoiceBankSource {
     fn new(voices: Vec<BankVoice>, bank_starts: Arc<AtomicU64>) -> Self {
         let last_bank_starts = bank_starts.load(Ordering::Acquire);
         Self { voices, bank_starts, last_bank_starts, active_mask: 0, pending_r: None }
+    }
+}
+
+#[inline]
+fn soft_clip(x: f32) -> f32 {
+    let a = x.abs();
+    if a <= 0.85 {
+        x
+    } else {
+        x.signum() * (0.85 + 0.15 * ((a - 0.85) / 0.15).tanh())
     }
 }
 
@@ -512,10 +580,12 @@ impl Iterator for VoiceBankSource {
                 let s = v.state.starts.load(Ordering::Relaxed);
                 if s != v.starts {
                     v.starts = s;
-                    v.at = 0;
-                    v.vol = f32::from_bits(v.state.volume.load(Ordering::Relaxed));
-                    if v.stereo.len() >= 2 && i < 32 {
-                        self.active_mask |= 1u32 << i;
+                    if v.stereo.len() >= 2 && i < 64 {
+                        let slot = v.next_slot;
+                        v.cursors[slot] = 0;
+                        v.vols[slot] = f32::from_bits(v.state.volume.load(Ordering::Relaxed));
+                        v.next_slot = (slot + 1) % BANK_VOICE_POLYPHONY;
+                        self.active_mask |= 1u64 << i;
                     }
                 }
             }
@@ -531,20 +601,27 @@ impl Iterator for VoiceBankSource {
             let i = mask.trailing_zeros() as usize;
             mask &= mask - 1;
             let v = &mut self.voices[i];
-            if v.at + 1 < v.stereo.len() {
-                let vol = v.vol;
-                l += v.stereo[v.at] * vol;
-                r += v.stereo[v.at + 1] * vol;
-                v.at += 2;
-                if v.at + 1 >= v.stereo.len() {
-                    self.active_mask &= !(1u32 << i);
+            let len = v.stereo.len();
+            let mut any_active = false;
+            for slot in 0..BANK_VOICE_POLYPHONY {
+                let at = v.cursors[slot];
+                if at + 1 < len {
+                    let vol = v.vols[slot];
+                    l += v.stereo[at] * vol;
+                    r += v.stereo[at + 1] * vol;
+                    let next_at = at + 2;
+                    v.cursors[slot] = next_at;
+                    if next_at + 1 < len {
+                        any_active = true;
+                    }
                 }
-            } else {
-                self.active_mask &= !(1u32 << i);
+            }
+            if !any_active {
+                self.active_mask &= !(1u64 << i);
             }
         }
-        self.pending_r = Some(r);
-        Some(l)
+        self.pending_r = Some(soft_clip(r));
+        Some(soft_clip(l))
     }
 }
 
@@ -705,7 +782,10 @@ fn load_umiguri_se_voice_shared(kind: UmiguriSe, shared_tap: Option<&Voice>, vol
     if let Some(voice) = Voice::from_wav_bytes(kind.embedded_wav(), volume) {
         return voice;
     }
-    if matches!(kind, UmiguriSe::Air | UmiguriSe::AirDown | UmiguriSe::AirAction | UmiguriSe::AirCrush) {
+    if matches!(
+        kind,
+        UmiguriSe::Air | UmiguriSe::AirDown | UmiguriSe::AirHold | UmiguriSe::AirAction | UmiguriSe::AirCrush
+    ) {
         if let Some(tap) = shared_tap {
             return tap.clone_shared(volume);
         }
@@ -728,7 +808,7 @@ fn synthesize_umiguri_se(kind: UmiguriSe) -> Vec<f32> {
         UmiguriSe::Guide | UmiguriSe::SlideStep => 30,
         UmiguriSe::Tap | UmiguriSe::Attack | UmiguriSe::Miss => 55,
         UmiguriSe::Flick | UmiguriSe::Air | UmiguriSe::AirDown | UmiguriSe::Damage => 80,
-        UmiguriSe::ExTap | UmiguriSe::AirAction | UmiguriSe::AirCrush => 110,
+        UmiguriSe::ExTap | UmiguriSe::AirHold | UmiguriSe::AirAction | UmiguriSe::AirCrush => 110,
     };
     let len = (SYNTH_RATE as usize * duration_ms) / 1000;
     #[expect(clippy::cast_precision_loss, reason = "44100 fits exactly in f32")]
@@ -770,7 +850,7 @@ fn synthesize_umiguri_se(kind: UmiguriSe) -> Vec<f32> {
                 phase += TAU * freq / sr;
                 phase.sin() * (-t / 0.028).exp() * 0.65 + noise * (-t / 0.020).exp() * 0.2
             }
-            UmiguriSe::AirAction | UmiguriSe::AirCrush => {
+            UmiguriSe::AirHold | UmiguriSe::AirAction | UmiguriSe::AirCrush => {
                 let chord =
                     (TAU * 1318.5 * t).sin() * 0.45 + (TAU * 1975.5 * t).sin() * 0.35 + (TAU * 2637.0 * t).sin() * 0.25;
                 chord * (-t / 0.038).exp()

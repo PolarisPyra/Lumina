@@ -2028,9 +2028,9 @@ impl X11ClientState {
                     None => {
                         log::error!(
                             "Failed to get screen mode info from xrandr, \
-                            defaulting to 60hz refresh rate."
+                            defaulting to 120hz refresh rate."
                         );
-                        Duration::from_micros(1_000_000 / 60)
+                        Duration::from_micros(8_333)
                     }
                 };
 

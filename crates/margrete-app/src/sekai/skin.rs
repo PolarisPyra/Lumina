@@ -109,12 +109,49 @@ sprites! {
     LEFT => "tex_2dmode_jacket_nml_l", LEFT_MIRROR => "tex_2dmode_jacket_mirror_l",
     RIGHT => "tex_2dmode_jacket_nml_r", RIGHT_MIRROR => "tex_2dmode_jacket_mirror_r",
     RIGHT_MASK => "mask_2dmode_jacket_nml_r", RIGHT_MIRROR_MASK => "mask_2dmode_jacket_mirror_r",
-    BACKGROUND => "bg_sekai", LANE => "lane_base", DIVISIONS => "lane_line", JUDGE => "judgeLine",
+    BACKGROUND => "bg_2dmode_default", LANE => "lane_base", DIVISIONS => "lane_line", JUDGE => "judgeLine",
     TAP => "notes_normal", FLICK => "notes_flick", CRITICAL => "notes_crtc", HOLD => "notes_long",
     TRACE => "notes_trace_long", TRACE_FLICK => "notes_trace_flick", TRACE_CRITICAL => "notes_trace_long_crtc",
     TICK => "notes_friction_among_long", TICK_CRITICAL => "notes_friction_among_crtcl",
     ARROW => "notes_flick_arrow_06", ARROW_CRITICAL => "notes_flick_arrow_crtcl_06",
+    HUD_SCORE_BASE => "hud_bg_scoreGauge", HUD_LIFE_BASE => "hud_bg_lifeGauge", HUD_GAUGE_BASE => "hud_gauge_base_h16_dbl",
+    HUD_LIFE_BAR => "hud_bar_lifeGauge_gn", HUD_SCORE_BAR => "hud_gauge_bar_ingame_freeLive_s",
+    HUD_HEART => "hud_icon_heart_gn", HUD_PAUSE => "hud_btn_stop", HUD_MARK => "hud_meter_mark",
+    HUD_S => "hud_S", HUD_A => "hud_A", HUD_B => "hud_B", HUD_C => "hud_C",
+    HUD_RANK_S => "hud_score_S", HUD_RANK_A => "hud_score_A", HUD_RANK_B => "hud_score_B",
+    HUD_RANK_C => "hud_score_C", HUD_RANK_D => "hud_score_D", HUD_RANK_LABEL => "hud_txt_scoreRank_ingame_wh",
+    HUD_COMBO => "hud_txt_combo_pr", HUD_COMBO_GLOW => "hud_eff_combo",
+    DIGIT_0 => "hud_number_48px_0_wh", DIGIT_SHADOW_0 => "hud_number_48px_shadow_0", COMBO_0 => "hud_number_combo_ap_154px_0_rbw",
+    DIGIT_1 => "hud_number_48px_1_wh", DIGIT_SHADOW_1 => "hud_number_48px_shadow_1", COMBO_1 => "hud_number_combo_ap_154px_1_rbw",
+    DIGIT_2 => "hud_number_48px_2_wh", DIGIT_SHADOW_2 => "hud_number_48px_shadow_2", COMBO_2 => "hud_number_combo_ap_154px_2_rbw",
+    DIGIT_3 => "hud_number_48px_3_wh", DIGIT_SHADOW_3 => "hud_number_48px_shadow_3", COMBO_3 => "hud_number_combo_ap_154px_3_rbw",
+    DIGIT_4 => "hud_number_48px_4_wh", DIGIT_SHADOW_4 => "hud_number_48px_shadow_4", COMBO_4 => "hud_number_combo_ap_154px_4_rbw",
+    DIGIT_5 => "hud_number_48px_5_wh", DIGIT_SHADOW_5 => "hud_number_48px_shadow_5", COMBO_5 => "hud_number_combo_ap_154px_5_rbw",
+    DIGIT_6 => "hud_number_48px_6_wh", DIGIT_SHADOW_6 => "hud_number_48px_shadow_6", COMBO_6 => "hud_number_combo_ap_154px_6_rbw",
+    DIGIT_7 => "hud_number_48px_7_wh", DIGIT_SHADOW_7 => "hud_number_48px_shadow_7", COMBO_7 => "hud_number_combo_ap_154px_7_rbw",
+    DIGIT_8 => "hud_number_48px_8_wh", DIGIT_SHADOW_8 => "hud_number_48px_shadow_8", COMBO_8 => "hud_number_combo_ap_154px_8_rbw",
+    DIGIT_9 => "hud_number_48px_9_wh", DIGIT_SHADOW_9 => "hud_number_48px_shadow_9", COMBO_9 => "hud_number_combo_ap_154px_9_rbw",
 }
+
+/// The score and life faces of 0 through 9.
+pub(super) static DIGITS: [&LazyLock<Sprite>; 10] =
+    [&DIGIT_0, &DIGIT_1, &DIGIT_2, &DIGIT_3, &DIGIT_4, &DIGIT_5, &DIGIT_6, &DIGIT_7, &DIGIT_8, &DIGIT_9];
+/// The outlines drawn under `DIGITS`.
+pub(super) static DIGIT_SHADOWS: [&LazyLock<Sprite>; 10] = [
+    &DIGIT_SHADOW_0,
+    &DIGIT_SHADOW_1,
+    &DIGIT_SHADOW_2,
+    &DIGIT_SHADOW_3,
+    &DIGIT_SHADOW_4,
+    &DIGIT_SHADOW_5,
+    &DIGIT_SHADOW_6,
+    &DIGIT_SHADOW_7,
+    &DIGIT_SHADOW_8,
+    &DIGIT_SHADOW_9,
+];
+/// The all-perfect combo count's 0 through 9.
+pub(super) static COMBO_DIGITS: [&LazyLock<Sprite>; 10] =
+    [&COMBO_0, &COMBO_1, &COMBO_2, &COMBO_3, &COMBO_4, &COMBO_5, &COMBO_6, &COMBO_7, &COMBO_8, &COMBO_9];
 
 /// The stage's windows, composited once from the sprites above.
 pub(super) static STAGE: LazyLock<Sprite> = LazyLock::new(|| Sprite::new(super::stage::bake()));

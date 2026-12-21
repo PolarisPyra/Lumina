@@ -27,13 +27,24 @@ pub(crate) struct TraceSeg {
     pub off1: [f32; 3],
 }
 
+/// Depth-buffer mode for 3D geometry draws.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DepthMode {
+    /// Painter's order only (2D sprites, HUD, playfield notes).
+    #[default]
+    None,
+    /// Reverse-Z 3D depth test and depth write (opaque 3D stage geometry).
+    TestWrite,
+    /// Reverse-Z 3D depth test without depth write (translucent/additive 3D stage geometry).
+    TestOnly,
+}
+
 /// Blend mode matching UMIGURI's WebGL states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlendMode {
-    /// `gl.blendFunc(SRC_ALPHA, ONE_MINUS_SRC_ALPHA)`.
     Alpha,
-    /// `gl.blendFunc(SRC_ALPHA, ONE)` (additive glow/FX/long-note body).
     Additive,
+    Multiply,
 }
 
 impl BlendMode {
@@ -41,7 +52,164 @@ impl BlendMode {
         match self {
             Self::Alpha => MeshBlend::Alpha,
             Self::Additive => MeshBlend::Additive,
+            Self::Multiply => MeshBlend::Multiply,
         }
+    }
+
+    #[must_use]
+    pub const fn mesh_with_depth(self, depth: DepthMode) -> MeshBlend {
+        match (self, depth) {
+            (Self::Alpha, DepthMode::None) => MeshBlend::Alpha,
+            (Self::Additive, DepthMode::None) => MeshBlend::Additive,
+            (Self::Multiply, DepthMode::None) => MeshBlend::Multiply,
+            (Self::Alpha, DepthMode::TestWrite) => MeshBlend::AlphaDepthWrite,
+            (Self::Alpha, DepthMode::TestOnly) => MeshBlend::AlphaDepthTest,
+            (Self::Additive, DepthMode::TestWrite | DepthMode::TestOnly) => MeshBlend::AdditiveDepthTest,
+            (Self::Multiply, DepthMode::TestWrite | DepthMode::TestOnly) => MeshBlend::MultiplyDepthTest,
+        }
+    }
+}
+
+/// Directional (parallel) light from an AcroArts `LightParallel` (`6001101`) node.
+#[derive(Debug, Clone, Copy)]
+pub struct StageLightParallel {
+    /// Unit vector pointing toward the light source.
+    pub dir_to_light: [f32; 3],
+    /// RGB light color (typically `0.0..=1.5`).
+    pub color: [f32; 3],
+}
+
+/// View-dependent rim light from an AcroArts `LightRim` (`6001104`) node.
+#[derive(Debug, Clone, Copy)]
+pub struct StageLightRim {
+    /// RGB rim highlight color.
+    pub color: [f32; 3],
+    /// Rim exponent (higher = tighter edge).
+    pub power: f32,
+}
+
+/// Lighting model for a 3D `.svo` material (`stevia::State._lighting`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageLightingModel {
+    Constant,
+    Lambert,
+    Phong,
+}
+
+/// Material parameters for 3D `.svo` vertex lighting.
+#[derive(Debug, Clone, Copy)]
+pub struct StageMaterial {
+    pub model: StageLightingModel,
+    pub diffuse: [f32; 4],
+    pub ambient: [f32; 3],
+    pub emissive: [f32; 3],
+    /// Phong specular color (`specular` user parameter); black disables highlights.
+    pub specular: [f32; 3],
+    pub shininess: f32,
+    /// Additive (`SRC_ALPHA, ONE`) pass: lit by the direct lights only, without the
+    /// scene ambient term.
+    pub additive: bool,
+}
+
+impl Default for StageMaterial {
+    fn default() -> Self {
+        Self {
+            model: StageLightingModel::Constant,
+            diffuse: [1.0, 1.0, 1.0, 1.0],
+            ambient: [0.0, 0.0, 0.0],
+            emissive: [0.0, 0.0, 0.0],
+            specular: [0.0, 0.0, 0.0],
+            shininess: 24.0,
+            additive: false,
+        }
+    }
+}
+
+/// Evaluated stage lighting rig for a frame (`LightAmbient` + `LightParallel` + `LightRim`).
+#[derive(Debug, Clone)]
+pub struct StageLights {
+    pub ambient: [f32; 3],
+    pub parallel: Vec<StageLightParallel>,
+    pub rim: Vec<StageLightRim>,
+}
+
+impl Default for StageLights {
+    fn default() -> Self {
+        Self {
+            ambient: [0.55, 0.55, 0.55],
+            parallel: Vec::new(),
+            rim: Vec::new(),
+        }
+    }
+}
+
+impl StageLights {
+    /// Evaluates Ambient + Parallel (Lambert/Phong) + Rim lighting into a vertex color tint
+    /// compatible with `mesh.wgsl` (`0.0..=2.5` RGB, `0.0..=2.0` alpha).
+    #[must_use]
+    pub fn shade_vertex(
+        &self,
+        world_pos: [f32; 3],
+        world_normal: [f32; 3],
+        eye_pos: [f32; 3],
+        base_color: [f32; 4],
+        mat: &StageMaterial,
+    ) -> [f32; 4] {
+        let a = (base_color[3] * mat.diffuse[3]).clamp(0.0, 2.0);
+        if mat.model == StageLightingModel::Constant {
+            return [
+                (base_color[0] * mat.diffuse[0] + mat.emissive[0]).clamp(0.0, 2.5),
+                (base_color[1] * mat.diffuse[1] + mat.emissive[1]).clamp(0.0, 2.5),
+                (base_color[2] * mat.diffuse[2] + mat.emissive[2]).clamp(0.0, 2.5),
+                a,
+            ];
+        }
+        let n = normalize(world_normal);
+        let v = normalize([eye_pos[0] - world_pos[0], eye_pos[1] - world_pos[1], eye_pos[2] - world_pos[2]]);
+        // stevia shading: the ambient light plus the Lambert lights scale the diffuse
+        // color, the material ambient and emissive add on top, and the summed light
+        // factor saturates at 1 before it multiplies the texture (as in the game, where
+        // lit faces never exceed the texture color).
+        let amb = if mat.additive { [0.0; 3] } else { self.ambient };
+        let mut r = amb[0];
+        let mut g = amb[1];
+        let mut b = amb[2];
+        let mut sr = 0.0_f32;
+        let mut sg = 0.0_f32;
+        let mut sb = 0.0_f32;
+
+        for light in &self.parallel {
+            let ndotl = dot(n, light.dir_to_light).max(0.0);
+            r += light.color[0] * ndotl;
+            g += light.color[1] * ndotl;
+            b += light.color[2] * ndotl;
+            if mat.model == StageLightingModel::Phong && ndotl > 0.0 {
+                let h = normalize([
+                    light.dir_to_light[0] + v[0],
+                    light.dir_to_light[1] + v[1],
+                    light.dir_to_light[2] + v[2],
+                ]);
+                let spec = dot(n, h).max(0.0).powf(mat.shininess.max(2.0));
+                sr += light.color[0] * spec * mat.specular[0];
+                sg += light.color[1] * spec * mat.specular[1];
+                sb += light.color[2] * spec * mat.specular[2];
+            }
+        }
+        if !self.rim.is_empty() {
+            let ndotv = dot(n, v).abs().clamp(0.0, 1.0);
+            for rim in &self.rim {
+                let factor = (1.0 - ndotv).powf(rim.power.max(1.0));
+                r += rim.color[0] * factor;
+                g += rim.color[1] * factor;
+                b += rim.color[2] * factor;
+            }
+        }
+        [
+            (base_color[0] * (mat.diffuse[0] * r + mat.ambient[0] + mat.emissive[0]).clamp(0.0, 1.0) + sr).clamp(0.0, 2.5),
+            (base_color[1] * (mat.diffuse[1] * g + mat.ambient[1] + mat.emissive[1]).clamp(0.0, 1.0) + sg).clamp(0.0, 2.5),
+            (base_color[2] * (mat.diffuse[2] * b + mat.ambient[2] + mat.emissive[2]).clamp(0.0, 1.0) + sb).clamp(0.0, 2.5),
+            a,
+        ]
     }
 }
 
@@ -86,9 +254,21 @@ pub struct GpuTexture {
     /// Number of mip levels below the base.
     mips: u32,
     mesh: Arc<MeshTexture>,
+    predecode: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl GpuTexture {
+    /// Use the peak tint since analytic coverage already supplies the line edges.
+    pub(crate) fn lane_profile(&self) -> Option<Self> {
+        let base = self.mesh.load().into_iter().next()?;
+        let stride = self.width.max(1) as usize * 4;
+        let row = base.rgba.chunks_exact(stride).max_by_key(|row| {
+            row.chunks_exact(4).map(|pixel| u64::from(pixel[3])).sum::<u64>()
+        })?;
+        let peak = row.chunks_exact(4).max_by_key(|pixel| pixel[3])?;
+        Some(Self::from_texture(Arc::new(Texture::from_rgba_2d(1, 1, peak.to_vec()))))
+    }
+
     /// A texture decoded from embedded DDS bytes with at most `max_mips` mip levels below the base.
     #[must_use]
     pub fn from_static_dds(bytes: &'static [u8], max_mips: usize) -> Self {
@@ -102,15 +282,75 @@ impl GpuTexture {
                 vec![MeshMip { width, height, rgba: vec![0; (width as usize) * (height as usize) * 4] }]
             }
         };
-        Self { width, height, mips: mips as u32, mesh: Arc::new(MeshTexture::new(width, height, Box::new(loader))) }
+        Self {
+            width,
+            height,
+            mips: mips as u32,
+            mesh: Arc::new(MeshTexture::new(width, height, Box::new(loader))),
+            predecode: None,
+        }
     }
 
-    /// A texture uploaded from already decoded pixels (kept alive by the loader).
+    pub fn predecode(&self) {
+        if let Some(f) = &self.predecode {
+            f();
+        }
+    }
+
+    #[must_use]
+    pub fn from_owned_dds(bytes: Arc<[u8]>, max_mips: usize) -> Self {
+        let (width, height) = Texture::dds_dimensions(&bytes).unwrap_or((1, 1));
+        let mips = if max_mips == 0 { 0 } else { crate::dds::mip_chain_len(width, height, max_mips) };
+        let decode_mips = move |raw: &[u8]| {
+            let tex = Texture::from_dds_mips(raw, max_mips);
+            if tex.width == width && tex.height == height {
+                tex.into_mesh_mips()
+            } else {
+                vec![MeshMip { width, height, rgba: vec![0; (width as usize) * (height as usize) * 4] }]
+            }
+        };
+        let slot: Arc<std::sync::Mutex<Option<Vec<MeshMip>>>> = Arc::new(std::sync::Mutex::new(None));
+        let loader_slot = Arc::clone(&slot);
+        let loader_bytes = Arc::clone(&bytes);
+        let loader = move || {
+            if let Some(cached) = loader_slot.lock().ok().and_then(|mut g| g.take()) {
+                return cached;
+            }
+            decode_mips(&loader_bytes)
+        };
+        let predecode_slot = Arc::clone(&slot);
+        let predecode_bytes = Arc::clone(&bytes);
+        let predecode: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if predecode_slot.lock().ok().is_some_and(|g| g.is_some()) {
+                return;
+            }
+            let decoded = decode_mips(&predecode_bytes);
+            if let Ok(mut g) = predecode_slot.lock()
+                && g.is_none()
+            {
+                *g = Some(decoded);
+            }
+        });
+        Self {
+            width,
+            height,
+            mips: mips as u32,
+            mesh: Arc::new(MeshTexture::new(width, height, Box::new(loader))),
+            predecode: Some(predecode),
+        }
+    }
+
     #[must_use]
     pub fn from_texture(tex: Arc<Texture>) -> Self {
         let (width, height, mips) = (tex.width, tex.height, tex.mips.len() as u32);
         let loader = move || Texture::clone(&tex).into_mesh_mips();
-        Self { width, height, mips, mesh: Arc::new(MeshTexture::new(width, height, Box::new(loader))) }
+        Self {
+            width,
+            height,
+            mips,
+            mesh: Arc::new(MeshTexture::new(width, height, Box::new(loader))),
+            predecode: None,
+        }
     }
 }
 
@@ -125,7 +365,7 @@ impl fmt::Debug for GpuTexture {
 }
 
 /// Internal clip-space vertex.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct ClipVert {
     clip: [f32; 4],
     uv: [f32; 2],
@@ -159,14 +399,13 @@ impl ClipVert {
     }
 }
 
-/// Appends `seg` to `dst`, optionally as cover draws (opaque black wherever a draw is visible).
-fn append_mesh(dst: &mut MeshData, seg: &MeshData, cover: bool) {
+/// Appends `seg` to `dst`.
+fn append_mesh(dst: &mut MeshData, seg: &MeshData) {
     let offset = dst.vertices.len() as u32;
     dst.vertices.extend_from_slice(&seg.vertices);
     for d in &seg.draws {
         let mut d = d.clone();
         d.first += offset;
-        d.cover = cover;
         push_draw(dst, d);
     }
 }
@@ -191,10 +430,8 @@ pub struct Framebuffer {
     view_height: u32,
     /// Combined `Projection * View * Model(translate(0,0,-6))` matrix (row-major).
     mvp: [[f32; 4]; 4],
-    /// Background 3D tile grid camera (`perspective(75°, aspect, 0.1, 5120) * lookAt((0,200,700),(0,0,470),(0,1,0))`).
-    bg_mvp: [[f32; 4]; 4],
-    /// When `true`, `to_clip` uses `bg_mvp` instead of `mvp`.
-    use_bg_camera: bool,
+    /// Whether the active playfield camera is CHUNITHM's `nf_gamecamera` (`* 16.0`) rather than UMIGURI's 45° camera.
+    chunithm_camera: bool,
     /// Mesh of the frame being recorded (or of the segment being captured).
     mesh: MeshData,
     /// The frame mesh, parked while a static segment records into `mesh`.
@@ -211,6 +448,9 @@ pub struct Framebuffer {
     hud_dynamic: MeshData,
     hud_cache_key: u64,
     hud_height: u32,
+    srd_hud_mesh: MeshData,
+    srd_hud_slots: Vec<crate::surfride::SurfRideTextSlot>,
+    srd_hud_key: u64,
     /// Vertex and draw counts of the last finished frame, to presize the next one.
     last_len: (usize, usize),
     /// Reusable scratch buffer for sorted ground note caps `(layer, width, sub_order, lane, w_f, pg, sprite_id)`.
@@ -222,6 +462,7 @@ pub struct Framebuffer {
     /// Reusable scratch buffers for Air-Crush trace ribbon miter computation.
     pub(crate) trace_segs_scratch: Vec<TraceSeg>,
     pub(crate) trace_bevels_scratch: Vec<([f32; 3], [f32; 3], [f32; 3])>,
+    clip_scratch: Vec<ClipVert>,
     /// Optional decoded custom song jacket image (falls back to `dummy_jacket` when `None`).
     pub(crate) custom_jacket: Option<GpuTexture>,
     /// Content/mtime fingerprint for `custom_jacket` (`0` when `None`).
@@ -241,8 +482,7 @@ impl Framebuffer {
             height: h,
             view_height: h,
             mvp: [[0.0; 4]; 4],
-            bg_mvp: [[0.0; 4]; 4],
-            use_bg_camera: false,
+            chunithm_camera: false,
             mesh: MeshData::default(),
             outer: None,
             sky: MeshData::default(),
@@ -253,12 +493,16 @@ impl Framebuffer {
             hud_dynamic: MeshData::default(),
             hud_cache_key: 0,
             hud_height: 0,
+            srd_hud_mesh: MeshData::default(),
+            srd_hud_slots: Vec::new(),
+            srd_hud_key: 0,
             last_len: (0, 0),
             caps_scratch: Vec::with_capacity(128),
             visible_scratch: Vec::with_capacity(128),
             sort_scratch: Vec::with_capacity(64),
             trace_segs_scratch: Vec::with_capacity(32),
             trace_bevels_scratch: Vec::with_capacity(16),
+            clip_scratch: Vec::with_capacity(256),
             custom_jacket: None,
             jacket_key: 0,
             track_number: 1,
@@ -275,6 +519,7 @@ impl Framebuffer {
             self.jacket_key = effective_key;
             self.hud_static_key = 0;
             self.hud_cache_key = 0;
+            self.srd_hud_key = 0;
         }
     }
 
@@ -285,13 +530,8 @@ impl Framebuffer {
             self.track_number = clamped;
             self.hud_static_key = 0;
             self.hud_cache_key = 0;
+            self.srd_hud_key = 0;
         }
-    }
-
-    /// Switches between the main playfield camera (`false`) and UMIGURI's 75° background tile camera (`true`).
-    #[inline]
-    pub(crate) fn set_bg_camera(&mut self, enabled: bool) {
-        self.use_bg_camera = enabled;
     }
 
     /// Starts recording a new frame.
@@ -326,14 +566,9 @@ impl Framebuffer {
             self.static_base_key = 0;
             self.hud_static_key = 0;
             self.hud_cache_key = 0;
+            self.srd_hud_key = 0;
             self.update_camera();
         }
-    }
-
-    /// Height in pixels of the top HUD band (`200 / 1920 * width`).
-    #[inline]
-    pub(crate) fn hud_band_height(&self) -> u32 {
-        ((200.0 * self.width as f32 / 1920.0).ceil() as u32).clamp(1, self.height)
     }
 
     /// Records `paint` into a separate mesh (with `height` limited to `height`) and returns it.
@@ -346,9 +581,7 @@ impl Framebuffer {
         std::mem::replace(&mut self.mesh, outer)
     }
 
-    /// Records (or reuses cached) top-header HUD sprites and draws them over the frame. Like the
-    /// cached layer of the software rasterizer, the sprites composite over black wherever any of
-    /// them is visible.
+    /// Records (or reuses cached) full-viewport HUD sprites and alpha-composites them over the frame.
     pub(crate) fn render_and_composite_hud<Fs, Fd>(
         &mut self,
         static_key: u64,
@@ -359,7 +592,7 @@ impl Framebuffer {
         Fs: FnOnce(&mut Self),
         Fd: FnOnce(&mut Self),
     {
-        let hud_h = self.hud_band_height();
+        let hud_h = self.height;
         let static_rebuilt = self.hud_static_key != static_key || self.hud_height != hud_h;
         if static_rebuilt {
             self.hud_static = self.record_segment(hud_h, paint_static);
@@ -370,10 +603,27 @@ impl Framebuffer {
             self.hud_cache_key = full_key;
         }
         self.hud_height = hud_h;
-        append_mesh(&mut self.mesh, &self.hud_static, true);
-        append_mesh(&mut self.mesh, &self.hud_dynamic, true);
-        append_mesh(&mut self.mesh, &self.hud_static, false);
-        append_mesh(&mut self.mesh, &self.hud_dynamic, false);
+        append_mesh(&mut self.mesh, &self.hud_static);
+        append_mesh(&mut self.mesh, &self.hud_dynamic);
+    }
+
+    pub(crate) fn render_and_composite_surfride_hud(
+        &mut self,
+        key: u64,
+        paint: impl FnOnce(&mut Self) -> Vec<crate::surfride::SurfRideTextSlot>,
+    ) -> Vec<crate::surfride::SurfRideTextSlot> {
+        let hud_h = self.height;
+        if self.srd_hud_key != key || self.hud_height != hud_h {
+            let mut slots = Vec::new();
+            self.srd_hud_mesh = self.record_segment(hud_h, |fb| {
+                slots = paint(fb);
+            });
+            self.srd_hud_slots = slots;
+            self.srd_hud_key = key;
+            self.hud_height = hud_h;
+        }
+        append_mesh(&mut self.mesh, &self.srd_hud_mesh);
+        self.srd_hud_slots.clone()
     }
 
     /// Returns `true` if the static sky + field cache already matches `key`.
@@ -402,25 +652,58 @@ impl Framebuffer {
     /// Draws the cached static sky.
     #[inline]
     pub(crate) fn blit_static_sky(&mut self) {
-        append_mesh(&mut self.mesh, &self.sky, false);
+        append_mesh(&mut self.mesh, &self.sky);
     }
 
-    /// Draws the cached static field over black, hiding whatever lies behind it.
+    /// Draws the cached static field (alpha-blended so stage hearts & rings faintly show through the deck).
     #[inline]
     pub(crate) fn blit_static_field(&mut self) {
-        append_mesh(&mut self.mesh, &self.field, true);
-        append_mesh(&mut self.mesh, &self.field, false);
+        append_mesh(&mut self.mesh, &self.field);
     }
 
-    /// Computes UMIGURI's exact 3D camera matrix:
-    /// `perspective(45°, aspect, 0.1, 5120) * lookAt((0, 850, 850), (0, -290, -1536), (0, 1, 0)) * translate(0, 0, -6)`.
+    /// Switches the playfield camera between UMIGURI (`false`: 45° FOV) and CHUNITHM (`true`:
+    /// `nf_gamecamera.afb` scaled by `16.0` with judge line shifted to `Z = 0`).
+    pub fn set_chunithm_playfield_mode(&mut self, enabled: bool) {
+        if self.chunithm_camera != enabled {
+            self.chunithm_camera = enabled;
+            self.static_base_key = 0;
+        }
+        self.update_camera();
+    }
+
+    /// Returns `(eye, target)` for the currently active playfield camera (for 3D VFX billboards/lighting).
+    #[must_use]
+    pub const fn active_camera_eye_target(&self) -> ([f32; 3], [f32; 3]) {
+        if self.chunithm_camera {
+            ([0.0, 912.0, 1744.0], [0.0, 48.0, -1304.0])
+        } else {
+            ([0.0, 850.0, 850.0], [0.0, -290.0, -1536.0])
+        }
+    }
+
+    /// Computes the active playfield 3D camera matrix:
+    /// - CHUNITHM mode: `nf_gamecamera.afb` scaled ×16 with judge line shifted from `Z=-65` to `Z=0`:
+    ///   `perspective(27.5°, aspect, 16, 24000) * lookAt((0, 912, 1744), (0, 48, -1304), (0, 1, 0))`
+    /// - UMIGURI mode:
+    ///   `perspective(45°, aspect, 0.1, 5120) * lookAt((0, 850, 850), (0, -290, -1536), (0, 1, 0)) * translate(0, 0, -6)`.
     fn update_camera(&mut self) {
-        let aspect = self.width as f32 / self.height as f32;
+        if self.chunithm_camera {
+            self.set_custom_camera(
+                [0.0, 912.0, 1744.0],
+                [0.0, 48.0, -1304.0],
+                [0.0, 1.0, 0.0],
+                27.5,
+                16.0,
+                24_000.0,
+            );
+            return;
+        }
+
+        let aspect = self.width as f32 / self.view_height.max(1) as f32;
         let f = 1.0 / (45.0_f32.to_radians() * 0.5).tan();
         let near = 0.1_f32;
         let far = 5120.0_f32;
 
-        // OpenGL perspective matrix (row-major).
         let proj = [
             [f / aspect, 0.0, 0.0, 0.0],
             [0.0, f, 0.0, 0.0],
@@ -451,28 +734,59 @@ impl Framebuffer {
         ];
 
         self.mvp = mat4_mul(proj, mat4_mul(view, model));
+    }
 
-        // Background 3D tile grid camera (`b.Ec` 179835..179960):
-        // perspective(75°, aspect, 0.1, 5120) * lookAt((0, 200, 700), (0, 0, 470), (0, 1, 0)).
-        let bg_f = 1.0 / (75.0_f32.to_radians() * 0.5).tan();
-        let bg_proj = [
-            [bg_f / aspect, 0.0, 0.0, 0.0],
-            [0.0, bg_f, 0.0, 0.0],
+    /// Overrides the 3D view-projection matrix for an AcroArts 3D stage camera (`SglBasicCamera2`).
+    /// Call [`Self::restore_playfield_camera`] when returning to playfield/note rendering.
+    pub fn set_custom_camera(
+        &mut self,
+        eye: [f32; 3],
+        target: [f32; 3],
+        up: [f32; 3],
+        fov_deg: f32,
+        near: f32,
+        far: f32,
+    ) {
+        let aspect = self.width as f32 / self.view_height.max(1) as f32;
+        let fov = fov_deg.clamp(5.0, 140.0);
+        let f = 1.0 / (fov.to_radians() * 0.5).tan();
+        let near = near.max(0.1);
+        let far = far.max(near + 10.0);
+        let proj = [
+            [f / aspect, 0.0, 0.0, 0.0],
+            [0.0, f, 0.0, 0.0],
             [0.0, 0.0, (far + near) / (near - far), (2.0 * far * near) / (near - far)],
             [0.0, 0.0, -1.0, 0.0],
         ];
-        let bg_eye = [0.0_f32, 200.0, 700.0];
-        let bg_target = [0.0_f32, 0.0, 470.0];
-        let bg_fwd = normalize([bg_target[0] - bg_eye[0], bg_target[1] - bg_eye[1], bg_target[2] - bg_eye[2]]);
-        let bg_right = normalize(cross(bg_fwd, [0.0, 1.0, 0.0]));
-        let bg_up = cross(bg_right, bg_fwd);
-        let bg_view = [
-            [bg_right[0], bg_right[1], bg_right[2], -dot(bg_right, bg_eye)],
-            [bg_up[0], bg_up[1], bg_up[2], -dot(bg_up, bg_eye)],
-            [-bg_fwd[0], -bg_fwd[1], -bg_fwd[2], dot(bg_fwd, bg_eye)],
+        let fwd = normalize([target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]]);
+        let mut right = cross(fwd, up);
+        if dot(right, right) < 1e-8 {
+            right = [1.0, 0.0, 0.0];
+        } else {
+            right = normalize(right);
+        }
+        let cam_up = cross(right, fwd);
+        let view = [
+            [right[0], right[1], right[2], -dot(right, eye)],
+            [cam_up[0], cam_up[1], cam_up[2], -dot(cam_up, eye)],
+            [-fwd[0], -fwd[1], -fwd[2], dot(fwd, eye)],
             [0.0, 0.0, 0.0, 1.0],
         ];
-        self.bg_mvp = mat4_mul(bg_proj, bg_view);
+        self.mvp = mat4_mul(proj, view);
+    }
+
+    /// Restores the default UMIGURI playfield 3D camera.
+    pub fn restore_playfield_camera(&mut self) {
+        self.update_camera();
+    }
+
+    /// Switches between the main playfield camera (`false`) and UMIGURI's 75° background tile camera (`true`).
+    pub(crate) fn set_bg_camera(&mut self, enabled: bool) {
+        if enabled {
+            self.set_custom_camera([0.0, 200.0, 700.0], [0.0, 0.0, 470.0], [0.0, 1.0, 0.0], 75.0, 0.1, 5120.0);
+        } else {
+            self.restore_playfield_camera();
+        }
     }
 
     /// Framebuffer pixel `(x, y)` as a clip-space position of the whole view.
@@ -620,7 +934,7 @@ impl Framebuffer {
     }
 
     /// Blits a 2D texture sub-rectangle `src = (sx, sy, sw, sh)` (in texels) into destination
-    /// rectangle `dst = (dx, dy, dw, dh)` (in view pixels), nearest-sampled within `src`.
+    /// rectangle `dst = (dx, dy, dw, dh)` (in view pixels), trilinearly filtered and clamped to `src`.
     pub fn blit_2d_sprite(
         &mut self,
         tex: &GpuTexture,
@@ -634,9 +948,9 @@ impl Framebuffer {
         if sw <= 0.0 || sh <= 0.0 || dw <= 0.5 || dh <= 0.5 || tint[3] <= 0.001 {
             return;
         }
-        // Every pixel the destination touches is drawn; its texel comes from the pixel center
-        // and is clamped to the source rectangle.
-        let Some((x0, y0, x1, y1)) = self.clip_rect(dx.floor(), dy.floor(), (dx + dw).ceil(), (dy + dh).ceil()) else {
+        // Use exact destination bounds so fractional offsets never expand outward and smear
+        // opaque border texels above/below tight sprite-sheet glyphs.
+        let Some((x0, y0, x1, y1)) = self.clip_rect(dx, dy, dx + dw, dy + dh) else {
             return;
         };
         let tw = tex.width as f32;
@@ -656,7 +970,79 @@ impl Framebuffer {
             extra: [1.0, 0.0, 0.0, 0.0],
         };
         let q = [vert(x0, y0), vert(x1, y0), vert(x1, y1), vert(x0, y1)];
-        self.push_quad(&q, Self::state(Some(tex), blend.mesh(), MeshShade::Textured, [MeshWrap::Clamp; 2], 0));
+        let full_tex = sw >= tw - 1.0 && sh >= th - 1.0;
+        let max_lod = if full_tex { tex.mips } else { 0 };
+        self.push_quad(&q, Self::state(Some(tex), blend.mesh(), MeshShade::TexturedLinear, [MeshWrap::Clamp; 2], max_lod));
+    }
+
+    /// Draws an arbitrary 2D textured quad `[tl, tr, br, bl]` in pixel coordinates with UV wrapping.
+    pub(crate) fn blit_2d_quad(
+        &mut self,
+        pts: [[f32; 2]; 4],
+        uvs: [[f32; 2]; 4],
+        tex: &GpuTexture,
+        wrap: (WrapMode, WrapMode),
+        tint: [f32; 4],
+        blend: BlendMode,
+    ) {
+        if tint[3] <= 0.001 {
+            return;
+        }
+        let color = tint.map(|c| c.clamp(0.0, 1.0));
+        let q: [MeshVertex; 4] = std::array::from_fn(|i| MeshVertex {
+            pos: self.px_clip(pts[i][0], pts[i][1]),
+            uv: [uvs[i][0], uvs[i][1], 0.0, 0.0],
+            color,
+            ..MeshVertex::default()
+        });
+        self.push_quad(&q, Self::state(Some(tex), blend.mesh(), MeshShade::TexturedLinear, [mesh_wrap(wrap.0), mesh_wrap(wrap.1)], tex.mips));
+    }
+
+    /// Draws an arbitrary 2D textured quad `[tl, tr, br, bl]` in pixel coordinates with per-corner
+    /// colors and texel clamping to `src = (sx, sy, sw, sh)` (used by SurfRide `CIMG`/`CSLI`).
+    pub fn blit_2d_quad_clamped(
+        &mut self,
+        pts: [[f32; 2]; 4],
+        tex: &GpuTexture,
+        src: (f32, f32, f32, f32),
+        colors: [[f32; 4]; 4],
+        blend: BlendMode,
+    ) {
+        let (sx, sy, sw, sh) = src;
+        if sw <= 0.0 || sh <= 0.0 || colors.iter().all(|c| c[3] <= 0.001) {
+            return;
+        }
+        let tw = tex.width as f32;
+        let th = tex.height as f32;
+        let u0 = sx / tw;
+        let v0 = sy / th;
+        let u1 = (sx + sw) / tw;
+        let v1 = (sy + sh) / th;
+        let uvs = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+        let x_min = sx.floor().clamp(0.0, tw - 1.0);
+        let x_max = (sx + sw - 1.0).ceil().clamp(x_min, tw - 1.0);
+        let y_min = sy.floor().clamp(0.0, th - 1.0);
+        let y_max = (sy + sh - 1.0).ceil().clamp(y_min, th - 1.0);
+        let q: [MeshVertex; 4] = std::array::from_fn(|i| MeshVertex {
+            pos: self.px_clip(pts[i][0], pts[i][1]),
+            uv: [uvs[i][0], uvs[i][1], 0.0, 0.0],
+            color: colors[i].map(|c| c.clamp(0.0, 1.0)),
+            aa: [x_min, y_min, x_max, y_max],
+            extra: [1.0, 0.0, 0.0, 0.0],
+        });
+        let full_tex = sw >= tw - 1.0 && sh >= th - 1.0;
+        let max_lod = if full_tex { tex.mips } else { 0 };
+        self.push_quad(&q, Self::state(Some(tex), blend.mesh(), MeshShade::TexturedLinear, [MeshWrap::Clamp; 2], max_lod));
+    }
+
+    /// Draws an arbitrary 2D solid/vertex-colored quad `[p0, p1, p2, p3]` in pixel coordinates.
+    pub(crate) fn draw_2d_solid_quad(&mut self, pts: [[f32; 2]; 4], colors: [[f32; 4]; 4], blend: BlendMode) {
+        let q: [MeshVertex; 4] = std::array::from_fn(|i| MeshVertex {
+            pos: self.px_clip(pts[i][0], pts[i][1]),
+            color: colors[i],
+            ..MeshVertex::default()
+        });
+        self.push_quad(&q, Self::state(None, blend.mesh(), MeshShade::Solid, [MeshWrap::Clamp; 2], 0));
     }
 
     /// Draws a 3D textured quad (`[v0, v1, v2, v3]` in winding order `0-1-2`, `0-2-3`).
@@ -741,6 +1127,157 @@ impl Framebuffer {
     /// Draws a single 3D untextured triangle with near-plane clipping and vertex color interpolation.
     pub fn draw_tri_solid(&mut self, tri: [Vertex; 3], blend: BlendMode) {
         self.tri_3d(tri, Self::state(None, blend.mesh(), MeshShade::Solid, [MeshWrap::Clamp; 2], 0));
+    }
+
+    /// Draws a 3D textured triangle with explicit depth-buffer mode and bilinear filtering.
+    pub fn draw_tri_textured_depth(
+        &mut self,
+        tri: [Vertex; 3],
+        tex: &GpuTexture,
+        wrap: (WrapMode, WrapMode),
+        blend: BlendMode,
+        depth: DepthMode,
+        bilinear: bool,
+    ) {
+        let max_lod = if bilinear { tex.mips.min(4) } else { tex.mips.min(3) };
+        let shade = if bilinear { MeshShade::TexturedLinear } else { MeshShade::Textured };
+        let d = Self::state(
+            Some(tex),
+            blend.mesh_with_depth(depth),
+            shade,
+            [mesh_wrap(wrap.0), mesh_wrap(wrap.1)],
+            max_lod,
+        );
+        self.tri_3d(tri, d);
+    }
+
+    /// Draws a 3D untextured triangle with explicit depth-buffer mode.
+    pub fn draw_tri_solid_depth(&mut self, tri: [Vertex; 3], blend: BlendMode, depth: DepthMode) {
+        self.tri_3d(tri, Self::state(None, blend.mesh_with_depth(depth), MeshShade::Solid, [MeshWrap::Clamp; 2], 0));
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "batched 3D mesh submission")]
+    pub fn draw_indexed_mesh_3d(
+        &mut self,
+        verts: &[Vertex],
+        indices: &[u32],
+        tex: Option<&GpuTexture>,
+        wrap: (WrapMode, WrapMode),
+        blend: BlendMode,
+        depth: DepthMode,
+        bilinear: bool,
+        cull_back: bool,
+        eye_pos: [f32; 3],
+        z_clip: Option<(f32, f32)>,
+    ) {
+        if verts.is_empty() || indices.len() < 3 {
+            return;
+        }
+        let mut clip_buf = std::mem::take(&mut self.clip_scratch);
+        clip_buf.clear();
+        clip_buf.reserve(verts.len());
+        for &v in verts {
+            clip_buf.push(self.to_clip(v));
+        }
+
+        let d = match tex {
+            Some(tex) => {
+                let max_lod = if bilinear { tex.mips.min(4) } else { tex.mips.min(3) };
+                let shade = if bilinear { MeshShade::TexturedLinear } else { MeshShade::Textured };
+                Self::state(
+                    Some(tex),
+                    blend.mesh_with_depth(depth),
+                    shade,
+                    [mesh_wrap(wrap.0), mesh_wrap(wrap.1)],
+                    max_lod,
+                )
+            }
+            None => Self::state(None, blend.mesh_with_depth(depth), MeshShade::Solid, [MeshWrap::Clamp; 2], 0),
+        };
+
+        let start_vert = self.mesh.vertices.len();
+        let vlen = verts.len();
+        for tri in indices.chunks_exact(3) {
+            let i0 = tri[0] as usize;
+            let i1 = tri[1] as usize;
+            let i2 = tri[2] as usize;
+            if i0 >= vlen || i1 >= vlen || i2 >= vlen {
+                continue;
+            }
+            let a = &verts[i0];
+            let b = &verts[i1];
+            let c = &verts[i2];
+            if let Some((z_min, z_max)) = z_clip
+                && (a.pos[2] < z_min
+                    || a.pos[2] > z_max
+                    || b.pos[2] < z_min
+                    || b.pos[2] > z_max
+                    || c.pos[2] < z_min
+                    || c.pos[2] > z_max)
+            {
+                continue;
+            }
+            if cull_back {
+                let e1 = [b.pos[0] - a.pos[0], b.pos[1] - a.pos[1], b.pos[2] - a.pos[2]];
+                let e2 = [c.pos[0] - a.pos[0], c.pos[1] - a.pos[1], c.pos[2] - a.pos[2]];
+                let n = [
+                    e1[1] * e2[2] - e1[2] * e2[1],
+                    e1[2] * e2[0] - e1[0] * e2[2],
+                    e1[0] * e2[1] - e1[1] * e2[0],
+                ];
+                let to_eye = [eye_pos[0] - a.pos[0], eye_pos[1] - a.pos[1], eye_pos[2] - a.pos[2]];
+                if dot(n, to_eye) < 0.0 {
+                    continue;
+                }
+            }
+            let c0 = clip_buf[i0];
+            let c1 = clip_buf[i1];
+            let c2 = clip_buf[i2];
+            if c0.clip[3] >= 1.0 && c1.clip[3] >= 1.0 && c2.clip[3] >= 1.0 {
+                self.mesh.vertices.push(c0.mesh());
+                self.mesh.vertices.push(c1.mesh());
+                self.mesh.vertices.push(c2.mesh());
+            } else {
+                let mut clipped = [c0; 6];
+                let n = clip_near_plane(&[c0, c1, c2], &mut clipped);
+                for i in 1..n.saturating_sub(1) {
+                    self.mesh.vertices.push(clipped[0].mesh());
+                    self.mesh.vertices.push(clipped[i].mesh());
+                    self.mesh.vertices.push(clipped[i + 1].mesh());
+                }
+            }
+        }
+        self.clip_scratch = clip_buf;
+
+        let added = self.mesh.vertices.len() - start_vert;
+        if added > 0 {
+            let mut draw = d;
+            draw.first = start_vert as u32;
+            draw.count = added as u32;
+            push_draw(&mut self.mesh, draw);
+        }
+    }
+
+    /// Draws a 3D textured quad with explicit depth-buffer mode and bilinear filtering.
+    pub fn draw_quad_textured_depth(
+        &mut self,
+        quad: [Vertex; 4],
+        tex: &GpuTexture,
+        wrap: (WrapMode, WrapMode),
+        blend: BlendMode,
+        depth: DepthMode,
+        bilinear: bool,
+    ) {
+        let max_lod = if bilinear { tex.mips.min(4) } else { tex.mips.min(3) };
+        let shade = if bilinear { MeshShade::TexturedLinear } else { MeshShade::Textured };
+        let d = Self::state(
+            Some(tex),
+            blend.mesh_with_depth(depth),
+            shade,
+            [mesh_wrap(wrap.0), mesh_wrap(wrap.1)],
+            max_lod,
+        );
+        self.quad_3d(quad, d);
     }
 
     fn quad_3d(&mut self, quad: [Vertex; 4], d: MeshDraw) {
@@ -882,7 +1419,7 @@ impl Framebuffer {
 
     #[inline]
     fn mul_mvp(&self, p: [f32; 3]) -> [f32; 4] {
-        let m = if self.use_bg_camera { &self.bg_mvp } else { &self.mvp };
+        let m = &self.mvp;
         [
             m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2] + m[0][3],
             m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2] + m[1][3],
@@ -991,6 +1528,8 @@ pub struct RendererCache {
     last_fb: (u32, u32),
     /// Cached shaped HUD text lines (title, artist, rank, badge, nameplate).
     pub(crate) hud_text_cache: HudTextCache,
+    /// Last SurfRide HUD text slots produced when rendering in `SkinMode::ChunithmData`.
+    pub(crate) last_surfride_text: Vec<crate::surfride::SurfRideTextSlot>,
 }
 
 impl Default for RendererCache {
@@ -1005,6 +1544,7 @@ impl Default for RendererCache {
             freeze_size: false,
             last_fb: (0, 0),
             hud_text_cache: HudTextCache::default(),
+            last_surfride_text: Vec::new(),
         }
     }
 }

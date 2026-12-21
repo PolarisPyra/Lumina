@@ -67,7 +67,7 @@ impl Shell {
     /// Looks for a newer release on the followed channel in the background and shows the update
     /// button when there is. Does nothing while a check or an install is under way.
     pub(super) fn check_for_update(&mut self, cx: &mut Context<Self>) {
-        if !matches!(self.update, Update::Idle | Update::UpToDate | Update::Failed(_)) {
+        if update::is_development() || !matches!(self.update, Update::Idle | Update::UpToDate | Update::Failed(_)) {
             return;
         }
         self.update = Update::Checking;
@@ -112,6 +112,9 @@ impl Shell {
     /// What the update button of Preferences does: checks for a release, installs the one
     /// found, or restarts into the installed one.
     pub(super) fn run_update_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if update::is_development() {
+            return;
+        }
         match self.update {
             Update::Idle | Update::UpToDate | Update::Failed(_) => self.check_for_update(cx),
             Update::Available(_) | Update::Installed(_) => self.install_update(window, cx),
@@ -252,6 +255,9 @@ impl Shell {
     /// The update button, shown only while a newer release is out, downloading or installed: a
     /// download arrow, spinning while it downloads. Without one the About button sits at the end.
     fn render_update_button(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        if update::is_development() {
+            return None;
+        }
         let (icon, tip) = match &self.update {
             Update::Idle | Update::Checking | Update::UpToDate | Update::Failed(_) => return None,
             Update::Available(_) => (IconName::DownloadSimple, "Download and install the update"),

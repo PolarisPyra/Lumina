@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 gpui.workspace = true
+image = { version = "0.25", default-features = false, features = ["gif"] }
+flate2.workspace = true
 margrete-edit.workspace = true
 margrete-model.workspace = true
 

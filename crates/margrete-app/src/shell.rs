@@ -69,6 +69,7 @@ mod menubar;
 mod notice_dialog;
 mod panes;
 mod playback;
+pub(crate) use playback::FrameClock;
 mod preference_dialog;
 pub(crate) mod prompt;
 mod property_dialog;
@@ -818,11 +819,6 @@ pub(crate) enum Game {
 }
 
 impl Game {
-    /// The game the `EditorGame` preference names; an unknown value means CHUNITHM.
-    const fn from_setting(value: i32) -> Self {
-        if value == 1 { Self::Sekai } else { Self::Chunithm }
-    }
-
     /// The value of the `EditorGame` preference for the game.
     const fn setting(self) -> i32 {
         match self {
@@ -1075,7 +1071,7 @@ impl Shell {
             (Some(_), _) => Game::Sekai,
             (None, Some(_)) => Game::Chunithm,
             (None, None) if sekai => Game::Sekai,
-            (None, None) => Game::from_setting(settings.editor_game),
+            (None, None) => Game::Chunithm,
         };
         let panes = panes::Panes::from_settings(&settings, game);
         let sekai = cx.new(|cx| crate::sekai::Workspace::new(level, cx));
@@ -1176,6 +1172,7 @@ impl Shell {
         }
         // Margrete loads the enabled plugins as it starts.
         shell.load_extensions();
+        shell.prewarm_audio(cx);
         shell.check_for_update(cx);
         if let Some(path) = path.filter(|_| level.is_none()) {
             shell.load(path);
@@ -1981,7 +1978,8 @@ impl Shell {
     /// asks for the interval, every other entry changes the notes in one undo step.
     fn run_attribute(&mut self, id: u16, window: &mut Window, cx: &mut Context<Self>) {
         let Some(menu) = self.attribute_menu.take() else { return };
-        if id == attributes::CRUSH_INTERVAL {
+        // Entry ids are only unique within one popup: 8003 is also ExTAP LEFT and AIR DOWN.
+        if menu.popup == attributes::Popup::AirCrush && id == attributes::CRUSH_INTERVAL {
             let interval = menu.clicked.get(&self.chart.notes).map_or(0, |note| note.crush_interval);
             self.open_crush_interval_dialog(interval, menu.targets, window, cx);
             return;

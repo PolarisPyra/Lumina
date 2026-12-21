@@ -172,6 +172,9 @@ pub struct PopupEvent {
     pub show_fast_late: bool,
     /// UMIGURI `_r`: drawn behind the regular popups (air-long chains and AIR-CRUSH), pushed back in z.
     pub behind: bool,
+    /// Came from an AIR-ACTION / AIR-ACTION end tick. CHUNITHM's `CHU_EF_Airhold_Action_End`
+    /// carries its own judgment text, so the CHUNITHM skin draws no separate popup for these.
+    pub air_action: bool,
     pub age: f64,
 }
 
@@ -187,6 +190,8 @@ pub enum HitEffectKind {
     AirDown,
     AirAction,
     AirActionEnd,
+    /// AIR-HOLD / AIR-SLIDE reaching its end with no AIR-ACTION (`EndNoAction`).
+    AirHoldEnd,
     AirHoldTick,
     AirCrush,
     Damage,
@@ -976,9 +981,35 @@ impl GameEngine {
             let t = if is_air { judge_time - air_offset } else { judge_time };
             if t >= note.end_time && self.states[idx].next_tick >= note.ticks.len() {
                 self.states[idx].long_state = 5;
+                self.push_air_hold_end_flash(note);
             }
         }
         self.advance_judge_floor(chart);
+    }
+
+    /// An AIR-HOLD / AIR-SLIDE that ends without an AIR-ACTION still closes with the
+    /// cabinet's end splash; it adds no judgment, only the visual at the path's last node.
+    fn push_air_hold_end_flash(&mut self, note: &CompiledNote) {
+        if !matches!(note.kind, PlayNoteKind::AirHold { .. } | PlayNoteKind::AirSlide { .. }) {
+            return;
+        }
+        if note.ticks.last().is_some_and(|t| t.kind == LongTickKind::AirActionEnd) {
+            return;
+        }
+        let Some(end) = note.path.last() else { return };
+        self.flashes.push(HitFlash {
+            lane_center: end.lane + end.width * 0.5,
+            width: end.width,
+            height: end.height,
+            color: 0xFF_D740,
+            judgment: Judgment::JusticeCritical,
+            is_air: true,
+            kind: HitEffectKind::AirHoldEnd,
+            age: 0.0,
+        });
+        if self.flashes.len() > 64 {
+            self.flashes.remove(0);
+        }
     }
 
     #[expect(clippy::too_many_arguments, reason = "manual gameplay tick requires chart, clocks, input, windows, settings")]
@@ -1707,6 +1738,7 @@ impl GameEngine {
                 show_judge,
                 show_fast_late,
                 behind,
+                air_action: matches!(fx, HitEffectKind::AirAction | HitEffectKind::AirActionEnd),
                 age: 0.0,
             });
             // UMIGURI's popup buffer holds 5120 vertices (1280 quads).
