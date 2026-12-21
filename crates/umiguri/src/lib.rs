@@ -38,7 +38,7 @@ pub use input::{AIR_SENSOR_COUNT, GROUND_SENSOR_COUNT, InputState, TOTAL_SENSORS
 pub use raster::{GpuTexture, RendererCache};
 pub use render::{ChartMeta, paint_game_view};
 pub use settings::{
-    DEFAULT_KEYMAP, FieldBgTheme, FieldInfo, FieldLineColor, FieldLines, JudgeDetail, JudgePos, JudgeSeCond,
-    SCROLL_SPEED_SONIC, SkinMode, UmiguriSettings,
+    ChunithmFps, DEFAULT_KEYMAP, FieldBgTheme, FieldInfo, FieldLineColor, FieldLines, JudgeDetail, JudgePos,
+    JudgeSeCond, SCROLL_SPEED_SONIC, SkinMode, UmiguriSettings,
 };
 pub use windows::JudgeWindows;

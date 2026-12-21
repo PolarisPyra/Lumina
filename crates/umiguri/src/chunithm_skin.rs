@@ -65,7 +65,7 @@ pub(crate) fn paint_chunithm_field_static(
 }
 
 fn paint_fever_rail_pulse(fb: &mut Framebuffer, nf: &crate::acroarts::NoteFieldStyle, anim_time: f32) {
-    let pulse = 0.5 + 0.5 * (anim_time * std::f32::consts::TAU * 2.0).sin();
+    let pulse = 0.5 + 0.5 * (anim_time * std::f32::consts::TAU).sin();
     let alpha = 0.08 + 0.14 * pulse;
     let glow = [
         (nf.rail_color[0] * 1.2 + 0.25).min(1.0),
@@ -202,7 +202,7 @@ pub(crate) fn paint_chunithm_combo(
                 return true;
             }
             let s = engine.summary;
-            let shimmer = 0.5 + 0.5 * ((engine.anim_time as f32) * std::f32::consts::TAU * 1.5).sin();
+            let shimmer = 0.5 + 0.5 * ((engine.anim_time as f32) * std::f32::consts::TAU).sin();
             let combo_tint = if s.miss == 0 && s.attack == 0 && s.justice == 0 {
                 [1.0, 0.94 + 0.06 * shimmer, 0.74 + 0.20 * shimmer, 0.96]
             } else if s.miss == 0 && s.attack == 0 {
@@ -1023,8 +1023,10 @@ pub(crate) fn paint_chunithm_hud(
         settings.skill_id.hash(&mut h);
         settings.show_avatar.hash(&mut h);
         settings.show_result_overlay.hash(&mut h);
+        settings.chunithm_fps.as_u32().hash(&mut h);
         engine.playing.hash(&mut h);
-        let anim_tick = (engine.anim_time * 120.0).floor() as u64;
+        let hud_fps = settings.chunithm_fps.as_f64();
+        let anim_tick = (engine.anim_time * hud_fps).floor() as u64;
         let has_live_anim = settings.show_avatar
             || settings.player_rating_x100 >= 1600
             || engine.last_gauge_stock_age < 0.5
@@ -1036,9 +1038,9 @@ pub(crate) fn paint_chunithm_hud(
             anim_tick.hash(&mut h);
         }
         if engine.playing && engine.current_time < 0.0 && engine.current_time >= -2.3 {
-            ((engine.current_time * 120.0).floor() as i64).hash(&mut h);
+            ((engine.current_time * hud_fps).floor() as i64).hash(&mut h);
         }
-        engine.song_finish_age.map(|a| (a * 120.0).floor() as u64).hash(&mut h);
+        engine.song_finish_age.map(|a| (a * hud_fps).floor() as u64).hash(&mut h);
         fb.jacket_key.hash(&mut h);
         h.finish().max(1)
     };

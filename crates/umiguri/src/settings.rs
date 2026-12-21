@@ -23,6 +23,53 @@ pub const TIMING_OFFSET_MIN: i16 = -200;
 pub const TIMING_OFFSET_MAX: i16 = 200;
 pub const TIMING_OFFSET_STEP: i16 = 10;
 
+/// CHUNITHM playback frame rate mode matching official cabinet specs (60 FPS legacy / 120 FPS NEW+).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChunithmFps {
+    Fps60 = 60,
+    #[default]
+    Fps120 = 120,
+}
+
+impl ChunithmFps {
+    #[must_use]
+    pub const fn from_code(code: i32) -> Self {
+        match code {
+            60 => Self::Fps60,
+            _ => Self::Fps120,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        self as u32
+    }
+
+    #[must_use]
+    pub const fn as_f64(self) -> f64 {
+        match self {
+            Self::Fps60 => 60.0,
+            Self::Fps120 => 120.0,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fps60 => "60 FPS",
+            Self::Fps120 => "120 FPS",
+        }
+    }
+
+    #[must_use]
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Fps60 => Self::Fps120,
+            Self::Fps120 => Self::Fps60,
+        }
+    }
+}
+
 /// Lane guide divider lines (`fieldLines`, `_list20`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FieldLines {
@@ -601,6 +648,8 @@ pub struct UmiguriSettings {
     pub show_avatar: bool,
     /// Show the post-song Result Screen overlay (rank, AJ/FC badge, judgment breakdown) when playback completes.
     pub show_result_overlay: bool,
+    /// Target playback frame rate (`60 FPS` legacy cabinet or `120 FPS` NEW+ cabinet).
+    pub chunithm_fps: ChunithmFps,
 }
 
 impl Default for UmiguriSettings {
@@ -647,6 +696,7 @@ impl Default for UmiguriSettings {
             show_ground_slider: true,
             show_avatar: true,
             show_result_overlay: true,
+            chunithm_fps: ChunithmFps::Fps120,
         }
     }
 }
@@ -824,6 +874,7 @@ impl UmiguriSettings {
         let _ = writeln!(out, "ShowGroundSlider={}", i32::from(self.show_ground_slider));
         let _ = writeln!(out, "ShowAvatar={}", i32::from(self.show_avatar));
         let _ = writeln!(out, "ShowResultOverlay={}", i32::from(self.show_result_overlay));
+        let _ = writeln!(out, "ChunithmFps={}", self.chunithm_fps.as_u32());
         out
     }
 
@@ -899,6 +950,7 @@ impl UmiguriSettings {
             show_ground_slider: flag("ShowGroundSlider", defaults.show_ground_slider),
             show_avatar: flag("ShowAvatar", defaults.show_avatar),
             show_result_overlay: flag("ShowResultOverlay", defaults.show_result_overlay),
+            chunithm_fps: ChunithmFps::from_code(int("ChunithmFps", defaults.chunithm_fps as i32)),
         }
     }
 }
@@ -973,6 +1025,7 @@ mod tests {
             show_ground_slider: false,
             show_avatar: false,
             show_result_overlay: false,
+            chunithm_fps: ChunithmFps::Fps60,
         };
         let ini = orig.to_ini_section();
         let parsed = UmiguriSettings::parse_from(|key| {

@@ -157,7 +157,8 @@ pub fn render_3d_scene_with_text(
                 30.0_f64
             } else {
                 60.0_f64
-            };
+            }
+            .min(settings.chunithm_fps.as_f64());
             let stage_bucket = (engine.anim_time.max(0.0) * stage_hz).floor() as u64;
             let mut sh = 0xcbf2_9ce4_8422_2325_u64;
             for b in st.id.bytes() {

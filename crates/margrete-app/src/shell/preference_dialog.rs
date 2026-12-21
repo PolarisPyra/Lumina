@@ -1257,6 +1257,14 @@ impl PreferenceDialog {
 
         let gameplay = section("Gameplay & Timing")
             .child(Self::step_row(
+                "umi-pref-fps",
+                "Frame Rate:",
+                u.chunithm_fps.label().to_owned(),
+                |s| s.chunithm_fps = s.chunithm_fps.toggle(),
+                |s| s.chunithm_fps = s.chunithm_fps.toggle(),
+                cx,
+            ))
+            .child(Self::step_row(
                 "umi-pref-spd",
                 "Note Speed:",
                 u.scroll_speed_label(),

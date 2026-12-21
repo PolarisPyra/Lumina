@@ -80,7 +80,11 @@ pub(crate) struct FrameClock {
 
 impl FrameClock {
     pub(crate) fn new(real: f64) -> Self {
-        Self { period: DEFAULT_FRAME_PERIOD, time: real, last_real: real, primed: false }
+        Self::new_with_period(real, DEFAULT_FRAME_PERIOD)
+    }
+
+    pub(crate) fn new_with_period(real: f64, period: f64) -> Self {
+        Self { period, time: real, last_real: real, primed: false }
     }
 
     pub(crate) fn tick(&mut self, real: f64) -> f64 {
@@ -359,11 +363,12 @@ impl Shell {
         let timer = Self::every(TIMER_INTERVAL, cx, Self::advance_playback);
         let now = Instant::now();
         let start_secs = self.chart.events.seconds_at(Tick(start.max(0)));
+        let target_period = 1.0 / self.settings.umiguri.chunithm_fps.as_f64();
         self.playback = Some(Playback {
             session,
             started: now,
             last_step: now,
-            frame_clock: FrameClock::new(0.0),
+            frame_clock: FrameClock::new_with_period(0.0, target_period),
             last_vsync: None,
             start_secs,
             rate,
@@ -416,10 +421,23 @@ impl Shell {
                 .as_ref()
                 .and_then(|p| p.last_vsync)
                 .is_some_and(|t| t.elapsed() < Duration::from_millis(60));
-        let repaint = self.step_playback(!vsync_driving, false);
+        let due_for_fps = self.visual_frame_due();
+        let repaint = self.step_playback(!vsync_driving && due_for_fps, false);
         if repaint && (!vsync_driving || self.playback.is_none()) {
             cx.notify();
         }
+    }
+
+    /// Returns whether enough wall-clock time has elapsed for the configured CHUNITHM frame rate
+    /// (`60 FPS` vs `120 FPS`). Uses a 15 ms threshold in 60 FPS mode so 60 Hz displays never drop
+    /// a vblank while 120 Hz displays cleanly present every second vblank.
+    fn visual_frame_due(&self) -> bool {
+        if self.settings.umiguri.chunithm_fps != umiguri::ChunithmFps::Fps60 {
+            return true;
+        }
+        self.playback
+            .as_ref()
+            .is_none_or(|p| p.last_step.elapsed() >= Duration::from_millis(15))
     }
 
     /// Advances playback to the current time from inside `render` and asks for the next display
@@ -432,7 +450,8 @@ impl Shell {
             if let Some(playback) = &mut self.playback {
                 playback.last_vsync = Some(Instant::now());
             }
-            self.step_playback(true, true);
+            let due = self.visual_frame_due();
+            self.step_playback(due, true);
             if self.playback.is_some() {
                 window.request_animation_frame();
             }

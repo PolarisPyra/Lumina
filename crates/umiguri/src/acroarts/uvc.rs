@@ -244,7 +244,7 @@ impl UvcAnim {
         if self.uv_tracks.is_empty() {
             return [0.0, 0.0];
         }
-        let frame = (time_sec * 60.0).rem_euclid(self.frame_count);
+        let frame = (time_sec * 30.0).rem_euclid(self.frame_count);
         let track = self
             .uv_tracks
             .iter()
@@ -270,7 +270,7 @@ impl UvcAnim {
     pub fn sample_node_trs(&self, node_name: &str, time_sec: f32) -> Option<UvcNodeSample> {
         let &idx = self.node_lookup.get(node_name)?;
         let trk = &self.transform_tracks[idx];
-        let frame = (time_sec * 60.0).rem_euclid(self.frame_count);
+        let frame = (time_sec * 30.0).rem_euclid(self.frame_count);
 
         // A node that has a track takes its whole pose from the clip: channels without keys
         // hold the track's default value (e.g. `b_closs_02` in `st_00012_obj` sits higher and

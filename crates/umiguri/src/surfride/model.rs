@@ -236,7 +236,9 @@ impl SrdAnimation {
         let mut max_f = 0.0_f32;
         for m in &self.motions {
             for t in &m.tracks {
-                max_f = max_f.max(t.end_frame as f32);
+                if t.end_frame != u32::MAX {
+                    max_f = max_f.max(t.end_frame as f32);
+                }
                 if let Some(last) = t.keys.last() {
                     max_f = max_f.max(last.frame);
                 }
