@@ -257,6 +257,7 @@ pub fn render_layer(
         None,
         root_mat,
         [1.0; 4],
+        [0.0; 4],
         None,
         resolver,
         overrides,
@@ -265,10 +266,17 @@ pub fn render_layer(
     );
 }
 
-fn apply_anim_tracks(evals: &mut [EvalCast], anim: &SrdAnimation, frame: f32) {
+fn apply_anim_tracks(layer: &SrdLayer, evals: &mut [EvalCast], anim: &SrdAnimation, frame: f32) {
+    // SurfRide TRK vertex color tracks (13..=16) are `[TL, TR, BL, BR]`,
+    // while static CIMG `vertex_colors` are stored in `[TL, BL, TR, BR]` order.
+    const TRK_VC_TO_CIMG: [usize; 4] = [0, 2, 1, 3];
     for mot in &anim.motions {
         let Ok(ci) = usize::try_from(mot.cast_idx) else { continue };
         let Some(ev) = evals.get_mut(ci) else { continue };
+        let static_vcols = match &layer.casts[ci].data {
+            SrdCastData::Image(img) => img.vertex_colors,
+            _ => [[1.0; 4]; 4],
+        };
         let mut alpha_override: Option<f32> = None;
         let mut illum_alpha_override: Option<f32> = None;
         for trk in &mot.tracks {
@@ -296,8 +304,8 @@ fn apply_anim_tracks(evals: &mut [EvalCast], anim: &SrdAnimation, frame: f32) {
                 (SrdTrackKind::Alpha, SrdKeyValue::Float(v)) => alpha_override = Some(v.clamp(0.0, 1.0)),
                 (SrdTrackKind::IllumAlpha, SrdKeyValue::Float(v)) => illum_alpha_override = Some(v.clamp(0.0, 1.0)),
                 (SrdTrackKind::VertexColor(vi), SrdKeyValue::Color(c)) if vi < 4 => {
-                    let vc = ev.vertex_colors.get_or_insert([[1.0; 4]; 4]);
-                    vc[vi as usize] = c;
+                    let vc = ev.vertex_colors.get_or_insert(static_vcols);
+                    vc[TRK_VC_TO_CIMG[vi as usize]] = c;
                 }
                 _ => {}
             }
@@ -321,6 +329,7 @@ fn render_layer_inner(
     overlay_anim: Option<(&SrdAnimation, f32)>,
     parent_mat: Mat2D,
     parent_color: [f32; 4],
+    parent_illum: [f32; 4],
     scope: Option<&str>,
     resolver: &dyn SurfRideTextureResolver,
     overrides: &SurfRideOverrides<'_>,
@@ -352,10 +361,10 @@ fn render_layer_inner(
         .collect();
 
     if let Some(anim) = anim {
-        apply_anim_tracks(&mut evals, anim, frame);
+        apply_anim_tracks(layer, &mut evals, anim, frame);
     }
     if let Some((ov_anim, ov_frame)) = overlay_anim {
-        apply_anim_tracks(&mut evals, ov_anim, ov_frame);
+        apply_anim_tracks(layer, &mut evals, ov_anim, ov_frame);
     }
 
     // Apply runtime overrides.
@@ -407,6 +416,7 @@ fn render_layer_inner(
             idx,
             parent_mat,
             parent_color,
+            parent_illum,
             scope,
             None,
             resolver,
@@ -427,6 +437,7 @@ fn walk_cast(
     idx: usize,
     parent_mat: Mat2D,
     parent_color: [f32; 4],
+    parent_illum: [f32; 4],
     scope: Option<&str>,
     parent_name: Option<&str>,
     resolver: &dyn SurfRideTextureResolver,
@@ -444,6 +455,12 @@ fn walk_cast(
     if world_color[3] <= 0.001 {
         return;
     }
+    let world_illum = [
+        (parent_illum[0] + ev.illum_color[0] * ev.illum_color[3]).clamp(0.0, 1.0),
+        (parent_illum[1] + ev.illum_color[1] * ev.illum_color[3]).clamp(0.0, 1.0),
+        (parent_illum[2] + ev.illum_color[2] * ev.illum_color[3]).clamp(0.0, 1.0),
+        parent_illum[3].max(ev.illum_color[3]).clamp(0.0, 1.0),
+    ];
 
     let is_3d = (layer.flags & 0x01) != 0;
     let local_mat = if is_3d {
@@ -451,14 +468,14 @@ fn walk_cast(
         let sy = ev.scale[1] * ev.rot[0].cos();
         Mat2D::from_trs(ev.pos[0], -ev.pos[1], -ev.rot[2], sx, sy)
     } else {
-        Mat2D::from_trs(ev.pos[0], ev.pos[1], ev.rot[2], ev.scale[0], ev.scale[1])
+        Mat2D::from_trs(ev.pos[0], ev.pos[1], -ev.rot[2], ev.scale[0], ev.scale[1])
     };
     let world_mat = parent_mat.mul(local_mat);
 
     match &cast.data {
         SrdCastData::Null => {}
         SrdCastData::Image(img) => {
-            draw_image_cast(fb, project, cast, ev, img, world_mat, world_color, scope, resolver, overrides, text_slots);
+            draw_image_cast(fb, project, cast, ev, img, world_mat, world_color, world_illum, scope, resolver, overrides, text_slots);
         }
         SrdCastData::Slice(sl) => {
             draw_slice_cast(fb, project, ev, sl, world_mat, world_color, resolver);
@@ -524,6 +541,7 @@ fn walk_cast(
                         sub_overlay,
                         world_mat,
                         world_color,
+                        world_illum,
                         Some(cast.name.as_str()),
                         resolver,
                         overrides,
@@ -567,6 +585,7 @@ fn walk_cast(
             cidx,
             world_mat,
             world_color,
+            world_illum,
             scope,
             Some(cast.name.as_str()),
             resolver,
@@ -595,6 +614,7 @@ fn draw_image_cast(
     img: &SrdImageData,
     world_mat: Mat2D,
     world_color: [f32; 4],
+    world_illum: [f32; 4],
     scope: Option<&str>,
     resolver: &dyn SurfRideTextureResolver,
     overrides: &SurfRideOverrides<'_>,
@@ -700,13 +720,13 @@ fn draw_image_cast(
         }
     }
 
-    let illum_active = ev.illum_color[3] > 0.005
-        && (ev.illum_color[0] + ev.illum_color[1] + ev.illum_color[2]) > 0.005;
+    let illum_active = world_illum[3] > 0.005
+        && (world_illum[0] + world_illum[1] + world_illum[2]) > 0.005;
     let illum_col = [
-        ev.illum_color[0],
-        ev.illum_color[1],
-        ev.illum_color[2],
-        (ev.illum_color[3] * world_color[3]).clamp(0.0, 1.0),
+        world_illum[0],
+        world_illum[1],
+        world_illum[2],
+        world_color[3].clamp(0.0, 1.0),
     ];
 
     // 1. Check scoped or global runtime texture override (Frame, Nameplate, Trophy, Character, Skill, Jacket).
