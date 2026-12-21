@@ -292,6 +292,7 @@ pub struct LoadedStage {
     pub stage_scene: AfncScene,
     pub notefield: NoteFieldStyle,
     pub notefield_scene: Option<AfncScene>,
+    pub stage_vert_count: usize,
 }
 
 /// Character portrait pair (`*_01.dds` bust + `*_02.dds` nameplate icon).
@@ -872,11 +873,22 @@ impl ChunithmRuntimePack {
         );
         let notefield_scene = nf_bytes.as_deref().and_then(AfncScene::parse);
         let loaded = stage_scene.map(|sc| {
+            let stage_vert_count: usize = sc
+                .resources
+                .iter()
+                .map(|r| match r {
+                    crate::acroarts::afnc::AfrcResource::Svo(svo) => {
+                        svo.batches.iter().map(|b| b.vertices.len()).sum()
+                    }
+                    _ => 0,
+                })
+                .sum();
             Arc::new(LoadedStage {
                 id: key.clone(),
                 stage_scene: sc,
                 notefield,
                 notefield_scene,
+                stage_vert_count,
             })
         });
         if let Ok(mut guard) = self.stages.lock() {

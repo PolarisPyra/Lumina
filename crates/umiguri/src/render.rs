@@ -151,13 +151,37 @@ pub fn render_3d_scene_with_text(
         let stage = pack.load_stage(&settings.stage_id);
 
         if let Some(st) = &stage {
-            // Sample the stage and rails at the chart position, including after seeks.
-            crate::acroarts::paint_stage_scene(fb, &st.stage_scene, engine.anim_time.max(0.0) as f32);
+            let stage_hz = if st.stage_vert_count >= 25_000 { 30.0_f64 } else { 60.0_f64 };
+            let stage_bucket = (engine.anim_time.max(0.0) * stage_hz).floor() as u64;
+            let mut sh = 0xcbf2_9ce4_8422_2325_u64;
+            for b in st.id.bytes() {
+                sh ^= u64::from(b);
+                sh = sh.wrapping_mul(0x0100_0000_01b3);
+            }
+            for v in [
+                u64::from(fb.width),
+                u64::from(fb.height),
+                u64::from(settings.field_color),
+                stage_bucket,
+                0x5354_4147_455f_4348,
+            ] {
+                sh ^= v;
+                sh = sh.wrapping_mul(0x0100_0000_01b3);
+            }
+            let stage_key = sh | 1;
+            if !fb.has_static_base(stage_key) {
+                let st_time = (stage_bucket as f64 / stage_hz) as f32;
+                crate::acroarts::paint_stage_scene(fb, &st.stage_scene, st_time);
+                fb.capture_static_sky();
+                fb.clear_transparent();
+                crate::chunithm_skin::paint_chunithm_field_static(fb, st, settings, st_time);
+                fb.capture_static_field(stage_key);
+            }
+            fb.blit_static_sky();
             if let Some(vfx) = chu_vfx.as_deref() {
                 for f in &engine.flashes {
                     match f.kind {
                         HitEffectKind::ExTap(dir) => {
-                            // Seed by spawn time and place so each hit scatters its streaks anew.
                             let spawn_ms = ((engine.current_time - f.age) * 1000.0).round() as i64 as u32;
                             let seed = spawn_ms ^ (f.lane_center * 16.0) as i32 as u32;
                             crate::chunithm_skin::paint_chunithm_extap_bg(fb, vfx, dir, f.judgment, f.age as f32, seed);
@@ -167,7 +191,7 @@ pub fn render_3d_scene_with_text(
                     }
                 }
             }
-            crate::chunithm_skin::paint_chunithm_field_static(fb, st, settings, engine.anim_time.max(0.0) as f32);
+            fb.blit_static_field();
         } else {
             paint_background_sky(fb, meta.difficulty);
             paint_field_static(fb, settings, meta.difficulty);

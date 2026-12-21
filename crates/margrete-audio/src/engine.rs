@@ -615,10 +615,18 @@ impl Iterator for VoiceBankSource {
                 if s != v.starts {
                     v.starts = s;
                     if v.stereo.len() >= 2 && i < 64 {
-                        let slot = v.next_slot;
-                        v.cursors[slot] = 0;
-                        v.vols[slot] = f32::from_bits(v.state.volume.load(Ordering::Relaxed));
-                        v.next_slot = (slot + 1) % BANK_VOICE_POLYPHONY;
+                        let vol = f32::from_bits(v.state.volume.load(Ordering::Relaxed));
+                        let recent = v.cursors.iter().position(|&c| c < 1100);
+                        if let Some(slot) = recent {
+                            v.cursors[slot] = 0;
+                            v.vols[slot] = v.vols[slot].max(vol);
+                        } else {
+                            let active_count = v.cursors.iter().filter(|&&c| c + 1 < v.stereo.len()).count();
+                            let slot = v.next_slot;
+                            v.cursors[slot] = 0;
+                            v.vols[slot] = if active_count > 0 { vol * 0.7 } else { vol };
+                            v.next_slot = (slot + 1) % BANK_VOICE_POLYPHONY;
+                        }
                         self.active_mask |= 1u64 << i;
                     }
                 }

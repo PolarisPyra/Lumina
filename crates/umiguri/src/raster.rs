@@ -1389,6 +1389,15 @@ impl Framebuffer {
             let c0 = clip_buf[i0];
             let c1 = clip_buf[i1];
             let c2 = clip_buf[i2];
+            if (c0.clip[0] < -c0.clip[3] && c1.clip[0] < -c1.clip[3] && c2.clip[0] < -c2.clip[3])
+                || (c0.clip[0] > c0.clip[3] && c1.clip[0] > c1.clip[3] && c2.clip[0] > c2.clip[3])
+                || (c0.clip[1] < -c0.clip[3] && c1.clip[1] < -c1.clip[3] && c2.clip[1] < -c2.clip[3])
+                || (c0.clip[1] > c0.clip[3] && c1.clip[1] > c1.clip[3] && c2.clip[1] > c2.clip[3])
+                || (c0.clip[2] < 0.0 && c1.clip[2] < 0.0 && c2.clip[2] < 0.0)
+                || (c0.clip[2] > c0.clip[3] && c1.clip[2] > c1.clip[3] && c2.clip[2] > c2.clip[3])
+            {
+                continue;
+            }
             if c0.clip[3] >= 1.0 && c1.clip[3] >= 1.0 && c2.clip[3] >= 1.0 {
                 self.mesh.vertices.push(c0.mesh());
                 self.mesh.vertices.push(c1.mesh());

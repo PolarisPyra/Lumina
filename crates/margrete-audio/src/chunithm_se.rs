@@ -78,11 +78,11 @@ impl ChunithmSeBank {
             ctx.decode_cue("se_touch_chara_laser", TrackPick::FirstUnmuted),
             ctx.decode_cue("se_touch_flick_jcritical", TrackPick::FirstUnmuted),
             ctx.decode_cue("se_touch_slide_jcritical", TrackPick::AllUnmuted(2)),
-            ctx.decode_cue("se_air_cut_up", TrackPick::FirstUnmuted),
-            ctx.decode_cue("se_air_cut_down", TrackPick::FirstUnmuted),
-            ctx.decode_cue("se_air_hold_in", TrackPick::FirstUnmuted),
-            ctx.decode_cue("se_air_hold_beat", TrackPick::FirstUnmuted),
-            ctx.decode_cue("se_air_cut_break", TrackPick::AllUnmuted(2)),
+            ctx.decode_cue("se_air_cut_up", TrackPick::FirstUnmuted).map(|s| tame_air_se(s, 0.34, 0.48, 4200.0)),
+            ctx.decode_cue("se_air_cut_down", TrackPick::FirstUnmuted).map(|s| tame_air_se(s, 0.34, 0.48, 4200.0)),
+            ctx.decode_cue("se_air_hold_in", TrackPick::FirstUnmuted).map(|s| tame_air_se(s, 0.30, 0.50, 3800.0)),
+            ctx.decode_cue("se_air_hold_beat", TrackPick::FirstUnmuted).map(|s| tame_air_se(s, 0.30, 0.50, 3800.0)),
+            ctx.decode_cue("se_air_cut_break", TrackPick::AllUnmuted(2)).map(|s| tame_air_se(s, 0.30, 0.52, 3800.0)),
             ctx.decode_cue("se_touch_tap_attack_action", TrackPick::FirstUnmuted),
             ctx.decode_cue("se_touch_tap_miss", TrackPick::FirstUnmuted),
             ctx.decode_cue("se_touch_nontap_miss", TrackPick::FirstUnmuted),
@@ -260,6 +260,30 @@ impl AcbCtx<'_> {
         }
         mix_layers(layers)
     }
+}
+
+fn tame_air_se(mut se: DecodedSe, peak_target: f32, lpf_wet: f32, cutoff_hz: f32) -> DecodedSe {
+    let ch = usize::from(se.channels).max(1);
+    let sr = f64::from(se.sample_rate.max(8000)) as f32;
+    let dt = 1.0 / sr;
+    let rc = 1.0 / (std::f32::consts::TAU * cutoff_hz);
+    let alpha = dt / (rc + dt);
+    let dry = 1.0 - lpf_wet;
+    let mut lp = vec![0.0_f32; ch];
+    for frame in se.samples.chunks_exact_mut(ch) {
+        for (c, sample) in frame.iter_mut().enumerate() {
+            lp[c] += alpha * (*sample - lp[c]);
+            *sample = *sample * dry + lp[c] * lpf_wet;
+        }
+    }
+    let peak = se.samples.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+    if peak > peak_target && peak > 1e-5 {
+        let scale = peak_target / peak;
+        for s in &mut se.samples {
+            *s *= scale;
+        }
+    }
+    se
 }
 
 fn pitch_shift(src: DecodedSe, cents: i32) -> DecodedSe {

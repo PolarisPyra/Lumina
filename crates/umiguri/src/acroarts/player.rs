@@ -1712,6 +1712,9 @@ fn paint_svo_direct(
     use_depth_buffer: bool,
     z_clip: Option<(f32, f32)>,
 ) {
+    if node_color[3] <= 0.005 {
+        return;
+    }
     let classify_pass = |mat: &crate::acroarts::svo::SvoMaterial| -> (BlendMode, SvoPass) {
         let blend = resolve_blend_hint(blend_hint, mat.blend);
         let is_trans = !mat.alpha_test
