@@ -165,17 +165,17 @@ fn is_2d_backdrop(node: &AfncNode, spec: AfncSpriteSpec) -> bool {
 /// 4. 3D particle emitters (`DepthMode::TestOnly`).
 /// 5. Restore UMIGURI playfield camera.
 /// 6. Foreground 2D sprites (flipbooks, stage characters) and 2D particles.
-pub fn paint_stage_scene(fb: &mut Framebuffer, scene: &AfncScene, time_sec: f32) {
+pub fn paint_stage_scene(fb: &mut Framebuffer, scene: &AfncScene, time_sec: f32, motion_index: Option<usize>) {
     if scene.nodes.is_empty() {
         return;
     }
 
     let mut evals = Vec::with_capacity(scene.nodes.len());
-    collect_eval_nodes(scene, scene.root_idx, IDENTITY, [1.0; 3], [1.0; 4], u32::MAX, u32::MAX, time_sec, false, None, None, None, 0, &mut evals);
+    collect_eval_nodes(scene, scene.root_idx, IDENTITY, [1.0; 3], [1.0; 4], u32::MAX, u32::MAX, time_sec, false, None, motion_index, None, 0, &mut evals);
     if scene.nodes.iter().any(|n| n.follow.is_some()) {
         let offsets = collect_follow_offsets(scene, &evals);
         evals.clear();
-        collect_eval_nodes(scene, scene.root_idx, IDENTITY, [1.0; 3], [1.0; 4], u32::MAX, u32::MAX, time_sec, false, None, None, Some(&offsets), 0, &mut evals);
+        collect_eval_nodes(scene, scene.root_idx, IDENTITY, [1.0; 3], [1.0; 4], u32::MAX, u32::MAX, time_sec, false, None, motion_index, Some(&offsets), 0, &mut evals);
     }
 
     let lights = build_stage_lights(scene, &evals);

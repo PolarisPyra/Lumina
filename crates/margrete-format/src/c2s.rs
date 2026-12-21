@@ -840,6 +840,273 @@ fn parse_color_code(code: &str) -> u8 {
     }
 }
 
+fn c2s_color_str(color: u8) -> &'static str {
+    match color {
+        0 => "DEF",
+        1 => "RED",
+        2 => "ORN",
+        3 => "YEL",
+        4 => "YGR",
+        5 => "GRN",
+        6 => "SBL",
+        7 => "CYN",
+        8 => "BLU",
+        9 => "VLT",
+        10 => "PPL",
+        11 => "MGN",
+        12 => "PNK",
+        13 => "GRY",
+        14 => "BLK",
+        CRUSH_COLOUR_NONE => "NON",
+        _ => "DEF",
+    }
+}
+
+fn c2s_dir_str(dir: Direction) -> &'static str {
+    match dir {
+        Direction::Down => "DW",
+        Direction::Left | Direction::UpLeft => "LC",
+        Direction::Right | Direction::UpRight => "RC",
+        Direction::DownLeft => "LD",
+        Direction::DownRight => "RD",
+        _ => "UP",
+    }
+}
+
+fn tick_to_c2s_pos(chart: &Chart, tick: i32) -> (i32, i32) {
+    let mut sigs: Vec<(i32, i32, i32)> = chart
+        .events
+        .time_signatures
+        .iter()
+        .map(|ts| (ts.bar, ts.numerator.max(1), ts.denominator.max(1)))
+        .collect();
+    sigs.sort_by_key(|&(bar, _, _)| bar);
+    if sigs.is_empty() || sigs[0].0 != 0 {
+        sigs.insert(0, (0, 4, 4));
+    }
+
+    let mut cur_bar = 0_i32;
+    let mut cur_tick = 0_i32;
+    let target = tick.max(0);
+    for idx in 0..sigs.len() {
+        let (_, num, den) = sigs[idx];
+        let bar_ticks_480 = (TICKS_PER_BEAT * 4 * num / den).max(1);
+        let next_bar = sigs.get(idx + 1).map_or(i32::MAX, |&(b, _, _)| b);
+        let bars_in_span = next_bar.saturating_sub(cur_bar);
+        let span_ticks = i64::from(bars_in_span) * i64::from(bar_ticks_480);
+        let rem = i64::from(target) - i64::from(cur_tick);
+        if rem < span_ticks || next_bar == i32::MAX {
+            let add_bars = (rem / i64::from(bar_ticks_480)) as i32;
+            let in_bar_480 = (rem % i64::from(bar_ticks_480)) as i32;
+            let in_bar_384 = ((f64::from(in_bar_480) * 384.0) / f64::from(TICKS_PER_BEAT)).round() as i32;
+            return (cur_bar + add_bars, in_bar_384);
+        }
+        cur_bar = next_bar;
+        cur_tick = cur_tick.saturating_add(span_ticks as i32);
+    }
+    (0, 0)
+}
+
+fn ticks_to_c2s_len(dt_480: i32) -> i32 {
+    ((f64::from(dt_480.max(0)) * 384.0) / f64::from(TICKS_PER_BEAT)).round() as i32
+}
+
+/// Serializes a [`Chart`] into native CHUNITHM `.c2s` format (384 TPB).
+#[must_use]
+#[allow(clippy::too_many_lines, reason = "single-pass c2s serializer covering all CHUNITHM note and event opcodes")]
+pub fn write(chart: &Chart) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(8192);
+    let diff_code = match chart.meta.difficulty {
+        Difficulty::Basic => 0,
+        Difficulty::Advanced => 1,
+        Difficulty::Expert => 2,
+        Difficulty::Master => 3,
+        Difficulty::Ultima => 4,
+        Difficulty::WorldsEnd => 5,
+    };
+    let bpm0 = chart.events.bpm_changes.first().map_or(DEFAULT_BPM, |b| b.bpm);
+    let (num0, den0) = chart
+        .events
+        .time_signatures
+        .first()
+        .map_or((4, 4), |m| (m.numerator.max(1), m.denominator.max(1)));
+    let level = if chart.meta.chart_constant > 0.0 {
+        chart.meta.chart_constant
+    } else {
+        chart.meta.play_level.trim_end_matches('+').parse::<f64>().unwrap_or(1.0)
+    };
+
+    let _ = writeln!(out, "VERSION\t1.13.00\t1.13.00");
+    let _ = writeln!(out, "MUSIC\t0");
+    let _ = writeln!(out, "SEQUENCEID\t0");
+    let _ = writeln!(out, "DIFFICULT\t{diff_code:02}");
+    let _ = writeln!(out, "LEVEL\t{level:.1}");
+    let _ = writeln!(out, "CREATOR\t{}", chart.meta.designer);
+    let _ = writeln!(out, "BPM_DEF\t{bpm0:.3}\t{bpm0:.3}\t{bpm0:.3}\t{bpm0:.3}");
+    let _ = writeln!(out, "MET_DEF\t{num0}\t{den0}");
+    let _ = writeln!(out, "RESOLUTION\t384");
+    let _ = writeln!(out, "CLK_DEF\t384");
+    let _ = writeln!(out, "PROGJUDGE_BPM\t240.000");
+    let _ = writeln!(out, "PROGJUDGE_AER\t0.999");
+    let _ = writeln!(out, "TUTORIAL\t0");
+    let _ = writeln!(out);
+
+    for bpm in &chart.events.bpm_changes {
+        let (m, t) = tick_to_c2s_pos(chart, bpm.tick.0);
+        let _ = writeln!(out, "BPM\t{m}\t{t}\t{:.3}", bpm.bpm);
+    }
+    for ts in &chart.events.time_signatures {
+        let _ = writeln!(out, "MET\t{}\t0\t{}\t{}", ts.bar.max(0), ts.numerator.max(1), ts.denominator.max(1));
+    }
+    for sfl in &chart.events.scroll_speeds {
+        let (m, t) = tick_to_c2s_pos(chart, sfl.tick.0);
+        let _ = writeln!(out, "SFL\t{m}\t{t}\t0\t{:.6}", sfl.speed);
+    }
+    for dcm in &chart.events.note_speeds {
+        let (m, t) = tick_to_c2s_pos(chart, dcm.tick.0);
+        let _ = writeln!(out, "DCM\t{m}\t{t}\t0\t{:.6}", dcm.speed);
+    }
+    let _ = writeln!(out);
+
+    let write_air_child = |out: &mut String, child: &Note, parent_op: &str| {
+        let (m, t) = tick_to_c2s_pos(chart, child.tick.0);
+        let op = match child.direction {
+            Direction::Down => "ADW",
+            Direction::Left | Direction::UpLeft => "AUL",
+            Direction::Right | Direction::UpRight => "AUR",
+            Direction::DownLeft => "ADL",
+            Direction::DownRight => "ADR",
+            _ => "AUP",
+        };
+        let _ = writeln!(out, "{op}\t{m}\t{t}\t{}\t{}\t{parent_op}", child.x, child.width);
+    };
+
+    for note in &chart.notes {
+        let (m, t) = tick_to_c2s_pos(chart, note.tick.0);
+        match note.kind {
+            NoteKind::Tap => {
+                let _ = writeln!(out, "TAP\t{m}\t{t}\t{}\t{}", note.x, note.width);
+                for ch in &note.children {
+                    if ch.kind == NoteKind::Air {
+                        write_air_child(&mut out, ch, "TAP");
+                    }
+                }
+            }
+            NoteKind::ExTap => {
+                let _ = writeln!(out, "CHR\t{m}\t{t}\t{}\t{}\t{}", note.x, note.width, c2s_dir_str(note.direction));
+                for ch in &note.children {
+                    if ch.kind == NoteKind::Air {
+                        write_air_child(&mut out, ch, "CHR");
+                    }
+                }
+            }
+            NoteKind::Flick => {
+                let _ = writeln!(out, "FLK\t{m}\t{t}\t{}\t{}\t{}", note.x, note.width, c2s_dir_str(note.direction));
+                for ch in &note.children {
+                    if ch.kind == NoteKind::Air {
+                        write_air_child(&mut out, ch, "FLK");
+                    }
+                }
+            }
+            NoteKind::Damage => {
+                let _ = writeln!(out, "MNE\t{m}\t{t}\t{}\t{}", note.x, note.width);
+            }
+            NoteKind::Hold => {
+                let end_tick = note.children.last().map_or(note.tick.0 + 384, |c| c.tick.0);
+                let len = ticks_to_c2s_len(end_tick - note.tick.0).max(1);
+                let _ = writeln!(out, "HLD\t{m}\t{t}\t{}\t{}\t{len}", note.x, note.width);
+                for ch in &note.children {
+                    for air in &ch.children {
+                        if air.kind == NoteKind::Air {
+                            write_air_child(&mut out, air, "HLD");
+                        }
+                    }
+                }
+            }
+            NoteKind::Slide => {
+                let mut prev_tick = note.tick.0;
+                let mut prev_x = note.x;
+                let mut prev_w = note.width;
+                for ch in &note.children {
+                    if ch.kind == NoteKind::Air {
+                        write_air_child(&mut out, ch, "SLD");
+                        continue;
+                    }
+                    let (sm, st) = tick_to_c2s_pos(chart, prev_tick);
+                    let len = ticks_to_c2s_len(ch.tick.0 - prev_tick).max(1);
+                    let op = if ch.long_attr == LongAttr::CurveControl { "SLC" } else { "SLD" };
+                    let _ = writeln!(out, "{op}\t{sm}\t{st}\t{prev_x}\t{prev_w}\t{len}\t{}\t{}", ch.x, ch.width);
+                    for air in &ch.children {
+                        if air.kind == NoteKind::Air {
+                            write_air_child(&mut out, air, op);
+                        }
+                    }
+                    prev_tick = ch.tick.0;
+                    prev_x = ch.x;
+                    prev_w = ch.width;
+                }
+            }
+            NoteKind::Air => {
+                write_air_child(&mut out, note, "NONE");
+            }
+            NoteKind::AirHold => {
+                let end_tick = note.children.last().map_or(note.tick.0 + 384, |c| c.tick.0);
+                let len = ticks_to_c2s_len(end_tick - note.tick.0).max(1);
+                let _ = writeln!(out, "AHD\t{m}\t{t}\t{}\t{}\t{len}", note.x, note.width);
+            }
+            NoteKind::AirSlide => {
+                let mut prev_tick = note.tick.0;
+                let mut prev_x = note.x;
+                let mut prev_w = note.width;
+                let mut prev_h = f64::from(note.height) / 16.0;
+                for ch in &note.children {
+                    let (sm, st) = tick_to_c2s_pos(chart, prev_tick);
+                    let len = ticks_to_c2s_len(ch.tick.0 - prev_tick).max(1);
+                    let h1 = f64::from(ch.height) / 16.0;
+                    let op = if ch.long_attr == LongAttr::CurveControl { "ASC" } else { "ASL" };
+                    let _ = writeln!(
+                        out,
+                        "{op}\t{sm}\t{st}\t{prev_x}\t{prev_w}\t{prev_h:.2}\t{len}\t{}\t{}\t{h1:.2}\t{}",
+                        ch.x,
+                        ch.width,
+                        c2s_color_str(note.variation)
+                    );
+                    prev_tick = ch.tick.0;
+                    prev_x = ch.x;
+                    prev_w = ch.width;
+                    prev_h = h1;
+                }
+            }
+            NoteKind::AirCrush => {
+                let mut prev_tick = note.tick.0;
+                let mut prev_x = note.x;
+                let mut prev_w = note.width;
+                let mut prev_h = f64::from(note.height) / 16.0;
+                let interval = ticks_to_c2s_len(note.crush_interval.max(0));
+                for ch in &note.children {
+                    let (sm, st) = tick_to_c2s_pos(chart, prev_tick);
+                    let len = ticks_to_c2s_len(ch.tick.0 - prev_tick).max(1);
+                    let h1 = f64::from(ch.height) / 16.0;
+                    let _ = writeln!(
+                        out,
+                        "ALD\t{sm}\t{st}\t{prev_x}\t{prev_w}\t{interval}\t{prev_h:.2}\t{len}\t{}\t{}\t{h1:.2}\t{}",
+                        ch.x,
+                        ch.width,
+                        c2s_color_str(note.variation)
+                    );
+                    prev_tick = ch.tick.0;
+                    prev_x = ch.x;
+                    prev_w = ch.width;
+                    prev_h = h1;
+                }
+            }
+            NoteKind::Click | NoteKind::Reserved12 | NoteKind::Reserved13 => {}
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

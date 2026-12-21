@@ -1026,6 +1026,7 @@ pub(crate) fn paint_chunithm_hud(
         settings.nameplate_id.hash(&mut h);
         settings.character_id.hash(&mut h);
         settings.skill_id.hash(&mut h);
+        settings.show_avatar.hash(&mut h);
         fb.jacket_key.hash(&mut h);
         h.finish().max(1)
     };
@@ -1076,6 +1077,7 @@ pub(crate) fn paint_chunithm_hud(
             chara_icon_tex: chara.icon.as_ref(),
             skill_tex: None,
             jacket_tex: custom_jacket.or(playfield.dummy_jacket.as_ref()),
+            show_avatar: settings.show_avatar,
         };
 
         let viewport = [0.0, 0.0, fb.width as f32, fb.height as f32];

@@ -1110,6 +1110,30 @@ impl PreferenceDialog {
                     |this| this.draft.umiguri.acro_vfx_enabled = !this.draft.umiguri.acro_vfx_enabled,
                     cx,
                 ))
+                .child(Self::switch_row(
+                    "umi-scene-slider",
+                    u.show_ground_slider,
+                    "Ground Slider LED Bar",
+                    Some("Render the 16-zone reactive CHUNITHM Ground Slider LED strip under the judgment line."),
+                    |this| this.draft.umiguri.show_ground_slider = !this.draft.umiguri.show_ground_slider,
+                    cx,
+                ))
+                .child(Self::switch_row(
+                    "umi-scene-avatar",
+                    u.show_avatar,
+                    "Penguin Avatar",
+                    Some("Show the CHUNITHM Penguin Avatar layer in the gameplay HUD."),
+                    |this| this.draft.umiguri.show_avatar = !this.draft.umiguri.show_avatar,
+                    cx,
+                ))
+                .child(Self::switch_row(
+                    "umi-scene-result",
+                    u.show_result_overlay,
+                    "Post-Song Result Overlay",
+                    Some("Show rank (SSS+..D), AJ/FC badge, and judgment breakdown when playback finishes."),
+                    |this| this.draft.umiguri.show_result_overlay = !this.draft.umiguri.show_result_overlay,
+                    cx,
+                ))
                 .child(setting_row("Team Name:", None, div().w(px(NAME_WIDTH)).child(Input::new(&self.team_input))))
                 .child(setting_row(
                     "Player Name:",

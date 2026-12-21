@@ -295,6 +295,24 @@ impl Shell {
                         nested: None,
                     }));
                     rows.push(Self::import_submenu_row());
+                    rows.push(Row::Entry(Entry {
+                        label: i18n::ui("Export as CHUNITHM (.c2s)...", "CHUNITHM (.c2s) に書き出し...").into(),
+                        shortcut: None,
+                        icon: None,
+                        mark: Mark::None,
+                        enabled: true,
+                        command: Some(Command::ExportC2s),
+                        nested: None,
+                    }));
+                    rows.push(Row::Entry(Entry {
+                        label: i18n::ui("Export Gameplay Clip (.mp4 / .gif)...", "プレイ動画を書き出し (.mp4 / .gif)...").into(),
+                        shortcut: None,
+                        icon: None,
+                        mark: Mark::None,
+                        enabled: true,
+                        command: Some(Command::ExportClip),
+                        nested: None,
+                    }));
                 }
                 _ => rows.push(self.row(item, cx)),
             }

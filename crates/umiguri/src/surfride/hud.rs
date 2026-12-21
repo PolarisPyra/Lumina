@@ -72,6 +72,7 @@ pub struct ChunithmHudState<'a> {
     pub chara_icon_tex: Option<&'a GpuTexture>,
     pub skill_tex: Option<&'a GpuTexture>,
     pub jacket_tex: Option<&'a GpuTexture>,
+    pub show_avatar: bool,
 }
 
 /// Loaded SurfRide projects and their companion `texture/*.dds` atlases from a CHUNITHM folder.
@@ -152,7 +153,7 @@ impl ChunithmSurfRideHud {
             &mut needed,
         );
         if let Some(p01) = &playing_01 {
-            collect_layer_tex(p01, &["L_Playing_character", "L_SkillData"], &mut needed);
+            collect_layer_tex(p01, &["L_Playing_character", "L_SkillData", "L_Playing_Avatar"], &mut needed);
         }
         if let Some(pd) = &player_data {
             collect_layer_tex(pd, &["L_Playing_player", "L_CHU_UI_Common_Rating_00"], &mut needed);
@@ -396,6 +397,25 @@ impl ChunithmSurfRideHud {
                     &mut text_slots,
                 );
             }
+
+        if state.show_avatar
+            && let Some(p01) = &self.playing_01
+            && let Some((scene, layer)) = p01.find_layer("L_Playing_Avatar")
+        {
+            let ov = SurfRideOverrides::default();
+            render_layer(
+                fb,
+                p01,
+                [scene.width, scene.height],
+                layer,
+                Some("A_loop"),
+                0.0,
+                viewport,
+                self,
+                &ov,
+                &mut text_slots,
+            );
+        }
 
         // 5. `L_Playing_player` + `L_CHU_UI_Common_Rating_00`.
         if let Some(pd) = &self.player_data

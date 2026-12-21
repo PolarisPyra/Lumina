@@ -337,11 +337,11 @@ impl Shell {
         self.stop_playback();
         // Notification 1.
         self.cancel_drag();
+        #[expect(clippy::cast_precision_loss, reason = "the rate is a percentage")]
+        let active_rate = speed_position(self.settings.playback_rate) as f32 / PERCENT;
         let (start, rate) = match from {
-            PlayFrom::Cursor => (self.cursor, 1.0),
-            PlayFrom::Start => (0, 1.0),
-            #[expect(clippy::cast_precision_loss, reason = "the rate is a percentage")]
-            PlayFrom::CursorAtSpeed => (self.cursor, speed_position(self.settings.playback_rate) as f32 / PERCENT),
+            PlayFrom::Cursor | PlayFrom::CursorAtSpeed => (self.cursor, active_rate),
+            PlayFrom::Start => (0, active_rate),
         };
         let music = self.music_path();
         let settings = &self.settings;
@@ -442,6 +442,7 @@ impl Shell {
     ///
     /// `on_frame` says a display frame callback drives this step, so the 3D view animates by the
     /// frame clock instead of the callback's own, jittery, arrival time.
+    #[allow(clippy::too_many_lines, reason = "steps audio cues, 3D gameplay view, A-B loop, and timeline playhead")]
     fn step_playback(&mut self, update_umiguri: bool, on_frame: bool) -> bool {
         let (metronome, high_performance) = (self.metronome, self.settings.play_high_performance);
         let umiguri_open = self.panes.is_visible(PaneKind::Umiguri);
@@ -526,6 +527,37 @@ impl Shell {
             });
             if changed || step.refresh {
                 self.each_view(|this| this.follow(tick));
+            }
+        }
+        if let (Some(a), Some(b)) = (self.loop_a, self.loop_b)
+            && a < b
+        {
+            let b_secs = self.chart.events.seconds_at(Tick(b.max(0)));
+            if visual_time >= b_secs {
+                let a_tick = Tick(a.max(0));
+                let a_secs = self.chart.events.seconds_at(a_tick);
+                let rate = self.playback.as_ref().map_or(1.0, |p| p.rate);
+                let rules = Rules::for_chart(&self.chart, self.settings.force_fixed_judgment);
+                let mut schedule = Schedule::new(&self.chart, a_tick, rules, None);
+                schedule.end = playback_end_secs(&self.chart, a_tick, schedule.end, None);
+                let now = Instant::now();
+                if let Some(playback) = &mut self.playback {
+                    playback.session = Session::new(schedule, rate, self.chart.meta.use_click && !self.chart.meta.start_offset);
+                    playback.started = now;
+                    playback.last_step = now;
+                    playback.frame_clock = FrameClock::new(0.0);
+                    playback.start_secs = a_secs;
+                    playback.time = a_secs;
+                    playback.tick = a_tick.0;
+                }
+                if let Some(engine) = &mut self.engine {
+                    engine.stop_music();
+                    engine.prepare_music(a_secs, rate);
+                    engine.play_music();
+                }
+                self.sync_umiguri_seek(a_secs);
+                self.each_view(|this| this.follow(a_tick.0));
+                return true;
             }
         }
         if step.finished {

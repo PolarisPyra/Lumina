@@ -1628,6 +1628,19 @@ impl Shell {
             },
             cx,
         );
+        let rate_pct = super::playback::speed_position(self.settings.playback_rate);
+        let rate_ctrl = stepper(
+            "umi-rate",
+            format!("{:.2}x", f64::from(rate_pct) / 100.0),
+            |this, by| {
+                let cur = super::playback::speed_position(this.settings.playback_rate);
+                let next = (cur + by * 5).clamp(50, 125);
+                this.settings.playback_rate = next;
+            },
+            cx,
+        );
+        let loop_a_set = self.loop_a.is_some();
+        let loop_b_set = self.loop_b.is_some();
         let controls = crate::chrome::row()
             .flex_none()
             .w_full()
@@ -1638,17 +1651,28 @@ impl Shell {
             .bg(ui().raised)
             .border_t_1()
             .border_color(ui().border)
+            .child(rate_ctrl)
             .child(
-                Button::new("umi-auto")
+                Button::new("umi-loop-a")
                     .ghost()
                     .small()
-                    .label(i18n::ui("Auto play", "オートプレイ"))
-                    .selected(u.auto_play)
+                    .label("A")
+                    .selected(loop_a_set)
+                    .tooltip(i18n::ui("Set/clear A-B loop start at cursor", "カーソル位置にA-Bループ開始点(A)を設定/解除"))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.settings.umiguri.auto_play = !this.settings.umiguri.auto_play;
-                        if !this.settings.umiguri.auto_play {
-                            this.panes.umiguri.borrow_mut().focused = true;
-                        }
+                        this.loop_a = if this.loop_a.is_some() { None } else { Some(this.cursor) };
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("umi-loop-b")
+                    .ghost()
+                    .small()
+                    .label("B")
+                    .selected(loop_b_set)
+                    .tooltip(i18n::ui("Set/clear A-B loop end at cursor", "カーソル位置にA-Bループ終了点(B)を設定/解除"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.loop_b = if this.loop_b.is_some() { None } else { Some(this.cursor) };
                         cx.notify();
                     })),
             )
@@ -1700,14 +1724,168 @@ impl Shell {
                     })),
             );
 
+        let result_overlay = self.settings.umiguri.show_result_overlay.then(|| {
+            let pane = self.panes.umiguri.borrow();
+            let s = pane.engine.summary;
+            (s.total_notes > 0 && s.judged >= s.total_notes).then(|| {
+                let rank = umiguri::Rank::from_score(s.score);
+                let badge = if s.score >= 1_010_000 {
+                    ("ALL JUSTICE CRITICAL", 0xff_df55_u32)
+                } else if s.is_all_justice() {
+                    ("ALL JUSTICE", 0xff_b830_u32)
+                } else if s.is_full_combo() {
+                    ("FULL COMBO", 0x38_d8ff_u32)
+                } else if pane.engine.display_gauge >= 3.0 {
+                    ("CLEAR", 0x44_e080_u32)
+                } else {
+                    ("PLAY", 0xb0_b8c8_u32)
+                };
+                let title = if self.chart.meta.title.is_empty() {
+                    "Untitled".to_owned()
+                } else {
+                    self.chart.meta.title.clone()
+                };
+                let artist = self.chart.meta.artist.clone();
+                let level = self.chart.meta.play_level.clone();
+                let diff_label = format!("{:?}", self.chart.meta.difficulty).to_ascii_uppercase();
+                let palette = ui();
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(gpui::rgba(0x080a_12b8))
+                    .child(
+                        div()
+                            .w(px(420.0))
+                            .p(px(20.0))
+                            .rounded(px(radius::CARD))
+                            .bg(palette.raised)
+                            .border_1()
+                            .border_color(palette.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(div().type_title().text_color(palette.text).truncate().child(title))
+                                            .child(
+                                                div()
+                                                    .type_caption()
+                                                    .text_color(palette.text_muted)
+                                                    .truncate()
+                                                    .child(format!("{artist}  •  {diff_label} {level}")),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(12.0))
+                                            .py(px(4.0))
+                                            .rounded(px(radius::CONTROL))
+                                            .bg(gpui::rgb(0x16_1924))
+                                            .border_1()
+                                            .border_color(gpui::rgb(rank.color()))
+                                            .text_xl()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(gpui::rgb(rank.color()))
+                                            .child(rank.label()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .justify_between()
+                                    .px(px(12.0))
+                                    .py(px(8.0))
+                                    .rounded(px(radius::CONTROL))
+                                    .bg(palette.base)
+                                    .child(
+                                        div()
+                                            .text_2xl()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .tabular()
+                                            .text_color(palette.text)
+                                            .child(format_score_commas(s.score)),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(8.0))
+                                            .py(px(2.0))
+                                            .rounded(px(radius::CONTROL))
+                                            .bg(gpui::rgb(badge.1))
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(gpui::rgb(0x10_1218))
+                                            .child(badge.0),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(result_stat_cell("J-CRITICAL", s.justice_critical, 0xff_df55))
+                                    .child(result_stat_cell("JUSTICE", s.justice, 0xff_9838))
+                                    .child(result_stat_cell("ATTACK", s.attack, 0x48_d060))
+                                    .child(result_stat_cell("MISS", s.miss, 0x90_98a8)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .pt(px(4.0))
+                                    .child(
+                                        div()
+                                            .type_caption()
+                                            .text_color(palette.text_muted)
+                                            .tabular()
+                                            .child(format!("MAX COMBO  {} / {}", s.max_combo, s.total_notes)),
+                                    )
+                                    .child(
+                                        Button::new("umi-result-replay")
+                                            .small()
+                                            .icon(IconName::RotateCw)
+                                            .label(i18n::ui("Replay", "リプレイ"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.start_playback(super::playback::PlayFrom::Start, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+            })
+        })
+        .flatten();
+
         let game = div().size_full().child(
-            div().id("umiguri-canvas").relative().size_full().overflow_hidden().child(view_canvas).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.panes.umiguri.borrow_mut().focused = true;
-                    cx.notify();
-                }),
-            ),
+            div()
+                .id("umiguri-canvas")
+                .relative()
+                .size_full()
+                .overflow_hidden()
+                .child(view_canvas)
+                .children(result_overlay)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.panes.umiguri.borrow_mut().focused = true;
+                        cx.notify();
+                    }),
+                ),
         );
         (game, controls)
     }
@@ -2017,6 +2195,35 @@ fn render_proofread() -> Div {
             ),
             None,
         ))
+}
+
+fn format_score_commas(score: u32) -> String {
+    let s = score.to_string();
+    let mut out = String::with_capacity(s.len() + 2);
+    for (i, ch) in s.chars().enumerate() {
+        let rem = s.len() - i;
+        if i > 0 && rem.is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn result_stat_cell(label: &'static str, count: usize, color: u32) -> Div {
+    let palette = ui();
+    div()
+        .flex_1()
+        .py(px(6.0))
+        .px(px(6.0))
+        .rounded(px(radius::CONTROL))
+        .bg(palette.base)
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(2.0))
+        .child(div().text_xs().font_weight(gpui::FontWeight::BOLD).text_color(gpui::rgb(color)).child(label))
+        .child(div().type_body().tabular().text_color(palette.text).child(count.to_string()))
 }
 
 #[cfg(test)]

@@ -510,6 +510,10 @@ enum Command {
     Import,
     /// File > Import > <format>: imports a specific chart format with its extensions.
     ImportFormat(ImportFormat),
+    /// File > Export as CHUNITHM (.c2s)...
+    ExportC2s,
+    /// File > Export Gameplay Clip (.mp4 / .gif)...
+    ExportClip,
     /// File > Import Music...: chooses an audio file, applies its path to Chart Property and
     /// fills metadata from MusicBrainz Picard / audio tags.
     ImportMusic,
@@ -1004,6 +1008,8 @@ pub struct Shell {
     metronome: bool,
     /// Play > Fix Cursor to Bottom; off at start and not saved.
     fix_cursor: bool,
+    loop_a: Option<i32>,
+    loop_b: Option<i32>,
     /// Tools > Snap AIR-CRUSH Art to Divisions: moving and resizing a selection of only
     /// AIR-CRUSHes snaps to the grid. Other selections always snap.
     division_snap: bool,
@@ -1187,6 +1193,8 @@ impl Shell {
             playback: None,
             metronome: false,
             fix_cursor: false,
+            loop_a: None,
+            loop_b: None,
             division_snap: true,
             notice: None,
             volume_track_x: Rc::default(),
@@ -1565,6 +1573,111 @@ impl Shell {
         .ok();
     }
 
+    fn choose_and_export_c2s(window: &Window, cx: &Context<Self>) {
+        let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let chosen = cx.prompt_for_new_path(&dir, Some("chart.c2s"));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = chosen.await else { return };
+            let path = with_extension(path, "c2s");
+            this.update_in(cx, |this, window, cx| {
+                use crate::design::{Tone, toast};
+                let text = margrete_format::c2s::write(&this.chart);
+                match replace_file(&path, text.as_bytes()) {
+                    Ok(()) => toast(
+                        window,
+                        cx,
+                        Tone::Success,
+                        i18n::ui("Exported CHUNITHM .c2s chart", "CHUNITHM .c2s を書き出しました"),
+                        Some(path.display().to_string().into()),
+                    ),
+                    Err(err) => toast(
+                        window,
+                        cx,
+                        Tone::Error,
+                        i18n::ui("Export failed", "書き出しに失敗しました"),
+                        Some(err.to_string().into()),
+                    ),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn choose_and_export_clip(window: &Window, cx: &Context<Self>) {
+        let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let chosen = cx.prompt_for_new_path(&dir, Some("gameplay_clip.mp4"));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = chosen.await else { return };
+            let Ok(job) = this.update_in(cx, |this, window, cx| {
+                use crate::design::{Tone, toast};
+                let (start_tick, end_tick) = match (this.loop_a, this.loop_b) {
+                    (Some(a), Some(b)) if a < b => (a.max(0), b.max(0)),
+                    _ => {
+                        let s = this.cursor.max(0);
+                        let start_secs = this.chart.events.seconds_at(Tick(s));
+                        let end_t = this.chart.events.tick_at_seconds(start_secs + 10.0).0;
+                        (s, end_t.max(s + 480))
+                    }
+                };
+                let start_secs = this.chart.events.seconds_at(Tick(start_tick));
+                let end_secs = this.chart.events.seconds_at(Tick(end_tick)).max(start_secs + 1.0);
+                let chart = (*this.chart).clone();
+                let u_settings = this.settings.umiguri.clone();
+                let fixed_judge = this.settings.force_fixed_judgment;
+                let music = this.music_path();
+                toast(
+                    window,
+                    cx,
+                    Tone::Info,
+                    i18n::ui("Rendering gameplay clip...", "プレイ動画を書き出し中..."),
+                    Some(format!("{start_secs:.1}s → {end_secs:.1}s").into()),
+                );
+                (chart, u_settings, fixed_judge, start_secs, end_secs, music)
+            }) else {
+                return;
+            };
+            let out_path = path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    render_gameplay_clip(
+                        &job.0,
+                        &job.1,
+                        job.2,
+                        job.3,
+                        job.4,
+                        job.5.as_deref(),
+                        &out_path,
+                    )
+                })
+                .await;
+            this.update_in(cx, |_, window, cx| {
+                use crate::design::{Tone, toast};
+                match result {
+                    Ok(()) => toast(
+                        window,
+                        cx,
+                        Tone::Success,
+                        i18n::ui("Gameplay clip exported", "プレイ動画を書き出しました"),
+                        Some(path.display().to_string().into()),
+                    ),
+                    Err(err) => toast(
+                        window,
+                        cx,
+                        Tone::Error,
+                        i18n::ui("Clip export failed", "動画の書き出しに失敗しました"),
+                        Some(err.into()),
+                    ),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Runs `then` once the user has agreed to close the chart (see
     /// [`save_modified`](Self::save_modified)).
     fn close_document(
@@ -1781,6 +1894,8 @@ impl Shell {
             Command::Open
             | Command::ChartBrowser
             | Command::ImportFormat(_)
+            | Command::ExportC2s
+            | Command::ExportClip
             | Command::OpenRecent(_)
             | Command::ChooseLanguage(_)
             | Command::Quit
@@ -1816,6 +1931,8 @@ impl Shell {
             Command::ChartBrowser => self.open_chart_browser(window, cx),
             Command::Import => Self::choose_and_load(false, window, cx),
             Command::ImportFormat(format) => Self::choose_and_import_format(format, window, cx),
+            Command::ExportC2s => Self::choose_and_export_c2s(window, cx),
+            Command::ExportClip => Self::choose_and_export_clip(window, cx),
             Command::ImportMusic => Self::choose_and_import_music(window, cx),
             Command::OpenRecent(index) => self.open_recent(index, window, cx),
             Command::ChooseLanguage(index) => self.choose_language(index, window, cx),
@@ -6240,6 +6357,111 @@ fn open_new_window(window: &Window, cx: &App) {
         Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
         Err(error) => eprintln!("Cannot start a new window: {error}"),
     }
+}
+
+fn render_gameplay_clip(
+    chart: &Chart,
+    settings: &umiguri::UmiguriSettings,
+    fixed_judge: bool,
+    start_secs: f64,
+    end_secs: f64,
+    music_path: Option<&Path>,
+    out_path: &Path,
+) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::process::{Command as ProcessCommand, Stdio};
+
+    let is_gif = out_path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+    let (width, height, fps) = if is_gif { (960_u32, 540_u32, 30_u32) } else { (1280_u32, 720_u32, 60_u32) };
+    let duration = (end_secs - start_secs).clamp(0.5, 180.0);
+    let total_frames = ((duration * f64::from(fps)).ceil() as usize).max(1);
+    let dt = 1.0 / f64::from(fps);
+
+    let compiled = umiguri::CompiledChart::compile(chart, settings.mirror, fixed_judge);
+    let mut engine = umiguri::GameEngine::new(&compiled);
+    engine.seek(&compiled, start_secs);
+    let input = umiguri::InputState::default();
+    let meta = umiguri::ChartMeta {
+        title: if chart.meta.title.is_empty() { "Untitled".into() } else { chart.meta.title.clone() },
+        artist: chart.meta.artist.clone(),
+        difficulty: chart.meta.difficulty,
+        level: chart.meta.play_level.clone(),
+        we_attribute: chart.meta.we_attribute.clone(),
+    };
+
+    let mut fb = umiguri::raster::Framebuffer::new(width, height);
+    if let Some(jacket_path) = (!chart.meta.jacket.is_empty()).then(|| Path::new(&chart.meta.jacket))
+        && jacket_path.is_file()
+        && let Some(tex) = panes::decode_jacket_texture(jacket_path)
+    {
+        fb.set_jacket(Some(tex), 1);
+    }
+
+    let mut cmd = ProcessCommand::new("ffmpeg");
+    cmd.args([
+        "-y",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgba",
+        "-s",
+        &format!("{width}x{height}"),
+        "-r",
+        &fps.to_string(),
+        "-i",
+        "pipe:0",
+    ]);
+    let has_audio = !is_gif && music_path.is_some_and(Path::is_file);
+    if has_audio && let Some(audio) = music_path {
+        cmd.args([
+            "-ss",
+            &format!("{start_secs:.3}"),
+            "-t",
+            &format!("{duration:.3}"),
+            "-i",
+            &audio.to_string_lossy(),
+        ]);
+    }
+    if is_gif {
+        cmd.args([
+            "-vf",
+            "split[s0][s1];[s0]palettegen=max_colors=128[p];[s1][p]paletteuse=dither=bayer",
+            "-loop",
+            "0",
+        ]);
+    } else {
+        cmd.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p"]);
+        if has_audio {
+            cmd.args(["-c:a", "aac", "-b:a", "192k", "-shortest"]);
+        }
+    }
+    cmd.arg(out_path);
+    cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|err| format!("Failed to launch ffmpeg: {err}"))?;
+    let mut stdin = child.stdin.take().ok_or_else(|| "Failed to open ffmpeg stdin".to_owned())?;
+
+    let mut rgba = vec![0_u8; (width * height * 4) as usize];
+    let mut zbuf = vec![0.0_f32; (width * height) as usize];
+    let mut tex_cache = Vec::new();
+
+    for frame_idx in 0..total_frames {
+        let t = start_secs + (frame_idx as f64) * dt;
+        let _ = engine.update(&compiled, t, dt, &input, settings, true);
+        umiguri::render::render_3d_scene(&mut fb, &compiled, &meta, &engine, &input, settings);
+        let mesh = fb.finish_frame();
+        umiguri::raster::rasterize_mesh_rgba(&mesh, width, height, &mut rgba, &mut zbuf, &mut tex_cache);
+        stdin.write_all(&rgba).map_err(|err| format!("ffmpeg write failed at frame {frame_idx}: {err}"))?;
+    }
+    drop(stdin);
+
+    let output = child.wait_with_output().map_err(|err| format!("ffmpeg wait failed: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail = stderr.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+        return Err(format!("ffmpeg exited with {}: {tail}", output.status));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

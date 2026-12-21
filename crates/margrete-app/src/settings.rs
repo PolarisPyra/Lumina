@@ -109,6 +109,9 @@ pub(crate) struct Settings {
     pub toolbars_shown: [bool; 4],
     /// `Theme`: the colour scheme, 0 for the dark one and 1 for the light one (port only).
     pub theme: i32,
+    pub chart_browser_favorites: Vec<u32>,
+    pub chart_browser_recent: Vec<u32>,
+    pub chart_browser_local_dir: String,
 }
 
 impl Default for Settings {
@@ -146,6 +149,9 @@ impl Default for Settings {
             editor_game: 0,
             toolbars_shown: [true; 4],
             theme: 0,
+            chart_browser_favorites: Vec::new(),
+            chart_browser_recent: Vec::new(),
+            chart_browser_local_dir: String::new(),
         }
     }
 }
@@ -245,6 +251,9 @@ impl Settings {
             editor_game: int("EditorGame", defaults.editor_game),
             toolbars_shown: std::array::from_fn(|index| shown.get(index).is_none_or(|&value| value != 0)),
             theme: int("Theme", defaults.theme),
+            chart_browser_favorites: parse_u32_list(&string("ChartBrowserFavorites")),
+            chart_browser_recent: parse_u32_list(&string("ChartBrowserRecent")),
+            chart_browser_local_dir: string("ChartBrowserLocalDir"),
         }
     }
 
@@ -310,6 +319,18 @@ impl Settings {
         writeln!(text, "EditorGame={}", self.editor_game).expect("writing to a String cannot fail");
         writeln!(text, "ToolbarsShown={}", list(&toolbars)).expect("writing to a String cannot fail");
         writeln!(text, "Theme={}", self.theme).expect("writing to a String cannot fail");
+        if !self.chart_browser_favorites.is_empty() {
+            writeln!(text, "ChartBrowserFavorites={}", format_u32_list(&self.chart_browser_favorites))
+                .expect("writing to a String cannot fail");
+        }
+        if !self.chart_browser_recent.is_empty() {
+            writeln!(text, "ChartBrowserRecent={}", format_u32_list(&self.chart_browser_recent))
+                .expect("writing to a String cannot fail");
+        }
+        if !self.chart_browser_local_dir.is_empty() {
+            writeln!(text, "ChartBrowserLocalDir={}", self.chart_browser_local_dir)
+                .expect("writing to a String cannot fail");
+        }
         writeln!(text, "\n[{RECENT_FILES}]").expect("writing to a String cannot fail");
         for (n, path) in self.recent_files.iter().enumerate() {
             writeln!(text, "File{}={path}", n + 1).expect("writing to a String cannot fail");
@@ -335,6 +356,30 @@ impl Settings {
         self.recent_files.insert(0, path.to_owned());
         self.recent_files.truncate(count);
     }
+
+    pub fn add_chart_browser_recent(&mut self, song_id: u32) {
+        self.chart_browser_recent.retain(|&id| id != song_id);
+        self.chart_browser_recent.insert(0, song_id);
+        self.chart_browser_recent.truncate(30);
+    }
+
+    pub fn toggle_chart_browser_favorite(&mut self, song_id: u32) -> bool {
+        if let Some(pos) = self.chart_browser_favorites.iter().position(|&id| id == song_id) {
+            self.chart_browser_favorites.remove(pos);
+            false
+        } else {
+            self.chart_browser_favorites.push(song_id);
+            true
+        }
+    }
+}
+
+fn parse_u32_list(raw: &str) -> Vec<u32> {
+    raw.split(',').filter_map(|s| s.trim().parse::<u32>().ok()).collect()
+}
+
+fn format_u32_list(values: &[u32]) -> String {
+    values.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
 }
 
 /// The menu entry of the recent file `path` at `index`: its number and the path, by its name

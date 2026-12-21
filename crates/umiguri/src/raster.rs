@@ -1751,6 +1751,195 @@ impl RendererCache {
     }
 }
 
+/// Software-rasterizes a finished [`MeshData`] into a tightly packed RGBA8 buffer (`width * height * 4`)
+/// for offline gameplay video/GIF clip export.
+pub fn rasterize_mesh_rgba(
+    mesh: &gpui::MeshData,
+    width: u32,
+    height: u32,
+    buf: &mut [u8],
+    zbuf: &mut [f32],
+    tex_cache: &mut Vec<(u64, usize, usize, Vec<[u8; 4]>)>,
+) {
+    let w = width as usize;
+    let h = height as usize;
+    buf.fill(0);
+    for px in buf.as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+    zbuf.fill(0.0);
+
+    for d in &mesh.draws {
+        let tex_info = d.texture.as_ref().map(|tex| {
+            let key = tex.id();
+            if let Some(i) = tex_cache.iter().position(|(k, _, _, _)| *k == key) {
+                i
+            } else {
+                let mips = tex.load();
+                let m = &mips[0];
+                let px: Vec<[u8; 4]> =
+                    m.rgba.as_chunks::<4>().0.iter().map(|c| [c[0], c[1], c[2], c[3]]).collect();
+                tex_cache.push((key, tex.width as usize, tex.height as usize, px));
+                tex_cache.len() - 1
+            }
+        });
+        let additive = d.blend.is_additive();
+        let multiply = d.blend.is_multiply();
+        let depth_test = d.blend.uses_depth();
+        let depth_write = d.blend.writes_depth();
+        let rep_u = matches!(d.wrap[0], gpui::MeshWrap::Repeat);
+        let rep_v = matches!(d.wrap[1], gpui::MeshWrap::Repeat);
+        let end = (d.first + d.count) as usize;
+        let mut vi = d.first as usize;
+
+        if d.shade == gpui::MeshShade::FieldLine
+            && let Some(index) = tex_info
+        {
+            let (_, tw, th, pixels) = &tex_cache[index];
+            for quad in mesh.vertices[vi..end].as_chunks::<6>().0 {
+                let [top, dy, fl, fr] = quad[0].aa;
+                let [nl, nr, far, near] = quad[0].extra;
+                for y in 0..h {
+                    let t = ((y as f32 + 0.5) / height as f32 - top) / dy;
+                    if !(0.0..=1.0).contains(&t) {
+                        continue;
+                    }
+                    let v = near * t / (far * (1.0 - t) + near * t);
+                    let row = ((v * *th as f32) as usize).min(th - 1);
+                    let l = (fl + (nl - fl) * t) * width as f32;
+                    let r = (fr + (nr - fr) * t) * width as f32;
+                    let center = f32::midpoint(l, r);
+                    let span = (r - l).abs();
+                    let radius = (span * 0.5).max(0.65);
+                    let weight = (span / (2.0 * radius)).clamp(0.22, 1.0);
+                    for x in ((center - radius).max(0.0) as usize)..w.min((center + radius).ceil().max(0.0) as usize) {
+                        let px_f = x as f32;
+                        let coverage = (px_f + 1.0).min(center + radius) - px_f.max(center - radius);
+                        let u = if span < 1.5 { 0.5 } else { (px_f + 0.5 - l) / span };
+                        let color = pixels[row * tw + ((u * *tw as f32) as usize).min(tw - 1)];
+                        let alpha = (coverage * weight * f32::from(color[3]) / 255.0).clamp(0.0, 1.0);
+                        let i = (y * w + x) * 4;
+                        for c in 0..3 {
+                            buf[i + c] = (f32::from(buf[i + c]) * (1.0 - alpha) + f32::from(color[c]) * alpha) as u8;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        while vi + 2 < end {
+            type TriCorner = ([f32; 2], [f32; 2], [f32; 4], f32, f32);
+            let tri = [vi, vi + 1, vi + 2];
+            vi += 3;
+            let mut corners: Option<[TriCorner; 3]> = None;
+            for slot in 0..3_usize {
+                let v = &mesh.vertices[tri[slot]];
+                let ww = v.pos[3];
+                if ww <= 0.0 {
+                    corners = None;
+                    break;
+                }
+                let inv_w = 1.0 / ww;
+                let sx = (v.pos[0] * inv_w * 0.5 + 0.5) * width as f32;
+                let sy = (1.0 - (v.pos[1] * inv_w * 0.5 + 0.5)) * height as f32;
+                let rz = (0.5 - 0.499 * (v.pos[2] * inv_w)).clamp(0.001, 0.999);
+                let corner = ([sx, sy], [v.uv[0], v.uv[1]], v.color, inv_w, rz);
+                if let Some(c) = &mut corners {
+                    c[slot] = corner;
+                } else {
+                    corners = Some([corner, corner, corner]);
+                }
+            }
+            let Some(c) = corners else { continue };
+            let min_x = c.iter().map(|p| p.0[0]).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
+            let max_x = c.iter().map(|p| p.0[0]).fold(f32::MIN, f32::max).ceil().min(width as f32).max(0.0) as usize;
+            let min_y = c.iter().map(|p| p.0[1]).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
+            let max_y = c.iter().map(|p| p.0[1]).fold(f32::MIN, f32::max).ceil().min(height as f32).max(0.0) as usize;
+            let edge = |a: [f32; 2], b: [f32; 2], p: [f32; 2]| {
+                (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+            };
+            let denom = edge(c[0].0, c[1].0, c[2].0);
+            if denom.abs() < 1e-9 {
+                continue;
+            }
+            for py in min_y..max_y {
+                for pxx in min_x..max_x {
+                    let center = [pxx as f32 + 0.5, py as f32 + 0.5];
+                    let d0 = edge(c[0].0, c[1].0, center);
+                    let d1 = edge(c[1].0, c[2].0, center);
+                    let d2 = edge(c[2].0, c[0].0, center);
+                    let inside = (d0 >= 0.0 && d1 >= 0.0 && d2 >= 0.0) || (d0 <= 0.0 && d1 <= 0.0 && d2 <= 0.0);
+                    if !inside {
+                        continue;
+                    }
+                    let l0 = edge(c[1].0, c[2].0, center) / denom;
+                    let l1 = edge(c[2].0, c[0].0, center) / denom;
+                    let l2 = 1.0 - l0 - l1;
+                    let w_sum = l0 * c[0].3 + l1 * c[1].3 + l2 * c[2].3;
+                    let (b0, b1, b2) = if w_sum > 1e-8 {
+                        (l0 * c[0].3 / w_sum, l1 * c[1].3 / w_sum, l2 * c[2].3 / w_sum)
+                    } else {
+                        (l0, l1, l2)
+                    };
+                    let rz = l0 * c[0].4 + l1 * c[1].4 + l2 * c[2].4;
+                    let z_idx = py * w + pxx;
+                    if depth_test && rz <= zbuf[z_idx] {
+                        continue;
+                    }
+                    let vr = (b0 * c[0].2[0] + b1 * c[1].2[0] + b2 * c[2].2[0]).clamp(0.0, 2.5);
+                    let vg = (b0 * c[0].2[1] + b1 * c[1].2[1] + b2 * c[2].2[1]).clamp(0.0, 2.5);
+                    let vb = (b0 * c[0].2[2] + b1 * c[1].2[2] + b2 * c[2].2[2]).clamp(0.0, 2.5);
+                    let va = (b0 * c[0].2[3] + b1 * c[1].2[3] + b2 * c[2].2[3]).clamp(0.0, 2.0);
+                    let (sr, sg, sb, alpha) = if let Some(idx) = tex_info {
+                        let (_, tw, th, ref px) = tex_cache[idx];
+                        let mut u = b0 * c[0].1[0] + b1 * c[1].1[0] + b2 * c[2].1[0];
+                        let mut v = b0 * c[0].1[1] + b1 * c[1].1[1] + b2 * c[2].1[1];
+                        if rep_u {
+                            u = u.rem_euclid(1.0);
+                        }
+                        if rep_v {
+                            v = v.rem_euclid(1.0);
+                        }
+                        let tx = (u * tw as f32).floor().clamp(0.0, tw as f32 - 1.0) as usize;
+                        let ty = (v * th as f32).floor().clamp(0.0, th as f32 - 1.0) as usize;
+                        let [r, g, b, a] = px[ty * tw + tx];
+                        (
+                            (f32::from(r) * vr).min(255.0),
+                            (f32::from(g) * vg).min(255.0),
+                            (f32::from(b) * vb).min(255.0),
+                            ((f32::from(a) / 255.0) * va).min(1.0),
+                        )
+                    } else {
+                        ((vr * 255.0).min(255.0), (vg * 255.0).min(255.0), (vb * 255.0).min(255.0), va.min(1.0))
+                    };
+                    if alpha <= 0.003 {
+                        continue;
+                    }
+                    if depth_write {
+                        zbuf[z_idx] = rz;
+                    }
+                    let o = (py * w + pxx) * 4;
+                    if multiply {
+                        buf[o] = (f32::from(buf[o]) * (sr / 255.0)).clamp(0.0, 255.0).round() as u8;
+                        buf[o + 1] = (f32::from(buf[o + 1]) * (sg / 255.0)).clamp(0.0, 255.0).round() as u8;
+                        buf[o + 2] = (f32::from(buf[o + 2]) * (sb / 255.0)).clamp(0.0, 255.0).round() as u8;
+                    } else if additive {
+                        buf[o] = (f32::from(buf[o]) + sr * alpha).clamp(0.0, 255.0).round() as u8;
+                        buf[o + 1] = (f32::from(buf[o + 1]) + sg * alpha).clamp(0.0, 255.0).round() as u8;
+                        buf[o + 2] = (f32::from(buf[o + 2]) + sb * alpha).clamp(0.0, 255.0).round() as u8;
+                    } else {
+                        let inv = 1.0 - alpha;
+                        buf[o] = (f32::from(buf[o]) * inv + sr * alpha).clamp(0.0, 255.0).round() as u8;
+                        buf[o + 1] = (f32::from(buf[o + 1]) * inv + sg * alpha).clamp(0.0, 255.0).round() as u8;
+                        buf[o + 2] = (f32::from(buf[o + 2]) * inv + sb * alpha).clamp(0.0, 255.0).round() as u8;
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
