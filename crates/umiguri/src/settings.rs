@@ -642,8 +642,6 @@ pub struct UmiguriSettings {
     pub player_rating_x100: u16,
     /// Enable authentic AcroArts gameplay hit/hold VFX (`CHU_EF_*.afb`).
     pub acro_vfx_enabled: bool,
-    /// Show the 16-zone reactive CHUNITHM Ground Slider LED strip under the judgment line.
-    pub show_ground_slider: bool,
     /// Show the CHUNITHM Penguin Avatar layer (`L_Playing_Avatar`) in the gameplay HUD.
     pub show_avatar: bool,
     /// Show the post-song Result Screen overlay (rank, AJ/FC badge, judgment breakdown) when playback completes.
@@ -693,7 +691,6 @@ impl Default for UmiguriSettings {
             player_level: 71,
             player_rating_x100: 989,
             acro_vfx_enabled: true,
-            show_ground_slider: true,
             show_avatar: true,
             show_result_overlay: true,
             chunithm_fps: ChunithmFps::Fps120,
@@ -871,7 +868,6 @@ impl UmiguriSettings {
         let _ = writeln!(out, "PlayerLevel={}", self.player_level);
         let _ = writeln!(out, "PlayerRatingX100={}", self.player_rating_x100);
         let _ = writeln!(out, "AcroVfxEnabled={}", i32::from(self.acro_vfx_enabled));
-        let _ = writeln!(out, "ShowGroundSlider={}", i32::from(self.show_ground_slider));
         let _ = writeln!(out, "ShowAvatar={}", i32::from(self.show_avatar));
         let _ = writeln!(out, "ShowResultOverlay={}", i32::from(self.show_result_overlay));
         let _ = writeln!(out, "ChunithmFps={}", self.chunithm_fps.as_u32());
@@ -947,7 +943,6 @@ impl UmiguriSettings {
             player_level: int("PlayerLevel", i32::from(defaults.player_level)).clamp(1, 999) as u16,
             player_rating_x100: int("PlayerRatingX100", i32::from(defaults.player_rating_x100)).clamp(0, 2500) as u16,
             acro_vfx_enabled: flag("AcroVfxEnabled", defaults.acro_vfx_enabled),
-            show_ground_slider: flag("ShowGroundSlider", defaults.show_ground_slider),
             show_avatar: flag("ShowAvatar", defaults.show_avatar),
             show_result_overlay: flag("ShowResultOverlay", defaults.show_result_overlay),
             chunithm_fps: ChunithmFps::from_code(int("ChunithmFps", defaults.chunithm_fps as i32)),
@@ -1022,7 +1017,6 @@ mod tests {
             player_level: 99,
             player_rating_x100: 1650,
             acro_vfx_enabled: false,
-            show_ground_slider: false,
             show_avatar: false,
             show_result_overlay: false,
             chunithm_fps: ChunithmFps::Fps60,

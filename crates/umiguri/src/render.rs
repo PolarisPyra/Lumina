@@ -499,10 +499,6 @@ pub fn render_3d_scene_with_text(
         paint_air_position_and_grid(fb, assets, engine);
     }
 
-    if settings.show_ground_slider {
-        paint_ground_slider_led_bar(fb, engine);
-    }
-
     if let Some(pack) = chu_pack.as_deref() {
         let jacket_clone = fb.custom_jacket.clone();
         let track_num = fb.track_number;
@@ -906,113 +902,6 @@ fn paint_field_static(
             Vertex::with_color([-half, 0.0, z_near], [0.0, 1.0], c),
         ];
         fb.draw_quad_solid(quad, BlendMode::Alpha);
-    }
-}
-
-fn paint_ground_slider_led_bar(fb: &mut Framebuffer, engine: &GameEngine) {
-    let z_bezel_far = 26.0_f32;
-    let z_bezel_near = 230.0_f32;
-    let z_pad_far = 36.0_f32;
-    let z_pad_near = 212.0_f32;
-    let y = 1.2_f32;
-
-    let bezel_quad = [
-        Vertex::with_color([-664.0, y - 0.2, z_bezel_far], [0.0, 0.0], [0.05, 0.05, 0.08, 0.94]),
-        Vertex::with_color([664.0, y - 0.2, z_bezel_far], [1.0, 0.0], [0.05, 0.05, 0.08, 0.94]),
-        Vertex::with_color([664.0, y - 0.2, z_bezel_near], [1.0, 1.0], [0.02, 0.02, 0.04, 0.98]),
-        Vertex::with_color([-664.0, y - 0.2, z_bezel_near], [0.0, 1.0], [0.02, 0.02, 0.04, 0.98]),
-    ];
-    fb.draw_quad_solid(bezel_quad, BlendMode::Alpha);
-
-    let mut slide_mask: u16 = 0;
-    let mut active_hit_mask: u16 = 0;
-    for flash in &engine.flashes {
-        if flash.age > 0.16 {
-            continue;
-        }
-        let left = flash.lane_center - flash.width * 0.5;
-        let start = (left.floor() as i32).clamp(0, 15);
-        let end = ((left + flash.width).ceil() as i32).clamp(start + 1, 16);
-        for lane in start..end {
-            let bit = 1_u16 << lane;
-            active_hit_mask |= bit;
-            if matches!(
-                flash.kind,
-                HitEffectKind::HoldSlideTick | HitEffectKind::FlickLeft | HitEffectKind::FlickRight
-            ) {
-                slide_mask |= bit;
-            }
-        }
-    }
-
-    let idle_far = [0.92_f32, 0.58, 0.04, 0.92];
-    let idle_near = [1.0_f32, 0.80, 0.12, 0.96];
-    let pink_far = [0.95_f32, 0.18, 0.78, 0.98];
-    let pink_near = [1.0_f32, 0.45, 0.95, 1.0];
-    let cyan_far = [0.18_f32, 0.85, 1.0, 0.98];
-    let cyan_near = [0.55_f32, 0.98, 1.0, 1.0];
-
-    for lane in 0..16_usize {
-        let bit = 1_u16 << lane;
-        let x0 = lane_left_x(lane as f64) as f32 + 3.0;
-        let x1 = lane_left_x((lane + 1) as f64) as f32 - 3.0;
-
-        let glow = engine.lane_glows[lane];
-        let glow_t = if glow.kind == LaneGlowKind::None {
-            0.0
-        } else {
-            (1.0 - (glow.age / 0.18)).clamp(0.0, 1.0) as f32
-        };
-        let sustain = (engine.active_ground_long_lanes & bit) != 0;
-        let hit_active = (active_hit_mask & bit) != 0;
-        let intensity = if sustain { 1.0 } else if hit_active { glow_t.max(0.85) } else { glow_t };
-
-        let (target_far, target_near) = if (slide_mask & bit) != 0 {
-            (cyan_far, cyan_near)
-        } else {
-            (pink_far, pink_near)
-        };
-        let lerp_c = |a: [f32; 4], b: [f32; 4], t: f32| -> [f32; 4] {
-            [
-                a[0] + (b[0] - a[0]) * t,
-                a[1] + (b[1] - a[1]) * t,
-                a[2] + (b[2] - a[2]) * t,
-                a[3] + (b[3] - a[3]) * t,
-            ]
-        };
-        let c_far = lerp_c(idle_far, target_far, intensity);
-        let c_near = lerp_c(idle_near, target_near, intensity);
-
-        let pad_quad = [
-            Vertex::with_color([x0, y, z_pad_far], [0.0, 0.0], c_far),
-            Vertex::with_color([x1, y, z_pad_far], [1.0, 0.0], c_far),
-            Vertex::with_color([x1, y, z_pad_near], [1.0, 1.0], c_near),
-            Vertex::with_color([x0, y, z_pad_near], [0.0, 1.0], c_near),
-        ];
-        fb.draw_quad_solid(pad_quad, BlendMode::Alpha);
-
-        if intensity > 0.05 {
-            let bloom_a = intensity * 0.35;
-            let bloom_c = [target_near[0], target_near[1], target_near[2], bloom_a];
-            let bloom_quad = [
-                Vertex::with_color([x0 - 2.0, y + 0.1, z_pad_far - 4.0], [0.0, 0.0], [bloom_c[0], bloom_c[1], bloom_c[2], bloom_a * 0.5]),
-                Vertex::with_color([x1 + 2.0, y + 0.1, z_pad_far - 4.0], [1.0, 0.0], [bloom_c[0], bloom_c[1], bloom_c[2], bloom_a * 0.5]),
-                Vertex::with_color([x1 + 2.0, y + 0.1, z_pad_near + 4.0], [1.0, 1.0], bloom_c),
-                Vertex::with_color([x0 - 2.0, y + 0.1, z_pad_near + 4.0], [0.0, 1.0], bloom_c),
-            ];
-            fb.draw_quad_solid(bloom_quad, BlendMode::Additive);
-        }
-    }
-
-    for div_lane in [4_usize, 8, 12] {
-        let xc = lane_left_x(div_lane as f64) as f32;
-        let div_quad = [
-            Vertex::with_color([xc - 2.2, y + 0.2, z_pad_far], [0.0, 0.0], [1.0, 0.55, 0.95, 0.95]),
-            Vertex::with_color([xc + 2.2, y + 0.2, z_pad_far], [1.0, 0.0], [1.0, 0.55, 0.95, 0.95]),
-            Vertex::with_color([xc + 2.2, y + 0.2, z_pad_near], [1.0, 1.0], [1.0, 0.88, 1.0, 1.0]),
-            Vertex::with_color([xc - 2.2, y + 0.2, z_pad_near], [0.0, 1.0], [1.0, 0.88, 1.0, 1.0]),
-        ];
-        fb.draw_quad_solid(div_quad, BlendMode::Additive);
     }
 }
 

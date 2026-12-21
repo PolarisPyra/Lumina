@@ -1208,14 +1208,6 @@ impl PreferenceDialog {
                     cx,
                 ))
                 .child(Self::switch_row(
-                    "umi-scene-slider",
-                    u.show_ground_slider,
-                    "Ground Slider LED Bar",
-                    Some("Render the 16-zone reactive CHUNITHM Ground Slider LED strip under the judgment line."),
-                    |this| this.draft.umiguri.show_ground_slider = !this.draft.umiguri.show_ground_slider,
-                    cx,
-                ))
-                .child(Self::switch_row(
                     "umi-scene-avatar",
                     u.show_avatar,
                     "Penguin Avatar",
