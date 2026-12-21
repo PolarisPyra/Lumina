@@ -321,14 +321,6 @@ impl Shell {
             fmt_row("Project SEKAI (.usc, .sus)", Command::ImportFormat(ImportFormat::Sekai)),
             fmt_row("Sonolus (.json, .gz, .scp)", Command::ImportFormat(ImportFormat::Sonolus)),
             fmt_row("UMIGURI / Margrete (.mgxc, .mgcf, .ugc)", Command::ImportFormat(ImportFormat::Umiguri)),
-            Row::Separator,
-            fmt_row(
-                i18n::ui(
-                    "Audio / Music (.wav, .mp3, .ogg, .m4a, .flac)",
-                    "楽曲ファイル (.wav, .mp3, .ogg, .m4a, .flac)",
-                ),
-                Command::ImportMusic,
-            ),
         ];
         Row::Entry(Entry {
             label: i18n::ui("Import", "取り込み").into(),
@@ -1374,13 +1366,12 @@ mod tests {
                 Row::Separator => None,
             })
             .collect();
-        assert_eq!(items.len(), 6);
+        assert_eq!(items.len(), 5);
         assert_eq!(items[0], ("CHUNITHM (.c2s)", Some(Command::ImportFormat(ImportFormat::Chunithm))));
         assert_eq!(items[1], ("SUS (.sus)", Some(Command::ImportFormat(ImportFormat::Sus))));
         assert_eq!(items[2], ("Project SEKAI (.usc, .sus)", Some(Command::ImportFormat(ImportFormat::Sekai))));
         assert_eq!(items[3], ("Sonolus (.json, .gz, .scp)", Some(Command::ImportFormat(ImportFormat::Sonolus))));
         assert_eq!(items[4], ("UMIGURI / Margrete (.mgxc, .mgcf, .ugc)", Some(Command::ImportFormat(ImportFormat::Umiguri))));
-        assert_eq!(items[5].1, Some(Command::ImportMusic));
 
         // Verify File menu source resource contains the replaced Import slot (32782) and dropped New Window (33024).
         let file_items = super::main_menu()[0].items;
