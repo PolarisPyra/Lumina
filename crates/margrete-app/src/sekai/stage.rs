@@ -177,43 +177,54 @@ fn masks<'a>(sk: &'a SekaiSkin) -> Option<[Mask<'a>; 6]> {
     ])
 }
 
-fn layers<'a>(sk: &'a SekaiSkin, jacket_override: Option<&'a Sprite>) -> Option<[Layer<'a>; 14]> {
-    let art = jacket_override.or_else(|| sk.get(skin::ART).map(Arc::as_ref))?;
+fn layers<'a>(sk: &'a SekaiSkin, jacket_override: Option<&'a Sprite>) -> Option<Vec<Layer<'a>>> {
+    let art = jacket_override.or_else(|| sk.get(skin::ART).map(Arc::as_ref));
     let layer = |quad, alpha, order, masked| Layer { quad, tint: [1.0, 1.0, 1.0, alpha], order, masked };
     let grey = 0.77;
-    Some([
-        layer(
-            Quad::jacket(art, 7.4, [-1.0, 0.34, -0.32], [0.65, 0.65], [-0.035, -0.071, 0.033, 0.996], false),
-            0.5,
-            3,
-            true,
-        ),
-        layer(
-            Quad::jacket(art, 7.4, [-0.96, -2.8, 0.13], [0.66, 0.61], [-0.034, -0.072, 0.014, 0.997], true),
-            0.28,
-            3,
-            true,
-        ),
-        layer(
-            Quad::jacket(art, 7.4, [1.3, 1.44, -0.14], [0.478, 0.478], [-0.115, 0.128, -0.003, 0.985], false),
-            0.57,
-            3,
-            true,
-        ),
-        layer(
-            Quad::jacket(art, 7.4, [1.15, -3.86, 0.31], [0.531, 0.531], [0.11, 0.132, -0.032, 0.985], true),
-            0.28,
-            3,
-            true,
-        ),
+    let mut out = Vec::with_capacity(14);
+    if let Some(art) = art {
+        out.extend([
+            layer(
+                Quad::jacket(art, 7.4, [-1.0, 0.34, -0.32], [0.65, 0.65], [-0.035, -0.071, 0.033, 0.996], false),
+                0.5,
+                3,
+                true,
+            ),
+            layer(
+                Quad::jacket(art, 7.4, [-0.96, -2.8, 0.13], [0.66, 0.61], [-0.034, -0.072, 0.014, 0.997], true),
+                0.28,
+                3,
+                true,
+            ),
+            layer(
+                Quad::jacket(art, 7.4, [1.3, 1.44, -0.14], [0.478, 0.478], [-0.115, 0.128, -0.003, 0.985], false),
+                0.57,
+                3,
+                true,
+            ),
+            layer(
+                Quad::jacket(art, 7.4, [1.15, -3.86, 0.31], [0.531, 0.531], [0.11, 0.132, -0.032, 0.985], true),
+                0.28,
+                3,
+                true,
+            ),
+        ]);
+    }
+    out.extend([
         layer(Quad::window(sk.get(skin::LEFT)?, [-2.483, 0.13, 0.0], [0.75, 0.75]), 0.5, 4, false),
         layer(Quad::window(sk.get(skin::LEFT_MIRROR)?, [-2.403, -2.839, 0.0], [0.75, 0.75]), 0.42, 4, false),
         layer(Quad::window(sk.get(skin::RIGHT)?, [2.415, 1.985, 0.0], [0.75, 0.75]), 1.0, 4, false),
         layer(Quad::window(sk.get(skin::RIGHT_MIRROR)?, [2.221, -4.462, 0.001], [0.75, 0.75]), 0.23, 4, false),
         layer(Quad::window(sk.get(skin::WINDOW_MIRROR)?, [0.0, -3.108, 0.0], [0.749, 0.748]), 0.4, 8, false),
         layer(Quad::window(sk.get(skin::WINDOW)?, [0.0, 0.67, 0.0], [0.749, 0.748]), 1.0, 9, false),
-        layer(Quad::jacket(art, 7.4, [0.0, -3.5, 1.46], [0.5, 0.474], [0.997, 0.0, 0.0, 0.081], false), 0.6, 10, true),
-        layer(Quad::jacket(art, 6.85, [0.0, 0.49, 0.0], [0.455, 0.437], [-0.083, 0.0, 0.0, 0.997], false), 1.0, 10, true),
+    ]);
+    if let Some(art) = art {
+        out.extend([
+            layer(Quad::jacket(art, 7.4, [0.0, -3.5, 1.46], [0.5, 0.474], [0.997, 0.0, 0.0, 0.081], false), 0.6, 10, true),
+            layer(Quad::jacket(art, 6.85, [0.0, 0.49, 0.0], [0.455, 0.437], [-0.083, 0.0, 0.0, 0.997], false), 1.0, 10, true),
+        ]);
+    }
+    out.extend([
         Layer {
             quad: Quad::window(sk.get(skin::REFLECTION)?, [0.005, -3.192, 0.0], [0.757, 0.75]),
             tint: [grey, grey, grey, 1.0],
@@ -221,5 +232,6 @@ fn layers<'a>(sk: &'a SekaiSkin, jacket_override: Option<&'a Sprite>) -> Option<
             masked: false,
         },
         layer(Quad::window(sk.get(skin::SCREEN)?, [0.002, 0.526, 0.0], [0.752, 0.752]), 1.0, 11, true),
-    ])
+    ]);
+    Some(out)
 }

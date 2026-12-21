@@ -21,8 +21,8 @@ use crate::slider::Slider;
 use crate::toggle::Toggle;
 use crate::update;
 use gpui::{
-    AnyElement, App, Div, Entity, FocusHandle, Focusable, KeyDownEvent, SharedString, Subscription, WeakEntity, Window,
-    div, prelude::*, px,
+    AnyElement, App, Div, Entity, FocusHandle, Focusable, KeyDownEvent, PathPromptOptions, SharedString, Subscription,
+    WeakEntity, Window, div, prelude::*, px,
 };
 use umiguri::chunithm_fs::{self, ChunithmCatalog};
 use umiguri::{FieldInfo, FieldLines, JudgeDetail, JudgePos, JudgeSeCond, SkinMode, UmiguriSettings};
@@ -52,13 +52,14 @@ const CYCLE_LIMIT: usize = 64;
 enum Tab {
     Play,
     General,
-    Umiguri,
+    Chunithm,
+    ProjectSekai,
     Updates,
 }
 
 impl Tab {
     /// The tabs in the order the tab bar shows them.
-    const ORDER: [Self; 4] = [Self::General, Self::Play, Self::Umiguri, Self::Updates];
+    const ORDER: [Self; 5] = [Self::General, Self::Play, Self::Chunithm, Self::ProjectSekai, Self::Updates];
 
     /// Position of the tab in the tab bar.
     fn index(self) -> usize {
@@ -419,7 +420,7 @@ fn channel_description(channel: update::Channel) -> &'static str {
     }
 }
 
-/// Four-tab Preferences dialog (General / Play / UMIGURI / Updates).
+/// Five-tab Preferences dialog (General / Play / Chunithm / Project Sekai / Updates).
 pub(super) struct PreferenceDialog {
     shell: WeakEntity<Shell>,
     tab: Tab,
@@ -431,8 +432,10 @@ pub(super) struct PreferenceDialog {
     designer_input: Entity<InputState>,
     keymap_input: Entity<InputState>,
     chunithm_dir_input: Entity<InputState>,
-    sekai_dir_input: Entity<InputState>,
+    sekai_package_input: Entity<InputState>,
     sekai_skin_select: LabelSelect,
+    sekai_extracting: bool,
+    sekai_extract_message: Option<(SharedString, bool)>,
     catalog_filter_input: Entity<InputState>,
     team_input: Entity<InputState>,
     player_name_input: Entity<InputState>,
@@ -487,7 +490,7 @@ impl PreferenceDialog {
         let designer_input = text_input(&settings.default_notes_designer, window, cx);
         let keymap_input = text_input(&settings.umiguri.keymap, window, cx);
         let chunithm_dir_input = text_input(&settings.umiguri.chunithm_data_dir, window, cx);
-        let sekai_dir_input = text_input(&settings.sekai_data_dir, window, cx);
+        let sekai_package_input = text_input("", window, cx);
         let sekai_skin_labels: Vec<&'static str> =
             crate::sekai::skin::SekaiSkinMode::ALL.iter().map(|m| m.label()).collect();
         let sekai_skin_ix = usize::try_from(settings.sekai_skin_mode)
@@ -680,8 +683,10 @@ impl PreferenceDialog {
             designer_input,
             keymap_input,
             chunithm_dir_input,
-            sekai_dir_input,
+            sekai_package_input,
             sekai_skin_select,
+            sekai_extracting: false,
+            sekai_extract_message: None,
             catalog_filter_input,
             team_input,
             player_name_input,
@@ -812,11 +817,6 @@ impl PreferenceDialog {
                 .value()
                 .trim()
                 .clone_into(&mut self.draft.umiguri.chunithm_data_dir);
-            self.sekai_dir_input
-                .read(cx)
-                .value()
-                .trim()
-                .clone_into(&mut self.draft.sekai_data_dir);
             self.team_input
                 .read(cx)
                 .value()
@@ -859,13 +859,84 @@ impl PreferenceDialog {
         }
     }
 
+    fn browse_sekai_package(window: &Window, cx: &mut Context<Self>) {
+        let options = PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select Project SEKAI .xapk or .apk".into()),
+        };
+        let chosen = cx.prompt_for_paths(options);
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let text = path.to_string_lossy().into_owned();
+            this.update_in(cx, |this, window, cx| {
+                this.sekai_package_input.update(cx, |input, cx| input.set_value(text, window, cx));
+                this.sekai_extract_message = None;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn extract_sekai_package(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.sekai_extracting {
+            return;
+        }
+        let src_str = self.sekai_package_input.read(cx).value().trim().to_owned();
+        if src_str.is_empty() {
+            self.sekai_extract_message = Some(("Select an .xapk or .apk file first.".into(), true));
+            cx.notify();
+            return;
+        }
+        let src = std::path::PathBuf::from(src_str);
+        let dst = crate::sekai::skin::default_data_dir();
+        self.sekai_extracting = true;
+        self.sekai_extract_message = Some((format!("Extracting to {}...", dst.display()).into(), false));
+        cx.notify();
+
+        let task = cx.background_executor().spawn(async move {
+            let result = crate::sekai::skin::extract_xapk(&src, &dst);
+            (dst, result)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (dst, result) = task.await;
+            this.update_in(cx, |this, _, cx| {
+                this.sekai_extracting = false;
+                match result {
+                    Ok((found, total)) => {
+                        let dst_str = dst.to_string_lossy().into_owned();
+                        this.draft.sekai_data_dir.clone_from(&dst_str);
+                        this.draft.sekai_skin_mode = 1;
+                        let label = crate::sekai::skin::SekaiSkinMode::GameData.label();
+                        this.sekai_skin_select.update(cx, |select, cx| select.set_selected_value(&label, cx));
+                        crate::sekai::skin::configure(crate::sekai::skin::SekaiSkinMode::GameData, &dst_str);
+                        this.sekai_extract_message = Some((
+                            format!("Extracted {found}/{total} textures to {dst_str}").into(),
+                            false,
+                        ));
+                    }
+                    Err(err) => {
+                        this.sekai_extract_message = Some((err.into(), true));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn render_tabs(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         crate::chrome::tabs(
             "pref-tabs",
             &[
                 i18n::dialog(330, "General"),
                 i18n::dialog(331, "Play"),
-                i18n::ui("Playback", "プレイバック"),
+                i18n::ui("Chunithm", "CHUNITHM"),
+                i18n::ui("Project Sekai", "プロジェクトセカイ"),
                 i18n::ui("Updates", "アップデート"),
             ],
             self.tab.index(),
@@ -1071,8 +1142,8 @@ impl PreferenceDialog {
         )
     }
 
-    #[expect(clippy::too_many_lines, reason = "lays out every UMIGURI preference row")]
-    fn render_umiguri_tab(&self, cx: &mut Context<Self>) -> Div {
+    #[expect(clippy::too_many_lines, reason = "lays out every CHUNITHM preference row")]
+    fn render_chunithm_tab(&self, cx: &mut Context<Self>) -> Div {
         let u = &self.draft.umiguri;
         let fmt_timing = |v: i16| format!("{:+.1}f", f32::from(v) / 100.0);
         let volume =
@@ -1102,25 +1173,7 @@ impl PreferenceDialog {
             }),
         );
 
-        let (sekai_found, sekai_total) = crate::sekai::skin::scan_dir(&self.sekai_dir_input.read(cx).value());
-        let sekai_status: SharedString = if sekai_found > 0 {
-            format!("Loaded: {sekai_found}/{sekai_total} Project SEKAI textures").into()
-        } else {
-            "Point to a folder of Project SEKAI PNGs extracted from the APK/XAPK.".into()
-        };
-        let sekai_rescan_btn = Button::new("sekai-skin-rescan").action().label("Rescan").on_click(
-            cx.listener(|this, _, _, cx| {
-                let dir = this.sekai_dir_input.read(cx).value().trim().to_owned();
-                this.draft.sekai_data_dir.clone_from(&dir);
-                crate::sekai::skin::configure(
-                    crate::sekai::skin::SekaiSkinMode::from_i32(this.draft.sekai_skin_mode),
-                    &dir,
-                );
-                cx.notify();
-            }),
-        );
-
-        let skin_section = section("Skin & External Game Assets")
+        let skin_section = section("Skin & Game Assets")
             .children(self.choice_row(7, NAME_WIDTH, cx))
             .child(labeled_row(
                 "CHUNITHM Folder".into(),
@@ -1130,20 +1183,6 @@ impl PreferenceDialog {
                     .gap_2()
                     .child(div().flex_1().min_w_0().child(Input::new(&self.chunithm_dir_input)))
                     .child(rescan_btn),
-            ))
-            .child(setting_row(
-                "Project SEKAI Skin:",
-                Some("Switch between Lumina's custom playfield textures and external Project SEKAI game assets."),
-                div().w(px(NAME_WIDTH)).child(Select::new(&self.sekai_skin_select, cx)),
-            ))
-            .child(labeled_row(
-                "Project SEKAI Folder".into(),
-                Some(sekai_status),
-                crate::chrome::row()
-                    .w(px(NAME_WIDTH + 88.0))
-                    .gap_2()
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.sekai_dir_input)))
-                    .child(sekai_rescan_btn),
             ));
 
         let chunithm_scene = (u.skin_mode == SkinMode::ChunithmData).then(|| {
@@ -1384,6 +1423,86 @@ impl PreferenceDialog {
         )
     }
 
+    fn render_sekai_tab(&self, cx: &mut Context<Self>) -> Div {
+        let data_dir = crate::sekai::skin::effective_data_dir(&self.draft.sekai_data_dir);
+        let data_dir_str = data_dir.to_string_lossy().into_owned();
+        let (found, total) = crate::sekai::skin::scan_dir(&self.draft.sekai_data_dir);
+        let status: SharedString = if found > 0 {
+            format!("{found}/{total} textures installed in {data_dir_str}").into()
+        } else {
+            format!("No extracted assets yet (extracts to {data_dir_str}).").into()
+        };
+
+        let browse_btn = Button::new("sekai-pkg-browse")
+            .action()
+            .label("Browse")
+            .disabled(self.sekai_extracting)
+            .on_click(cx.listener(|_, _, window, cx| {
+                Self::browse_sekai_package(window, cx);
+            }));
+
+        let extract_btn = Button::new("sekai-pkg-extract")
+            .primary()
+            .action()
+            .label(if self.sekai_extracting { "Extracting..." } else { "Extract" })
+            .disabled(self.sekai_extracting)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.extract_sekai_package(window, cx);
+            }));
+
+        let reload_btn = Button::new("sekai-assets-reload")
+            .action()
+            .label("Reload")
+            .disabled(self.sekai_extracting)
+            .on_click(cx.listener(|this, _, _, cx| {
+                let dir = crate::sekai::skin::effective_data_dir(&this.draft.sekai_data_dir);
+                let dir_str = dir.to_string_lossy().into_owned();
+                this.draft.sekai_data_dir.clone_from(&dir_str);
+                crate::sekai::skin::configure(
+                    crate::sekai::skin::SekaiSkinMode::from_i32(this.draft.sekai_skin_mode),
+                    &dir_str,
+                );
+                cx.notify();
+            }));
+
+        let extract_feedback = self.sekai_extract_message.as_ref().map(|(msg, is_err)| {
+            if *is_err {
+                crate::design::field_error(msg.clone()).into_any_element()
+            } else {
+                div().type_meta().child(msg.clone()).into_any_element()
+            }
+        });
+
+        crate::chrome::column().gap_6().child(
+            section("Project SEKAI Skin & Game Assets")
+                .child(setting_row(
+                    "Playfield Skin:",
+                    Some("Switch between Lumina's custom playfield textures and extracted Project SEKAI assets."),
+                    div().w(px(NAME_WIDTH)).child(Select::new(&self.sekai_skin_select, cx)),
+                ))
+                .child(
+                    crate::chrome::column()
+                        .gap_2()
+                        .child(labeled_row(
+                            "Game Package (.xapk / .apk)".into(),
+                            Some("Select the official Project SEKAI .xapk or .apk and click Extract.".into()),
+                            crate::chrome::row()
+                                .w(px(NAME_WIDTH + 168.0))
+                                .gap_2()
+                                .child(div().flex_1().min_w_0().child(Input::new(&self.sekai_package_input)))
+                                .child(browse_btn)
+                                .child(extract_btn),
+                        ))
+                        .children(extract_feedback),
+                )
+                .child(labeled_row(
+                    "Extracted Assets".into(),
+                    Some(status),
+                    reload_btn,
+                )),
+        )
+    }
+
     /// The running version with the button that checks for, installs or restarts into a newer
     /// release, and the link to every release's notes.
     fn render_updates_tab(&self, cx: &mut Context<Self>) -> Div {
@@ -1520,7 +1639,8 @@ impl Render for PreferenceDialog {
         let content: AnyElement = match self.tab {
             Tab::Play => self.render_play_tab(cx).into_any_element(),
             Tab::General => self.render_general_tab(cx).into_any_element(),
-            Tab::Umiguri => self.render_umiguri_tab(cx).into_any_element(),
+            Tab::Chunithm => self.render_chunithm_tab(cx).into_any_element(),
+            Tab::ProjectSekai => self.render_sekai_tab(cx).into_any_element(),
             Tab::Updates => self.render_updates_tab(cx).into_any_element(),
         };
         let body = design::dialog_scroll(crate::scroll_frame::ScrollFrame::new(
@@ -1554,9 +1674,9 @@ impl Shell {
         self.open_preference_tab(if play_tab { Tab::Play } else { Tab::General }, window, cx);
     }
 
-    /// Opens the Preferences dialog directly on the UMIGURI in-game settings tab.
+    /// Opens the Preferences dialog directly on the CHUNITHM settings tab.
     pub(super) fn open_umiguri_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_preference_tab(Tab::Umiguri, window, cx);
+        self.open_preference_tab(Tab::Chunithm, window, cx);
     }
 
     fn open_preference_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
@@ -1598,9 +1718,11 @@ mod tests {
     use umiguri::{JudgeDetail, UmiguriSettings};
 
     #[test]
-    fn the_tab_bar_lists_general_play_umiguri_and_updates() {
-        assert_eq!(Tab::ORDER.map(Tab::index), [0, 1, 2, 3]);
+    fn the_tab_bar_lists_general_play_chunithm_sekai_and_updates() {
+        assert_eq!(Tab::ORDER.map(Tab::index), [0, 1, 2, 3, 4]);
         assert_eq!(Tab::Play.index(), 1);
+        assert_eq!(Tab::Chunithm.index(), 2);
+        assert_eq!(Tab::ProjectSekai.index(), 3);
     }
 
     #[test]

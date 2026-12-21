@@ -423,20 +423,82 @@ static ACTIVE: LazyLock<RwLock<ActiveSkin>> = LazyLock::new(|| {
     })
 });
 
+const EXTRACT_SCRIPT: &str = include_str!("extract_sekai.py");
+
+pub(crate) fn default_data_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("lumina").join("sekai");
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home).join(".local").join("share").join("lumina").join("sekai");
+    }
+    PathBuf::from("sekai")
+}
+
+pub(crate) fn effective_data_dir(configured: &str) -> PathBuf {
+    let trimmed = configured.trim();
+    if trimmed.is_empty() {
+        default_data_dir()
+    } else {
+        PathBuf::from(trimmed)
+    }
+}
+
+pub(crate) fn extract_xapk(src: &Path, dst: &Path) -> Result<(usize, usize), String> {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    if !src.exists() {
+        return Err(format!("File not found: {}", src.display()));
+    }
+    std::fs::create_dir_all(dst).map_err(|e| format!("Failed to create {}: {e}", dst.display()))?;
+
+    let mut child = Command::new("uv")
+        .args(["run", "--with", "UnityPy", "--with", "pillow", "python3", "-"])
+        .arg(src)
+        .arg(dst)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to launch uv: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(EXTRACT_SCRIPT.as_bytes())
+            .map_err(|e| format!("Failed to write extractor script: {e}"))?;
+    }
+
+    let output = child.wait_with_output().map_err(|e| format!("Extractor failed: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = stderr.lines().last().unwrap_or("Unknown extraction error").trim();
+        return Err(format!("Extraction failed: {msg}"));
+    }
+
+    Ok(scan_dir(&dst.to_string_lossy()))
+}
+
 pub(crate) fn configure(mode: SekaiSkinMode, dir: &str) {
+    let resolved = effective_data_dir(dir);
+    let resolved_str = resolved.to_string_lossy().into_owned();
     {
         let guard = ACTIVE.read().expect("sekai skin lock is never poisoned");
-        if guard.mode == mode && guard.dir == dir {
+        if guard.mode == mode && guard.dir == resolved_str {
             return;
         }
     }
     let skin = match mode {
         SekaiSkinMode::Default => Arc::clone(&DEFAULT_SKIN),
-        SekaiSkinMode::GameData => Arc::new(SekaiSkin::load_external(Path::new(dir))),
+        SekaiSkinMode::GameData => Arc::new(SekaiSkin::load_external(&resolved)),
     };
     let mut guard = ACTIVE.write().expect("sekai skin lock is never poisoned");
     guard.mode = mode;
-    dir.clone_into(&mut guard.dir);
+    guard.dir = resolved_str;
     guard.skin = skin;
 }
 
@@ -445,11 +507,9 @@ pub(crate) fn current() -> Arc<SekaiSkin> {
 }
 
 pub(crate) fn scan_dir(dir: &str) -> (usize, usize) {
-    if dir.trim().is_empty() {
-        return (0, ALL_KEYS.len());
-    }
+    let target = effective_data_dir(dir);
     let mut index = HashMap::new();
-    collect_pngs(&resolve_asset_dir(Path::new(dir)), &mut index, 0);
+    collect_pngs(&resolve_asset_dir(&target), &mut index, 0);
     let found = ALL_KEYS.iter().filter(|k| index.contains_key(&k.to_ascii_lowercase())).count();
     (found, ALL_KEYS.len())
 }
