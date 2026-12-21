@@ -316,7 +316,7 @@ fn render_layer_inner(
     text_slots: &mut Vec<SurfRideTextSlot>,
     depth: u8,
 ) {
-    if depth > 6 || layer.casts.is_empty() {
+    if depth > 6 || layer.is_mask() || layer.casts.is_empty() {
         return;
     }
 
@@ -474,7 +474,9 @@ fn walk_cast(
                 resolver.resolve_project(&rf.scene_name).or(Some(project))
             };
             if let Some(tp) = target_proj
-                && let Some((_, sub_layer)) = tp.find_layer(&rf.layer_name) {
+                && let Some((_, sub_layer)) = tp.find_layer(&rf.layer_name)
+                && !sub_layer.is_mask()
+            {
                     let (sub_anim, sub_frame) = if let Some((an, fr)) = overrides.ref_anims.get(&cast.name) {
                         let a = sub_layer
                             .anim_index_by_name

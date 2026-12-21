@@ -47,6 +47,15 @@ pub struct SrdLayer {
     pub anim_index_by_name: HashMap<String, usize>,
 }
 
+impl SrdLayer {
+    /// Returns whether this layer is a SurfRide stencil mask layer (`flags & 0x10 != 0`),
+    /// which defines a clipping region rather than drawing color pixels.
+    #[must_use]
+    pub const fn is_mask(&self) -> bool {
+        (self.flags & 0x10) != 0
+    }
+}
+
 /// One cast node (`NODE` + `TRS2`/`TRS3` + optional `DATA` entry).
 #[derive(Debug, Clone)]
 pub struct SrdCast {

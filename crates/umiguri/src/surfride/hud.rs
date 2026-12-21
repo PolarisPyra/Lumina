@@ -896,7 +896,6 @@ impl ChunithmSurfRideHud {
                 let mut ov = SurfRideOverrides::default();
                 let show_new_record = state.score > 0;
                 ov.visible.insert("C_new_base_v250".into(), show_new_record);
-                ov.visible.insert("LINK_ref_Result_socre_Mask".into(), false);
                 let score_num = NumberOverride::Int(u64::from(state.score));
                 let score_tier = if state.score >= 1_007_500 {
                     "NUM_Score_Platinum"
