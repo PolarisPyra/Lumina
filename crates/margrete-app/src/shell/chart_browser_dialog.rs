@@ -1,24 +1,29 @@
 //! File > Chart Browser...: searchable catalog of every CHUNITHM song and difficulty in the
 //! configured CHUNITHM game data directory (`A000` + `options/A*`).
 
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
-    App, Entity, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, Subscription,
-    WeakEntity, Window, div, prelude::*, px, rgb,
+    App, Entity, FocusHandle, Focusable, KeyDownEvent, RenderImage, ScrollHandle, Subscription,
+    WeakEntity, Window, div, img, prelude::*, px, rgb,
 };
+use image::{Frame, RgbaImage, imageops::FilterType};
 use margrete_model::Difficulty;
 use umiguri::chunithm_fs::{ChunithmCatalog, FumenEntry, MusicEntry};
 
 use super::Shell;
+use super::panes::decode_jacket_texture;
 use crate::button::Button;
 use crate::design::{DialogSpec, TypeScale as _, radius, size, ui};
 use crate::i18n;
 use crate::input::{Input, InputEvent, InputState};
 
-/// Maximum rows rendered per filter pass so searching 1,800+ songs stays instant at 120 FPS.
 const MAX_VISIBLE_SONGS: usize = 120;
+const JACKET_THUMB_PX: u32 = 80;
+const JACKET_DISPLAY_PX: f32 = 38.0;
+const JACKET_BATCH_SIZE: usize = 16;
 
 pub(super) struct ChartBrowserDialog {
     shell: WeakEntity<Shell>,
@@ -28,6 +33,9 @@ pub(super) struct ChartBrowserDialog {
     query: String,
     diff_filter: Option<Difficulty>,
     filtered: Vec<usize>,
+    jackets: HashMap<PathBuf, Option<Arc<RenderImage>>>,
+    loading: HashSet<PathBuf>,
+    load_gen: u64,
     scroll: ScrollHandle,
     focus: FocusHandle,
 }
@@ -42,7 +50,7 @@ impl ChartBrowserDialog {
         let search_sub = cx.subscribe(&search, |this, state, event, cx| {
             if matches!(event, InputEvent::Change) {
                 this.query = state.read(cx).value().to_string();
-                this.rebuild_filter();
+                this.rebuild_filter(cx);
                 cx.notify();
             }
         });
@@ -55,18 +63,81 @@ impl ChartBrowserDialog {
             query: String::new(),
             diff_filter: None,
             filtered: Vec::new(),
+            jackets: HashMap::new(),
+            loading: HashSet::new(),
+            load_gen: 0,
             scroll: ScrollHandle::new(),
             focus,
         };
-        dialog.rebuild_filter();
+        dialog.rebuild_filter(cx);
         dialog
     }
 
-    fn rebuild_filter(&mut self) {
+    fn rebuild_filter(&mut self, cx: &mut Context<Self>) {
         self.filtered = self
             .catalog
             .as_deref()
             .map_or_else(Vec::new, |cat| filter_catalog_songs(&cat.music, &self.query, self.diff_filter));
+        self.queue_visible_jackets(cx);
+    }
+
+    fn queue_visible_jackets(&mut self, cx: &mut Context<Self>) {
+        let Some(cat) = self.catalog.as_deref() else {
+            return;
+        };
+        self.load_gen += 1;
+        let load_gen = self.load_gen;
+        let mut pending = Vec::new();
+        for &song_idx in self.filtered.iter().take(MAX_VISIBLE_SONGS) {
+            if let Some(path) = &cat.music[song_idx].jacket_path
+                && !self.jackets.contains_key(path)
+                && self.loading.insert(path.clone())
+            {
+                pending.push(path.clone());
+            }
+        }
+        if pending.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let mut remaining = pending.into_iter();
+            loop {
+                let batch: Vec<PathBuf> = remaining.by_ref().take(JACKET_BATCH_SIZE).collect();
+                if batch.is_empty() {
+                    break;
+                }
+                let decoded = cx
+                    .background_executor()
+                    .spawn(async move {
+                        batch
+                            .into_iter()
+                            .map(|path| {
+                                let thumb = decode_jacket_thumb(&path);
+                                (path, thumb)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .await;
+                let mut should_stop = false;
+                let updated = this.update(cx, |this, cx| {
+                    for (path, thumb) in decoded {
+                        this.loading.remove(&path);
+                        this.jackets.insert(path, thumb);
+                    }
+                    if this.load_gen != load_gen {
+                        should_stop = true;
+                        for path in remaining.by_ref() {
+                            this.loading.remove(&path);
+                        }
+                    }
+                    cx.notify();
+                });
+                if updated.is_err() || should_stop {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn open_fumen(&self, song: &MusicEntry, fumen: &FumenEntry, window: &mut Window, cx: &mut Context<Self>) {
@@ -167,7 +238,7 @@ impl Render for ChartBrowserDialog {
                 .text_color(if active { palette.on_accent } else { palette.text })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.diff_filter = diff;
-                    this.rebuild_filter();
+                    this.rebuild_filter(cx);
                     cx.notify();
                 }))
                 .child(label)
@@ -240,6 +311,25 @@ impl Render for ChartBrowserDialog {
                             .child(label)
                     });
 
+                    let jacket = song
+                        .jacket_path
+                        .as_ref()
+                        .and_then(|path| self.jackets.get(path))
+                        .and_then(|opt| opt.as_ref())
+                        .cloned();
+                    let mut thumb = div()
+                        .flex_none()
+                        .w(px(JACKET_DISPLAY_PX))
+                        .h(px(JACKET_DISPLAY_PX))
+                        .rounded(px(radius::CONTROL))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.interactive);
+                    if let Some(image) = jacket {
+                        thumb = thumb.child(img(image).size_full());
+                    }
+
                     let row_bg = if row_idx % 2 == 0 { palette.raised } else { palette.base };
                     list = list.child(
                         div()
@@ -253,6 +343,7 @@ impl Render for ChartBrowserDialog {
                             .items_center()
                             .justify_between()
                             .gap(px(10.0))
+                            .child(thumb)
                             .child(
                                 div()
                                     .flex_1()
@@ -356,6 +447,23 @@ impl Render for ChartBrowserDialog {
                     ),
             )
     }
+}
+
+fn decode_jacket_thumb(path: &Path) -> Option<Arc<RenderImage>> {
+    let tex = decode_jacket_texture(path)?;
+    let rgba = match Arc::try_unwrap(tex) {
+        Ok(t) => RgbaImage::from_raw(t.width, t.height, t.rgba)?,
+        Err(t) => RgbaImage::from_raw(t.width, t.height, t.rgba.clone())?,
+    };
+    let mut resized = if rgba.width() != JACKET_THUMB_PX || rgba.height() != JACKET_THUMB_PX {
+        image::imageops::resize(&rgba, JACKET_THUMB_PX, JACKET_THUMB_PX, FilterType::Triangle)
+    } else {
+        rgba
+    };
+    for pixel in resized.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new(vec![Frame::new(resized)])))
 }
 
 impl Shell {
