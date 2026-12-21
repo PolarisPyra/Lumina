@@ -451,7 +451,7 @@ fn load_chunithm_chart_entry(
     Ok((chart, matched_stage))
 }
 
-fn bgm_cache_dir() -> PathBuf {
+pub(super) fn bgm_cache_dir() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
         && !xdg.is_empty()
     {

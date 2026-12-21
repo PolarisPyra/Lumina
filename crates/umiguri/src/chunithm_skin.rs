@@ -448,9 +448,10 @@ pub(crate) fn draw_chunithm_tap_cap(
 
     let (stem, uvc) = match sprite_id {
         0 => ("ntt_holdend", None),
-        1 | 4 => ("ntt_slide", None),
+        1 => ("ntt_slideend", None),
         2 => ("ntt_ahtapend", None),
         3 => ("ntt_hold", None),
+        4 => ("ntt_slide", None),
         5 => ("ntt_tap", None),
         6 => ("ntt_flick", None),
         7 => ("ntt_extap", models.uvc_extap.as_deref()),
@@ -459,10 +460,10 @@ pub(crate) fn draw_chunithm_tap_cap(
 
     let svo_name = format!("{stem}_{iw:02}");
     let svo = models.get(&svo_name).or_else(|| {
-        if sprite_id == 2 {
-            models.get(&format!("ntt_holdend_{iw:02}"))
-        } else {
-            None
+        match sprite_id {
+            1 => models.get(&format!("ntt_slide_{iw:02}")),
+            2 => models.get(&format!("ntt_holdend_{iw:02}")),
+            _ => None,
         }
     });
     if let Some(svo) = svo {
@@ -599,7 +600,9 @@ pub(crate) fn draw_chunithm_air_action(
     true
 }
 
-/// Draws an authentic CHUNITHM 3D `.svo` AirCrush ladder step (`ntt_airlad_{01..16}.svo`).
+/// Draws an authentic CHUNITHM 3D `.svo` AirCrush ladder step (`ntt_airladtop_{01..16}.svo` for head,
+/// `ntt_airlad_{01..16}.svo` for interval bars).
+#[expect(clippy::too_many_arguments, reason = "3D air crush bar placement parameters")]
 pub(crate) fn draw_chunithm_air_crush_bar(
     fb: &mut Framebuffer,
     models: &ChunithmNoteModels,
@@ -607,10 +610,18 @@ pub(crate) fn draw_chunithm_air_crush_bar(
     width: f64,
     height: i32,
     pg: f64,
+    is_head: bool,
     anim_time: f32,
 ) -> bool {
     let iw = (width.round() as u32).clamp(1, 16);
-    let Some(svo) = models.get(&format!("ntt_airlad_{iw:02}")) else {
+    let svo = if is_head {
+        models
+            .get(&format!("ntt_airladtop_{iw:02}"))
+            .or_else(|| models.get(&format!("ntt_airlad_{iw:02}")))
+    } else {
+        models.get(&format!("ntt_airlad_{iw:02}"))
+    };
+    let Some(svo) = svo else {
         return false;
     };
     let cx = lane_center_x(lane, width) as f32;

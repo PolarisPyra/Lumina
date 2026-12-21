@@ -380,7 +380,7 @@ pub fn render_3d_scene_with_text(
     for &(_, idx) in &air_order {
         let note = &chart.notes[idx];
         if let PlayNoteKind::AirCrush { color, .. } = note.kind {
-            paint_air_crush_trace(fb, assets, chart, note, color, visual_time, hi_div, wall_pg, z_span);
+            paint_air_crush_trace(fb, assets, chu_pf.as_deref(), chart, note, color, visual_time, hi_div, wall_pg, z_span);
         }
     }
 
@@ -1241,8 +1241,11 @@ fn paint_ground_long_body(
         let x1_r = lane_left_x(l1 + w1) as f32;
         let v0 = (1.0 - (t0 - t_start) / total_dur).clamp(0.0, 1.0) as f32;
         let v1 = (1.0 - (t1 - t_start) / total_dur).clamp(0.0, 1.0) as f32;
-        // UMIGURI `txHoldBg`/`txSlideBg` are uncompressed DDS (V-flipped); CHUNITHM `chu_notes_*joint_v10.dds` are DXT5 (`v_dds = v_js`).
-        let (bv0, bv1) = if chu_pf.is_some() { (v0, v1) } else { (1.0 - v0, 1.0 - v1) };
+        let (bv0, bv1, bg_wrap) = if chu_pf.is_some() {
+            (pg0 as f32, pg1 as f32, (WrapMode::Clamp, WrapMode::Repeat))
+        } else {
+            (1.0 - v0, 1.0 - v1, repeat)
+        };
         let bg_quad = [
             Vertex::new([x1_l, 0.0, z1], [0.0, bv1]),
             Vertex::new([x1_r, 0.0, z1], [1.0, bv1]),
@@ -1250,8 +1253,7 @@ fn paint_ground_long_body(
             Vertex::new([x0_l, 0.0, z0], [0.0, bv0]),
         ];
 
-        // Pass 1: Smooth full-duration gradient body (`txHoldBg` / `txSlideBg`, Repeat wrap, Alpha).
-        fb.draw_quad_textured(bg_quad, bg_tex, repeat, BlendMode::Alpha, [pulse, pulse, pulse, opacity]);
+        fb.draw_quad_textured(bg_quad, bg_tex, bg_wrap, BlendMode::Alpha, [pulse, pulse, pulse, opacity]);
 
         if is_slide && active {
             let act_quad = [
@@ -1261,8 +1263,8 @@ fn paint_ground_long_body(
                 Vertex::new([x0_l, 0.0, z0], [0.0, v0]),
             ];
             if chu_pf.is_some() {
-                let eff_a = 0.42 + 0.14 * (anim_time as f32 * PI * 5.0).sin();
-                fb.draw_quad_textured(act_quad, active_tex, clamp, BlendMode::Additive, [1.0, 1.0, 1.0, eff_a]);
+                let eff_a = 0.14 + 0.05 * (anim_time as f32 * PI * 5.0).sin();
+                fb.draw_quad_textured(act_quad, active_tex, clamp, BlendMode::Alpha, [1.0, 1.0, 1.0, eff_a]);
             } else {
                 fb.draw_quad_textured(act_quad, active_tex, clamp, BlendMode::Alpha, [1.0; 4]);
             }
@@ -1872,8 +1874,12 @@ fn paint_air_long_body(
         }
     };
     let line_hw = if is_chu_line { 18.0_f32 } else { 34.0_f32 };
-    let cover_blend = if is_chu_cover { BlendMode::Additive } else { BlendMode::Alpha };
-    let eff_cover_alpha = if is_chu_cover { cover_alpha * 0.65 } else { cover_alpha };
+    let cover_blend = BlendMode::Alpha;
+    let eff_cover_alpha = if is_chu_cover {
+        if active { 0.46_f32 } else if missed { 0.0 } else { 0.24_f32 }
+    } else {
+        cover_alpha
+    };
     let clamp = (WrapMode::Clamp, WrapMode::Clamp);
     let repeat = (WrapMode::Repeat, WrapMode::Repeat);
     let clip_hi = wall_pg.min(PG_MAX);
@@ -2331,6 +2337,7 @@ fn apply_trace_miters(
 fn paint_air_crush_trace(
     fb: &mut Framebuffer,
     assets: &'static UmiguriAssets,
+    chu_pf: Option<&crate::chunithm_fs::ChunithmPlayfieldTex>,
     chart: &CompiledChart,
     note: &CompiledNote,
     color_idx: u8,
@@ -2343,10 +2350,31 @@ fn paint_air_crush_trace(
         return;
     }
     let clamp = (WrapMode::Clamp, WrapMode::Clamp);
-    let v_row = if color_idx == 34 {
-        0.968_75_f32
+    let (trace_tex, v_row) = if let Some(tex) = chu_pf.and_then(|p| p.airlad_line.as_ref()) {
+        let row: u8 = match color_idx {
+            1 => 15,
+            2 => 14,
+            3 => 13,
+            4 => 12,
+            5 => 11,
+            6 => 10,
+            7 => 9,
+            8 => 8,
+            9 => 7,
+            10 => 6,
+            11 => 5,
+            12 => 3,
+            13 => 0,
+            _ => 2,
+        };
+        (tex, (f32::from(row) + 0.5) / 16.0)
     } else {
-        (1.0 - f32::from(color_idx) / 16.0 - 0.031_25).clamp(0.0, 1.0)
+        let v = if color_idx == 34 {
+            0.968_75_f32
+        } else {
+            (1.0 - f32::from(color_idx) / 16.0 - 0.031_25).clamp(0.0, 1.0)
+        };
+        (&*assets.air_trace, v)
     };
     let hw = if color_idx == 0 { 14.0_f32 } else { 7.0_f32 };
     let clip_hi = wall_pg.min(PG_MAX);
@@ -2416,7 +2444,7 @@ fn paint_air_crush_trace(
             Vertex::new(b, [0.5, v_row]),
             Vertex::new(c, [0.5, v_row]),
         ];
-        fb.draw_tri_textured(tri, &assets.air_trace, clamp, BlendMode::Alpha, [1.0; 4]);
+        fb.draw_tri_textured(tri, trace_tex, clamp, BlendMode::Alpha, [1.0; 4]);
     }
 
     // Draw far-to-near with seamless mitered shared corner vertices.
@@ -2427,7 +2455,7 @@ fn paint_air_crush_trace(
             Vertex::new([s.p0[0] + s.off0[0], s.p0[1] + s.off0[1], s.p0[2] + s.off0[2]], [1.0, v_row]),
             Vertex::new([s.p0[0] - s.off0[0], s.p0[1] - s.off0[1], s.p0[2] - s.off0[2]], [0.0, v_row]),
         ];
-        fb.draw_quad_textured(quad, &assets.air_trace, clamp, BlendMode::Alpha, [1.0; 4]);
+        fb.draw_quad_textured(quad, trace_tex, clamp, BlendMode::Alpha, [1.0; 4]);
     }
     fb.trace_bevels_scratch = bevels;
     fb.trace_segs_scratch = segs;
@@ -2458,7 +2486,7 @@ fn paint_air_crush_boxes(
             continue;
         }
         let drew_chu = chu_models.is_some_and(|models| {
-            crate::chunithm_skin::draw_chunithm_air_crush_bar(fb, models, tk.lane, tk.width, tk.height, pg, anim_time)
+            crate::chunithm_skin::draw_chunithm_air_crush_bar(fb, models, tk.lane, tk.width, tk.height, pg, false, anim_time)
         });
         if !drew_chu {
             paint_air_crush_box(fb, assets, tk.lane, tk.width, tk.height, pg, z_span, false);
@@ -2471,7 +2499,7 @@ fn paint_air_crush_boxes(
         let pg = chart.note_progress(head.timeline, head.note_speed, visual_time, head.time, hi_div);
         if pg > PG_MIN && pg < PG_MAX && pg <= wall_pg {
             let drew_chu = chu_models.is_some_and(|models| {
-                crate::chunithm_skin::draw_chunithm_air_crush_bar(fb, models, head.lane, head.width, head.height, pg, anim_time)
+                crate::chunithm_skin::draw_chunithm_air_crush_bar(fb, models, head.lane, head.width, head.height, pg, true, anim_time)
             });
             if !drew_chu {
                 paint_air_crush_box(fb, assets, head.lane, head.width, head.height, pg, z_span, true);

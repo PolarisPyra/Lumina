@@ -325,6 +325,7 @@ pub struct ChunithmPlayfieldTex {
     pub airhold_roof: Option<GpuTexture>,
     pub airhold_line_pink: Option<GpuTexture>,
     pub airhold_roof_pink: Option<GpuTexture>,
+    pub airlad_line: Option<GpuTexture>,
     pub combo_digits: Option<GpuTexture>,
     pub combo_word: Option<GpuTexture>,
     pub chain_digits: Option<GpuTexture>,
@@ -385,6 +386,7 @@ impl ChunithmPlayfieldTex {
             airhold_roof: load_dds_texture(&dds_dir.join("ntt_ahroof.dds")),
             airhold_line_pink: load_dds_texture(&dds_dir.join("ntt_ahline_pink.dds")),
             airhold_roof_pink: load_dds_texture(&dds_dir.join("ntt_ahroof_pink.dds")),
+            airlad_line: load_dds_texture(&dds_dir.join("ntt_airlad_line.dds")),
             combo_digits: combo_scene.as_ref().and_then(|s| s.dds_by_name("number").cloned()),
             combo_word: combo_scene.as_ref().and_then(|s| s.dds_by_name("text").cloned()),
             chain_digits: chain_scene.as_ref().and_then(|s| s.dds_by_name("number").cloned()),
@@ -1139,6 +1141,103 @@ fn scan_trophies(pack: &Path, out: &mut BTreeMap<u32, TrophyEntry>) {
     }
 }
 
+/// Parses one CHUNITHM `music/music*/` directory's `Music.xml` into a [`MusicEntry`].
+#[must_use]
+pub fn parse_music_xml_dir(item_dir: &Path) -> Option<MusicEntry> {
+    let xml_path = item_dir.join("Music.xml");
+    let xml = read_xml_prefix(&xml_path, 8192)?;
+    if extract_tag(&xml, "disableFlag") == Some("true") {
+        return None;
+    }
+    let id = extract_tag(&xml, "dataName").filter(|s| !s.is_empty())?;
+    let num_id = extract_nested_tag(&xml, "name", "id")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or_else(|| parse_trailing_u32(id));
+    let title = extract_nested_tag(&xml, "name", "str")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(id)
+        .to_owned();
+    let sort_name = extract_tag(&xml, "sortName").unwrap_or(&title).to_owned();
+    let artist = extract_nested_tag(&xml, "artistName", "str").unwrap_or("").to_owned();
+    let genre = extract_tag(&xml, "genreNames")
+        .and_then(|g| extract_nested_tag(g, "StringID", "str"))
+        .unwrap_or("")
+        .to_owned();
+    let jacket_path = extract_nested_tag(&xml, "jaketFile", "path")
+        .filter(|s| !s.is_empty())
+        .map(|rel| item_dir.join(rel))
+        .filter(|p| p.is_file());
+    let cue_id = extract_nested_tag(&xml, "cueFileName", "id")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(num_id);
+    let stage_num_id = extract_nested_tag(&xml, "stageName", "id")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(1);
+    let we_tag = extract_nested_tag(&xml, "worldsEndTagName", "str")
+        .filter(|s| !s.is_empty() && *s != "Invalid")
+        .unwrap_or("")
+        .to_owned();
+
+    let mut fumens = Vec::new();
+    if let Some(fumens_block) = extract_tag(&xml, "fumens") {
+        let mut rest = fumens_block;
+        while let Some(open) = rest.find("<MusicFumenData>") {
+            let after = &rest[open + "<MusicFumenData>".len()..];
+            let Some(close) = after.find("</MusicFumenData>") else { break };
+            let block = &after[..close];
+            rest = &after[close + "</MusicFumenData>".len()..];
+            if extract_tag(block, "enable") != Some("true") {
+                continue;
+            }
+            let Some(file_rel) = extract_nested_tag(block, "file", "path").filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let c2s_path = item_dir.join(file_rel);
+            if !c2s_path.is_file() {
+                continue;
+            }
+            let diff_id = extract_nested_tag(block, "type", "id")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(3);
+            let difficulty = match diff_id {
+                0 => margrete_model::Difficulty::Basic,
+                1 => margrete_model::Difficulty::Advanced,
+                2 => margrete_model::Difficulty::Expert,
+                4 => margrete_model::Difficulty::Ultima,
+                5 => margrete_model::Difficulty::WorldsEnd,
+                _ => margrete_model::Difficulty::Master,
+            };
+            let level = extract_tag(block, "level").and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            let level_dec = extract_tag(block, "levelDecimal").and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            let chart_constant = f64::from(level) + f64::from(level_dec) / 100.0;
+            let level_text = if difficulty == margrete_model::Difficulty::WorldsEnd {
+                if we_tag.is_empty() { "WE".to_owned() } else { format!("WE {we_tag}") }
+            } else if level_dec >= 50 {
+                format!("{level}+")
+            } else {
+                level.to_string()
+            };
+            fumens.push(FumenEntry { difficulty, level_text, chart_constant, c2s_path });
+        }
+    }
+    if fumens.is_empty() {
+        return None;
+    }
+    Some(MusicEntry {
+        id: id.to_owned(),
+        num_id,
+        title,
+        sort_name,
+        artist,
+        genre,
+        jacket_path,
+        cue_id,
+        stage_num_id,
+        we_tag,
+        fumens,
+    })
+}
+
 fn scan_music(pack: &Path, out: &mut BTreeMap<u32, MusicEntry>) {
     let dir = pack.join("music");
     let Ok(rd) = std::fs::read_dir(dir) else { return };
@@ -1147,101 +1246,9 @@ fn scan_music(pack: &Path, out: &mut BTreeMap<u32, MusicEntry>) {
         if !item_dir.is_dir() {
             continue;
         }
-        let xml_path = item_dir.join("Music.xml");
-        let Some(xml) = read_xml_prefix(&xml_path, 8192) else { continue };
-        if extract_tag(&xml, "disableFlag") == Some("true") {
-            continue;
+        if let Some(music) = parse_music_xml_dir(&item_dir) {
+            out.insert(music.num_id, music);
         }
-        let Some(id) = extract_tag(&xml, "dataName").filter(|s| !s.is_empty()) else { continue };
-        let num_id = extract_nested_tag(&xml, "name", "id")
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or_else(|| parse_trailing_u32(id));
-        let title = extract_nested_tag(&xml, "name", "str")
-            .filter(|s| !s.is_empty())
-            .unwrap_or(id)
-            .to_owned();
-        let sort_name = extract_tag(&xml, "sortName").unwrap_or(&title).to_owned();
-        let artist = extract_nested_tag(&xml, "artistName", "str").unwrap_or("").to_owned();
-        let genre = extract_tag(&xml, "genreNames")
-            .and_then(|g| extract_nested_tag(g, "StringID", "str"))
-            .unwrap_or("")
-            .to_owned();
-        let jacket_path = extract_nested_tag(&xml, "jaketFile", "path")
-            .filter(|s| !s.is_empty())
-            .map(|rel| item_dir.join(rel))
-            .filter(|p| p.is_file());
-        let cue_id = extract_nested_tag(&xml, "cueFileName", "id")
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(num_id);
-        let stage_num_id = extract_nested_tag(&xml, "stageName", "id")
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(1);
-        let we_tag = extract_nested_tag(&xml, "worldsEndTagName", "str")
-            .filter(|s| !s.is_empty() && *s != "Invalid")
-            .unwrap_or("")
-            .to_owned();
-
-        let mut fumens = Vec::new();
-        if let Some(fumens_block) = extract_tag(&xml, "fumens") {
-            let mut rest = fumens_block;
-            while let Some(open) = rest.find("<MusicFumenData>") {
-                let after = &rest[open + "<MusicFumenData>".len()..];
-                let Some(close) = after.find("</MusicFumenData>") else { break };
-                let block = &after[..close];
-                rest = &after[close + "</MusicFumenData>".len()..];
-                if extract_tag(block, "enable") != Some("true") {
-                    continue;
-                }
-                let Some(file_rel) = extract_nested_tag(block, "file", "path").filter(|s| !s.is_empty()) else {
-                    continue;
-                };
-                let c2s_path = item_dir.join(file_rel);
-                if !c2s_path.is_file() {
-                    continue;
-                }
-                let diff_id = extract_nested_tag(block, "type", "id")
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .unwrap_or(3);
-                let difficulty = match diff_id {
-                    0 => margrete_model::Difficulty::Basic,
-                    1 => margrete_model::Difficulty::Advanced,
-                    2 => margrete_model::Difficulty::Expert,
-                    4 => margrete_model::Difficulty::Ultima,
-                    5 => margrete_model::Difficulty::WorldsEnd,
-                    _ => margrete_model::Difficulty::Master,
-                };
-                let level = extract_tag(block, "level").and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
-                let level_dec = extract_tag(block, "levelDecimal").and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
-                let chart_constant = f64::from(level) + f64::from(level_dec) / 100.0;
-                let level_text = if difficulty == margrete_model::Difficulty::WorldsEnd {
-                    if we_tag.is_empty() { "WE".to_owned() } else { format!("WE {we_tag}") }
-                } else if level_dec >= 50 {
-                    format!("{level}+")
-                } else {
-                    level.to_string()
-                };
-                fumens.push(FumenEntry { difficulty, level_text, chart_constant, c2s_path });
-            }
-        }
-        if fumens.is_empty() {
-            continue;
-        }
-        out.insert(
-            num_id,
-            MusicEntry {
-                id: id.to_owned(),
-                num_id,
-                title,
-                sort_name,
-                artist,
-                genre,
-                jacket_path,
-                cue_id,
-                stage_num_id,
-                we_tag,
-                fumens,
-            },
-        );
     }
 }
 

@@ -514,8 +514,14 @@ impl Workspace {
         }
         match Document::open(path) {
             Ok(doc) => {
+                let bgm = doc.bgm_path().map(Path::to_path_buf);
                 let status = format!("Opened {}", doc.title()).into();
                 self.replace(doc, status, cx);
+                if let Some(bgm_path) = bgm
+                    && self.engine().load_music(Some(&bgm_path)).is_some()
+                {
+                    self.music = Some(bgm_path);
+                }
             }
             Err(message) => self.say(message, cx),
         }

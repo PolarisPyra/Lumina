@@ -31,6 +31,8 @@ pub(crate) struct Document {
     chart: Chart,
     scene: Rc<Scene>,
     path: Option<PathBuf>,
+    bgm_path: Option<PathBuf>,
+    display_title: Option<String>,
     format: Format,
     undo: Vec<Chart>,
     redo: Vec<Chart>,
@@ -52,20 +54,26 @@ impl Document {
         let bytes = std::fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
         let not_level = |e: &dyn std::fmt::Display| format!("{} is not a level: {e}", path.display());
         if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("scp")) || bytes.starts_with(b"PK\x03\x04") {
-            let level_bytes = extract_scp_level_data(&bytes)
+            let scp = extract_scp_package(&bytes)
                 .ok_or_else(|| format!("{} contains no Sonolus level data", path.display()))?;
-            if level_bytes.starts_with(&[0x1f, 0x8b]) {
-                let package = Package::<NextSekai>::read(level_bytes, GZIP_LIMIT).map_err(|e| not_level(&e))?;
-                return Ok(Self::from_chart(package.level().clone(), None));
-            }
-            let text = String::from_utf8(level_bytes).map_err(|e| not_level(&e))?;
-            let chart = Chart::parse(&text).map_err(|e| not_level(&e))?;
-            return Ok(Self::from_chart(chart, None));
+            let chart = if scp.level_data.starts_with(&[0x1f, 0x8b]) {
+                let package = Package::<NextSekai>::read(scp.level_data, GZIP_LIMIT).map_err(|e| not_level(&e))?;
+                package.level().clone()
+            } else {
+                let text = String::from_utf8(scp.level_data).map_err(|e| not_level(&e))?;
+                Chart::parse(&text).map_err(|e| not_level(&e))?
+            };
+            let mut doc = Self::from_chart(chart, None);
+            doc.display_title = scp.display_title;
+            doc.bgm_path = scp.bgm_bytes.and_then(|audio| cache_scp_bgm(path, &audio));
+            return Ok(doc);
         }
+        let sibling_bgm = find_sibling_bgm(path);
         if bytes.starts_with(&[0x1f, 0x8b]) {
             let package = Package::<NextSekai>::read(bytes, GZIP_LIMIT).map_err(|e| not_level(&e))?;
             let mut doc = Self::from_chart(package.level().clone(), Some(path.to_owned()));
             doc.format = Format::Gzip;
+            doc.bgm_path = sibling_bgm;
             return Ok(doc);
         }
         let text = String::from_utf8(bytes).map_err(|e| not_level(&e))?;
@@ -73,15 +81,30 @@ impl Document {
             || text.trim_start().contains("\"usc\""))
             && let Ok(chart) = parse_usc_to_sekai(&text)
         {
-            return Ok(Self::from_chart(chart, None));
+            let mut doc = Self::from_chart(chart, None);
+            doc.bgm_path = sibling_bgm;
+            doc.display_title = path.file_stem().map(|s| s.to_string_lossy().into_owned());
+            return Ok(doc);
         }
         let chart = Chart::parse(&text).map_err(|e| not_level(&e))?;
-        Ok(Self::from_chart(chart, Some(path.to_owned())))
+        let mut doc = Self::from_chart(chart, Some(path.to_owned()));
+        doc.bgm_path = sibling_bgm;
+        Ok(doc)
     }
 
     fn from_chart(chart: Chart, path: Option<PathBuf>) -> Self {
         let scene = Rc::new(Scene::new(&chart));
-        Self { chart, scene, path, format: Format::Json, undo: Vec::new(), redo: Vec::new(), dirty: false }
+        Self {
+            chart,
+            scene,
+            path,
+            bgm_path: None,
+            display_title: None,
+            format: Format::Json,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            dirty: false,
+        }
     }
 
     /// Writes the level to `path`, regenerating derived entities, and makes it the document's path.
@@ -128,8 +151,18 @@ impl Document {
         self.dirty
     }
 
-    /// The file name, or "Untitled".
+    /// Audio file discovered alongside the level or extracted from a `.scp` package.
+    pub(crate) fn bgm_path(&self) -> Option<&Path> {
+        self.bgm_path.as_deref()
+    }
+
+    /// The display title, file name, or "Untitled".
     pub(crate) fn title(&self) -> String {
+        if let Some(title) = &self.display_title
+            && !title.is_empty()
+        {
+            return title.clone();
+        }
         self.path
             .as_deref()
             .and_then(Path::file_name)
@@ -190,10 +223,111 @@ impl Document {
     }
 }
 
-/// Extracts the first Sonolus level data entry (`sonolus/levels/*/data` or `LevelData`) from a
-/// `.scp` (Sonolus Collection Package ZIP) archive using `flate2`. Supports both local file
-/// headers and Central Directory (`PK\x01\x02`) records for streaming-created ZIPs.
-fn extract_scp_level_data(zip: &[u8]) -> Option<Vec<u8>> {
+struct ScpContents {
+    level_data: Vec<u8>,
+    bgm_bytes: Option<Vec<u8>>,
+    display_title: Option<String>,
+}
+
+fn find_sibling_bgm(path: &Path) -> Option<PathBuf> {
+    let dir = path.parent()?;
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let exts = ["wav", "ogg", "mp3", "flac", "m4a"];
+    let entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x)))
+        })
+        .collect();
+    if let Some(hit) = entries.iter().find(|p| {
+        p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case(stem))
+    }) {
+        return Some(hit.clone());
+    }
+    for name in ["bgm", "music", "audio", "song"] {
+        if let Some(hit) = entries.iter().find(|p| {
+            p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case(name))
+        }) {
+            return Some(hit.clone());
+        }
+    }
+    if entries.len() == 1 {
+        return entries.into_iter().next();
+    }
+    None
+}
+
+fn cache_scp_bgm(scp_path: &Path, audio: &[u8]) -> Option<PathBuf> {
+    if audio.len() < 16 {
+        return None;
+    }
+    let ext = if audio.starts_with(b"OggS") {
+        "ogg"
+    } else if audio.starts_with(b"RIFF") {
+        "wav"
+    } else if audio.starts_with(b"fLaC") {
+        "flac"
+    } else {
+        "mp3"
+    };
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in scp_path.as_os_str().as_encoded_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash ^= audio.len() as u64;
+    hash = hash.wrapping_mul(0x0100_0000_01b3);
+    let cache_dir = if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+        && !xdg.is_empty()
+    {
+        PathBuf::from(xdg).join("lumina/bgm")
+    } else if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        PathBuf::from(home).join(".cache/lumina/bgm")
+    } else {
+        PathBuf::from(".cache/lumina/bgm")
+    };
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let out = cache_dir.join(format!("scp_{hash:016x}.{ext}"));
+    if !out.is_file() {
+        std::fs::write(&out, audio).ok()?;
+    }
+    Some(out)
+}
+
+fn parse_scp_meta_title(raw: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let val: serde_json::Value = serde_json::from_str(text).ok()?;
+    let item = val
+        .get("item")
+        .or_else(|| val.get("items").and_then(|a| a.get(0)))
+        .unwrap_or(&val);
+    let title = item.get("title").and_then(|v| v.as_str()).filter(|s| !s.is_empty())?;
+    let artists = item.get("artists").and_then(|v| v.as_str()).unwrap_or("");
+    let rating = item.get("rating").and_then(serde_json::Value::as_i64);
+    let mut out = title.to_owned();
+    if !artists.is_empty() {
+        out.push_str(" — ");
+        out.push_str(artists);
+    }
+    if let Some(r) = rating {
+        use std::fmt::Write as _;
+        let _ = write!(out, " (Lv.{r})");
+    }
+    Some(out)
+}
+
+/// Extracts Sonolus level data, optional BGM audio, and optional metadata title from a `.scp`
+/// (Sonolus Collection Package ZIP) archive using `flate2`. Supports both Central Directory
+/// (`PK\x01\x02`) and local file header (`PK\x03\x04`) records.
+#[expect(clippy::too_many_lines, reason = "parses both Central Directory and local ZIP headers for level data, bgm, and metadata")]
+fn extract_scp_package(zip: &[u8]) -> Option<ScpContents> {
     use std::io::Read as _;
 
     let decode_entry = |method: u16, raw: &[u8]| -> Option<Vec<u8>> {
@@ -207,20 +341,46 @@ fn extract_scp_level_data(zip: &[u8]) -> Option<Vec<u8>> {
         }
     };
 
-    let is_level_name = |name: &str| {
+    let mut level_data: Option<Vec<u8>> = None;
+    let mut fallback_data: Option<Vec<u8>> = None;
+    let mut bgm_bytes: Option<Vec<u8>> = None;
+    let mut display_title: Option<String> = None;
+
+    let mut visit = |name: &str, buf: Vec<u8>| {
         let lower = name.to_ascii_lowercase();
-        (lower.contains("/levels/") && lower.ends_with("/data"))
-            || lower.ends_with("leveldata")
+        if lower.contains("/levels/") && lower.ends_with("/data") {
+            if level_data.is_none() {
+                level_data = Some(buf);
+            }
+        } else if lower.contains("/levels/") && (lower.ends_with("/bgm") || lower.contains("/bgm.")) {
+            if bgm_bytes.is_none() {
+                bgm_bytes = Some(buf);
+            }
+        } else if (lower.ends_with("/levels/list")
+            || (lower.contains("/levels/") && lower.ends_with("/item"))
+            || (lower.contains("/levels/")
+                && std::path::Path::new(&lower)
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("json"))))
+            && display_title.is_none()
+            && let Some(t) = parse_scp_meta_title(&buf)
+        {
+            display_title = Some(t);
+        } else if (lower.ends_with("leveldata")
             || std::path::Path::new(&lower)
                 .extension()
-                .is_some_and(|e| e == "json" || e == "gz")
+                .is_some_and(|e| e == "json" || e == "gz"))
+            && fallback_data.is_none()
+        {
+            fallback_data = Some(buf);
+        }
     };
 
-    // Prefer Central Directory (`PK\x01\x02`) so streaming ZIPs with data descriptors work too.
-    let mut fallback: Option<Vec<u8>> = None;
+    let mut saw_cd = false;
     let mut i = 0usize;
     while i + 46 <= zip.len() {
         if &zip[i..i + 4] == b"PK\x01\x02" {
+            saw_cd = true;
             let method = u16::from_le_bytes([zip[i + 10], zip[i + 11]]);
             let comp_sz = u32::from_le_bytes([zip[i + 20], zip[i + 21], zip[i + 22], zip[i + 23]]) as usize;
             let name_len = u16::from_le_bytes([zip[i + 28], zip[i + 29]]) as usize;
@@ -232,7 +392,7 @@ fn extract_scp_level_data(zip: &[u8]) -> Option<Vec<u8>> {
                 break;
             }
             let name = std::str::from_utf8(&zip[i + 46..i + 46 + name_len]).unwrap_or("");
-            if is_level_name(name) && local_off + 30 <= zip.len() && &zip[local_off..local_off + 4] == b"PK\x03\x04" {
+            if local_off + 30 <= zip.len() && &zip[local_off..local_off + 4] == b"PK\x03\x04" {
                 let l_name_len = u16::from_le_bytes([zip[local_off + 26], zip[local_off + 27]]) as usize;
                 let l_extra_len = u16::from_le_bytes([zip[local_off + 28], zip[local_off + 29]]) as usize;
                 if let Some(data_start) = (local_off + 30).checked_add(l_name_len).and_then(|v| v.checked_add(l_extra_len))
@@ -240,12 +400,7 @@ fn extract_scp_level_data(zip: &[u8]) -> Option<Vec<u8>> {
                     && data_end <= zip.len()
                     && let Some(buf) = decode_entry(method, &zip[data_start..data_end])
                 {
-                    if name.contains("/levels/") && name.ends_with("/data") {
-                        return Some(buf);
-                    }
-                    if fallback.is_none() {
-                        fallback = Some(buf);
-                    }
+                    visit(name, buf);
                 }
             }
             i = next;
@@ -253,37 +408,34 @@ fn extract_scp_level_data(zip: &[u8]) -> Option<Vec<u8>> {
             i += 1;
         }
     }
-    if fallback.is_some() {
-        return fallback;
+
+    if !saw_cd {
+        let mut pos = 0usize;
+        while pos + 30 <= zip.len() && &zip[pos..pos + 4] == b"PK\x03\x04" {
+            let method = u16::from_le_bytes([zip[pos + 8], zip[pos + 9]]);
+            let comp_sz = u32::from_le_bytes([zip[pos + 18], zip[pos + 19], zip[pos + 20], zip[pos + 21]]) as usize;
+            let name_len = u16::from_le_bytes([zip[pos + 26], zip[pos + 27]]) as usize;
+            let extra_len = u16::from_le_bytes([zip[pos + 28], zip[pos + 29]]) as usize;
+            let name_start = pos + 30;
+            let Some(data_start) = name_start.checked_add(name_len).and_then(|v| v.checked_add(extra_len)) else {
+                break;
+            };
+            let Some(data_end) = data_start.checked_add(comp_sz) else {
+                break;
+            };
+            if data_end > zip.len() {
+                break;
+            }
+            let name = std::str::from_utf8(&zip[name_start..name_start + name_len]).unwrap_or("");
+            if let Some(buf) = decode_entry(method, &zip[data_start..data_end]) {
+                visit(name, buf);
+            }
+            pos = data_end;
+        }
     }
 
-    // Fallback: sequential local file headers (`PK\x03\x04`) when no Central Directory is present.
-    let mut pos = 0usize;
-    while pos + 30 <= zip.len() && &zip[pos..pos + 4] == b"PK\x03\x04" {
-        let method = u16::from_le_bytes([zip[pos + 8], zip[pos + 9]]);
-        let comp_sz = u32::from_le_bytes([zip[pos + 18], zip[pos + 19], zip[pos + 20], zip[pos + 21]]) as usize;
-        let name_len = u16::from_le_bytes([zip[pos + 26], zip[pos + 27]]) as usize;
-        let extra_len = u16::from_le_bytes([zip[pos + 28], zip[pos + 29]]) as usize;
-        let name_start = pos + 30;
-        let data_start = name_start.checked_add(name_len)?.checked_add(extra_len)?;
-        let data_end = data_start.checked_add(comp_sz)?;
-        if data_end > zip.len() {
-            break;
-        }
-        let name = std::str::from_utf8(&zip[name_start..name_start + name_len]).unwrap_or("");
-        if is_level_name(name)
-            && let Some(buf) = decode_entry(method, &zip[data_start..data_end])
-        {
-            if name.contains("/levels/") && name.ends_with("/data") {
-                return Some(buf);
-            }
-            if fallback.is_none() {
-                fallback = Some(buf);
-            }
-        }
-        pos = data_end;
-    }
-    fallback
+    let level_data = level_data.or(fallback_data)?;
+    Some(ScpContents { level_data, bgm_bytes, display_title })
 }
 
 /// Converts a Universal Sekai Chart (`.usc`) JSON document into a Next-SEKAI Sonolus [`Chart`].

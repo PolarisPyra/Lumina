@@ -1329,7 +1329,18 @@ impl Shell {
     /// The document's file becomes the first recent file. Tells whether the chart was read.
     fn load(&mut self, path: &Path) -> bool {
         match read_chart(path) {
-            Ok((chart, imported)) => {
+            Ok((mut chart, imported)) => {
+                let matched_stage = hydrate_chart_assets(
+                    &mut chart,
+                    path,
+                    imported,
+                    &self.settings.umiguri.chunithm_data_dir,
+                );
+                if let Some(stage_id) = matched_stage
+                    && self.settings.umiguri.stage_id != stage_id
+                {
+                    self.settings.umiguri.stage_id = stage_id;
+                }
                 self.show(chart, (!imported).then(|| path.to_path_buf()));
                 if !imported {
                     self.add_recent_file(path);
@@ -1724,6 +1735,7 @@ impl Shell {
             let read = this.load(path);
             if read {
                 this.set_game(Game::Chunithm, window, cx);
+                this.load_waveform(cx);
             }
             cx.notify();
             read
@@ -5877,6 +5889,177 @@ fn read_chart(path: &Path) -> Result<(Chart, bool), FormatError> {
     }
 }
 
+const AUDIO_EXTENSIONS: &[&str] = &["wav", "ogg", "mp3", "flac", "m4a"];
+const JACKET_EXTENSIONS: &[&str] = &["dds", "png", "jpg", "jpeg", "webp"];
+
+fn find_sibling_asset(dir: &Path, stem: &str, preferred: &[&str], exts: &[&str]) -> Option<PathBuf> {
+    let entries: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x)))
+        })
+        .collect();
+    if entries.is_empty() {
+        return None;
+    }
+    if !stem.is_empty()
+        && let Some(hit) = entries.iter().find(|p| {
+            p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case(stem))
+        })
+    {
+        return Some(hit.clone());
+    }
+    for name in preferred {
+        if let Some(hit) = entries.iter().find(|p| {
+            p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case(name))
+        }) {
+            return Some(hit.clone());
+        }
+    }
+    if entries.len() == 1 {
+        return entries.into_iter().next();
+    }
+    None
+}
+
+/// Hydrates an opened or imported chart with full metadata, audio (`bgm_file`), jacket art, and
+/// matching CHUNITHM stage (when a sibling `Music.xml` is present alongside a `.c2s` file).
+///
+/// For imported charts (which open untitled with `self.path = None`), relative `#WAVE`/`#JACKET`
+/// paths are resolved to absolute paths so playback and HUD jacket rendering work immediately.
+#[expect(clippy::too_many_lines, reason = "hydrates Music.xml, sibling audio/jacket, and ID3 tags in one pass")]
+fn hydrate_chart_assets(
+    chart: &mut Chart,
+    path: &Path,
+    imported: bool,
+    chunithm_data_dir: &str,
+) -> Option<String> {
+    let dir = path.parent();
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let mut matched_stage = None;
+
+    let title_missing = |t: &str| {
+        let s = t.trim();
+        s.is_empty() || s.eq_ignore_ascii_case("untitled")
+    };
+
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("c2s"))
+        && let Some(folder) = dir
+        && let Some(song) = umiguri::chunithm_fs::parse_music_xml_dir(folder)
+    {
+        if title_missing(&chart.meta.title) {
+            chart.meta.title.clone_from(&song.title);
+        }
+        if chart.meta.sort_key.is_empty() {
+            chart.meta.sort_key.clone_from(&song.sort_name);
+        }
+        if chart.meta.artist.is_empty() {
+            chart.meta.artist.clone_from(&song.artist);
+        }
+        if chart.meta.genre.is_empty() {
+            chart.meta.genre.clone_from(&song.genre);
+        }
+        if chart.meta.song_id.is_empty() {
+            chart.meta.song_id = format!("{:04}", song.num_id);
+        }
+        if chart.meta.we_attribute.is_empty() {
+            chart.meta.we_attribute.clone_from(&song.we_tag);
+        }
+        if let Some(fumen) = song
+            .fumens
+            .iter()
+            .find(|f| f.c2s_path.file_name() == path.file_name())
+            .or_else(|| song.fumens.first())
+        {
+            chart.meta.difficulty = fumen.difficulty;
+            chart.meta.play_level.clone_from(&fumen.level_text);
+            chart.meta.chart_constant = fumen.chart_constant;
+        }
+        if chart.meta.jacket.is_empty()
+            && let Some(jacket) = &song.jacket_path
+        {
+            chart.meta.jacket = jacket.to_string_lossy().into_owned();
+        }
+        matched_stage = umiguri::chunithm_fs::catalog_for_dir(chunithm_data_dir)
+            .and_then(|catalog| catalog.find_stage_by_num_id(song.stage_num_id).map(|s| s.id.clone()));
+        if chart.meta.bgm_file.is_empty()
+            && let Some(roots) = umiguri::chunithm_fs::resolve_chunithm_roots(Path::new(chunithm_data_dir))
+            && let Some(awb) = umiguri::chunithm_fs::resolve_cue_awb(&roots, song.cue_id)
+            && let Some(wav) = umiguri::chunithm_fs::decode_chunithm_bgm_to_wav(&awb, &chart_browser_dialog::bgm_cache_dir())
+        {
+            chart.meta.bgm_file = wav.to_string_lossy().into_owned();
+        }
+    }
+
+    if let Some(folder) = dir {
+        let resolved_bgm = if chart.meta.bgm_file.is_empty() {
+            find_sibling_asset(folder, stem, &["bgm", "music", "audio", "song"], AUDIO_EXTENSIONS)
+        } else {
+            let p = Path::new(&chart.meta.bgm_file);
+            if p.is_absolute() {
+                p.is_file().then(|| p.to_path_buf())
+            } else {
+                let candidate = folder.join(p);
+                if candidate.is_file() {
+                    Some(candidate)
+                } else {
+                    find_sibling_asset(folder, stem, &["bgm", "music", "audio", "song"], AUDIO_EXTENSIONS)
+                }
+            }
+        };
+        if let Some(audio) = resolved_bgm {
+            if imported || chart.meta.bgm_file.is_empty() {
+                chart.meta.bgm_file = audio.to_string_lossy().into_owned();
+            }
+            if title_missing(&chart.meta.title) || chart.meta.artist.is_empty() {
+                let tags = margrete_audio::read_tags(&audio);
+                if title_missing(&chart.meta.title)
+                    && let Some(title) = tags.title
+                {
+                    chart.meta.title = title;
+                }
+                if chart.meta.artist.is_empty()
+                    && let Some(artist) = tags.artist
+                {
+                    chart.meta.artist = artist;
+                }
+            }
+        }
+
+        let resolved_jacket = if chart.meta.jacket.is_empty() {
+            find_sibling_asset(folder, stem, &["jacket", "cover", "bg", "art"], JACKET_EXTENSIONS)
+        } else {
+            let p = Path::new(&chart.meta.jacket);
+            if p.is_absolute() {
+                p.is_file().then(|| p.to_path_buf())
+            } else {
+                let candidate = folder.join(p);
+                if candidate.is_file() {
+                    Some(candidate)
+                } else {
+                    find_sibling_asset(folder, stem, &["jacket", "cover", "bg", "art"], JACKET_EXTENSIONS)
+                }
+            }
+        };
+        if let Some(jacket) = resolved_jacket
+            && (imported || chart.meta.jacket.is_empty())
+        {
+            chart.meta.jacket = jacket.to_string_lossy().into_owned();
+        }
+    }
+
+    if title_missing(&chart.meta.title) && !stem.is_empty() {
+        stem.clone_into(&mut chart.meta.title);
+    }
+
+    matched_stage
+}
+
 /// Adds the `(lane, tick)` of the begin and end of every `SLIDE` and `AIR-SLIDE` among `notes`
 /// and their children, except those in `hidden`, to `ends`.
 fn slide_ends(notes: &[Note], hidden: &[ObjectId], ends: &mut Vec<(i32, i32)>) {
@@ -6580,5 +6763,82 @@ mod tests {
             assert!(has_extension(Path::new(&p), ImportFormat::Umiguri.extensions()), "Umiguri should accept {p}");
         }
         assert!(!has_extension(Path::new("chart.scp"), ImportFormat::Umiguri.extensions()));
+    }
+
+    #[test]
+    fn hydrate_chart_assets_loads_metadata_audio_and_dds_jacket() {
+        use super::{hydrate_chart_assets, read_chart};
+        use crate::shell::panes::decode_jacket_texture;
+
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../target/test_hydrate_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let dds_path = dir.join("jacket.dds");
+        let dds_bytes = include_bytes!("../../umiguri/assets/textures/txSlideBg.dds");
+        std::fs::write(&dds_path, dds_bytes).unwrap();
+        let decoded = decode_jacket_texture(&dds_path).expect("decode .dds jacket");
+        assert!(decoded.width > 0 && decoded.height > 0);
+
+        let bgm_path = dir.join("bgm.wav");
+        std::fs::write(&bgm_path, b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x44\xac\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00data\x00\x00\x00\x00").unwrap();
+
+        let c2s_path = dir.join("0001_03.c2s");
+        std::fs::write(
+            &c2s_path,
+            "VERSION\t1.13.00\t1.13.00\nBPM_DEF\t150.000\t150.000\t150.000\t150.000\nMET_DEF\t4\t4\nBPM\t0\t0\t150.000\nTAP\t1\t0\t4\t4\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("Music.xml"),
+            r"<MusicData>
+                <dataName>music0001</dataName>
+                <name><id>1</id><str>Test Song</str></name>
+                <sortName>TESTSONG</sortName>
+                <artistName><id>1</id><str>Test Artist</str></artistName>
+                <genreNames><list><StringID><id>0</id><str>ORIGINAL</str></StringID></list></genreNames>
+                <jaketFile><path>jacket.dds</path></jaketFile>
+                <stageName><id>12</id><str>Stage</str></stageName>
+                <cueFileName><id>1</id><str>music0001</str></cueFileName>
+                <fumens>
+                    <MusicFumenData>
+                        <type><id>3</id><str>MASTER</str></type>
+                        <enable>true</enable>
+                        <file><path>0001_03.c2s</path></file>
+                        <level>14</level>
+                        <levelDecimal>60</levelDecimal>
+                    </MusicFumenData>
+                </fumens>
+            </MusicData>",
+        )
+        .unwrap();
+
+        let (mut c2s_chart, imported) = read_chart(&c2s_path).expect("read .c2s");
+        assert!(imported);
+        hydrate_chart_assets(&mut c2s_chart, &c2s_path, imported, "");
+        assert_eq!(c2s_chart.meta.title, "Test Song");
+        assert_eq!(c2s_chart.meta.artist, "Test Artist");
+        assert_eq!(c2s_chart.meta.play_level, "14+");
+        assert_eq!(c2s_chart.meta.difficulty, margrete_model::Difficulty::Master);
+        assert_eq!(std::path::Path::new(&c2s_chart.meta.jacket), dds_path);
+        assert_eq!(std::path::Path::new(&c2s_chart.meta.bgm_file), bgm_path);
+
+        let sus_path = dir.join("custom.sus");
+        std::fs::write(
+            &sus_path,
+            "#TITLE \"SUS Track\"\n#ARTIST \"SUS Artist\"\n#PLAYLEVEL 13+\n#WAVE \"bgm.wav\"\n#JACKET \"jacket.dds\"\n#BPM01: 120\n#00008: 01\n#00114: 14\n",
+        )
+        .unwrap();
+        let (mut sus_chart, imported) = read_chart(&sus_path).expect("read .sus");
+        assert!(imported);
+        hydrate_chart_assets(&mut sus_chart, &sus_path, imported, "");
+        assert_eq!(sus_chart.meta.title, "SUS Track");
+        assert_eq!(sus_chart.meta.artist, "SUS Artist");
+        assert_eq!(sus_chart.meta.play_level, "13+");
+        assert_eq!(std::path::Path::new(&sus_chart.meta.bgm_file), bgm_path);
+        assert_eq!(std::path::Path::new(&sus_chart.meta.jacket), dds_path);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -190,6 +190,26 @@ fn resolve_jacket_path(chart_path: Option<&Path>, jacket: &str) -> Option<PathBu
     }
 }
 
+/// Decodes a jacket image (`.dds` DXT1/DXT5/RGBA or standard `.png`/`.jpg`/`.webp`/`.bmp`)
+/// into a [`umiguri::Texture`] suitable for the gameplay HUD.
+pub(super) fn decode_jacket_texture(path: &Path) -> Option<Arc<umiguri::Texture>> {
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dds")) {
+        let bytes = fs::read(path).ok()?;
+        umiguri::Texture::dds_dimensions(&bytes)?;
+        return Some(Arc::new(umiguri::Texture::from_dds_2d(&bytes)));
+    }
+    if let Ok(img) = image::open(path) {
+        let thumb = if img.width() > 256 || img.height() > 256 { img.thumbnail(256, 256) } else { img };
+        let rgba = thumb.into_rgba8();
+        return Some(Arc::new(umiguri::Texture::from_rgba_2d(rgba.width(), rgba.height(), rgba.into_raw())));
+    }
+    let bytes = fs::read(path).ok()?;
+    if bytes.starts_with(b"DDS ") && umiguri::Texture::dds_dimensions(&bytes).is_some() {
+        return Some(Arc::new(umiguri::Texture::from_dds_2d(&bytes)));
+    }
+    None
+}
+
 /// Content/metadata fingerprint for a jacket file on disk (`0` when absent or unreadable).
 fn jacket_file_key(resolved: Option<&Path>) -> u64 {
     let Some(path) = resolved else { return 0 };
@@ -330,14 +350,7 @@ impl UmiguriPane {
             return;
         }
         self.jacket_key = key;
-        let decoded = resolved.as_deref().filter(|_| key != 0).and_then(|path| {
-            image::open(path).ok().map(|img| {
-                // HUD displays the jacket at <= 116x116 virtual px; cap to 256x256 with no mip chain.
-                let thumb = if img.width() > 256 || img.height() > 256 { img.thumbnail(256, 256) } else { img };
-                let rgba = thumb.into_rgba8();
-                Arc::new(umiguri::Texture::from_rgba_2d(rgba.width(), rgba.height(), rgba.into_raw()))
-            })
-        });
+        let decoded = resolved.as_deref().filter(|_| key != 0).and_then(decode_jacket_texture);
         if let Some(tex) = decoded {
             self.cache.set_jacket(Some(tex), key);
         } else {
