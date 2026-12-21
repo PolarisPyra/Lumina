@@ -1030,7 +1030,7 @@ pub(crate) fn paint_chunithm_hud(
             || engine.last_gauge_stock_age < 0.5
             || engine.clear_reached_age.is_some_and(|a| a < 1.6)
             || engine.last_skill_age.is_some_and(|a| a < 1.3)
-            || engine.song_finish_age.is_some_and(|a| a < 6.5)
+            || engine.song_finish_age.is_some_and(|a| settings.show_result_overlay || a < 6.5)
             || (engine.playing && engine.current_time < 0.0 && engine.current_time >= -2.3);
         if has_live_anim {
             anim_tick.hash(&mut h);

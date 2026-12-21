@@ -188,8 +188,12 @@ pub fn render_3d_scene_with_text(
                 crate::chunithm_skin::paint_chunithm_field_static(fb, st, settings, st_time, fever);
                 fb.capture_static_field(stage_key);
             }
-            fb.blit_static_sky();
-            if engine.song_finish_age.is_some_and(|a| settings.show_result_overlay && a >= 2.5) {
+            let phase1_dur = f64::from(crate::surfride::hud::result_phase1_duration(
+                engine.summary.is_all_justice(),
+                engine.summary.is_full_combo(),
+            ));
+            if engine.song_finish_age.is_some_and(|a| settings.show_result_overlay && a >= phase1_dur) {
+                fb.clear_transparent();
                 let jacket_clone = fb.custom_jacket.clone();
                 let track_num = fb.track_number;
                 return crate::chunithm_skin::paint_chunithm_hud(
@@ -203,6 +207,7 @@ pub fn render_3d_scene_with_text(
                 )
                 .unwrap_or_default();
             }
+            fb.blit_static_sky();
             if let Some(vfx) = chu_vfx.as_deref() {
                 for f in &engine.flashes {
                     match f.kind {
