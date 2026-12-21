@@ -69,6 +69,7 @@ pub struct SurfRideOverrides<'a> {
     pub numbers: HashMap<String, NumberOverride>,
     pub texts: HashMap<String, String>,
     pub ref_anims: HashMap<String, (String, f32)>,
+    pub ref_overlay_anims: HashMap<String, (String, f32)>,
     pub pos_offset: HashMap<String, [f32; 2]>,
     /// Optional per-reference-cast scoped overrides (keyed by parent `CRFD` cast name).
     pub scoped_visible: HashMap<(String, String), bool>,
@@ -82,6 +83,16 @@ pub struct SurfRideOverrides<'a> {
 pub trait SurfRideTextureResolver {
     fn resolve_texture(&self, name: &str) -> Option<&GpuTexture>;
     fn resolve_project(&self, scene_name: &str) -> Option<&SrdProject>;
+    fn resolve_masked_crop(
+        &self,
+        _tex0: &str,
+        _crop0: [f32; 4],
+        _tex1: &str,
+        _crop1: [f32; 4],
+        _additive: bool,
+    ) -> Option<&GpuTexture> {
+        None
+    }
 }
 
 /// 2D affine matrix `[[a, c, tx], [b, d, ty]]` mapping local `(x, y)` to scene `(X, Y)`.
@@ -121,11 +132,12 @@ impl Mat2D {
 /// Evaluated local cast state for a single frame (after applying animation tracks + overrides).
 #[derive(Debug, Clone)]
 struct EvalCast {
-    pos: [f32; 2],
-    rot_z: f32,
-    scale: [f32; 2],
+    pos: [f32; 3],
+    rot: [f32; 3],
+    scale: [f32; 3],
     visible: bool,
     color: [f32; 4],
+    illum_color: [f32; 4],
     width_override: Option<f32>,
     height_override: Option<f32>,
     crop_idx0: Option<i32>,
@@ -231,6 +243,7 @@ pub fn render_layer(
         layer,
         anim,
         frame,
+        None,
         root_mat,
         [1.0; 4],
         None,
@@ -241,6 +254,52 @@ pub fn render_layer(
     );
 }
 
+fn apply_anim_tracks(evals: &mut [EvalCast], anim: &SrdAnimation, frame: f32) {
+    for mot in &anim.motions {
+        let Ok(ci) = usize::try_from(mot.cast_idx) else { continue };
+        let Some(ev) = evals.get_mut(ci) else { continue };
+        let mut alpha_override: Option<f32> = None;
+        let mut illum_alpha_override: Option<f32> = None;
+        for trk in &mot.tracks {
+            let Some(val) = eval_track(trk, frame) else { continue };
+            match (trk.kind, val) {
+                (SrdTrackKind::PosX, SrdKeyValue::Float(v)) => ev.pos[0] = v,
+                (SrdTrackKind::PosY, SrdKeyValue::Float(v)) => ev.pos[1] = v,
+                (SrdTrackKind::PosZ, SrdKeyValue::Float(v)) => ev.pos[2] = v,
+                (SrdTrackKind::RotX, SrdKeyValue::Float(v)) => ev.rot[0] = v,
+                (SrdTrackKind::RotY, SrdKeyValue::Float(v)) => ev.rot[1] = v,
+                (SrdTrackKind::RotZ, SrdKeyValue::Float(v)) => ev.rot[2] = v,
+                (SrdTrackKind::ScaleX, SrdKeyValue::Float(v)) => ev.scale[0] = v,
+                (SrdTrackKind::ScaleY, SrdKeyValue::Float(v)) => ev.scale[1] = v,
+                (SrdTrackKind::ScaleZ, SrdKeyValue::Float(v)) => ev.scale[2] = v,
+                (SrdTrackKind::MaterialColor, SrdKeyValue::Color(c)) => ev.color = c,
+                (SrdTrackKind::IllumColor, SrdKeyValue::Color(c)) => ev.illum_color = c,
+                (SrdTrackKind::Visible, SrdKeyValue::Int(v)) => ev.visible = v != 0,
+                (SrdTrackKind::Visible, SrdKeyValue::Float(v)) => ev.visible = v >= 0.5,
+                (SrdTrackKind::Width, SrdKeyValue::Float(v)) => ev.width_override = Some(v),
+                (SrdTrackKind::Height, SrdKeyValue::Float(v)) => ev.height_override = Some(v),
+                (SrdTrackKind::CropIdx0, SrdKeyValue::Int(v)) => ev.crop_idx0 = Some(v),
+                (SrdTrackKind::CropIdx0, SrdKeyValue::Float(v)) => ev.crop_idx0 = Some(v.round() as i32),
+                (SrdTrackKind::CropIdx1, SrdKeyValue::Int(v)) => ev.crop_idx1 = Some(v),
+                (SrdTrackKind::CropIdx1, SrdKeyValue::Float(v)) => ev.crop_idx1 = Some(v.round() as i32),
+                (SrdTrackKind::Alpha, SrdKeyValue::Float(v)) => alpha_override = Some(v.clamp(0.0, 1.0)),
+                (SrdTrackKind::IllumAlpha, SrdKeyValue::Float(v)) => illum_alpha_override = Some(v.clamp(0.0, 1.0)),
+                (SrdTrackKind::VertexColor(vi), SrdKeyValue::Color(c)) if vi < 4 => {
+                    let vc = ev.vertex_colors.get_or_insert([[1.0; 4]; 4]);
+                    vc[vi as usize] = c;
+                }
+                _ => {}
+            }
+        }
+        if let Some(a) = alpha_override {
+            ev.color[3] = a;
+        }
+        if let Some(ia) = illum_alpha_override {
+            ev.illum_color[3] = ia;
+        }
+    }
+}
+
 #[expect(clippy::too_many_arguments, reason = "recursive SurfRide layer render state")]
 fn render_layer_inner(
     fb: &mut Framebuffer,
@@ -248,6 +307,7 @@ fn render_layer_inner(
     layer: &SrdLayer,
     anim: Option<&SrdAnimation>,
     frame: f32,
+    overlay_anim: Option<(&SrdAnimation, f32)>,
     parent_mat: Mat2D,
     parent_color: [f32; 4],
     scope: Option<&str>,
@@ -265,11 +325,12 @@ fn render_layer_inner(
         .casts
         .iter()
         .map(|c| EvalCast {
-            pos: [c.transform.pos[0], c.transform.pos[1]],
-            rot_z: c.transform.rot[2],
-            scale: [c.transform.scale[0], c.transform.scale[1]],
+            pos: c.transform.pos,
+            rot: c.transform.rot,
+            scale: c.transform.scale,
             visible: c.transform.visible,
             color: c.transform.color,
+            illum_color: [0.0; 4],
             width_override: None,
             height_override: None,
             crop_idx0: None,
@@ -279,41 +340,11 @@ fn render_layer_inner(
         })
         .collect();
 
-    // Apply animation tracks for `frame`.
     if let Some(anim) = anim {
-        for mot in &anim.motions {
-            let Ok(ci) = usize::try_from(mot.cast_idx) else { continue };
-            let Some(ev) = evals.get_mut(ci) else { continue };
-            let mut alpha_override: Option<f32> = None;
-            for trk in &mot.tracks {
-                let Some(val) = eval_track(trk, frame) else { continue };
-                match (trk.kind, val) {
-                    (SrdTrackKind::PosX, SrdKeyValue::Float(v)) => ev.pos[0] = v,
-                    (SrdTrackKind::PosY, SrdKeyValue::Float(v)) => ev.pos[1] = v,
-                    (SrdTrackKind::RotZ, SrdKeyValue::Float(v)) => ev.rot_z = v,
-                    (SrdTrackKind::ScaleX, SrdKeyValue::Float(v)) => ev.scale[0] = v,
-                    (SrdTrackKind::ScaleY, SrdKeyValue::Float(v)) => ev.scale[1] = v,
-                    (SrdTrackKind::MaterialColor, SrdKeyValue::Color(c)) => ev.color = c,
-                    (SrdTrackKind::Visible, SrdKeyValue::Int(v)) => ev.visible = v != 0,
-                    (SrdTrackKind::Visible, SrdKeyValue::Float(v)) => ev.visible = v >= 0.5,
-                    (SrdTrackKind::Width, SrdKeyValue::Float(v)) => ev.width_override = Some(v),
-                    (SrdTrackKind::Height, SrdKeyValue::Float(v)) => ev.height_override = Some(v),
-                    (SrdTrackKind::CropIdx0, SrdKeyValue::Int(v)) => ev.crop_idx0 = Some(v),
-                    (SrdTrackKind::CropIdx0, SrdKeyValue::Float(v)) => ev.crop_idx0 = Some(v.round() as i32),
-                    (SrdTrackKind::CropIdx1, SrdKeyValue::Int(v)) => ev.crop_idx1 = Some(v),
-                    (SrdTrackKind::CropIdx1, SrdKeyValue::Float(v)) => ev.crop_idx1 = Some(v.round() as i32),
-                    (SrdTrackKind::Alpha, SrdKeyValue::Float(v)) => alpha_override = Some(v.clamp(0.0, 1.0)),
-                    (SrdTrackKind::VertexColor(vi), SrdKeyValue::Color(c)) if vi < 4 => {
-                        let vc = ev.vertex_colors.get_or_insert([[1.0; 4]; 4]);
-                        vc[vi as usize] = c;
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(a) = alpha_override {
-                ev.color[3] = a;
-            }
-        }
+        apply_anim_tracks(&mut evals, anim, frame);
+    }
+    if let Some((ov_anim, ov_frame)) = overlay_anim {
+        apply_anim_tracks(&mut evals, ov_anim, ov_frame);
     }
 
     // Apply runtime overrides.
@@ -405,9 +436,12 @@ fn walk_cast(
 
     let is_3d = (layer.flags & 0x01) != 0;
     let local_mat = if is_3d {
-        Mat2D::from_trs(ev.pos[0], -ev.pos[1], -ev.rot_z, ev.scale[0], ev.scale[1])
+        let persp = (1000.0 / (1000.0 - ev.pos[2]).max(120.0)).clamp(0.1, 4.0);
+        let sx = ev.scale[0] * ev.rot[1].cos() * persp;
+        let sy = ev.scale[1] * ev.rot[0].cos() * persp;
+        Mat2D::from_trs(ev.pos[0], -ev.pos[1], -ev.rot[2], sx, sy)
     } else {
-        Mat2D::from_trs(ev.pos[0], ev.pos[1], ev.rot_z, ev.scale[0], ev.scale[1])
+        Mat2D::from_trs(ev.pos[0], ev.pos[1], ev.rot[2], ev.scale[0], ev.scale[1])
     };
     let world_mat = parent_mat.mul(local_mat);
 
@@ -461,12 +495,21 @@ fn walk_cast(
                         };
                         (a, ev.ref_frame.unwrap_or(rf.frame))
                     };
+                    let sub_overlay = overrides.ref_overlay_anims.get(&cast.name).and_then(|(an, fr)| {
+                        sub_layer
+                            .anim_index_by_name
+                            .get(an)
+                            .copied()
+                            .and_then(|i| sub_layer.animations.get(i))
+                            .map(|a| (a, *fr))
+                    });
                     render_layer_inner(
                         fb,
                         tp,
                         sub_layer,
                         sub_anim,
                         sub_frame,
+                        sub_overlay,
                         world_mat,
                         world_color,
                         Some(cast.name.as_str()),
@@ -523,6 +566,14 @@ fn walk_cast(
     }
 }
 
+fn is_engine_postfx_cast(name: &str) -> bool {
+    name.starts_with("EXT_distortion")
+        || name.starts_with("EXP_distortion")
+        || name.starts_with("EXT_blur")
+        || name.starts_with("distortion_")
+        || name.starts_with("RefractionEff")
+}
+
 #[expect(clippy::too_many_arguments, reason = "SurfRide CIMG draw parameters")]
 fn draw_image_cast(
     fb: &mut Framebuffer,
@@ -537,6 +588,9 @@ fn draw_image_cast(
     overrides: &SurfRideOverrides<'_>,
     text_slots: &mut Vec<SurfRideTextSlot>,
 ) {
+    if is_engine_postfx_cast(&cast.name) {
+        return;
+    }
     let w = ev.width_override.unwrap_or(img.width);
     let h = ev.height_override.unwrap_or(img.height);
     if w <= 0.0 || h <= 0.0 {
@@ -545,12 +599,10 @@ fn draw_image_cast(
 
     let pivot_x = match ev.width_override {
         Some(ow) if img.width > 0.0 => img.pivot[0] * (ow / img.width),
-        Some(ow) if img.pivot[0] == 0.0 => ow * 0.5,
         _ => img.pivot[0],
     };
     let pivot_y = match ev.height_override {
         Some(oh) if img.height > 0.0 => img.pivot[1] * (oh / img.height),
-        Some(oh) if img.pivot[1] == 0.0 => oh * 0.5,
         _ => img.pivot[1],
     };
     let x0 = -pivot_x;
@@ -622,37 +674,55 @@ fn draw_image_cast(
     let flip_x = img.flip_x();
     let flip_y = img.flip_y();
 
-    // If the cast has a secondary mask crop list (`crops1`) and the active `crop_idx1` points to
-    // the disabled sentinel `(-1, -1)`, the cast is masked off completely (e.g. `C_add_ef_ptn*`).
+    // Resolve optional secondary mask crop (`crops1`).
+    let mut active_c1: Option<(&str, [f32; 4])> = None;
     if !img.crops1.is_empty() {
         let c1i = ev.crop_idx1.unwrap_or(img.crop_idx1);
         if c1i >= 0
             && let Some(c1_ref) = img.crops1.get(c1i as usize)
-            && (c1_ref.tex_idx < 0 || c1_ref.crop_idx < 0)
         {
-            return;
+            if c1_ref.tex_idx < 0 || c1_ref.crop_idx < 0 {
+                return;
+            }
+            active_c1 = project.resolve_crop(*c1_ref);
         }
     }
+
+    let illum_active = ev.illum_color[3] > 0.005
+        && (ev.illum_color[0] + ev.illum_color[1] + ev.illum_color[2]) > 0.005;
+    let illum_col = [
+        ev.illum_color[0],
+        ev.illum_color[1],
+        ev.illum_color[2],
+        (ev.illum_color[3] * world_color[3]).clamp(0.0, 1.0),
+    ];
 
     // 1. Check scoped or global runtime texture override (Frame, Nameplate, Trophy, Character, Skill, Jacket).
     let tex_override = scope
         .and_then(|sc| overrides.scoped_textures.get(&(sc.to_owned(), cast.name.clone())))
         .or_else(|| overrides.textures.get(&cast.name));
     if let Some(ov) = tex_override {
-        // Like the game, a swapped-in texture keeps the cast's crop of its placeholder: the
-        // character bust shows texels `(4, 22)–(508, 322)` of its 512×512 image, not the whole
-        // square squeezed into the 504×300 box.
         let (sx, sy, sw, sh) = ov
             .src
             .or_else(|| placeholder_crop_on(project, img, ov.tex))
             .unwrap_or((0.0, 0.0, ov.tex.width as f32, ov.tex.height as f32));
         fb.blit_2d_quad_clamped_flipped(pts, ov.tex, (sx, sy, sw * fill_x, sh), colors, blend, flip_x, flip_y);
+        if illum_active {
+            fb.blit_2d_quad_clamped_flipped(
+                pts,
+                ov.tex,
+                (sx, sy, sw * fill_x, sh),
+                [illum_col; 4],
+                BlendMode::Additive,
+                flip_x,
+                flip_y,
+            );
+        }
         return;
     }
 
     // 2. Otherwise resolve crop from `CREF`.
     if img.crops0.is_empty() {
-        // Untextured solid rect (e.g. `GrayBase`, `DIS_jctirical_zero` black covers).
         fb.draw_2d_solid_quad(pts, colors, blend);
         return;
     }
@@ -663,14 +733,47 @@ fn draw_image_cast(
         fb.draw_2d_solid_quad(pts, colors, blend);
         return;
     }
-    if let Some((tex_name, [cx0, cy0, cx1, cy1])) = project.resolve_crop(crop_ref)
-        && let Some(tex) = resolver.resolve_texture(tex_name) {
+    if let Some((tex_name, c0_rect)) = project.resolve_crop(crop_ref) {
+        if let Some((t1_name, c1_rect)) = active_c1
+            && let Some(masked) =
+                resolver.resolve_masked_crop(tex_name, c0_rect, t1_name, c1_rect, blend == BlendMode::Additive)
+        {
+            let sw = masked.width as f32 * fill_x;
+            let sh = masked.height as f32;
+            fb.blit_2d_quad_clamped_flipped(pts, masked, (0.0, 0.0, sw, sh), colors, blend, flip_x, flip_y);
+            if illum_active {
+                fb.blit_2d_quad_clamped_flipped(
+                    pts,
+                    masked,
+                    (0.0, 0.0, sw, sh),
+                    [illum_col; 4],
+                    BlendMode::Additive,
+                    flip_x,
+                    flip_y,
+                );
+            }
+            return;
+        }
+        if let Some(tex) = resolver.resolve_texture(tex_name) {
+            let [cx0, cy0, cx1, cy1] = c0_rect;
             let sw = (cx1 - cx0).max(0.0) * fill_x;
             let sh = (cy1 - cy0).max(0.0);
             if sw > 0.0 && sh > 0.0 {
                 fb.blit_2d_quad_clamped_flipped(pts, tex, (cx0, cy0, sw, sh), colors, blend, flip_x, flip_y);
+                if illum_active {
+                    fb.blit_2d_quad_clamped_flipped(
+                        pts,
+                        tex,
+                        (cx0, cy0, sw, sh),
+                        [illum_col; 4],
+                        BlendMode::Additive,
+                        flip_x,
+                        flip_y,
+                    );
+                }
             }
         }
+    }
 }
 
 /// The cast's own crop, as a fraction of its placeholder texture, mapped onto `tex`.
@@ -822,15 +925,9 @@ fn draw_number_cast(
             }
         });
 
-    let comma_idx = if (num.num_flags & 0x02) != 0 {
-        usize::try_from(num.comma_crop).ok().and_then(|i| {
-            if i < num.crops.len() {
-                Some(i)
-            } else if i == num.crops.len() && num.crops.len() == 11 {
-                Some(10)
-            } else {
-                None
-            }
+    let comma_idx = if (num.num_flags & 0x02) != 0 && num.crops.len() >= 11 {
+        usize::try_from(num.comma_crop).ok().map(|i| {
+            if i < num.crops.len() { i } else { num.crops.len() - 1 }
         })
     } else {
         None

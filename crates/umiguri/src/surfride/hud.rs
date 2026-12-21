@@ -102,6 +102,27 @@ pub const fn result_phase1_duration(is_all_justice: bool, is_full_combo: bool) -
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct MaskedCropKey {
+    tex0: String,
+    crop0: [i32; 4],
+    tex1: String,
+    crop1: [i32; 4],
+    additive: bool,
+}
+
+impl MaskedCropKey {
+    fn new(tex0: &str, crop0: [f32; 4], tex1: &str, crop1: [f32; 4], additive: bool) -> Self {
+        Self {
+            tex0: tex0.to_owned(),
+            crop0: crop0.map(|v| v.round() as i32),
+            tex1: tex1.to_owned(),
+            crop1: crop1.map(|v| v.round() as i32),
+            additive,
+        }
+    }
+}
+
 /// Loaded SurfRide projects and their companion `texture/*.dds` atlases from a CHUNITHM folder.
 #[derive(Debug)]
 pub struct ChunithmSurfRideHud {
@@ -112,6 +133,7 @@ pub struct ChunithmSurfRideHud {
     pub result_00: Option<SrdProject>,
     pub result_01: Option<SrdProject>,
     textures: HashMap<String, GpuTexture>,
+    masked_textures: HashMap<MaskedCropKey, GpuTexture>,
 }
 
 impl ChunithmSurfRideHud {
@@ -252,6 +274,7 @@ impl ChunithmSurfRideHud {
         needed.sort();
         needed.dedup();
 
+        let mut cpu_textures: HashMap<String, Arc<Texture>> = HashMap::new();
         for tex_name in needed {
             let dds_file = format!("{tex_name}.dds");
             for dir in &search_dirs {
@@ -260,13 +283,96 @@ impl ChunithmSurfRideHud {
                     && let Ok(bytes) = std::fs::read(&path)
                         && Texture::dds_dimensions(&bytes).is_some() {
                             let cpu_tex = Arc::new(Texture::from_dds_2d(&bytes));
-                            textures.insert(tex_name.clone(), GpuTexture::from_texture(cpu_tex));
+                            textures.insert(tex_name.clone(), GpuTexture::from_texture(Arc::clone(&cpu_tex)));
+                            cpu_textures.insert(tex_name.clone(), cpu_tex);
                             break;
                         }
             }
         }
 
-        Some(Self { playing_00, playing_01, player_data, common_bk, result_00, result_01, textures })
+        let mut masked_textures: HashMap<MaskedCropKey, GpuTexture> = HashMap::new();
+        let mut bake_layer_masks = |proj: &SrdProject, layer_names: &[&str]| {
+            for &lname in layer_names {
+                let Some((_, layer)) = proj.find_layer(lname) else { continue };
+                for cast in &layer.casts {
+                    let super::model::SrdCastData::Image(img) = &cast.data else { continue };
+                    if img.crops0.is_empty() || img.crops1.is_empty() {
+                        continue;
+                    }
+                    let additive = img.blend_mode() == super::model::SrdBlendMode::Additive;
+                    for &c0 in &img.crops0 {
+                        let Some((t0_name, r0)) = proj.resolve_crop(c0) else { continue };
+                        let Some(t0_cpu) = cpu_textures.get(t0_name) else { continue };
+                        for &c1 in &img.crops1 {
+                            let Some((t1_name, r1)) = proj.resolve_crop(c1) else { continue };
+                            let Some(t1_cpu) = cpu_textures.get(t1_name) else { continue };
+                            let key = MaskedCropKey::new(t0_name, r0, t1_name, r1, additive);
+                            if masked_textures.contains_key(&key) {
+                                continue;
+                            }
+                            if let Some(baked) = bake_masked_crop(t0_cpu, r0, t1_cpu, r1, additive) {
+                                masked_textures.insert(key, baked);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        bake_layer_masks(
+            &playing_00,
+            &[
+                "L_Playing_difficulty",
+                "L_Playing_gauge",
+                "L_Playing_gauge_stock_box",
+                "L_Playing_music",
+                "L_Playing_start",
+                "L_Playing_clear",
+            ],
+        );
+        if let Some(p01) = &playing_01 {
+            bake_layer_masks(p01, &["L_Playing_character", "L_SkillData", "L_Playing_Avatar"]);
+        }
+        if let Some(pd) = &player_data {
+            bake_layer_masks(pd, &["L_Playing_player", "L_CHU_UI_Common_Rating_00"]);
+        }
+        if let Some(bk) = &common_bk {
+            bake_layer_masks(bk, &["L_Background_Default"]);
+        }
+        if let Some(r00) = &result_00 {
+            bake_layer_masks(r00, &["L_Result_BG", "L_Result_success", "L_Result_chara"]);
+        }
+        if let Some(r01) = &result_01 {
+            bake_layer_masks(
+                r01,
+                &[
+                    "L_Result_sco_score",
+                    "L_Result_score",
+                    "L_Result_sco_combo",
+                    "L_Result_sco_judge",
+                    "L_Result_sco_award",
+                    "L_Result_sco_rank",
+                    "L_Result_rank",
+                    "L_Result_sco_clear",
+                    "L_Result_sco_rating",
+                    "L_Result_sco_ver_overpower",
+                    "L_Result_chara_flv",
+                    "L_Result_player_info",
+                    "L_Skill_num_gauge",
+                ],
+            );
+        }
+
+        Some(Self {
+            playing_00,
+            playing_01,
+            player_data,
+            common_bk,
+            result_00,
+            result_01,
+            textures,
+            masked_textures,
+        })
     }
 
     /// Renders all gameplay HUD layers onto `fb` and returns screen-space text slots for GPUI.
@@ -822,18 +928,15 @@ impl ChunithmSurfRideHud {
                 ov.scoped_visible
                     .insert(("LINK_ref_Result_socre".into(), "C_score_new_record".into()), show_new_record);
                 let sc_max = r01.find_layer("L_Result_score").map_or(40.0, |(_, l)| anim_max_frame(l, "A_score_in").max(40.0));
+                ov.ref_anims.insert("LINK_ref_Result_socre".into(), ("A_score_in".into(), score_f.min(sc_max)));
                 if show_new_record && score_f >= sc_max {
                     let nr_max = r01
                         .find_layer("L_Result_score")
                         .map_or(100.0, |(_, l)| anim_max_frame(l, "A_score_new_record").max(100.0));
-                    ov.scoped_color
-                        .insert(("LINK_ref_Result_socre".into(), "C_high_score_head".into()), [1.0, 1.0, 1.0, 1.0]);
-                    ov.ref_anims.insert(
+                    ov.ref_overlay_anims.insert(
                         "LINK_ref_Result_socre".into(),
                         ("A_score_new_record".into(), (score_f - sc_max).min(nr_max)),
                     );
-                } else {
-                    ov.ref_anims.insert("LINK_ref_Result_socre".into(), ("A_score_in".into(), score_f.min(sc_max)));
                 }
                 let max_f = anim_max_frame(layer, "A_score_in").max(5.0);
                 render_layer(
@@ -905,6 +1008,41 @@ impl ChunithmSurfRideHud {
                     let mut ov = SurfRideOverrides::default();
                     ov.numbers.insert("C_score_max_combo_num".into(), NumberOverride::Int(u64::from(state.max_combo)));
                     let max_f = anim_max_frame(layer, "A_score_in").max(30.0);
+                    render_layer(
+                        fb,
+                        r01,
+                        [scene.width, scene.height],
+                        layer,
+                        Some("A_score_in"),
+                        combo_f.min(max_f),
+                        viewport,
+                        self,
+                        &ov,
+                        text_slots,
+                    );
+                }
+
+                if let Some((scene, layer)) = r01.find_layer("L_Result_sco_judge") {
+                    let mut ov = SurfRideOverrides::default();
+                    ov.scoped_numbers.insert(
+                        ("C_judge_00".into(), "C_judge_00_num".into()),
+                        NumberOverride::Int(u64::from(state.justice_critical)),
+                    );
+                    ov.scoped_numbers.insert(
+                        ("C_judge_01".into(), "C_judge_01_num".into()),
+                        NumberOverride::Int(u64::from(state.justice)),
+                    );
+                    ov.scoped_numbers.insert(
+                        ("C_judge_02".into(), "C_judge_01_num".into()),
+                        NumberOverride::Int(u64::from(state.attack)),
+                    );
+                    ov.scoped_numbers.insert(
+                        ("C_judge_03".into(), "C_judge_01_num".into()),
+                        NumberOverride::Int(u64::from(state.miss)),
+                    );
+                    ov.numbers.insert("NUM_Fast".into(), NumberOverride::Int(u64::from(state.fast)));
+                    ov.numbers.insert("NUM_Late".into(), NumberOverride::Int(u64::from(state.late)));
+                    let max_f = anim_max_frame(layer, "A_score_in").max(17.0);
                     render_layer(
                         fb,
                         r01,
@@ -1102,6 +1240,18 @@ impl SurfRideTextureResolver for ChunithmSurfRideHud {
         self.textures.get(name)
     }
 
+    fn resolve_masked_crop(
+        &self,
+        tex0: &str,
+        crop0: [f32; 4],
+        tex1: &str,
+        crop1: [f32; 4],
+        additive: bool,
+    ) -> Option<&GpuTexture> {
+        let key = MaskedCropKey::new(tex0, crop0, tex1, crop1, additive);
+        self.masked_textures.get(&key)
+    }
+
     fn resolve_project(&self, scene_name: &str) -> Option<&SrdProject> {
         if self.playing_00.name == scene_name || self.playing_00.scenes.iter().any(|s| s.name == scene_name) {
             Some(&self.playing_00)
@@ -1236,6 +1386,97 @@ const RESULT_RATING_TIERS: [&str; 11] = [
     "L_Result_sco_rating_num_rainbow",
     "L_Result_sco_rating_num_kiwami",
 ];
+
+fn sample_crop_bilinear(tex: &Texture, crop: [f32; 4], u: f32, v: f32) -> [f32; 4] {
+    let tw = tex.width.max(1) as f32;
+    let th = tex.height.max(1) as f32;
+    let cx0 = crop[0].clamp(0.0, tw - 1.0);
+    let cy0 = crop[1].clamp(0.0, th - 1.0);
+    let cx1 = crop[2].clamp(cx0 + 1.0, tw);
+    let cy1 = crop[3].clamp(cy0 + 1.0, th);
+    let fx = (cx0 + u * (cx1 - cx0) - 0.5).clamp(cx0, cx1 - 1.0);
+    let fy = (cy0 + v * (cy1 - cy0) - 0.5).clamp(cy0, cy1 - 1.0);
+    let x0 = fx.floor() as u32;
+    let y0 = fy.floor() as u32;
+    let x1 = (x0 + 1).min((cx1.ceil() as u32).saturating_sub(1)).min(tex.width - 1);
+    let y1 = (y0 + 1).min((cy1.ceil() as u32).saturating_sub(1)).min(tex.height - 1);
+    let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+    let ty = (fy - y0 as f32).clamp(0.0, 1.0);
+    let px = |x: u32, y: u32| -> [f32; 4] {
+        let i = ((y as usize) * (tex.width as usize) + (x as usize)) * 4;
+        [
+            f32::from(tex.rgba[i]) / 255.0,
+            f32::from(tex.rgba[i + 1]) / 255.0,
+            f32::from(tex.rgba[i + 2]) / 255.0,
+            f32::from(tex.rgba[i + 3]) / 255.0,
+        ]
+    };
+    let p00 = px(x0, y0);
+    let p10 = px(x1, y0);
+    let p01 = px(x0, y1);
+    let p11 = px(x1, y1);
+    std::array::from_fn(|c| {
+        let top = p00[c] + (p10[c] - p00[c]) * tx;
+        let bot = p01[c] + (p11[c] - p01[c]) * tx;
+        top + (bot - top) * ty
+    })
+}
+
+fn bake_masked_crop(
+    tex0: &Texture,
+    crop0: [f32; 4],
+    tex1: &Texture,
+    crop1: [f32; 4],
+    additive: bool,
+) -> Option<GpuTexture> {
+    let w0 = (crop0[2] - crop0[0]).round().max(0.0) as u32;
+    let h0 = (crop0[3] - crop0[1]).round().max(0.0) as u32;
+    let w1 = (crop1[2] - crop1[0]).round().max(0.0) as u32;
+    let h1 = (crop1[3] - crop1[1]).round().max(0.0) as u32;
+    if w0 == 0 || h0 == 0 || w1 == 0 || h1 == 0 {
+        return None;
+    }
+    let out_w = w0.max(w1).min(512);
+    let out_h = h0.max(h1).min(512);
+
+    let x1_start = (crop1[0].floor().max(0.0) as u32).min(tex1.width.saturating_sub(1));
+    let y1_start = (crop1[1].floor().max(0.0) as u32).min(tex1.height.saturating_sub(1));
+    let x1_end = (crop1[2].ceil().max(0.0) as u32).min(tex1.width);
+    let y1_end = (crop1[3].ceil().max(0.0) as u32).min(tex1.height);
+    let mut c1_has_alpha = false;
+    'scan: for y in y1_start..y1_end {
+        let row = (y as usize) * (tex1.width as usize);
+        for x in x1_start..x1_end {
+            if tex1.rgba[(row + x as usize) * 4 + 3] < 250 {
+                c1_has_alpha = true;
+                break 'scan;
+            }
+        }
+    }
+
+    let mut rgba = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+    for y in 0..out_h {
+        let v = (y as f32 + 0.5) / out_h as f32;
+        for x in 0..out_w {
+            let u = (x as f32 + 0.5) / out_w as f32;
+            let p0 = sample_crop_bilinear(tex0, crop0, u, v);
+            let p1 = sample_crop_bilinear(tex1, crop1, u, v);
+            let (r, g, b, a) = if additive || c1_has_alpha {
+                (p0[0] * p1[0], p0[1] * p1[1], p0[2] * p1[2], p0[3] * p1[3])
+            } else {
+                let luma = (p1[0] * 0.299 + p1[1] * 0.587 + p1[2] * 0.114).clamp(0.0, 1.0);
+                (p0[0], p0[1], p0[2], p0[3] * luma)
+            };
+            let idx = ((y as usize) * (out_w as usize) + (x as usize)) * 4;
+            rgba[idx] = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[idx + 1] = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[idx + 2] = (b.clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[idx + 3] = (a.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+
+    Some(GpuTexture::from_texture(Arc::new(Texture::from_rgba_2d(out_w, out_h, rgba))))
+}
 
 /// Maps CHUNITHM player rating to the color-tier `CNUM` cast inside `L_Result_sco_rating`.
 #[must_use]
