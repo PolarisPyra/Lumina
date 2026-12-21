@@ -190,11 +190,72 @@ impl Document {
 }
 
 /// Extracts the first Sonolus level data entry (`sonolus/levels/*/data` or `LevelData`) from a
-/// `.scp` (Sonolus Collection Package ZIP) archive using `flate2`.
+/// `.scp` (Sonolus Collection Package ZIP) archive using `flate2`. Supports both local file
+/// headers and Central Directory (`PK\x01\x02`) records for streaming-created ZIPs.
 fn extract_scp_level_data(zip: &[u8]) -> Option<Vec<u8>> {
     use std::io::Read as _;
-    let mut pos = 0usize;
+
+    let decode_entry = |method: u16, raw: &[u8]| -> Option<Vec<u8>> {
+        match method {
+            0 => Some(raw.to_vec()),
+            8 => {
+                let mut out = Vec::new();
+                flate2::read::DeflateDecoder::new(raw).read_to_end(&mut out).ok().map(|_| out)
+            }
+            _ => None,
+        }
+    };
+
+    let is_level_name = |name: &str| {
+        (name.contains("/levels/") && name.ends_with("/data"))
+            || name.ends_with("LevelData")
+            || name.ends_with(".json")
+            || name.ends_with(".gz")
+    };
+
+    // Prefer Central Directory (`PK\x01\x02`) so streaming ZIPs with data descriptors work too.
     let mut fallback: Option<Vec<u8>> = None;
+    let mut i = 0usize;
+    while i + 46 <= zip.len() {
+        if &zip[i..i + 4] == b"PK\x01\x02" {
+            let method = u16::from_le_bytes([zip[i + 10], zip[i + 11]]);
+            let comp_sz = u32::from_le_bytes([zip[i + 20], zip[i + 21], zip[i + 22], zip[i + 23]]) as usize;
+            let name_len = u16::from_le_bytes([zip[i + 28], zip[i + 29]]) as usize;
+            let extra_len = u16::from_le_bytes([zip[i + 30], zip[i + 31]]) as usize;
+            let comment_len = u16::from_le_bytes([zip[i + 32], zip[i + 33]]) as usize;
+            let local_off = u32::from_le_bytes([zip[i + 42], zip[i + 43], zip[i + 44], zip[i + 45]]) as usize;
+            let next = i + 46 + name_len + extra_len + comment_len;
+            if next > zip.len() {
+                break;
+            }
+            let name = std::str::from_utf8(&zip[i + 46..i + 46 + name_len]).unwrap_or("");
+            if is_level_name(name) && local_off + 30 <= zip.len() && &zip[local_off..local_off + 4] == b"PK\x03\x04" {
+                let l_name_len = u16::from_le_bytes([zip[local_off + 26], zip[local_off + 27]]) as usize;
+                let l_extra_len = u16::from_le_bytes([zip[local_off + 28], zip[local_off + 29]]) as usize;
+                if let Some(data_start) = (local_off + 30).checked_add(l_name_len).and_then(|v| v.checked_add(l_extra_len))
+                    && let Some(data_end) = data_start.checked_add(comp_sz)
+                    && data_end <= zip.len()
+                    && let Some(buf) = decode_entry(method, &zip[data_start..data_end])
+                {
+                    if name.contains("/levels/") && name.ends_with("/data") {
+                        return Some(buf);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(buf);
+                    }
+                }
+            }
+            i = next;
+        } else {
+            i += 1;
+        }
+    }
+    if fallback.is_some() {
+        return fallback;
+    }
+
+    // Fallback: sequential local file headers (`PK\x03\x04`) when no Central Directory is present.
+    let mut pos = 0usize;
     while pos + 30 <= zip.len() && &zip[pos..pos + 4] == b"PK\x03\x04" {
         let method = u16::from_le_bytes([zip[pos + 8], zip[pos + 9]]);
         let comp_sz = u32::from_le_bytes([zip[pos + 18], zip[pos + 19], zip[pos + 20], zip[pos + 21]]) as usize;
@@ -207,27 +268,14 @@ fn extract_scp_level_data(zip: &[u8]) -> Option<Vec<u8>> {
             break;
         }
         let name = std::str::from_utf8(&zip[name_start..name_start + name_len]).unwrap_or("");
-        let is_level_entry = (name.contains("/levels/") && name.ends_with("/data"))
-            || name.ends_with("LevelData")
-            || name.ends_with(".json")
-            || name.ends_with(".gz");
-        if is_level_entry {
-            let raw = &zip[data_start..data_end];
-            let decoded = match method {
-                0 => Some(raw.to_vec()),
-                8 => {
-                    let mut out = Vec::new();
-                    flate2::read::DeflateDecoder::new(raw).read_to_end(&mut out).ok().map(|_| out)
-                }
-                _ => None,
-            };
-            if let Some(buf) = decoded {
-                if name.contains("/levels/") && name.ends_with("/data") {
-                    return Some(buf);
-                }
-                if fallback.is_none() {
-                    fallback = Some(buf);
-                }
+        if is_level_name(name)
+            && let Some(buf) = decode_entry(method, &zip[data_start..data_end])
+        {
+            if name.contains("/levels/") && name.ends_with("/data") {
+                return Some(buf);
+            }
+            if fallback.is_none() {
+                fallback = Some(buf);
             }
         }
         pos = data_end;
@@ -332,4 +380,71 @@ fn parse_usc_to_sekai(text: &str) -> Result<Chart, String> {
         }
     }
     Ok(chart)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opens_usc_json_gz_and_scp_formats() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../target/test_sekai_import_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // 1. Project SEKAI `.usc`
+        let usc_path = dir.join("sample.usc");
+        let usc_json = r#"{
+            "usc": {
+                "offset": 0.0,
+                "objects": [
+                    {"type": "bpm", "beat": 0.0, "bpm": 180.0},
+                    {"type": "single", "beat": 1.0, "lane": 0.0, "size": 2.0, "critical": false, "trace": false},
+                    {"type": "single", "beat": 2.0, "lane": -2.0, "size": 1.0, "critical": true, "direction": "up"},
+                    {"type": "slide", "critical": false, "connections": [
+                        {"type": "start", "beat": 3.0, "lane": 1.0, "size": 1.0},
+                        {"type": "end", "beat": 4.0, "lane": 2.0, "size": 1.0}
+                    ]}
+                ]
+            }
+        }"#;
+        std::fs::write(&usc_path, usc_json).unwrap();
+        let doc = Document::open(&usc_path).expect("parse .usc");
+        assert!(doc.chart().entities().len() >= 5);
+
+        // 2. Sonolus `.json` & `.gz`
+        let json_path = dir.join("level.json");
+        let mut base_doc = Document::new();
+        base_doc.save_to(&json_path).unwrap();
+        assert!(Document::open(&json_path).is_ok());
+
+        let gz_path = dir.join("LevelData.gz");
+        let raw_json = std::fs::read(&json_path).unwrap();
+        let mut gz_enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz_enc.write_all(&raw_json).unwrap();
+        let gz_bytes = gz_enc.finish().unwrap();
+        std::fs::write(&gz_path, &gz_bytes).unwrap();
+        assert!(Document::open(&gz_path).is_ok());
+
+        // 3. Sonolus `.scp` ZIP package containing `sonolus/levels/demo/data` (gzipped LevelData)
+        let entry_name = b"sonolus/levels/demo/data";
+        let mut zip = Vec::new();
+        zip.extend_from_slice(b"PK\x03\x04");
+        zip.extend_from_slice(&20u16.to_le_bytes()); // version
+        zip.extend_from_slice(&0u16.to_le_bytes()); // flags
+        zip.extend_from_slice(&0u16.to_le_bytes()); // method = store
+        zip.extend_from_slice(&0u32.to_le_bytes()); // time/date
+        zip.extend_from_slice(&0u32.to_le_bytes()); // crc
+        zip.extend_from_slice(&(gz_bytes.len() as u32).to_le_bytes()); // comp_sz
+        zip.extend_from_slice(&(gz_bytes.len() as u32).to_le_bytes()); // uncomp_sz
+        zip.extend_from_slice(&(entry_name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        zip.extend_from_slice(entry_name);
+        zip.extend_from_slice(&gz_bytes);
+        let scp_path = dir.join("pack.scp");
+        std::fs::write(&scp_path, &zip).unwrap();
+        assert!(Document::open(&scp_path).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

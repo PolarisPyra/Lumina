@@ -6479,4 +6479,54 @@ mod tests {
             assert!((placed_center - f64::from(anchor)).abs() < 1e-6, "anchor={anchor}, placed={placed_center}");
         }
     }
+
+    #[test]
+    fn read_chart_imports_c2s_sus_mgcf_ugc_and_mgxc() {
+        use super::{mgcf, mgxc, read_chart, ugc};
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../target/test_read_chart_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // 1. CHUNITHM `.c2s`
+        let c2s_path = dir.join("test.c2s");
+        std::fs::write(
+            &c2s_path,
+            "VERSION\t1.08.00\t1.08.00\nBPM_DEF\t180.0\t180.0\t180.0\t180.0\nMET_DEF\t4\t4\nRESOLUTION\t384\n\nBPM\t0\t0\t180.0\nTAP\t1\t0\t4\t4\n",
+        )
+        .unwrap();
+        let (c2s_chart, imported) = read_chart(&c2s_path).expect("read .c2s");
+        assert!(imported);
+        assert_eq!(c2s_chart.notes.len(), 1);
+
+        // 2. SUS `.sus`
+        let sus_path = dir.join("test.sus");
+        std::fs::write(&sus_path, "#BPM01:180\n#00008:01\n#00114:14\n").unwrap();
+        let (sus_chart, imported) = read_chart(&sus_path).expect("read .sus");
+        assert!(imported);
+        assert_eq!(sus_chart.notes.len(), 1);
+
+        // 3. Margrete `.mgcf`
+        let mgcf_path = dir.join("test.mgcf");
+        std::fs::write(&mgcf_path, mgcf::write(&c2s_chart)).unwrap();
+        let (mgcf_chart, imported) = read_chart(&mgcf_path).expect("read .mgcf");
+        assert!(imported);
+        assert_eq!(mgcf_chart.notes.len(), 1);
+
+        // 4. UMIGURI `.ugc`
+        let ugc_path = dir.join("test.ugc");
+        std::fs::write(&ugc_path, ugc::write(&c2s_chart, false)).unwrap();
+        let (ugc_chart, imported) = read_chart(&ugc_path).expect("read .ugc");
+        assert!(imported);
+        assert_eq!(ugc_chart.notes.len(), 1);
+
+        // 5. Native `.mgxc`
+        let mgxc_path = dir.join("test.mgxc");
+        std::fs::write(&mgxc_path, mgxc::write(&c2s_chart)).unwrap();
+        let (mgxc_chart, imported) = read_chart(&mgxc_path).expect("read .mgxc");
+        assert!(!imported);
+        assert_eq!(mgxc_chart.notes.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

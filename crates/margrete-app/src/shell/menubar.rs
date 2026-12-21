@@ -1352,4 +1352,34 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn import_submenu_exposes_all_formats_with_exact_extensions() {
+        use super::{Command, ImportFormat, Row, Shell};
+
+        assert_eq!(ImportFormat::Chunithm.extensions(), &["c2s"]);
+        assert_eq!(ImportFormat::Sus.extensions(), &["sus"]);
+        assert_eq!(ImportFormat::Sekai.extensions(), &["usc", "sus", "json", "gz"]);
+        assert_eq!(ImportFormat::Sonolus.extensions(), &["json", "gz", "scp"]);
+        assert_eq!(ImportFormat::Umiguri.extensions(), &["mgxc", "mgcf", "ugc"]);
+
+        let Row::Entry(entry) = Shell::import_submenu_row() else {
+            panic!("import submenu must be an entry");
+        };
+        let nested = entry.nested.expect("import submenu must have nested rows");
+        let items: Vec<(&str, Option<Command>)> = nested
+            .iter()
+            .filter_map(|r| match r {
+                Row::Entry(e) => Some((e.label.as_ref(), e.command)),
+                Row::Separator => None,
+            })
+            .collect();
+        assert_eq!(items.len(), 6);
+        assert_eq!(items[0], ("CHUNITHM (.c2s)", Some(Command::ImportFormat(ImportFormat::Chunithm))));
+        assert_eq!(items[1], ("SUS (.sus)", Some(Command::ImportFormat(ImportFormat::Sus))));
+        assert_eq!(items[2], ("Project SEKAI (.usc, .sus)", Some(Command::ImportFormat(ImportFormat::Sekai))));
+        assert_eq!(items[3], ("Sonolus (.json, .gz, .scp)", Some(Command::ImportFormat(ImportFormat::Sonolus))));
+        assert_eq!(items[4], ("UMIGURI / Margrete (.mgxc, .mgcf, .ugc)", Some(Command::ImportFormat(ImportFormat::Umiguri))));
+        assert_eq!(items[5].1, Some(Command::ImportMusic));
+    }
 }
