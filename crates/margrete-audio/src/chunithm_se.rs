@@ -81,8 +81,12 @@ impl ChunithmSeBank {
                 .map(|s| normalize_se(s, 0.10, 0.36, Some((0.25, 6000.0)))),
             ctx.decode_cue("se_touch_flick_jcritical", TrackPick::FirstUnmuted)
                 .map(|s| normalize_se(s, 0.10, 0.36, Some((0.25, 5500.0)))),
+            // `se_touch_slide_jcritical` in `chu.acb` has seqCmd vol=80 vs tap vol=190 (-7.5 dB)
+            // and a 20 ms EG attack + 100 ms decay (`op 37`/`38`), making it a soft release/joint
+            // shimmer rather than a loud percussive hit sound.
             ctx.decode_cue("se_touch_slide_jcritical", TrackPick::AllUnmuted(2))
-                .map(|s| normalize_se(s, 0.10, 0.36, None)),
+                .map(|s| shape_soft_decay(s, 0.10, 0.25))
+                .map(|s| normalize_se(s, 0.032, 0.12, Some((0.35, 5000.0)))),
             ctx.decode_cue("se_air_cut_up", TrackPick::FirstUnmuted)
                 .map(|s| normalize_se(s, 0.10, 0.34, Some((0.45, 4200.0)))),
             ctx.decode_cue("se_air_cut_down", TrackPick::FirstUnmuted)
@@ -91,8 +95,12 @@ impl ChunithmSeBank {
                 .map(|s| normalize_se(s, 0.09, 0.30, Some((0.48, 3800.0)))),
             ctx.decode_cue("se_air_hold_beat", TrackPick::FirstUnmuted)
                 .map(|s| normalize_se(s, 0.09, 0.30, Some((0.48, 3800.0)))),
+            // `se_air_cut_break` (`CueId = 578`, `FixSE_Airhold_Jcritical`, `Op 79 = 1`) mixes
+            // `mid=55` (`Op 32` bandpass `cof_low=0.25`) + `mid=56` (`Op 31` HighShelf 3700 Hz
+            // -12.76 dB) with seqCmd `vol=1.14`, `pitch=+100c`. Per-track CRI filters preserve its
+            // bright shatter without a blanket low-pass muffling it.
             ctx.decode_cue("se_air_cut_break", TrackPick::AllUnmuted(2))
-                .map(|s| normalize_se(s, 0.09, 0.30, Some((0.50, 3800.0)))),
+                .map(|s| normalize_se(s, 0.13, 0.46, None)),
             ctx.decode_cue("se_touch_tap_attack_action", TrackPick::FirstUnmuted)
                 .map(|s| normalize_se(s, 0.10, 0.38, None)),
             ctx.decode_cue("se_touch_tap_miss", TrackPick::FirstUnmuted)
@@ -105,6 +113,13 @@ impl ChunithmSeBank {
             return None;
         }
         Some(Self { source_dir: dir.to_path_buf(), voices })
+    }
+
+    /// Returns a stereo interleaved `f32` copy of the decoded CHUNITHM SE resampled to `dst_rate`.
+    #[must_use]
+    pub fn stereo_pcm(&self, kind: UmiguriSe, dst_rate: u32) -> Option<Vec<f32>> {
+        let se = self.voices[kind.index()].as_ref()?;
+        Some(crate::engine::resample_to_stereo(&se.samples, se.channels, se.sample_rate, dst_rate))
     }
 }
 
@@ -126,16 +141,40 @@ enum TrackPick {
     AllUnmuted(usize),
 }
 
+#[derive(Clone, Copy, Debug)]
+struct BiquadSpec {
+    filter_type: u8,
+    freq_hz: u16,
+    q_x100: u16,
+    gain_x100: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BandpassSpec {
+    cof_low_x10000: u16,
+    cof_high_x10000: u16,
+}
+
 #[derive(Clone, Copy)]
 struct CmdParams {
     muted: bool,
     pitch_cents: i32,
     vol_scale: f32,
+    attack_ms: u16,
+    biquad: Option<BiquadSpec>,
+    bandpass: Option<BandpassSpec>,
 }
 
 impl Default for CmdParams {
     fn default() -> Self {
-        Self { muted: false, pitch_cents: 0, vol_scale: 1.0 }
+        Self {
+            muted: false,
+            pitch_cents: 0,
+            vol_scale: 1.0,
+            attack_ms: 0,
+            biquad: None,
+            bandpass: None,
+        }
     }
 }
 
@@ -156,8 +195,27 @@ fn parse_cmd_params(rows: &[HashMap<&str, UtfVal<'_>>], cmd_idx: usize) -> CmdPa
             5 if sz == 2 => {
                 out.pitch_cents += i32::from(i16::from_be_bytes([cmd[pos + 3], cmd[pos + 4]]));
             }
+            31 if sz == 7 => {
+                let filter_type = cmd[pos + 3];
+                let freq_hz = read_be_u16(cmd, pos + 4);
+                let q_x100 = read_be_u16(cmd, pos + 6);
+                let gain_x100 = read_be_u16(cmd, pos + 8);
+                if filter_type > 0 && freq_hz > 0 {
+                    out.biquad = Some(BiquadSpec { filter_type, freq_hz, q_x100, gain_x100 });
+                }
+            }
+            32 if sz == 4 => {
+                let cof_low_x10000 = read_be_u16(cmd, pos + 3);
+                let cof_high_x10000 = read_be_u16(cmd, pos + 5);
+                if cof_low_x10000 > 0 || cof_high_x10000 < 10_000 {
+                    out.bandpass = Some(BandpassSpec { cof_low_x10000, cof_high_x10000 });
+                }
+            }
             33 if sz >= 1 && cmd[pos + 3] == 1 => {
                 out.muted = true;
+            }
+            37 if sz == 2 => {
+                out.attack_ms = out.attack_ms.max(read_be_u16(cmd, pos + 3));
             }
             87 if sz == 2 => {
                 out.vol_scale *= f32::from(read_be_u16(cmd, pos + 3)) / 100.0;
@@ -186,6 +244,7 @@ struct AcbCtx<'a> {
 
 impl AcbCtx<'_> {
     fn decode_cue(&self, name: &str, pick: TrackPick) -> Option<DecodedSe> {
+        type SynthEntry = (usize, i32, f32, u16, [Option<BiquadSpec>; 3], [Option<BandpassSpec>; 3]);
         let &cue_idx = self.cue_by_name.get(name)?;
         let cue = self.cue_rows.get(cue_idx)?;
         let ref_type = cue.get("ReferenceType").and_then(UtfVal::as_u32)?;
@@ -198,7 +257,7 @@ impl AcbCtx<'_> {
         let seq_params = parse_cmd_params(self.seq_cmd_rows, seq_cmd_idx);
         let tidx_bytes = seq.get("TrackIndex").and_then(UtfVal::as_bytes)?;
 
-        let mut entries: Vec<(usize, i32, f32)> = Vec::new();
+        let mut entries: Vec<SynthEntry> = Vec::new();
         for &chunk in tidx_bytes.as_chunks::<2>().0 {
             let ti = usize::from(u16::from_be_bytes(chunk));
             let Some(tr) = self.track_rows.get(ti) else { continue };
@@ -225,6 +284,9 @@ impl AcbCtx<'_> {
                         let sy_params = parse_cmd_params(self.synth_cmd_rows, sy_cmd_idx);
                         let pitch = seq_params.pitch_cents + tr_params.pitch_cents + sy_params.pitch_cents;
                         let vol = seq_params.vol_scale * tr_params.vol_scale * sy_params.vol_scale;
+                        let attack_ms = seq_params.attack_ms.max(tr_params.attack_ms).max(sy_params.attack_ms);
+                        let biquads = [sy_params.biquad, tr_params.biquad, seq_params.biquad];
+                        let bandpasses = [sy_params.bandpass, tr_params.bandpass, seq_params.bandpass];
                         for &item in items.as_chunks::<4>().0 {
                             let rt = u16::from_be_bytes([item[0], item[1]]);
                             let ri = usize::from(u16::from_be_bytes([item[2], item[3]]));
@@ -237,7 +299,7 @@ impl AcbCtx<'_> {
                                     .or_else(|| wf.get("Id"))
                                     .and_then(UtfVal::as_u32)
                             {
-                                entries.push((mid as usize, pitch, vol));
+                                entries.push((mid as usize, pitch, vol, attack_ms, biquads, bandpasses));
                             }
                         }
                     }
@@ -255,12 +317,21 @@ impl AcbCtx<'_> {
         }
 
         let mut layers: Vec<DecodedSe> = Vec::with_capacity(entries.len());
-        for (id, pitch_cents, vol_scale) in entries {
+        for (id, pitch_cents, vol_scale, attack_ms, biquads, bandpasses) in entries {
             let &(off, len) = self.afs.get(id)?;
             let slice = self.awb.get(off..off + len)?;
             if let Some(mut dec) = decode_adx(slice) {
                 if pitch_cents != 0 {
                     dec = pitch_shift(dec, pitch_cents);
+                }
+                for bp in bandpasses.into_iter().flatten() {
+                    apply_bandpass(&mut dec, bp);
+                }
+                for bq in biquads.into_iter().flatten() {
+                    apply_biquad(&mut dec, bq);
+                }
+                if attack_ms > 0 {
+                    apply_attack_ramp(&mut dec, attack_ms);
                 }
                 let gain = vol_scale * 0.55;
                 if (gain - 1.0).abs() > 1e-4 {
@@ -273,6 +344,152 @@ impl AcbCtx<'_> {
         }
         mix_layers(layers)
     }
+}
+
+fn run_biquad_df2t(se: &mut DecodedSe, b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) {
+    if a0.abs() < 1e-12 {
+        return;
+    }
+    let inv_a0 = 1.0 / a0;
+    let b0 = b0 * inv_a0;
+    let b1 = b1 * inv_a0;
+    let b2 = b2 * inv_a0;
+    let a1 = a1 * inv_a0;
+    let a2 = a2 * inv_a0;
+    let ch = usize::from(se.channels).max(1);
+    let mut z1 = vec![0.0_f64; ch];
+    let mut z2 = vec![0.0_f64; ch];
+    for frame in se.samples.chunks_exact_mut(ch) {
+        for (c, sample) in frame.iter_mut().enumerate() {
+            let x = f64::from(*sample);
+            let y = b0 * x + z1[c];
+            z1[c] = b1 * x - a1 * y + z2[c];
+            z2[c] = b2 * x - a2 * y;
+            #[expect(clippy::cast_possible_truncation, reason = "audio sample conversion back to f32")]
+            {
+                *sample = y as f32;
+            }
+        }
+    }
+}
+
+/// Applies CRI `Op 31` biquad filter (1=LPF, 2=HPF, 3=BPF, 4=Peaking, 5=LowShelf, 6=HighShelf).
+fn apply_biquad(se: &mut DecodedSe, spec: BiquadSpec) {
+    let sr = f64::from(se.sample_rate.max(8000));
+    let nyquist = sr * 0.5;
+    let freq = f64::from(spec.freq_hz).clamp(20.0, nyquist * 0.95);
+    let w0 = std::f64::consts::TAU * freq / sr;
+    let cos_w0 = w0.cos();
+    let sin_w0 = w0.sin();
+    let q = (f64::from(spec.q_x100) / 100.0).max(0.05);
+    let alpha = sin_w0 / (2.0 * q);
+    let gain_lin = (f64::from(spec.gain_x100) / 100.0).max(1e-4);
+    let a = gain_lin.sqrt();
+
+    let (b0, b1, b2, a0, a1, a2) = match spec.filter_type {
+        1 => (
+            (1.0 - cos_w0) * 0.5,
+            1.0 - cos_w0,
+            (1.0 - cos_w0) * 0.5,
+            1.0 + alpha,
+            -2.0 * cos_w0,
+            1.0 - alpha,
+        ),
+        2 => (
+            f64::midpoint(1.0, cos_w0),
+            -(1.0 + cos_w0),
+            f64::midpoint(1.0, cos_w0),
+            1.0 + alpha,
+            -2.0 * cos_w0,
+            1.0 - alpha,
+        ),
+        3 => (alpha, 0.0, -alpha, 1.0 + alpha, -2.0 * cos_w0, 1.0 - alpha),
+        4 => (
+            1.0 + alpha * a,
+            -2.0 * cos_w0,
+            1.0 - alpha * a,
+            1.0 + alpha / a,
+            -2.0 * cos_w0,
+            1.0 - alpha / a,
+        ),
+        5 => {
+            let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+            (
+                a * ((a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha),
+                2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w0),
+                a * ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha),
+                (a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha,
+                -2.0 * ((a - 1.0) + (a + 1.0) * cos_w0),
+                (a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha,
+            )
+        }
+        6 => {
+            let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+            (
+                a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha),
+                -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0),
+                a * ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha),
+                (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha,
+                2.0 * ((a - 1.0) - (a + 1.0) * cos_w0),
+                (a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha,
+            )
+        }
+        _ => return,
+    };
+    run_biquad_df2t(se, b0, b1, b2, a0, a1, a2);
+}
+
+/// Applies CRI `Op 32` normalized bandpass (`cof_low`, `cof_high` in `0..=10000`).
+/// Uses quadratic cutoff mapping (`cof^2 * nyquist`, matching CRI AtomCraft's sub-4 kHz
+/// non-linear range observed on `chu.acb` `se_air_cut_break` and `se_touch_flick_jcritical`).
+fn apply_bandpass(se: &mut DecodedSe, spec: BandpassSpec) {
+    let sr = f64::from(se.sample_rate.max(8000));
+    let nyquist = sr * 0.5;
+    if spec.cof_low_x10000 > 0 {
+        let cof = (f64::from(spec.cof_low_x10000) / 10_000.0).clamp(0.0, 1.0);
+        let freq = (cof * cof * nyquist).clamp(20.0, nyquist * 0.95);
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped positive Hz")]
+        apply_biquad(se, BiquadSpec { filter_type: 2, freq_hz: freq.round() as u16, q_x100: 71, gain_x100: 100 });
+    }
+    if spec.cof_high_x10000 < 10_000 {
+        let cof = (f64::from(spec.cof_high_x10000) / 10_000.0).clamp(0.0, 1.0);
+        let freq = (cof * cof * nyquist).clamp(20.0, nyquist * 0.95);
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped positive Hz")]
+        apply_biquad(se, BiquadSpec { filter_type: 1, freq_hz: freq.round() as u16, q_x100: 71, gain_x100: 100 });
+    }
+}
+
+#[expect(clippy::cast_precision_loss, reason = "short SE buffer attack ramp")]
+fn apply_attack_ramp(se: &mut DecodedSe, attack_ms: u16) {
+    let ch = usize::from(se.channels).max(1);
+    let sr = se.sample_rate.max(8000) as usize;
+    let ramp_frames = ((sr * usize::from(attack_ms)) / 1000).max(1);
+    let total_frames = se.samples.len() / ch;
+    let limit = ramp_frames.min(total_frames);
+    for frame in 0..limit {
+        let gain = frame as f32 / ramp_frames as f32;
+        for c in 0..ch {
+            se.samples[frame * ch + c] *= gain;
+        }
+    }
+}
+
+#[expect(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "short SE envelope shaping")]
+fn shape_soft_decay(mut se: DecodedSe, hold_secs: f32, fade_secs: f32) -> DecodedSe {
+    let ch = usize::from(se.channels).max(1);
+    let sr = se.sample_rate.max(8000) as f32;
+    let hold_frames = (hold_secs.max(0.0) * sr).round() as usize;
+    let fade_frames = (fade_secs.max(0.01) * sr).round() as usize;
+    let total_frames = (se.samples.len() / ch).min(hold_frames + fade_frames);
+    se.samples.truncate(total_frames * ch);
+    for frame in hold_frames..total_frames {
+        let t = (frame - hold_frames) as f32 / fade_frames as f32;
+        let env = (1.0 - t).powi(2);
+        for c in 0..ch {
+            se.samples[frame * ch + c] *= env;
+        }
+    }
+    se
 }
 
 #[expect(clippy::cast_precision_loss, clippy::cast_possible_truncation, reason = "short SE buffer")]
@@ -635,4 +852,60 @@ fn read_be_u16(b: &[u8], off: usize) -> u16 {
 #[inline]
 fn read_be_u32(b: &[u8], off: usize) -> u32 {
     if off + 4 <= b.len() { u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]) } else { 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BandpassSpec, BiquadSpec, DecodedSe, apply_attack_ramp, apply_bandpass, apply_biquad, shape_soft_decay};
+
+    #[test]
+    fn attack_ramp_and_soft_decay_shape_slide_shimmer() {
+        let mut se = DecodedSe {
+            samples: vec![1.0_f32; 44_100 * 2],
+            channels: 1,
+            sample_rate: 44_100,
+        };
+        apply_attack_ramp(&mut se, 20);
+        assert_eq!(se.samples[0], 0.0, "attack ramp must start silently");
+        assert!(se.samples[441] > 0.45 && se.samples[441] < 0.55, "10ms midpoint should be ~0.5");
+        assert!((se.samples[1000] - 1.0).abs() < 1e-4, "past 20ms ramp should reach full level");
+
+        let shaped = shape_soft_decay(se, 0.10, 0.25);
+        assert_eq!(shaped.samples.len(), ((0.10 + 0.25) * 44_100.0_f32).round() as usize);
+        assert!(*shaped.samples.last().unwrap() < 0.01, "tail must decay cleanly to silence");
+    }
+
+    #[test]
+    fn cri_biquad_highshelf_and_bandpass_match_crush_track_specs() {
+        let sr = 48_000_u32;
+        let sine_rms = |freq_hz: f64, apply: fn(&mut DecodedSe)| -> f32 {
+            let n = sr / 2;
+            let samples: Vec<f32> = (0..n)
+                .map(|i| (std::f64::consts::TAU * freq_hz * f64::from(i) / f64::from(sr)).sin() as f32)
+                .collect();
+            let mut se = DecodedSe { samples, channels: 1, sample_rate: sr };
+            apply(&mut se);
+            let half = (n / 2) as usize;
+            let tail = &se.samples[half..];
+            (tail.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>() / f64::from(n - n / 2)).sqrt() as f32
+        };
+
+        // `se_air_cut_break` track 538 (`mid=56`): Op 31 HighShelf 3700 Hz, Q=0.79, gain=0.23 (-12.76 dB).
+        let hs = |se: &mut DecodedSe| {
+            apply_biquad(se, BiquadSpec { filter_type: 6, freq_hz: 3700, q_x100: 79, gain_x100: 23 });
+        };
+        let low_hs = sine_rms(200.0, hs);
+        let high_hs = sine_rms(12_000.0, hs);
+        assert!((low_hs - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.03, "HighShelf must keep 200 Hz near unity, got {low_hs}");
+        assert!(high_hs < low_hs * 0.30, "HighShelf gain=0.23 must strongly cut 12 kHz, got {high_hs} vs {low_hs}");
+
+        // `se_air_cut_break` track 537 (`mid=55`): Op 32 Bandpass cof_low=0.25, cof_high=1.0.
+        let bp = |se: &mut DecodedSe| {
+            apply_bandpass(se, BandpassSpec { cof_low_x10000: 2500, cof_high_x10000: 10_000 });
+        };
+        let low_bp = sine_rms(200.0, bp);
+        let high_bp = sine_rms(5000.0, bp);
+        assert!(low_bp < 0.05, "cof_low=0.25 HPF must strongly attenuate 200 Hz, got {low_bp}");
+        assert!(high_bp > 0.65, "cof_low=0.25 HPF must pass 5 kHz shatter cleanly, got {high_bp}");
+    }
 }

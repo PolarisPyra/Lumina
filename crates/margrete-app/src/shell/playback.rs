@@ -128,6 +128,10 @@ pub(super) struct Playback {
     last_vsync: Option<Instant>,
     /// Playback start time in seconds (for sub-millisecond 120 FPS visual interpolation).
     start_secs: f64,
+    /// Pre-chart intro lead-in duration (seconds) before `start_secs` and audio begin (used for
+    /// CHUNITHM's State 1 skill cut-in and State 2 `L_Playing_start` track banner on start-of-chart
+    /// playback).
+    pre_roll_secs: f64,
     /// Playback speed multiplier (`1.0` for normal speed).
     rate: f32,
     /// Current playback time in seconds (sub-ms precision for smooth 120 FPS rendering).
@@ -145,7 +149,8 @@ impl Playback {
     /// Live monotonic playback time in `f64` seconds (independent of timer tick quantization),
     /// or the time of the last tick of the regular multimedia timer.
     pub(super) fn current_secs(&self) -> f64 {
-        let exact = self.start_secs + self.started.elapsed().as_secs_f64() * f64::from(self.rate);
+        let active_elapsed = (self.started.elapsed().as_secs_f64() - self.pre_roll_secs).max(0.0);
+        let exact = self.start_secs + active_elapsed * f64::from(self.rate);
         if self.high_res { exact } else { (exact / TIMER_STEP).floor() * TIMER_STEP }
     }
 
@@ -363,6 +368,15 @@ impl Shell {
         let timer = Self::every(TIMER_INTERVAL, cx, Self::advance_playback);
         let now = Instant::now();
         let start_secs = self.chart.events.seconds_at(Tick(start.max(0)));
+        let pre_roll_secs = if start == 0
+            && self.panes.is_visible(PaneKind::Umiguri)
+            && self.loop_a.is_none()
+        {
+            umiguri::pre_chart_intro_secs(&self.settings.umiguri)
+        } else {
+            0.0
+        };
+        let initial_visual_time = start_secs - pre_roll_secs;
         let target_period = 1.0 / self.settings.umiguri.chunithm_fps.as_f64();
         self.playback = Some(Playback {
             session,
@@ -371,13 +385,14 @@ impl Shell {
             frame_clock: FrameClock::new_with_period(0.0, target_period),
             last_vsync: None,
             start_secs,
+            pre_roll_secs,
             rate,
-            time: start_secs,
+            time: initial_visual_time,
             tick: start,
             high_res: self.settings.play_high_res_timer,
             _timer: timer,
         });
-        self.sync_umiguri_seek(start_secs);
+        self.sync_umiguri_seek(initial_visual_time);
         self.ensure_chunithm_se(cx);
         self.prewarm_chunithm_chart_assets(cx);
     }
@@ -470,18 +485,32 @@ impl Shell {
             let Some(playback) = &mut self.playback else { return false };
             let now = Instant::now();
             let elapsed_dur = now.duration_since(playback.started);
-            let elapsed = i64::try_from(elapsed_dur.as_millis()).unwrap_or(i64::MAX);
-            let step = playback.session.advance(elapsed, metronome, high_performance);
-            // Audio cues above follow the real clock; the picture follows the frame clock.
             let real = elapsed_dur.as_secs_f64();
+            let step = if real < playback.pre_roll_secs {
+                margrete_audio::Step {
+                    time: playback.start_secs - playback.pre_roll_secs + real,
+                    ..margrete_audio::Step::default()
+                }
+            } else {
+                let active_ms = ((real - playback.pre_roll_secs) * 1000.0).floor().max(0.0) as u128;
+                let elapsed = i64::try_from(active_ms).unwrap_or(i64::MAX);
+                playback.session.advance(elapsed, metronome, high_performance)
+            };
+            // Audio cues above follow the real clock; the picture follows the frame clock.
             // Only the step that feeds the 3D view moves its time: while frames drive, the timer
             // still runs for the audio cues and must not pull the picture onto the real clock.
             let (dt, visual_time) = if update_umiguri {
                 let shown = if on_frame { playback.frame_clock.tick(real) } else { real };
                 // Monotonic `f64` clock free of 1ms / `f32` quantization jitter.
-                let visual_time = (playback.start_secs + shown * f64::from(playback.rate)).max(playback.time);
+                let raw_visual = if shown < playback.pre_roll_secs {
+                    playback.start_secs - playback.pre_roll_secs + shown
+                } else {
+                    playback.start_secs + (shown - playback.pre_roll_secs) * f64::from(playback.rate)
+                };
+                let visual_time = raw_visual.max(playback.time);
                 let dt = if on_frame {
-                    (visual_time - playback.time) / f64::from(playback.rate)
+                    let denom = if shown < playback.pre_roll_secs { 1.0 } else { f64::from(playback.rate) };
+                    (visual_time - playback.time) / denom
                 } else {
                     now.duration_since(playback.last_step).as_secs_f64()
                 };
@@ -545,7 +574,7 @@ impl Shell {
         }
         if step.refresh || (umiguri_open && update_umiguri) {
             let tick_time = if umiguri_open && update_umiguri { visual_time } else { step.time };
-            let tick = self.chart.events.tick_at_seconds(tick_time).0;
+            let tick = self.chart.events.tick_at_seconds(tick_time.max(0.0)).0;
             let changed = self.playback.as_mut().is_some_and(|playback| {
                 let diff = playback.tick != tick;
                 playback.tick = tick;
@@ -564,8 +593,15 @@ impl Shell {
                 let a_secs = self.chart.events.seconds_at(a_tick);
                 let rate = self.playback.as_ref().map_or(1.0, |p| p.rate);
                 let rules = Rules::for_chart(&self.chart, self.settings.force_fixed_judgment);
-                let mut schedule = Schedule::new(&self.chart, a_tick, rules, None);
-                schedule.end = playback_end_secs(&self.chart, a_tick, schedule.end, None);
+                let length = self.engine.as_ref().and_then(Engine::music_length);
+                let mut schedule = Schedule::new(&self.chart, a_tick, rules, length.map(|length| Music { length }));
+                schedule.end = playback_end_secs(&self.chart, a_tick, schedule.end, length);
+                if let Some(engine) = &mut self.engine {
+                    engine.stop_music();
+                    if let Some(position) = schedule.music_position {
+                        engine.prepare_music(position, rate);
+                    }
+                }
                 let now = Instant::now();
                 if let Some(playback) = &mut self.playback {
                     playback.session = Session::new(schedule, rate, self.chart.meta.use_click && !self.chart.meta.start_offset);
@@ -573,13 +609,9 @@ impl Shell {
                     playback.last_step = now;
                     playback.frame_clock = FrameClock::new(0.0);
                     playback.start_secs = a_secs;
+                    playback.pre_roll_secs = 0.0;
                     playback.time = a_secs;
                     playback.tick = a_tick.0;
-                }
-                if let Some(engine) = &mut self.engine {
-                    engine.stop_music();
-                    engine.prepare_music(a_secs, rate);
-                    engine.play_music();
                 }
                 self.sync_umiguri_seek(a_secs);
                 self.each_view(|this| this.follow(a_tick.0));

@@ -394,11 +394,9 @@ pub struct GameEngine {
     pub last_gauge_stock_age: f64,
     pub clear_reached_age: Option<f64>,
     pub song_finish_age: Option<f64>,
-    pub last_skill_age: Option<f64>,
     pub last_hit_age: f64,
     pub last_miss_age: f64,
     prev_gauge_blocks: u8,
-    prev_combo_milestone: usize,
     /// Monotonic lower bound of notes with unfired guide SE or guide ticks.
     guide_floor: usize,
     /// Monotonic lower bound of notes not yet permanently judged/completed.
@@ -464,14 +462,16 @@ impl GameEngine {
         hi.min(self.states.len())
     }
 
-    /// Whether any AIR-HOLD or AIR-SLIDE is currently actively held (for the air judge line glow).
+    /// Whether any AIR-HOLD, AIR-SLIDE, or judged AIR-CRUSH is currently active
+    /// (for the air judge line glow; matches `AirLadderNote_update` `0xc4e9ac`).
     #[must_use]
     pub fn any_air_hold_active(&self, chart: &CompiledChart) -> bool {
         let hi = self.active_upper(chart, self.current_time);
         let lo = self.judge_floor.min(hi);
-        chart.notes[lo..hi].iter().zip(&self.states[lo..hi]).any(|(note, s)| {
-            matches!(note.kind, PlayNoteKind::AirHold { .. } | PlayNoteKind::AirSlide { .. })
-                && (s.long_state == 1 || s.long_state == 2)
+        chart.notes[lo..hi].iter().zip(&self.states[lo..hi]).any(|(note, s)| match note.kind {
+            PlayNoteKind::AirHold { .. } | PlayNoteKind::AirSlide { .. } => s.long_state == 1 || s.long_state == 2,
+            PlayNoteKind::AirCrush { head_judged: true, .. } => s.long_state == 1,
+            _ => false,
         })
     }
     /// Creates a new gameplay engine initialized for `chart`.
@@ -498,11 +498,9 @@ impl GameEngine {
             last_gauge_stock_age: 10.0,
             clear_reached_age: None,
             song_finish_age: None,
-            last_skill_age: None,
             last_hit_age: 10.0,
             last_miss_age: 10.0,
             prev_gauge_blocks: 0,
-            prev_combo_milestone: 0,
             guide_floor: 0,
             judge_floor: 0,
             autoplay_events: Vec::with_capacity(32),
@@ -593,12 +591,10 @@ impl GameEngine {
         let (gb, gp) = self.summary.clear_gauge();
         self.display_gauge = (f64::from(gb) + f64::from(gp)).min(10.0);
         self.prev_gauge_blocks = gb;
-        self.prev_combo_milestone = self.summary.combo / 100;
         self.last_gauge_stock_idx = None;
         self.last_gauge_stock_age = 10.0;
         self.clear_reached_age = (gb >= 3).then_some(10.0);
         self.song_finish_age = (self.summary.total_notes > 0 && self.summary.judged >= self.summary.total_notes).then_some(10.0);
-        self.last_skill_age = None;
         self.last_hit_age = 10.0;
         self.last_miss_age = 10.0;
 
@@ -633,8 +629,8 @@ impl GameEngine {
                 && st.long_state == 1
                 && let Some((cur_l, cur_w, _)) = CompiledChart::sample_long_at(&note.path, time_secs)
             {
-                let start = cur_l.floor().clamp(0.0, 15.0) as u32;
-                let end = (cur_l + cur_w).ceil().clamp(1.0, 16.0) as u32;
+                let start = cur_l.floor().clamp(0.0, 16.0) as u32;
+                let end = (cur_l + cur_w).ceil().clamp(0.0, 16.0) as u32;
                 for lane in start..end {
                     mask |= 1u16 << lane;
                 }
@@ -748,24 +744,15 @@ impl GameEngine {
         if let Some(age) = &mut self.song_finish_age {
             *age += dt;
         }
-        if let Some(age) = &mut self.last_skill_age {
-            *age += dt;
-        }
         let cur_blocks = (self.display_gauge.floor() as u8).min(12);
         if cur_blocks > self.prev_gauge_blocks {
             self.last_gauge_stock_idx = Some(cur_blocks.saturating_sub(1));
             self.last_gauge_stock_age = 0.0;
             if cur_blocks >= 3 && self.clear_reached_age.is_none() {
                 self.clear_reached_age = Some(0.0);
-                self.last_skill_age = Some(0.0);
             }
         }
         self.prev_gauge_blocks = cur_blocks;
-        let milestone = self.summary.combo / 100;
-        if milestone > self.prev_combo_milestone {
-            self.prev_combo_milestone = milestone;
-            self.last_skill_age = Some(0.0);
-        }
         if self.summary.total_notes > 0 && self.summary.judged >= self.summary.total_notes {
             if self.song_finish_age.is_none() {
                 self.song_finish_age = Some(0.0);
@@ -819,6 +806,7 @@ impl GameEngine {
                         | PlayNoteKind::Air { .. }
                         | PlayNoteKind::AirHold { .. }
                         | PlayNoteKind::AirSlide { .. }
+                        | PlayNoteKind::AirCrush { head_judged: false, .. }
                 ) {
                     fired_any = true;
                 }
@@ -1675,11 +1663,13 @@ impl GameEngine {
     }
 
     fn set_lane_glow(&mut self, lane: i32, width: i32, kind: LaneGlowKind) {
-        let start = lane.clamp(0, 15) as usize;
+        let start = lane.clamp(0, 16) as usize;
         let end = (lane + width).clamp(0, 16) as usize;
-        for slot in &mut self.lane_glows[start..end] {
-            slot.kind = kind;
-            slot.age = 0.0;
+        if start < end {
+            for slot in &mut self.lane_glows[start..end] {
+                slot.kind = kind;
+                slot.age = 0.0;
+            }
         }
     }
 
@@ -1891,21 +1881,23 @@ fn glow_for_judge(j: Judgment) -> LaneGlowKind {
 }
 
 fn any_rising_in_span(rising: &[bool; 32], lane: i32, width: i32) -> bool {
-    let start = (lane.clamp(0, 15) * 2) as usize;
+    let start = (lane.clamp(0, 16) * 2) as usize;
     let end = ((lane + width).clamp(0, 16) * 2) as usize;
-    rising[start..end].iter().any(|&b| b)
+    start < end && rising[start..end].iter().any(|&b| b)
 }
 
 fn consume_rising_in_span(rising: &mut [bool; 32], lane: i32, width: i32) {
-    let start = (lane.clamp(0, 15) * 2) as usize;
+    let start = (lane.clamp(0, 16) * 2) as usize;
     let end = ((lane + width).clamp(0, 16) * 2) as usize;
-    for slot in &mut rising[start..end] {
-        *slot = false;
+    if start < end {
+        for slot in &mut rising[start..end] {
+            *slot = false;
+        }
     }
 }
 
 fn any_held_in_span(input: &InputState, lane: i32, width: i32) -> bool {
-    let start = lane.clamp(0, 15) as usize;
+    let start = lane.clamp(0, 16) as usize;
     let end = (lane + width).clamp(0, 16) as usize;
     (start..end).any(|l| input.lane_held(l))
 }
@@ -2039,5 +2031,137 @@ mod tests {
         assert!(engine.air_hand_y.is_some(), "mid-AirHold seek must compute air_hand_y");
         assert!((engine.air_line_alpha - 1.0).abs() < 1e-4);
         assert_ne!(engine.active_ground_long_lanes & (0b1111 << 4), 0, "lanes 4..8 should be marked active for glow suppression");
+    }
+
+    #[test]
+    fn slide_control_vertices_emit_no_hit_or_guide_sounds() {
+        let mut slide = Note::new(NoteKind::Slide, LongAttr::Begin, Tick(480), 2, 4); // 0.5s
+        slide.children.push(Note::new(NoteKind::Slide, LongAttr::Control, Tick(720), 4, 4)); // 0.75s (SLC)
+        slide.children.push(Note::new(NoteKind::Slide, LongAttr::Control, Tick(960), 6, 4)); // 1.0s (SLC)
+        slide.children.push(Note::new(NoteKind::Slide, LongAttr::End, Tick(1440), 8, 4)); // 1.5s (SLD tail)
+
+        let chart = Chart { notes: vec![slide], ..Chart::default() };
+        let compiled = CompiledChart::compile(&chart, false, true);
+        let mut engine = GameEngine::new(&compiled);
+        let settings = UmiguriSettings { auto_play: true, ..UmiguriSettings::default() };
+        let input = InputState::default();
+
+        let mut tap_times = Vec::new();
+        let mut slide_step_times = Vec::new();
+        let mut guide_times = Vec::new();
+        for step in 0..120 {
+            let t = f64::from(step) / 60.0;
+            for ev in engine.update(&compiled, t, 1.0 / 60.0, &input, &settings, true) {
+                match ev {
+                    SoundEvent::Tap => tap_times.push(t),
+                    SoundEvent::SlideStep => slide_step_times.push(t),
+                    SoundEvent::Guide => guide_times.push(t),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(tap_times.len(), 1, "Tap sound must fire only once at slide head");
+        assert!((tap_times[0] - 0.5).abs() < 0.03);
+        assert_eq!(slide_step_times.len(), 1, "Control vertices must not fire SlideStep");
+        assert!((slide_step_times[0] - 1.5).abs() < 0.03);
+        assert_eq!(guide_times.len(), 2, "Guide must fire only at head and end, not Control vertices");
+    }
+
+    #[test]
+    fn decorative_air_crush_emits_no_guide_or_hit_sfx_and_never_activates_air_line() {
+        let mut decor = Note::new(NoteKind::AirCrush, LongAttr::Begin, Tick(480), 2, 4);
+        decor.height = 16;
+        decor.crush_interval = 0; // Decorative trace (`head_judged = false`).
+        let mut end = Note::new(NoteKind::AirCrush, LongAttr::End, Tick(1440), 10, 4);
+        end.height = 16;
+        decor.children.push(end);
+
+        let chart = Chart { notes: vec![decor], ..Chart::default() };
+        let compiled = CompiledChart::compile(&chart, false, true);
+        assert_eq!(compiled.total_notes, 0, "decorative AirCrush must add 0 combo");
+
+        let mut engine = GameEngine::new(&compiled);
+        let settings = UmiguriSettings { auto_play: true, ..UmiguriSettings::default() };
+        let input = InputState::default();
+
+        for step in 0..120 {
+            let t = f64::from(step) / 60.0;
+            let events = engine.update(&compiled, t, 1.0 / 60.0, &input, &settings, true);
+            assert!(!events.contains(&SoundEvent::Guide), "decorative AirCrush must not emit Guide at t={t}");
+            assert!(!events.contains(&SoundEvent::AirCrush), "decorative AirCrush must not emit AirCrush SFX at t={t}");
+            assert!(!engine.air_hold_active, "decorative AirCrush must not activate air judge line at t={t}");
+        }
+    }
+
+    #[test]
+    fn judged_air_crush_emits_step_sfx_and_activates_air_line_and_dcm_spans_duration() {
+        use margrete_model::{NoteSpeedChange, ObjectId};
+
+        let mut crush = Note::new(NoteKind::AirCrush, LongAttr::Begin, Tick(480), 4, 4);
+        crush.height = 16;
+        crush.crush_interval = 240; // Steps at 480, 720, 960 (3 steps).
+        let mut end = Note::new(NoteKind::AirCrush, LongAttr::End, Tick(960), 4, 4);
+        end.height = 80;
+        crush.children.push(end);
+
+        // DCM range `[480, 960)` at `2.0x` should apply to both tick 480 and tick 720, resetting at 960.
+        let mut chart = Chart { notes: vec![crush], ..Chart::default() };
+        chart.events.note_speeds.push(NoteSpeedChange { id: ObjectId::new(), tick: Tick(480), speed: 2.0 });
+        chart.events.note_speeds.push(NoteSpeedChange { id: ObjectId::new(), tick: Tick(960), speed: 1.0 });
+
+        let compiled = CompiledChart::compile(&chart, false, true);
+        assert_eq!(compiled.total_notes, 3, "head + 2 interval ticks = 3 judged steps");
+        assert!((compiled.notes[0].path[0].note_speed - 2.0).abs() < 1e-6);
+        assert!((compiled.notes[0].ticks[0].note_speed - 2.0).abs() < 1e-6, "mid-DCM tick must inherit 2.0x");
+        assert!((compiled.notes[0].ticks[1].note_speed - 1.0).abs() < 1e-6, "post-DCM tick must reset to 1.0x");
+
+        let mut engine = GameEngine::new(&compiled);
+        let settings = UmiguriSettings { auto_play: true, ..UmiguriSettings::default() };
+        let input = InputState::default();
+
+        let mut guide_count = 0usize;
+        let mut crush_sfx = 0usize;
+        let mut saw_air_line = false;
+        for step in 0..100 {
+            let t = f64::from(step) / 60.0;
+            for ev in engine.update(&compiled, t, 1.0 / 60.0, &input, &settings, true) {
+                match ev {
+                    SoundEvent::Guide => guide_count += 1,
+                    SoundEvent::AirCrush => crush_sfx += 1,
+                    _ => {}
+                }
+            }
+            if engine.air_hold_active {
+                saw_air_line = true;
+            }
+        }
+        assert_eq!(guide_count, 3, "each judged AirCrush step emits one Guide click");
+        assert_eq!(crush_sfx, 3, "each judged AirCrush step emits one AirCrush hit SFX");
+        assert!(saw_air_line, "judged AirCrush must activate air judge line while active");
+    }
+
+    #[test]
+    fn oob_notes_do_not_glow_edge_lanes_or_trigger_edge_sensors() {
+        let left_oob = Note::new(NoteKind::Tap, LongAttr::None, Tick(480), -16, 4);
+        let right_oob = Note::new(NoteKind::Tap, LongAttr::None, Tick(480), 28, 4);
+        let mut oob_hold = Note::new(NoteKind::Hold, LongAttr::Begin, Tick(480), -8, 4);
+        oob_hold.children.push(Note::new(NoteKind::Hold, LongAttr::End, Tick(1440), -8, 4));
+        let mut chart = Chart { notes: vec![left_oob, right_oob, oob_hold], ..Chart::default() };
+        chart.meta.extended_field = true;
+        let compiled = CompiledChart::compile(&chart, false, true);
+
+        let mut engine = GameEngine::new(&compiled);
+        let settings = UmiguriSettings { auto_play: true, ..UmiguriSettings::default() };
+        let input = InputState::default();
+        let _ = engine.update(&compiled, 0.55, 1.0 / 60.0, &input, &settings, true);
+        assert_eq!(engine.active_ground_long_lanes, 0, "OOB Hold must not mark lane 0 active");
+        assert_eq!(engine.lane_glows[0].kind, LaneGlowKind::None, "left OOB Tap must not glow lane 0");
+        assert_eq!(engine.lane_glows[15].kind, LaneGlowKind::None, "right OOB Tap must not glow lane 15");
+
+        let mut rising = [false; 32];
+        rising[0] = true;
+        rising[31] = true;
+        assert!(!any_rising_in_span(&rising, -16, 4));
+        assert!(!any_rising_in_span(&rising, 28, 4));
     }
 }

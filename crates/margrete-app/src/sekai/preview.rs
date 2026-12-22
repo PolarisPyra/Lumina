@@ -48,10 +48,13 @@ pub(crate) fn paint(
             count: 6,
             shade: if texture.is_some() { MeshShade::TexturedLinear } else { MeshShade::Solid },
             texture,
+            texture1: None,
             blend,
             cover: false,
             wrap: [MeshWrap::Clamp; 2],
+            wrap1: [MeshWrap::Clamp; 2],
             max_lod: sprite.map_or(0, skin::Sprite::max_lod),
+            max_lod1: 0,
         });
     };
     for (sprite, [left, top, right, bottom], tint) in stage::backdrop(&sk, jacket_bytes) {

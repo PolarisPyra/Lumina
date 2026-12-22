@@ -668,6 +668,43 @@ impl Shell {
         Self::toolbar_strip(cx).children(content).child(div().flex_1()).child(self.render_game_switch(cx))
     }
 
+    /// Dedicated first-class toolbar button for the Chart Browser workspace.
+    fn render_chart_browser_button(cx: &mut Context<Self>) -> Div {
+        let palette = ui();
+        bank().flex_none().child(bank_edge()).child(
+            div()
+                .id("toolbar-chart-browser")
+                .h(px(BUTTON))
+                .px(px(10.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(radius::CONTROL))
+                .text_color(palette.text)
+                .cursor_pointer()
+                .hover(|s| s.bg(palette.hover))
+                .active(|s| s.bg(palette.pressed))
+                .tooltip(|_, cx| {
+                    crate::chrome::key_hint(
+                        i18n::ui("Chart Browser", "譜面ブラウザ"),
+                        Some("Ctrl+Shift+O"),
+                        cx,
+                    )
+                })
+                .child(
+                    div()
+                        .type_body()
+                        .whitespace_nowrap()
+                        .child(i18n::ui("Chart Browser", "譜面ブラウザ")),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.close_menus();
+                    this.combo = None;
+                    this.open_chart_browser(window, cx);
+                })),
+        )
+    }
+
     /// The command row: file, history and chart actions, the tool tray, the transport, the
     /// Division and Timeline selectors, then zoom. Every group is a [`bank`] of equal segments, the
     /// same height as the selectors, and the groups sit [`GROUP_GAP`] apart. Everything packs from
@@ -692,6 +729,7 @@ impl Shell {
             .children(TOOL_MODES.into_iter().map(|id| self.render_icon_button(id, true, cx)));
         let mut groups: Vec<Div> = Vec::new();
         let edit = self.toolbar_shown(ToolbarId::Edit);
+        groups.push(Self::render_chart_browser_button(cx));
         if self.toolbar_shown(ToolbarId::Standard) {
             groups.extend([file_group, history_group, chart_group]);
         }
@@ -782,6 +820,7 @@ impl Shell {
         );
         let mut groups: Vec<Div> = Vec::new();
         let edit = self.toolbar_shown(ToolbarId::Edit);
+        groups.push(Self::render_chart_browser_button(cx));
         if self.toolbar_shown(ToolbarId::Standard) {
             groups.extend([file_group, history_group]);
         }
@@ -1384,19 +1423,64 @@ impl Shell {
         self.set_bgm_volume(start + delta as i32);
     }
 
-    /// The status bar: the status message on the left; the cursor's BPM, bar and beat, timeline
-    /// and snap on the right, or the playback telemetry while playing.
-    pub(super) fn render_status_bar(&self, cx: &App) -> impl IntoElement {
+    /// The status bar: the status message on the left; while exporting a video, a live progress
+    /// bar replaces the right-side readouts and restores them once export finishes, fails, or is
+    /// cancelled.
+    pub(super) fn render_status_bar(&self, cx: &gpui::Context<Self>) -> impl IntoElement {
         let item = |text: String| div().whitespace_nowrap().type_caption().tabular().child(text);
-        let (status_message, items) = match self.game {
-            Game::Chunithm => {
-                let message = (self.message.as_ref() != i18n::string(super::READY)).then(|| self.message.clone());
-                (message, self.status_items(item))
-            }
-            Game::Sekai => {
-                let sekai = self.sekai.read(cx);
-                (Some(sekai.status()), sekai.facts().into_iter().map(item).collect())
-            }
+        let status_message = match self.game {
+            Game::Chunithm => (self.message.as_ref() != i18n::string(super::READY)).then(|| self.message.clone()),
+            Game::Sekai => Some(self.sekai.read(cx).status()),
+        };
+        let right_side = if let Some(export) = &self.video_export {
+            let frac = export.progress.fraction().clamp(0.0, 1.0);
+            let pct = (frac * 100.0).round() as u32;
+            let label = match export.progress.phase() {
+                super::video_export::PHASE_PREPARING => {
+                    i18n::ui("Preparing audio...", "音声を準備中...").to_owned()
+                }
+                super::video_export::PHASE_FINALIZING => {
+                    i18n::ui("Finalizing video...", "動画を仕上げ中...").to_owned()
+                }
+                _ => format!("{} {pct}%", i18n::ui("Exporting video", "動画を書き出し中")),
+            };
+            let track_w = 140.0_f32;
+            let fill_w = (track_w * frac).clamp(2.0, track_w);
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().whitespace_nowrap().type_caption().tabular().child(label))
+                .child(
+                    div()
+                        .w(px(track_w))
+                        .h(px(6.0))
+                        .rounded(px(3.0))
+                        .bg(ui().raised)
+                        .border_1()
+                        .border_color(ui().border)
+                        .overflow_hidden()
+                        .child(div().h_full().w(px(fill_w)).rounded(px(3.0)).bg(ui().accent)),
+                )
+                .child(
+                    div()
+                        .id("cancel-video-export")
+                        .px_1p5()
+                        .rounded(px(radius::CONTROL))
+                        .cursor_pointer()
+                        .type_caption()
+                        .text_color(ui().text_muted)
+                        .hover(|s| s.bg(ui().hover).text_color(ui().text))
+                        .child(i18n::ui("Cancel", "キャンセル"))
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.cancel_video_export(cx))),
+                )
+        } else {
+            let items: Vec<Div> = match self.game {
+                Game::Chunithm => self.status_items(item),
+                Game::Sekai => self.sekai.read(cx).facts().into_iter().map(item).collect(),
+            };
+            div().flex_none().flex().items_center().gap_4().children(items)
         };
         div()
             .flex_none()
@@ -1417,7 +1501,7 @@ impl Shell {
                     .line_height(px(size::ICON))
                     .children(status_message),
             )
-            .child(div().flex_none().flex().items_center().gap_4().children(items))
+            .child(right_side)
     }
 
     /// The CHUNITHM status bar's readouts: the playback's while playing, else the cursor's BPM,

@@ -196,9 +196,12 @@ impl SvoModel {
             };
 
             let mut diffuse = [1.0_f32; 4];
+            let mut diffuse_scale = 1.0_f32;
             let mut ambient = [0.0_f32; 3];
             let mut emissive = [0.0_f32; 3];
+            let mut emissive_scale = 1.0_f32;
             let mut specular = [0.0_f32; 3];
+            let mut specular_scale = 1.0_f32;
             let mut shininess = 24.0_f32;
             let mut use_vertex_color = true;
             let mut layer_blend_fn: u32 = 0;
@@ -268,6 +271,30 @@ impl SvoModel {
                     "tsEnableVertexColor" if vtype == 1 => {
                         use_vertex_color = val_obj.get("_valueS32").and_then(YabxValue::as_u32).unwrap_or(1) != 0;
                     }
+                    "tsDiffuseScale" if vtype == 0 => {
+                        if let Some(s) = val_obj.get("_valueF32").and_then(YabxValue::as_f32)
+                            && s.is_finite()
+                            && s >= 0.0
+                        {
+                            diffuse_scale *= s;
+                        }
+                    }
+                    "tsSpecularScale" if vtype == 0 => {
+                        if let Some(s) = val_obj.get("_valueF32").and_then(YabxValue::as_f32)
+                            && s.is_finite()
+                            && s >= 0.0
+                        {
+                            specular_scale *= s;
+                        }
+                    }
+                    "tsIncandescenceScale" if vtype == 0 => {
+                        if let Some(s) = val_obj.get("_valueF32").and_then(YabxValue::as_f32)
+                            && s.is_finite()
+                            && s >= 0.0
+                        {
+                            emissive_scale *= s;
+                        }
+                    }
                     "tsLayerBlendFunction" if vtype == 1 => {
                         layer_blend_fn = val_obj.get("_valueS32").and_then(YabxValue::as_u32).unwrap_or(0);
                     }
@@ -279,6 +306,12 @@ impl SvoModel {
                     }
                     _ => {}
                 }
+            }
+
+            for c in 0..3 {
+                diffuse[c] *= diffuse_scale;
+                specular[c] *= specular_scale;
+                emissive[c] *= emissive_scale;
             }
 
             let mut texture = None;

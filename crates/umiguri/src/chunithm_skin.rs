@@ -8,14 +8,17 @@
 
 use std::f32::consts::PI;
 
-use gpui::{App, Bounds, ContentMask, Font, FontWeight, Hsla, Pixels, Window, point, px, size};
+use gpui::{
+    App, Bounds, ContentMask, Font, FontWeight, Hsla, Pixels, SharedString, TextAlign, TextRun, Window, font, point,
+    px, size,
+};
 
 use crate::acroarts::{
     paint_air_float_scene, paint_notefield_scene, paint_svo_model_at, paint_vfx_instance_on_lane,
     paint_vfx_instance_seeded, paint_vfx_instance_tagged,
 };
 use crate::camera::{
-    FIELD_HALF_WIDTH, air_height_to_y, lane_center_x, lane_left_x,
+    FIELD_HALF_WIDTH, chu_air_crush_bar_y, chu_air_height_to_y, lane_center_x, lane_left_x,
 };
 use crate::chunithm_fs::{
     ChunithmNoteModels, ChunithmPlayfieldTex, ChunithmRuntimePack, ChunithmVfxPack, LoadedStage,
@@ -23,9 +26,9 @@ use crate::chunithm_fs::{
 use crate::dds::WrapMode;
 use crate::engine::{GameEngine, HitEffectKind, Judgment, PopupEvent, TimingDetail};
 use crate::raster::{BlendMode, Framebuffer, GpuTexture, HudTextCache, Vertex};
-use crate::render::{ChartMeta, paint_centered_text, paint_left_text, paint_marquee_text};
+use crate::render::{ChartMeta, paint_centered_text, paint_left_text, paint_marquee_text, paint_right_text};
 use crate::settings::{FieldInfo, FieldLineColor, UmiguriSettings};
-use crate::surfride::{ChunithmHudState, SurfRideTextSlot, TextSlotAlign};
+use crate::surfride::{ChunithmHudState, SurfRideTextSlot, TextSlotAlign, TextSlotVAlign};
 use margrete_model::Direction;
 
 /// CHUNITHM 1:1 track depth span under `nf_gamecamera.afb * 16.0` (`27.5°` FOV, `Z_judge = 0`).
@@ -47,6 +50,31 @@ const CHUNITHM_JUDGE_TEXT_Z: f32 = -1500.0;
 fn tap_bomb_scale(width: f64) -> [f32; 3] {
     let x = 16.0 * (width as f32 * 0.5).clamp(0.5, 8.0);
     [x, 16.0 * TAP_BOMB_LANE_STRETCH, 16.0]
+}
+
+/// Returns the exact pre-chart intro duration (in seconds) for the active CHUNITHM skin
+/// (`PlayMusicInfoObject` State 1 skill cut-in + State 2 `L_Playing_start` track banner),
+/// or `0.0` when the built-in UMIGURI skin is active or no CHUNITHM folder is loaded.
+#[must_use]
+pub fn pre_chart_intro_secs(settings: &UmiguriSettings) -> f64 {
+    if settings.skip_entry_anim
+        || settings.skin_mode != crate::settings::SkinMode::ChunithmData
+        || settings.chunithm_data_dir.is_empty()
+    {
+        return 0.0;
+    }
+    let Some(pack) = crate::chunithm_fs::get_or_load_pack(&settings.chunithm_data_dir) else {
+        return 0.0;
+    };
+    let Some(hud) = pack.hud() else {
+        return 0.0;
+    };
+    let has_skill = pack
+        .catalog
+        .find_skill(&settings.skill_id)
+        .and_then(|s| s.crop_idx)
+        .is_some();
+    f64::from(hud.pre_chart_intro_timeline(has_skill).total_dur)
 }
 
 pub(crate) fn paint_chunithm_field_static(
@@ -516,7 +544,7 @@ pub(crate) fn draw_chunithm_air_arrow(
     // `ntt_airuptilt` leans toward `+X` (right); mirror X for left-leaning arrows.
     let mirror_x = matches!(dir, Direction::Left | Direction::UpLeft | Direction::DownRight);
     let sx = 16.0 * (width as f32 / iw as f32) * if mirror_x { -1.0 } else { 1.0 };
-    let air_y = air_height_to_y(if height > 0 { height } else { 80 }) as f32;
+    let air_y = chu_air_height_to_y(if height > 0 { height } else { 80 }) as f32;
     let sy = (air_y / 15.57).clamp(8.0, 48.0);
     paint_svo_model_at(
         fb,
@@ -547,7 +575,7 @@ pub(crate) fn draw_chunithm_air_action_shadow(
         return false;
     };
     let cx = lane_center_x(lane, width) as f32;
-    let y = air_height_to_y(height) as f32;
+    let y = chu_air_height_to_y(height) as f32;
     let z = (-pg * CHU_FIELD_Z_SPAN) as f32;
     let sx = 16.0 * (width as f32 / iw as f32);
     let sy = (y / 15.45).max(0.01);
@@ -579,7 +607,7 @@ pub(crate) fn draw_chunithm_air_action(
         return false;
     };
     let cx = lane_center_x(lane, width) as f32;
-    let y = air_height_to_y(height) as f32;
+    let y = chu_air_height_to_y(height) as f32;
     let z = (-pg * CHU_FIELD_Z_SPAN) as f32;
     let sx = 16.0 * (width as f32 / iw as f32);
     paint_svo_model_at(
@@ -620,7 +648,7 @@ pub(crate) fn draw_chunithm_air_crush_bar(
         return false;
     };
     let cx = lane_center_x(lane, width) as f32;
-    let y = air_height_to_y(height) as f32;
+    let y = chu_air_crush_bar_y(height) as f32;
     let z = (-pg * CHU_FIELD_Z_SPAN) as f32;
     let sx = 16.0 * (width as f32 / iw as f32);
     paint_svo_model_at(
@@ -788,7 +816,7 @@ pub(crate) fn paint_chunithm_flash_vfx(
         HitEffectKind::AirAction => {
             // A mid-hold AIR-ACTION is the game's AIR-BOUNCE: its own text, rising beam, green
             // burst and sonic wave, all anchored on the action's AIR height.
-            let y = air_height_to_y(if height > 0 { height } else { 80 }) as f32;
+            let y = chu_air_height_to_y(if height > 0 { height } else { 80 }) as f32;
             let mut drew = false;
             if let Some(sc) = &vfx.air_sonicwave {
                 const AUTHORED_Y: f32 = 31.148 * 16.0;
@@ -821,7 +849,7 @@ pub(crate) fn paint_chunithm_flash_vfx(
             drew
         }
         HitEffectKind::AirActionEnd => {
-            let y_end = air_height_to_y(if height > 0 { height } else { 80 }) as f32;
+            let y_end = chu_air_height_to_y(if height > 0 { height } else { 80 }) as f32;
             if let Some(sc) = &vfx.air_hold_goalline {
                 paint_vfx_instance_tagged(fb, sc, [cx, y_end, 0.0], s16, age_sec, [1.0; 4], false, Some(1000), None);
             }
@@ -833,7 +861,7 @@ pub(crate) fn paint_chunithm_flash_vfx(
                 // the standard `16x` VFX scale), i.e. it is authored for an AIR end at the default
                 // AIR height; shift it so the anchor lands on this action's actual height.
                 const AUTHORED_Y: f32 = 27.149 * 16.0;
-                let y = if height > 0 { air_height_to_y(height) as f32 - AUTHORED_Y } else { 0.0 };
+                let y = if height > 0 { chu_air_height_to_y(height) as f32 - AUTHORED_Y } else { 0.0 };
                 paint_vfx_instance_tagged(fb, sc, [cx, y, 0.0], s16, age_sec, [1.0; 4], false, Some(tag), None);
                 true
             } else {
@@ -844,7 +872,7 @@ pub(crate) fn paint_chunithm_flash_vfx(
             const AUTHORED_Y: f32 = 27.149 * 16.0;
             // Same layout as the AIR-ACTION end scene: lifted `27.149` units for the default AIR height.
             let Some(sc) = &vfx.air_hold_end else { return false };
-            let y = if height > 0 { air_height_to_y(height) as f32 - AUTHORED_Y } else { 0.0 };
+            let y = if height > 0 { chu_air_height_to_y(height) as f32 - AUTHORED_Y } else { 0.0 };
             paint_vfx_instance_tagged(fb, sc, [cx, y, 0.0], s16, age_sec, [1.0; 4], false, Some(tag), None);
             true
         }
@@ -858,10 +886,10 @@ pub(crate) fn paint_chunithm_flash_vfx(
             true
         }
         HitEffectKind::AirCrush => {
-            // The scene raises itself by `6` units (`96` world units); anchor it on the bar's height.
-            const AUTHORED_Y: f32 = 6.0 * 16.0;
+            // `AirLadderNote_v17` (`0xc58de0`) spawns `CHU_EF_AirLad_Bombfin_v10.afb` (id `0x12`,
+            // offset `(0, 0, 0)` at `0x1c6d750`) directly at the step's `(cx, bar_y, 0)`.
             let Some(sc) = &vfx.air_crush_fin else { return false };
-            let y = air_height_to_y(if height > 0 { height } else { 80 }) as f32 - AUTHORED_Y;
+            let y = chu_air_crush_bar_y(if height > 0 { height } else { 80 }) as f32;
             let sx = 16.0 * (width as f32 * 0.5).clamp(0.5, 8.0);
             paint_vfx_instance_tagged(fb, sc, [cx, y, 0.0], [sx, 16.0, 16.0], age_sec, [1.0; 4], false, Some(tag), None);
             true
@@ -940,7 +968,7 @@ pub(crate) fn paint_chunithm_judge_popup(
 
     let x = lane_left_x(popup.lane_center) as f32;
     let y = if popup.is_air {
-        air_height_to_y(if popup.height > 0 { popup.height } else { 80 }) as f32 * 0.5
+        chu_air_height_to_y(if popup.height > 0 { popup.height } else { 80 }) as f32 * 0.5
     } else {
         0.0
     };
@@ -1023,23 +1051,28 @@ pub(crate) fn paint_chunithm_hud(
         settings.nameplate_id.hash(&mut h);
         settings.character_id.hash(&mut h);
         settings.skill_id.hash(&mut h);
+        settings.skip_entry_anim.hash(&mut h);
         settings.show_avatar.hash(&mut h);
         settings.show_result_overlay.hash(&mut h);
         settings.chunithm_fps.as_u32().hash(&mut h);
         engine.playing.hash(&mut h);
         let hud_fps = settings.chunithm_fps.as_f64();
         let anim_tick = (engine.anim_time * hud_fps).floor() as u64;
+        let trophy_has_shimmer = pack
+            .catalog
+            .find_trophy(active_trophy_id)
+            .is_some_and(|t| t.rare_type >= 3);
         let has_live_anim = settings.show_avatar
-            || settings.player_rating_x100 >= 1600
+            || settings.player_rating_x100 >= 1325
+            || trophy_has_shimmer
             || engine.last_gauge_stock_age < 0.5
-            || engine.clear_reached_age.is_some_and(|a| a < 1.6)
-            || engine.last_skill_age.is_some_and(|a| a < 1.3)
+            || engine.clear_reached_age.is_some_and(|a| a < 1.25)
             || engine.song_finish_age.is_some_and(|a| settings.show_result_overlay || a < 12.0)
-            || (engine.playing && engine.current_time < 0.0 && engine.current_time >= -2.3);
+            || (engine.playing && engine.current_time < 0.0);
         if has_live_anim {
             anim_tick.hash(&mut h);
         }
-        if engine.playing && engine.current_time < 0.0 && engine.current_time >= -2.3 {
+        if engine.playing && engine.current_time < 0.0 {
             ((engine.current_time * hud_fps).floor() as i64).hash(&mut h);
         }
         engine.song_finish_age.map(|a| (a * hud_fps).floor() as u64).hash(&mut h);
@@ -1056,6 +1089,10 @@ pub(crate) fn paint_chunithm_hud(
         let skill_entry = pack.catalog.find_skill(&settings.skill_id);
         let skill_crop_idx = skill_entry.and_then(|s| s.crop_idx);
         let skill_name = skill_entry.map_or("", |s| s.name.as_str());
+        let skill_detail = skill_entry.map_or("", |s| s.detail_text.as_str());
+        let skill_version = skill_entry.map_or(0, |s| s.skill_version);
+        let skill_use_limit = skill_entry.is_some_and(|s| s.use_limit);
+        let skill_use_num = skill_entry.map_or(0, |s| s.use_num);
         let hud_difficulty = match meta.difficulty {
             margrete_model::Difficulty::Basic => 0,
             margrete_model::Difficulty::Advanced => 1,
@@ -1091,6 +1128,10 @@ pub(crate) fn paint_chunithm_hud(
             trophy_rare_type,
             skill_crop_idx,
             skill_name,
+            skill_detail,
+            skill_version,
+            skill_use_limit,
+            skill_use_num,
             frame_tex: frame_tex.as_ref(),
             nameplate_tex: nameplate_tex.as_ref(),
             trophy_tex: trophy_tex.as_ref(),
@@ -1112,7 +1153,6 @@ pub(crate) fn paint_chunithm_hud(
             last_gauge_stock_age: engine.last_gauge_stock_age as f32,
             clear_reached_age: engine.clear_reached_age.map(|a| a as f32),
             song_finish_age: engine.song_finish_age.map(|a| a as f32),
-            last_skill_age: engine.last_skill_age.map(|a| a as f32),
             last_hit_age: engine.last_hit_age as f32,
             last_miss_age: engine.last_miss_age as f32,
         };
@@ -1123,9 +1163,10 @@ pub(crate) fn paint_chunithm_hud(
     Some(slots)
 }
 
-/// Paints all [`SurfRideTextSlot`]s emitted by [`paint_chunithm_hud`] onto the GPUI `window`.
+/// Paints all [`SurfRideTextSlot`]s emitted by SurfRide layers onto the GPUI `window`, honoring
+/// [`crate::surfride::SrdFontParam`] outlines, drop shadows, weights, point sizes, and scroll speeds.
 #[expect(clippy::too_many_arguments, reason = "GPUI text painting context")]
-pub(crate) fn paint_surfride_text_slots(
+pub fn paint_surfride_text_slots(
     bounds: Bounds<Pixels>,
     fb_w: u32,
     fb_h: u32,
@@ -1142,27 +1183,32 @@ pub(crate) fn paint_surfride_text_slots(
     let sy = f32::from(bounds.size.height) / fb_h as f32;
     let ox = f32::from(bounds.origin.x);
     let oy = f32::from(bounds.origin.y);
+    let scene_to_px_x = f32::from(bounds.size.width) / 1920.0;
+    let scene_to_px_y = f32::from(bounds.size.height) / 1080.0;
 
     for slot in slots {
-        if slot.text.is_empty() {
+        if slot.text.is_empty() || slot.rendered_by_rfo {
             continue;
         }
         let x = ox + slot.rect[0] * sx;
         let y = oy + slot.rect[1] * sy;
         let w = (slot.rect[2] * sx).max(8.0);
-        let h = (slot.rect[3] * sy).max(8.0);
+        let raw_h = slot.rect[3] * sy;
+        let h = raw_h.max(8.0);
+        let fp = slot.font_param.as_ref();
 
-        // Pick authentic per-slot styling (music title/artist, player name, team, trophy, credits).
-        let (font_size, color, weight, use_marquee, shadow) = match slot.cast_name.as_str() {
+        // Pick authentic per-slot styling (music title/artist, player name, team, trophy, skills)
+        // while honoring `FontParamData` point size, weight, outline, shadow, and marquee speed.
+        let (base_font_size, color, base_weight, use_marquee, default_shadow) = match slot.cast_name.as_str() {
             "T_music_title" => (
-                (h * 0.78).clamp(9.0, 28.0),
+                (raw_h * 0.78).clamp(8.0, 28.0),
                 rgba_to_hsla([0.08, 0.08, 0.12, slot.color[3]]),
                 FontWeight::BOLD,
                 true,
                 false,
             ),
             "T_music_artist" => (
-                (h * 0.72).clamp(8.0, 20.0),
+                (raw_h * 0.78).clamp(6.0, 20.0),
                 rgba_to_hsla([0.32, 0.34, 0.40, slot.color[3]]),
                 FontWeight::MEDIUM,
                 true,
@@ -1198,93 +1244,201 @@ pub(crate) fn paint_surfride_text_slots(
             ),
             "TXT_skill_name" => (
                 (h * 0.72).clamp(10.0, 24.0),
-                rgba_to_hsla([0.98, 0.99, 1.0, slot.color[3]]),
+                rgba_to_hsla([1.0, 0.984, 0.902, slot.color[3]]),
                 FontWeight::BOLD,
                 true,
                 true,
             ),
             "TXT_skill_detail" => (
-                (h * 0.64).clamp(8.0, 18.0),
-                rgba_to_hsla([0.10, 0.11, 0.15, slot.color[3]]),
-                FontWeight::MEDIUM,
-                false,
-                false,
-            ),
-            _ => (
-                (h * 0.74).clamp(8.0, 28.0),
-                rgba_to_hsla(slot.color),
+                (h * 0.40).clamp(8.0, 18.0),
+                rgba_to_hsla([0.173, 0.251, 0.337, slot.color[3]]),
                 FontWeight::BOLD,
                 false,
                 false,
             ),
+            _ => {
+                let fp_size = fp
+                    .filter(|p| p.point_size[1] > 1.0)
+                    .map_or((h * 0.74).clamp(8.0, 28.0), |p| {
+                        (p.point_size[1] * scene_to_px_y * slot.font_scale.clamp(0.5, 2.0)).clamp(8.0, h.max(28.0))
+                    });
+                (fp_size, rgba_to_hsla(slot.color), FontWeight::BOLD, false, false)
+            }
         };
 
-        let clip = Bounds::new(point(px(x - 2.0), px(y - 2.0)), size(px(w + 4.0), px(h + 4.0)));
+        let weight = if fp.is_some_and(|p| p.bold) {
+            FontWeight::EXTRA_BOLD
+        } else {
+            base_weight
+        };
+        let font_size = base_font_size;
+
+        let shadow_spec = if let Some(p) = fp.filter(|p| p.display_shadow) {
+            let mut dx = p.shadow_offset[0] * scene_to_px_x;
+            let mut dy = p.shadow_offset[1] * scene_to_px_y;
+            if dx.abs() < 0.25 && dy.abs() < 0.25 {
+                dx = 1.25;
+                dy = 1.25;
+            }
+            let sc = [
+                p.shadow_color[0],
+                p.shadow_color[1],
+                p.shadow_color[2],
+                p.shadow_color[3] * slot.color[3],
+            ];
+            Some((dx, dy, rgba_to_hsla(sc)))
+        } else if default_shadow {
+            Some((1.0, 1.0, rgba_to_hsla([0.0, 0.0, 0.0, slot.color[3] * 0.78])))
+        } else {
+            None
+        };
+
+        let outline_spec = fp.filter(|p| p.outline > 0.05).map(|p| {
+            let r = (p.outline * scene_to_px_y).clamp(0.75, 4.0);
+            let oc = [
+                p.outline_color[0],
+                p.outline_color[1],
+                p.outline_color[2],
+                p.outline_color[3] * slot.color[3],
+            ];
+            (r, rgba_to_hsla(oc))
+        });
+
+        let marquee_speed = fp
+            .filter(|p| p.scroll_speed > 0.5)
+            .map_or((w * 0.15).max(20.0), |p| (p.scroll_speed * scene_to_px_x).max(16.0));
+
+        let clip = Bounds::new(point(px(x - 3.0), px(y - 3.0)), size(px(w + 6.0), px(h + 6.0)));
+        let is_rich = slot.cast_name == "TXT_skill_detail" || slot.text.contains("$n") || slot.text.contains("$c");
         window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
-            let text_y = y + (h - font_size * 1.05).max(0.0) * 0.5;
-            if use_marquee {
-                paint_marquee_text(
-                    text_cache,
-                    window,
-                    cx,
-                    point(px(x), px(text_y)),
-                    w,
-                    (w * 0.15).max(20.0),
-                    anim_time,
-                    &slot.text,
-                    font_size,
-                    color,
-                    weight,
-                );
-            } else {
-                if shadow {
-                    let sh = rgba_to_hsla([0.0, 0.0, 0.0, slot.color[3] * 0.78]);
+            if is_rich {
+                let base_rgba = if slot.cast_name == "TXT_skill_detail" {
+                    [0.173, 0.251, 0.337, slot.color[3]]
+                } else {
+                    slot.color
+                };
+                let parsed = parse_chunithm_rich_text(&slot.text, base_rgba);
+                if parsed.is_empty() {
+                    return;
+                }
+                let line_count = parsed.len().max(1) as f32;
+                let max_line_font = (h / (line_count * 1.22)).clamp(6.5, 22.0);
+                let rich_font_size = fp
+                    .filter(|p| p.point_size[1] > 1.0)
+                    .map_or(font_size, |p| (p.point_size[1] * scene_to_px_y * slot.font_scale.clamp(0.5, 2.0)).clamp(6.5, 24.0))
+                    .min(max_line_font);
+                let paint_rich = |dx: f32, dy: f32, override_col: Option<Hsla>, window: &mut Window, cx: &mut App| {
+                    paint_rich_surfride_text(
+                        window,
+                        cx,
+                        x + dx,
+                        y + dy,
+                        w,
+                        h,
+                        slot.align,
+                        &parsed,
+                        rich_font_size,
+                        weight,
+                        override_col,
+                    );
+                };
+                if let Some((dx, dy, sh)) = shadow_spec {
+                    paint_rich(dx, dy, Some(sh), window, cx);
+                }
+                if let Some((r, oc)) = outline_spec {
+                    const DIRS: [(f32, f32); 8] = [
+                        (-1.0, 0.0),
+                        (1.0, 0.0),
+                        (0.0, -1.0),
+                        (0.0, 1.0),
+                        (-0.707, -0.707),
+                        (0.707, -0.707),
+                        (-0.707, 0.707),
+                        (0.707, 0.707),
+                    ];
+                    for (ox_dir, oy_dir) in DIRS {
+                        paint_rich(ox_dir * r, oy_dir * r, Some(oc), window, cx);
+                    }
+                }
+                paint_rich(0.0, 0.0, None, window, cx);
+                return;
+            }
+            let box_h = if slot.cast_name == "T_music_artist" { raw_h } else { h };
+            let text_y = match slot.valign {
+                TextSlotVAlign::Top => y,
+                TextSlotVAlign::Middle => y + (box_h - font_size * 1.05).max(0.0) * 0.5,
+                TextSlotVAlign::Bottom => y + (box_h - font_size * 1.12).max(0.0),
+            };
+            let paint_one = |dx: f32, dy: f32, c: Hsla, text_cache: &mut HudTextCache, window: &mut Window, cx: &mut App| {
+                if use_marquee {
+                    paint_marquee_text(
+                        text_cache,
+                        window,
+                        cx,
+                        point(px(x + dx), px(text_y + dy)),
+                        w,
+                        marquee_speed,
+                        anim_time,
+                        &slot.text,
+                        font_size,
+                        c,
+                        weight,
+                    );
+                } else {
                     match slot.align {
                         TextSlotAlign::Center => paint_centered_text(
                             text_cache,
                             window,
                             cx,
-                            point(px(x + w * 0.5 + 1.0), px(y + h * 0.5 + 1.0)),
+                            point(px(x + w * 0.5 + dx), px(y + h * 0.5 + dy)),
                             &slot.text,
                             font_size,
-                            sh,
+                            c,
                             weight,
                         ),
-                        TextSlotAlign::Left | TextSlotAlign::Right => paint_left_text(
+                        TextSlotAlign::Right => paint_right_text(
                             text_cache,
                             window,
                             cx,
-                            point(px(x + 1.0), px(text_y + 1.0)),
+                            point(px(x + w + dx), px(text_y + dy)),
                             &slot.text,
                             font_size,
-                            sh,
+                            c,
+                            weight,
+                        ),
+                        TextSlotAlign::Left => paint_left_text(
+                            text_cache,
+                            window,
+                            cx,
+                            point(px(x + dx), px(text_y + dy)),
+                            &slot.text,
+                            font_size,
+                            c,
                             weight,
                         ),
                     }
                 }
-                match slot.align {
-                    TextSlotAlign::Center => paint_centered_text(
-                        text_cache,
-                        window,
-                        cx,
-                        point(px(x + w * 0.5), px(y + h * 0.5)),
-                        &slot.text,
-                        font_size,
-                        color,
-                        weight,
-                    ),
-                    TextSlotAlign::Left | TextSlotAlign::Right => paint_left_text(
-                        text_cache,
-                        window,
-                        cx,
-                        point(px(x), px(text_y)),
-                        &slot.text,
-                        font_size,
-                        color,
-                        weight,
-                    ),
+            };
+
+            if let Some((dx, dy, sh)) = shadow_spec {
+                paint_one(dx, dy, sh, text_cache, window, cx);
+            }
+            if let Some((r, oc)) = outline_spec {
+                const DIRS: [(f32, f32); 8] = [
+                    (-1.0, 0.0),
+                    (1.0, 0.0),
+                    (0.0, -1.0),
+                    (0.0, 1.0),
+                    (-0.707, -0.707),
+                    (0.707, -0.707),
+                    (-0.707, 0.707),
+                    (0.707, 0.707),
+                ];
+                for (ox_dir, oy_dir) in DIRS {
+                    paint_one(ox_dir * r, oy_dir * r, oc, text_cache, window, cx);
                 }
             }
+            paint_one(0.0, 0.0, color, text_cache, window, cx);
         });
     }
 }
@@ -1294,7 +1448,200 @@ fn rgba_to_hsla(c: [f32; 4]) -> Hsla {
         .into()
 }
 
-#[allow(dead_code, reason = "helper reserved for HUD text font weight overrides")]
-fn _ui_font(weight: FontWeight) -> Font {
-    Font { weight, ..Font::default() }
+fn ui_rich_font(weight: FontWeight) -> Font {
+    Font { weight, ..font(".SystemUIFont") }
+}
+
+/// One parsed line of CHUNITHM rich text (`$n` line breaks + `$c[RRGGBBAA]...$c` inline colors).
+#[derive(Debug, Clone, PartialEq)]
+struct RichTextLine {
+    text: String,
+    /// `(byte_len, rgba)` runs covering `text.len()`.
+    runs: Vec<(usize, [f32; 4])>,
+}
+
+/// Parses CHUNITHM rich markup (`$n` newline, `$c[RRGGBBAA]` or `$c[RRGGBB]` color push, `$c`
+/// color reset) into lines of colored spans.
+fn parse_chunithm_rich_text(raw: &str, base_color: [f32; 4]) -> Vec<RichTextLine> {
+    let mut lines: Vec<RichTextLine> = Vec::new();
+    let mut cur_text = String::new();
+    let mut cur_runs: Vec<(usize, [f32; 4])> = Vec::new();
+    let mut active_color = base_color;
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+
+    let push_chunk = |text: &mut String, runs: &mut Vec<(usize, [f32; 4])>, chunk: &str, col: [f32; 4]| {
+        if chunk.is_empty() {
+            return;
+        }
+        text.push_str(chunk);
+        if let Some((last_len, last_col)) = runs.last_mut()
+            && last_col.map(f32::to_bits) == col.map(f32::to_bits)
+        {
+            *last_len += chunk.len();
+        } else {
+            runs.push((chunk.len(), col));
+        }
+    };
+
+    let flush_line = |lines: &mut Vec<RichTextLine>, text: &mut String, runs: &mut Vec<(usize, [f32; 4])>| {
+        lines.push(RichTextLine { text: std::mem::take(text), runs: std::mem::take(runs) });
+    };
+
+    let mut plain_start = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            push_chunk(&mut cur_text, &mut cur_runs, &raw[plain_start..i], active_color);
+            flush_line(&mut lines, &mut cur_text, &mut cur_runs);
+            i += 1;
+            plain_start = i;
+        } else if bytes[i] == b'$' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'n' | b'N' => {
+                    push_chunk(&mut cur_text, &mut cur_runs, &raw[plain_start..i], active_color);
+                    flush_line(&mut lines, &mut cur_text, &mut cur_runs);
+                    i += 2;
+                    plain_start = i;
+                }
+                b'c' | b'C' => {
+                    push_chunk(&mut cur_text, &mut cur_runs, &raw[plain_start..i], active_color);
+                    if i + 2 < bytes.len()
+                        && bytes[i + 2] == b'['
+                        && let Some(close_rel) = raw[i + 3..].find(']')
+                    {
+                        let hex = &raw[i + 3..i + 3 + close_rel];
+                        if let Some(parsed_col) = parse_hex_color(hex, base_color[3]) {
+                            active_color = parsed_col;
+                        }
+                        i = i + 3 + close_rel + 1;
+                        plain_start = i;
+                        continue;
+                    }
+                    active_color = base_color;
+                    i += 2;
+                    plain_start = i;
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if plain_start < bytes.len() {
+        push_chunk(&mut cur_text, &mut cur_runs, &raw[plain_start..], active_color);
+    }
+    if !cur_text.is_empty() || !lines.is_empty() {
+        flush_line(&mut lines, &mut cur_text, &mut cur_runs);
+    }
+    lines.retain(|l| !l.text.is_empty());
+    lines
+}
+
+fn parse_hex_color(hex: &str, parent_alpha: f32) -> Option<[f32; 4]> {
+    let h = hex.trim();
+    if h.len() != 6 && h.len() != 8 {
+        return None;
+    }
+    let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+    let a = if h.len() == 8 { u8::from_str_radix(&h[6..8], 16).ok()? } else { 255 };
+    Some([
+        f32::from(r) / 255.0,
+        f32::from(g) / 255.0,
+        f32::from(b) / 255.0,
+        (f32::from(a) / 255.0) * parent_alpha.clamp(0.0, 1.0),
+    ])
+}
+
+#[expect(clippy::too_many_arguments, reason = "multi-run GPUI rich text painter")]
+fn paint_rich_surfride_text(
+    window: &mut Window,
+    cx: &mut App,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    align: TextSlotAlign,
+    lines: &[RichTextLine],
+    font_size: f32,
+    weight: FontWeight,
+    override_color: Option<Hsla>,
+) {
+    let fnt = ui_rich_font(weight);
+    let shape_all = |sz: f32, window: &mut Window| {
+        lines
+            .iter()
+            .map(|line| {
+                let runs: Vec<TextRun> = line
+                    .runs
+                    .iter()
+                    .map(|&(len, col)| TextRun {
+                        len,
+                        font: fnt.clone(),
+                        color: override_color.unwrap_or_else(|| rgba_to_hsla(col)),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    })
+                    .collect();
+                window.text_system().shape_line(SharedString::from(line.text.clone()), px(sz), &runs, None)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let mut effective_size = font_size;
+    let mut shaped_lines = shape_all(effective_size, window);
+    let max_line_w = shaped_lines
+        .iter()
+        .map(|s| f32::from(s.width))
+        .fold(0.0_f32, f32::max);
+    if max_line_w > w && w > 1.0 {
+        effective_size = (effective_size * (w / max_line_w)).clamp(6.0, effective_size);
+        shaped_lines = shape_all(effective_size, window);
+    }
+
+    let line_h = effective_size * 1.22;
+    let total_h = line_h * shaped_lines.len() as f32;
+    let start_y = y + (h - total_h).max(0.0) * 0.5;
+    for (idx, shaped) in shaped_lines.iter().enumerate() {
+        let line_x = match align {
+            TextSlotAlign::Center => x + (w - f32::from(shaped.width)) * 0.5,
+            TextSlotAlign::Right => x + w - f32::from(shaped.width),
+            TextSlotAlign::Left => x,
+        };
+        let line_y = start_y + idx as f32 * line_h;
+        let _ = shaped.paint(point(px(line_x), px(line_y)), px(line_h), TextAlign::Left, None, window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_chunithm_skill_rich_text_colors_and_newlines() {
+        let base = [0.2, 0.3, 0.4, 0.5];
+        let raw = "ゲージ上昇UP $c[0000FFFF](230.00%)$c$nMISS判定10回で強制終了";
+        let lines = parse_chunithm_rich_text(raw, base);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "ゲージ上昇UP (230.00%)");
+        assert_eq!(lines[0].runs.len(), 2);
+        assert_eq!(lines[0].runs[0].1, base);
+        assert_eq!(lines[0].runs[1].1, [0.0, 0.0, 1.0, 0.5]);
+        assert_eq!(lines[1].text, "MISS判定10回で強制終了");
+        assert_eq!(lines[1].runs.len(), 1);
+        assert_eq!(lines[1].runs[0].1, base);
+    }
+
+    #[test]
+    fn skip_entry_anim_disables_pre_chart_intro() {
+        let mut settings = UmiguriSettings::default();
+        settings.skin_mode = crate::settings::SkinMode::ChunithmData;
+        settings.chunithm_data_dir = "/home/polaris/Documents/Chunithm Mate Plus".into();
+        settings.skip_entry_anim = true;
+        assert_eq!(pre_chart_intro_secs(&settings), 0.0);
+    }
 }

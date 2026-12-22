@@ -182,11 +182,11 @@ pub fn paint_stage_scene(fb: &mut Framebuffer, scene: &AfncScene, time_sec: f32,
     }
 
     let mut evals = Vec::with_capacity(scene.nodes.len());
-    collect_eval_nodes(scene, scene.root_idx, IDENTITY, [1.0; 3], [1.0; 4], u32::MAX, u32::MAX, time_sec, false, None, motion_index, None, 0, &mut evals);
+    collect_eval_nodes(scene, scene.root_idx, IDENTITY, [1.0; 3], [1.0; 4], [1.0; 4], u32::MAX, u32::MAX, time_sec, false, None, motion_index, None, 0, &mut evals);
     if scene.nodes.iter().any(|n| n.follow.is_some()) {
         let offsets = collect_follow_offsets(scene, &evals);
         evals.clear();
-        collect_eval_nodes(scene, scene.root_idx, IDENTITY, [1.0; 3], [1.0; 4], u32::MAX, u32::MAX, time_sec, false, None, motion_index, Some(&offsets), 0, &mut evals);
+        collect_eval_nodes(scene, scene.root_idx, IDENTITY, [1.0; 3], [1.0; 4], [1.0; 4], u32::MAX, u32::MAX, time_sec, false, None, motion_index, Some(&offsets), 0, &mut evals);
     }
 
     let lights = build_stage_lights(scene, &evals);
@@ -245,7 +245,7 @@ pub fn paint_stage_scene(fb: &mut Framebuffer, scene: &AfncScene, time_sec: f32,
             if let AfncNodeKind::Quad3D(spec) = node.kind
                 && !spec.horizontal
             {
-                paint_3d_quad(fb, scene, spec, node.blend_hint, ev.world, ev.color, node.uv_scroll, node.uv_scale, time_sec, false);
+                paint_3d_quad(fb, scene, spec, node.blend_hint, ev.world, ev.color, node.uv_scroll, node.uv_scale, time_sec, false, None);
             }
         }
 
@@ -278,7 +278,7 @@ pub fn paint_stage_scene(fb: &mut Framebuffer, scene: &AfncScene, time_sec: f32,
             if let AfncNodeKind::Quad3D(spec) = node.kind
                 && spec.horizontal
             {
-                paint_3d_quad(fb, scene, spec, node.blend_hint, ev.world, ev.color, node.uv_scroll, node.uv_scale, time_sec, true);
+                paint_3d_quad(fb, scene, spec, node.blend_hint, ev.world, ev.color, node.uv_scroll, node.uv_scale, time_sec, true, None);
             }
         }
 
@@ -358,6 +358,8 @@ pub fn paint_stage_scene(fb: &mut Framebuffer, scene: &AfncScene, time_sec: f32,
                         cam_up,
                         ev.local_time,
                         DepthMode::TestOnly,
+                        false,
+                        None,
                     );
                 }
                 AfncNodeKind::LocusBelt(spec) => {
@@ -445,6 +447,7 @@ pub fn paint_air_float_scene(
         root_world,
         [16.0; 3],
         [1.0, 1.0, 1.0, vis],
+        [1.0, 1.0, 1.0, vis],
         u32::MAX,
         u32::MAX,
         0.0,
@@ -475,6 +478,8 @@ pub fn paint_air_float_scene(
                 cam_up,
                 0.0,
                 DepthMode::None,
+                false,
+                None,
             );
         }
     }
@@ -496,7 +501,7 @@ pub fn paint_notefield_scene(
         mat4_scale(16.0, 16.0, 16.0),
     );
     let mut evals = Vec::with_capacity(scene.nodes.len());
-    collect_eval_nodes(scene, scene.root_idx, root_world, [16.0; 3], [1.0; 4], u32::MAX, u32::MAX, time_sec, false, None, Some(mot_idx), None, 0, &mut evals);
+    collect_eval_nodes(scene, scene.root_idx, root_world, [16.0; 3], [1.0; 4], [1.0; 4], u32::MAX, u32::MAX, time_sec, false, None, Some(mot_idx), None, 0, &mut evals);
 
     let (eye, target) = fb.active_camera_eye_target();
     let (cam_right, cam_up) = camera_basis(eye, target);
@@ -510,6 +515,62 @@ pub fn paint_notefield_scene(
         ..StageLights::default()
     };
     let deck_z_clip = Some((-6961.0, 241.0));
+    let is_deck_backing_quad = |node: &AfncNode| -> bool {
+        match node.kind {
+            AfncNodeKind::Quad3D(spec) => {
+                node.duration_or_tag == 100 || (node.blend_hint == 3 && spec.width >= 32.0)
+            }
+            AfncNodeKind::Sprite3D(spec) => {
+                node.duration_or_tag == 100 || (node.blend_hint == 3 && spec.width >= 32.0)
+            }
+            _ => false,
+        }
+    };
+
+    // Draw deck backing quads/sprites first (`tag == 100` decks like `stage001002`, `002101`,
+    // `005501`, `005901`, `000057`, `010201`, and `tag == -1` `bl=3` full-width under-layers at
+    // `Y <= 0` like `stage000004`, `000058`, `009401`, `010601`), then `tag == 100` SVO deck
+    // models (including `bl=6` Multiply overlays), all clipped to the visible lane Z slab.
+    for ev in &evals {
+        let node = &scene.nodes[ev.node_idx];
+        if !is_deck_backing_quad(node) {
+            continue;
+        }
+        match node.kind {
+            AfncNodeKind::Quad3D(spec) => {
+                paint_3d_quad(
+                    fb,
+                    scene,
+                    spec,
+                    node.blend_hint,
+                    ev.world,
+                    ev.color,
+                    node.uv_scroll,
+                    node.uv_scale,
+                    time_sec,
+                    false,
+                    deck_z_clip,
+                );
+            }
+            AfncNodeKind::Sprite3D(spec) => {
+                paint_sprite3d(
+                    fb,
+                    scene,
+                    spec,
+                    node.blend_hint,
+                    ev.world,
+                    ev.color,
+                    cam_right,
+                    cam_up,
+                    time_sec,
+                    DepthMode::None,
+                    true,
+                    deck_z_clip,
+                );
+            }
+            _ => {}
+        }
+    }
 
     for ev in &evals {
         let node = &scene.nodes[ev.node_idx];
@@ -541,36 +602,64 @@ pub fn paint_notefield_scene(
 
     for ev in &evals {
         let node = &scene.nodes[ev.node_idx];
-        if let AfncNodeKind::Model(spec) = node.kind
-            && node.duration_or_tag != 100
-        {
-            for pass in [SvoPass::Opaque, SvoPass::TranslucentAlpha, SvoPass::TranslucentAdditive] {
-                paint_svo_model(
+        if node.duration_or_tag == 100 || is_deck_backing_quad(node) {
+            continue;
+        }
+        match node.kind {
+            AfncNodeKind::Model(spec) => {
+                for pass in [SvoPass::Opaque, SvoPass::TranslucentAlpha, SvoPass::TranslucentAdditive] {
+                    paint_svo_model(
+                        fb,
+                        scene,
+                        node,
+                        spec,
+                        ev.world,
+                        ev.color,
+                        u32::MAX,
+                        &nf_lights,
+                        StagePostGrade::default(),
+                        eye,
+                        cam_right,
+                        cam_up,
+                        time_sec,
+                        pass,
+                        false,
+                        None,
+                    );
+                }
+            }
+            AfncNodeKind::Quad3D(spec) => {
+                paint_3d_quad(
                     fb,
                     scene,
-                    node,
                     spec,
+                    node.blend_hint,
                     ev.world,
                     ev.color,
-                    u32::MAX,
-                    &nf_lights,
-                    StagePostGrade::default(),
-                    eye,
-                    cam_right,
-                    cam_up,
+                    node.uv_scroll,
+                    node.uv_scale,
                     time_sec,
-                    pass,
                     false,
                     None,
                 );
             }
-        }
-    }
-
-    for ev in &evals {
-        let node = &scene.nodes[ev.node_idx];
-        if let AfncNodeKind::Sprite3D(spec) = node.kind {
-            paint_sprite3d(fb, scene, spec, node.blend_hint, ev.world, ev.color, cam_right, cam_up, time_sec, DepthMode::None);
+            AfncNodeKind::Sprite3D(spec) => {
+                paint_sprite3d(
+                    fb,
+                    scene,
+                    spec,
+                    node.blend_hint,
+                    ev.world,
+                    ev.color,
+                    cam_right,
+                    cam_up,
+                    time_sec,
+                    DepthMode::None,
+                    true,
+                    None,
+                );
+            }
+            _ => {}
         }
     }
 }
@@ -751,7 +840,7 @@ fn paint_vfx_instance_oriented(
     let rot = if lay_flat { [std::f32::consts::FRAC_PI_2, 0.0, 0.0] } else { [0.0; 3] };
     let root_world = mat4_trs(world_pos, rot, scale_xyz);
     let mut evals = Vec::with_capacity(scene.nodes.len());
-    collect_eval_nodes(scene, scene.root_idx, root_world, scale_xyz, tint, u32::MAX, u32::MAX, elapsed_sec, !looping, tag_filter, None, None, seed, &mut evals);
+    collect_eval_nodes(scene, scene.root_idx, root_world, scale_xyz, tint, tint, u32::MAX, u32::MAX, elapsed_sec, !looping, tag_filter, None, None, seed, &mut evals);
 
     let vfx_lights = StageLights {
         ambient: [1.0, 1.0, 1.0],
@@ -813,7 +902,7 @@ fn paint_vfx_instance_oriented(
                 }
             }
             AfncNodeKind::Sprite3D(spec) => {
-                paint_sprite3d(fb, scene, *spec, node.blend_hint, ev.world, col, cam_right, cam_up, elapsed_sec, DepthMode::None);
+                paint_sprite3d(fb, scene, *spec, node.blend_hint, ev.world, col, cam_right, cam_up, elapsed_sec, DepthMode::None, false, None);
             }
             AfncNodeKind::Particle(spec) => {
                 let my_idx = particle_idx;
@@ -859,7 +948,7 @@ fn paint_vfx_instance_oriented(
                 q.height /= VFX_QUAD_UNITS;
                 let additive = node.blend_hint == 4 || q.texture_idx.and_then(|t| scene.dds(t)).is_some_and(|(_, dxt1)| dxt1);
                 let c = if additive { [col[0] * col[3], col[1] * col[3], col[2] * col[3], col[3]] } else { col };
-                paint_3d_quad(fb, scene, q, node.blend_hint, ev.world, c, node.uv_scroll, node.uv_scale, elapsed_sec, true);
+                paint_3d_quad(fb, scene, q, node.blend_hint, ev.world, c, node.uv_scroll, node.uv_scale, elapsed_sec, true, None);
             }
             _ => {}
         }
@@ -905,6 +994,8 @@ fn paint_sprite3d(
     cam_up: [f32; 3],
     time_sec: f32,
     depth: DepthMode,
+    allow_untextured: bool,
+    z_clip: Option<(f32, f32)>,
 ) {
     let col = [
         color[0] * spec.material_color[0],
@@ -915,8 +1006,11 @@ fn paint_sprite3d(
     if col[3] <= 0.005 {
         return;
     }
-    let Some(tidx) = spec.texture_idx else { return };
-    let Some((tex, is_dxt1)) = scene.dds(tidx) else { return };
+    let (tex, is_dxt1) = match spec.texture_idx.and_then(|tidx| scene.dds(tidx)) {
+        Some((t, dxt1)) => (Some(t), dxt1),
+        None if allow_untextured => (None, false),
+        None => return,
+    };
     let (u0, v0, u1, v1) = match spec.uv_crop {
         Some([a, b, c, d]) => (a, b, c, d),
         None => eval_flipbook_uv(spec.flipbook, time_sec),
@@ -949,8 +1043,27 @@ fn paint_sprite3d(
             Vertex::with_color(mat4_point(world, [-hw, -hh, 0.0]), [u0, v1], c),
         ]
     };
-    fb.draw_tri_textured_depth([q[0], q[1], q[2]], tex, spec.wrap, blend, depth, true);
-    fb.draw_tri_textured_depth([q[0], q[2], q[3]], tex, spec.wrap, blend, depth, true);
+    if tex.is_none() || z_clip.is_some() {
+        let (eye, _) = fb.active_camera_eye_target();
+        fb.draw_indexed_mesh_3d_ex(
+            &q,
+            &[0, 1, 2, 0, 2, 3],
+            tex,
+            spec.wrap,
+            blend,
+            depth,
+            true,
+            false,
+            eye,
+            z_clip,
+            None,
+            [0.0; 3],
+            0.0,
+        );
+    } else if let Some(t) = tex {
+        fb.draw_tri_textured_depth([q[0], q[1], q[2]], t, spec.wrap, blend, depth, true);
+        fb.draw_tri_textured_depth([q[0], q[2], q[3]], t, spec.wrap, blend, depth, true);
+    }
 }
 
 #[expect(clippy::too_many_arguments, reason = "scene graph traversal state")]
@@ -960,6 +1073,7 @@ fn collect_eval_nodes(
     parent_world: Mat4,
     root_scale: [f32; 3],
     parent_color: [f32; 4],
+    root_color: [f32; 4],
     parent_light_group: u32,
     parent_light_mask: u32,
     time_sec: f32,
@@ -1004,18 +1118,22 @@ fn collect_eval_nodes(
     }
     let (active_color_keys, active_default_color) = select_node_color_keys(node, motion_idx);
     let node_col = eval_node_color_keys(active_color_keys, active_default_color, local_time, clamp_one_shot);
+    // Nodes flagged with `detach_transform` (e.g. `chu_ef_slidekeep_lightball.dds` parented under
+    // the fading `CHU_EF_Glow_Ring_01_v10.dds` in `CHU_EF_Slide_Keep_v10.afb`) detach from their
+    // immediate parent's animated scale and alpha curve, inheriting only the root tint.
+    let effective_parent_color = if node.detach_transform { root_color } else { parent_color };
     let color = [
-        parent_color[0] * node_col[0],
-        parent_color[1] * node_col[1],
-        parent_color[2] * node_col[2],
-        parent_color[3] * node_col[3],
+        effective_parent_color[0] * node_col[0],
+        effective_parent_color[1] * node_col[1],
+        effective_parent_color[2] * node_col[2],
+        effective_parent_color[3] * node_col[3],
     ];
     let node_col2 = eval_node_color_keys(&node.color_keys_secondary, node.color_secondary, local_time, clamp_one_shot);
     let color_secondary = [
-        parent_color[0] * node_col2[0],
-        parent_color[1] * node_col2[1],
-        parent_color[2] * node_col2[2],
-        parent_color[3] * node_col2[3],
+        effective_parent_color[0] * node_col2[0],
+        effective_parent_color[1] * node_col2[1],
+        effective_parent_color[2] * node_col2[2],
+        effective_parent_color[3] * node_col2[3],
     ];
 
     let filter_children = tag_filter.is_some_and(|t| {
@@ -1043,7 +1161,7 @@ fn collect_eval_nodes(
             {
                 continue;
             }
-            collect_eval_nodes(scene, child_idx, base_world, root_scale, color, light_group, light_mask, local_time, clamp_one_shot, tag_filter, motion_idx, follow_offsets, node_seed, out);
+            collect_eval_nodes(scene, child_idx, base_world, root_scale, color, root_color, light_group, light_mask, local_time, clamp_one_shot, tag_filter, motion_idx, follow_offsets, node_seed, out);
         }
     } else {
         for (inst_no, inst) in (1_u32..).zip(&node.instances) {
@@ -1074,7 +1192,7 @@ fn collect_eval_nodes(
                 {
                     continue;
                 }
-                collect_eval_nodes(scene, child_idx, world, root_scale, color, light_group, light_mask, local_time, clamp_one_shot, tag_filter, motion_idx, follow_offsets, inst_seed, out);
+                collect_eval_nodes(scene, child_idx, world, root_scale, color, root_color, light_group, light_mask, local_time, clamp_one_shot, tag_filter, motion_idx, follow_offsets, inst_seed, out);
             }
         }
     }
@@ -1129,11 +1247,13 @@ fn select_node_color_keys(node: &AfncNode, motion_idx: Option<usize>) -> (&[Afnc
             }
             return (&node.color_keys, node.color);
         }
-        if mi > 0 {
-            let alt = &node.alt_motions[(mi - 1).min(node.alt_motions.len() - 1)];
-            if !alt.color_keys.is_empty() {
-                return (&alt.color_keys, alt.color_keys[0].color);
-            }
+        if let Some(alt) = node
+            .alt_motions
+            .iter()
+            .min_by_key(|m| (m.mot_id - want_id).abs())
+            && !alt.color_keys.is_empty()
+        {
+            return (&alt.color_keys, alt.color_keys[0].color);
         }
     }
     (&node.color_keys, node.color)
@@ -1152,9 +1272,15 @@ fn eval_node_local_matrix(
             if node.primary_mot_id == want_id {
                 &node.transform_channels
             } else if let Some(alt) = node.alt_motions.iter().find(|m| m.mot_id == want_id) {
+                if alt.transform_channels.is_empty() {
+                    &node.transform_channels
+                } else {
+                    &alt.transform_channels
+                }
+            } else if let Some(alt) = node.alt_motions.iter().min_by_key(|m| (m.mot_id - want_id).abs())
+                && !alt.transform_channels.is_empty()
+            {
                 &alt.transform_channels
-            } else if mi > 0 {
-                &node.alt_motions[(mi - 1).min(node.alt_motions.len() - 1)].transform_channels
             } else {
                 &node.transform_channels
             }
@@ -1163,6 +1289,43 @@ fn eval_node_local_matrix(
     };
     if channels.is_empty() && node.transform_keys.is_empty() {
         return IDENTITY;
+    }
+
+    // Detect non-TRS authored order where rotation precedes translation (e.g. `nt=100`
+    // flat notefield quads: `rot_x(-90)` followed by `trans(0, 250, -0.1)` = `R * T`).
+    let mut saw_rot = false;
+    let mut rot_before_trans = false;
+    for ch in channels {
+        if ch.target_id != 0 {
+            continue;
+        }
+        if ch.channel == 1 {
+            saw_rot = true;
+        } else if ch.channel == 0 && saw_rot {
+            rot_before_trans = true;
+            break;
+        }
+    }
+    if rot_before_trans && node.transform_keys.is_empty() {
+        let mut m = IDENTITY;
+        for (ch_no, ch) in (1_u32..).zip(channels) {
+            if ch.target_id != 0 {
+                continue;
+            }
+            let v = eval_t100_channel(*ch, time_sec, clamp_one_shot, hash_u32(seed ^ ch_no.wrapping_mul(0xc2b2_ae35)));
+            let step = match ch.channel {
+                0 => mat4_translate(v[0], v[1], v[2]),
+                1 => mat4_trs([0.0; 3], [v[0].to_radians(), v[1].to_radians(), v[2].to_radians()], [1.0; 3]),
+                2 if v[0].abs() + v[1].abs() + v[2].abs() > 1e-4 => mat4_scale(
+                    if v[0].abs() < 1e-4 { 1.0 } else { v[0] },
+                    if v[1].abs() < 1e-4 { 1.0 } else { v[1] },
+                    if v[2].abs() < 1e-4 { 1.0 } else { v[2] },
+                ),
+                _ => IDENTITY,
+            };
+            m = mat4_mul(m, step);
+        }
+        return m;
     }
     let mut t = [0.0_f32; 3];
     let mut r_deg = [0.0_f32; 3];
@@ -1425,40 +1588,19 @@ fn paint_3d_quad(
     uv_scale: [f32; 2],
     time_sec: f32,
     translucent: bool,
+    z_clip: Option<(f32, f32)>,
 ) {
     if color[3] <= 0.005 {
         return;
     }
-    let Some(tidx) = spec.texture_idx else { return };
-    let Some((tex, is_dxt1)) = scene.dds(tidx) else { return };
-    let hw = spec.width * 0.5;
-    let hh = spec.height * 0.5;
-    let corners = if spec.horizontal {
-        [
-            mat4_point(world, [-hw, 0.0, -hh]),
-            mat4_point(world, [hw, 0.0, -hh]),
-            mat4_point(world, [hw, 0.0, hh]),
-            mat4_point(world, [-hw, 0.0, hh]),
-        ]
-    } else {
-        [
-            mat4_point(world, [-hw, hh, 0.0]),
-            mat4_point(world, [hw, hh, 0.0]),
-            mat4_point(world, [hw, -hh, 0.0]),
-            mat4_point(world, [-hw, -hh, 0.0]),
-        ]
+    let (tex, is_dxt1) = match spec.texture_idx.and_then(|tidx| scene.dds(tidx)) {
+        Some((t, dxt1)) => (Some(t), dxt1),
+        None if spec.custom_verts.is_some() => (None, false),
+        None => return,
     };
     let frames = time_sec * 60.0;
-    let u0 = uv_scroll[0] * frames;
-    let v0 = uv_scroll[1] * frames;
-    let u1 = uv_scale[0] + u0;
-    let v1 = uv_scale[1] + v0;
-    let v = [
-        Vertex::with_color(corners[0], [u0, v0], color),
-        Vertex::with_color(corners[1], [u1, v0], color),
-        Vertex::with_color(corners[2], [u1, v1], color),
-        Vertex::with_color(corners[3], [u0, v1], color),
-    ];
+    let du = uv_scroll[0] * frames;
+    let dv = uv_scroll[1] * frames;
     let default_blend = if translucent && is_dxt1 { BlendMode::Additive } else { BlendMode::Alpha };
     let blend = resolve_blend_hint(blend_hint, default_blend);
     let depth = if !spec.horizontal {
@@ -1468,8 +1610,92 @@ fn paint_3d_quad(
     } else {
         DepthMode::TestWrite
     };
-    fb.draw_tri_textured_depth([v[0], v[1], v[2]], tex, spec.wrap, blend, depth, true);
-    fb.draw_tri_textured_depth([v[0], v[2], v[3]], tex, spec.wrap, blend, depth, true);
+
+    let (verts, indices) = if let Some(cv) = spec.custom_verts {
+        let mut out = [Vertex::with_color([0.0; 3], [0.0; 2], [1.0; 4]); 4];
+        for (i, v) in cv.iter().enumerate() {
+            let mut vc = [
+                v.color[0] * color[0],
+                v.color[1] * color[1],
+                v.color[2] * color[2],
+                v.color[3] * color[3],
+            ];
+            if blend == BlendMode::Additive {
+                vc = [vc[0] * vc[3], vc[1] * vc[3], vc[2] * vc[3], 1.0];
+            }
+            out[i] = Vertex::with_color(
+                mat4_point(world, v.pos),
+                [v.uv[0] * uv_scale[0] + du, v.uv[1] * uv_scale[1] + dv],
+                vc,
+            );
+        }
+        (out, [0u32, 1, 2, 2, 1, 3])
+    } else {
+        let hw = spec.width * 0.5;
+        let hh = spec.height * 0.5;
+        let corners = if spec.horizontal {
+            [
+                mat4_point(world, [-hw, 0.0, -hh]),
+                mat4_point(world, [hw, 0.0, -hh]),
+                mat4_point(world, [hw, 0.0, hh]),
+                mat4_point(world, [-hw, 0.0, hh]),
+            ]
+        } else {
+            [
+                mat4_point(world, [-hw, hh, 0.0]),
+                mat4_point(world, [hw, hh, 0.0]),
+                mat4_point(world, [hw, -hh, 0.0]),
+                mat4_point(world, [-hw, -hh, 0.0]),
+            ]
+        };
+        let u1 = uv_scale[0] + du;
+        let v1 = uv_scale[1] + dv;
+        (
+            [
+                Vertex::with_color(corners[0], [du, dv], color),
+                Vertex::with_color(corners[1], [u1, dv], color),
+                Vertex::with_color(corners[2], [u1, v1], color),
+                Vertex::with_color(corners[3], [du, v1], color),
+            ],
+            [0u32, 1, 2, 0, 2, 3],
+        )
+    };
+
+    if tex.is_none() || z_clip.is_some() || spec.custom_verts.is_some() {
+        let (eye, _) = fb.active_camera_eye_target();
+        fb.draw_indexed_mesh_3d_ex(
+            &verts,
+            &indices,
+            tex,
+            spec.wrap,
+            blend,
+            depth,
+            true,
+            false,
+            eye,
+            z_clip,
+            None,
+            [0.0; 3],
+            0.0,
+        );
+    } else if let Some(t) = tex {
+        fb.draw_tri_textured_depth(
+            [verts[indices[0] as usize], verts[indices[1] as usize], verts[indices[2] as usize]],
+            t,
+            spec.wrap,
+            blend,
+            depth,
+            true,
+        );
+        fb.draw_tri_textured_depth(
+            [verts[indices[3] as usize], verts[indices[4] as usize], verts[indices[5] as usize]],
+            t,
+            spec.wrap,
+            blend,
+            depth,
+            true,
+        );
+    }
 }
 
 fn build_stage_lights(scene: &AfncScene, evals: &[EvalNode]) -> StageLights {
@@ -1813,6 +2039,9 @@ fn paint_svo_direct(
             let uvc_off = uvc_uv
                 .map_or([0.0, 0.0], |u| u.sample_uv_offset(&mat.name, &mat.texture_name, time_sec));
             let uv_off = [uvc_off[0] + t403_off[0], uvc_off[1] + t403_off[1]];
+            let uvc_off1 = uvc_uv
+                .map_or([0.0, 0.0], |u| u.sample_uv_offset("", &mat.texture1_name, time_sec));
+            let uv1_off = [uvc_off1[0] + t403_off1[0], uvc_off1[1] + t403_off1[1]];
 
             let use_skinning = batch.is_skinned && !bone_skin_mats.is_empty();
             let need_normals = mat.env_texture.is_some() || mat.specular_texture.is_some();
@@ -1923,6 +2152,12 @@ fn paint_svo_direct(
                     lit[1] = graded[1];
                     lit[2] = graded[2];
                 }
+                // Direct3D opaque pass (`_fillType == 0`, `!alpha_test`) disables alpha blending
+                // (`ALPHABLENDENABLE = FALSE`), so VBO vertex alpha (e.g. `178/255` on
+                // `ntt_airladtop_*.svo` `bartop_`) must not make opaque geometry semi-transparent.
+                if pass == SvoPass::Opaque && !mat.alpha_test {
+                    lit[3] = 1.0;
+                }
                 if blend == BlendMode::Multiply && lit[3] < 0.999 {
                     let a = lit[3].clamp(0.0, 1.0);
                     lit = [
@@ -1932,11 +2167,8 @@ fn paint_svo_direct(
                         1.0,
                     ];
                 }
-                xformed.push(Vertex {
-                    pos: wp,
-                    uv,
-                    color: lit,
-                });
+                let uv1 = [v.uv1[0] * uv1_scale[0] + uv1_off[0], v.uv1[1] * uv1_scale[1] + uv1_off[1]];
+                xformed.push(Vertex::with_color_uv1(wp, uv, uv1, lit));
             }
 
             let tex0_override = override_textures
@@ -1944,6 +2176,12 @@ fn paint_svo_direct(
                 .find(|&&(tname, _)| tex_override_matches(tname, &mat.texture_chunk_name, &mat.texture_name))
                 .map(|&(_, tex)| tex);
             let tex = tex0_override.or(mat.texture.as_ref());
+
+            let tex1_override = override_textures
+                .iter()
+                .find(|&&(tname, _)| tex_override_matches(tname, &mat.texture1_chunk_name, &mat.texture1_name))
+                .map(|&(_, tex)| tex);
+            let tex1 = tex1_override.or(mat.texture1.as_ref());
 
             let fog_slice = active_fog.map(|_| fog_factors.as_slice());
             let fog_color = match (active_fog, blend) {
@@ -1954,28 +2192,48 @@ fn paint_svo_direct(
             let alpha_cutoff = if mat.alpha_test { mat.alpha_ref } else { 0.0 };
             let cull = mat.cull_back && !mat.transparent_double_side;
 
-            fb.draw_indexed_mesh_3d_ex(
-                &xformed,
-                &batch.indices,
-                tex,
-                mat.wrap,
-                blend,
-                depth,
-                true,
-                cull,
-                eye_pos,
-                z_clip,
-                fog_slice,
-                fog_color,
-                alpha_cutoff,
-            );
+            // Stevia `tsLayerBlendFunction = 2` (`SvoLayerBlend::Multiply`) combines TEX0 and TEX1
+            // in the fragment shader (`tex0 * tex1 * vcol`) BEFORE the framebuffer blend (`mat.blend`,
+            // e.g. Additive on `ntt_airlad*.svo` `add_`), NOT as a separate framebuffer Multiply pass.
+            let fused_dual_mul =
+                tex.is_some() && tex1.is_some() && mat.layer_blend == SvoLayerBlend::Multiply;
+            if let (true, Some(tex0), Some(tex1_ref)) = (fused_dual_mul, tex, tex1) {
+                fb.draw_indexed_mesh_3d_dual_multiply(
+                    &xformed,
+                    &batch.indices,
+                    tex0,
+                    mat.wrap,
+                    tex1_ref,
+                    mat.wrap1,
+                    blend,
+                    depth,
+                    cull,
+                    eye_pos,
+                    z_clip,
+                    fog_slice,
+                    fog_color,
+                    alpha_cutoff,
+                );
+            } else {
+                fb.draw_indexed_mesh_3d_ex(
+                    &xformed,
+                    &batch.indices,
+                    tex,
+                    mat.wrap,
+                    blend,
+                    depth,
+                    true,
+                    cull,
+                    eye_pos,
+                    z_clip,
+                    fog_slice,
+                    fog_color,
+                    alpha_cutoff,
+                );
+            }
 
-            let tex1_override = override_textures
-                .iter()
-                .find(|&&(tname, _)| tex_override_matches(tname, &mat.texture1_chunk_name, &mat.texture1_name))
-                .map(|&(_, tex)| tex);
-            let tex1 = tex1_override.or(mat.texture1.as_ref());
-            if let Some(tex1) = tex1
+            if !fused_dual_mul
+                && let Some(tex1) = tex1
                 && mat.layer_blend != SvoLayerBlend::None
             {
                 let layer_blend = match mat.layer_blend {
@@ -1996,11 +2254,11 @@ fn paint_svo_direct(
                     } else {
                         xv.color
                     };
-                    overlay_verts.push(Vertex {
-                        pos: xv.pos,
-                        uv: [bv.uv1[0] * uv1_scale[0] + t403_off1[0], bv.uv1[1] * uv1_scale[1] + t403_off1[1]],
-                        color: col,
-                    });
+                    overlay_verts.push(Vertex::with_color(
+                        xv.pos,
+                        [bv.uv1[0] * uv1_scale[0] + uv1_off[0], bv.uv1[1] * uv1_scale[1] + uv1_off[1]],
+                        col,
+                    ));
                 }
                 let overlay_depth = if use_depth_buffer { DepthMode::TestOnly } else { DepthMode::None };
                 fb.draw_indexed_mesh_3d_ex(
@@ -2027,11 +2285,7 @@ fn paint_svo_direct(
                 for (xv, &wn) in xformed.iter().zip(&world_normals) {
                     let su = (wn[0] * cam_right[0] + wn[1] * cam_right[1] + wn[2] * cam_right[2]) * 0.5 + 0.5;
                     let sv = 0.5 - (wn[0] * cam_up[0] + wn[1] * cam_up[1] + wn[2] * cam_up[2]) * 0.5;
-                    overlay_verts.push(Vertex {
-                        pos: xv.pos,
-                        uv: [su, sv],
-                        color: [1.0, 1.0, 1.0, env_alpha],
-                    });
+                    overlay_verts.push(Vertex::with_color(xv.pos, [su, sv], [1.0, 1.0, 1.0, env_alpha]));
                 }
                 let overlay_depth = if use_depth_buffer { DepthMode::TestOnly } else { DepthMode::None };
                 fb.draw_indexed_mesh_3d_ex(
@@ -2066,16 +2320,16 @@ fn paint_svo_direct(
                     let hdir = normalize([light_dir[0] + vdir[0], light_dir[1] + vdir[1], light_dir[2] + vdir[2]]);
                     let ndh = (wn[0] * hdir[0] + wn[1] * hdir[1] + wn[2] * hdir[2]).max(0.0);
                     let spec_pow = ndh.powf(shininess);
-                    overlay_verts.push(Vertex {
-                        pos: xv.pos,
-                        uv: xv.uv,
-                        color: [
+                    overlay_verts.push(Vertex::with_color(
+                        xv.pos,
+                        xv.uv,
+                        [
                             (sp_scale[0] * spec_pow).clamp(0.0, 2.0),
                             (sp_scale[1] * spec_pow).clamp(0.0, 2.0),
                             (sp_scale[2] * spec_pow).clamp(0.0, 2.0),
                             node_color[3],
                         ],
-                    });
+                    ));
                 }
                 let overlay_depth = if use_depth_buffer { DepthMode::TestOnly } else { DepthMode::None };
                 fb.draw_indexed_mesh_3d_ex(
@@ -2099,11 +2353,11 @@ fn paint_svo_direct(
                 overlay_verts.clear();
                 overlay_verts.reserve(xformed.len());
                 for xv in &xformed {
-                    overlay_verts.push(Vertex {
-                        pos: xv.pos,
-                        uv: xv.uv,
-                        color: [node_color[0], node_color[1], node_color[2], node_color[3]],
-                    });
+                    overlay_verts.push(Vertex::with_color(
+                        xv.pos,
+                        xv.uv,
+                        [node_color[0], node_color[1], node_color[2], node_color[3]],
+                    ));
                 }
                 let overlay_depth = if use_depth_buffer { DepthMode::TestOnly } else { DepthMode::None };
                 fb.draw_indexed_mesh_3d_ex(
@@ -2617,15 +2871,15 @@ fn billboard_quad(
     color: [f32; 4],
 ) -> [Vertex; 4] {
     let (u0, v0, u1, v1) = uv;
-    let corner = |sx: f32, sy: f32, u: f32, v: f32| Vertex {
-        pos: [
+    let corner = |sx: f32, sy: f32, u: f32, v: f32| Vertex::with_color(
+        [
             center[0] + right[0] * sx * half_w + up[0] * sy * half_h,
             center[1] + right[1] * sx * half_w + up[1] * sy * half_h,
             center[2] + right[2] * sx * half_w + up[2] * sy * half_h,
         ],
-        uv: [u, v],
+        [u, v],
         color,
-    };
+    );
     [
         corner(-1.0, 1.0, u0, v0),
         corner(1.0, 1.0, u1, v0),
@@ -2782,4 +3036,81 @@ fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 fn normalize(v: [f32; 3]) -> [f32; 3] {
     let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
     [v[0] / len, v[1] / len, v[2] / len]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acroarts::afnc::AfncAltMotion;
+
+    #[test]
+    fn ordered_rot_then_trans_lays_notefield_quad_flat_on_lane() {
+        let node = AfncNode {
+            index: 4,
+            node_type: 100,
+            duration_or_tag: 100,
+            flags: 0x11,
+            blend_hint: 3,
+            detach_transform: false,
+            kind: AfncNodeKind::Group,
+            primary_mot_id: 0,
+            transform_channels: vec![
+                AfncTransformChannel {
+                    target_id: 0,
+                    mode: 0,
+                    channel: 1,
+                    duration_frames: 60.0,
+                    fps: 60.0,
+                    start: [-90.0, 0.0, 0.0],
+                    delta_or_end: [0.0; 3],
+                    has_end: false,
+                },
+                AfncTransformChannel {
+                    target_id: 0,
+                    mode: 0,
+                    channel: 0,
+                    duration_frames: 60.0,
+                    fps: 60.0,
+                    start: [0.0, 250.0, -0.1],
+                    delta_or_end: [0.0; 3],
+                    has_end: false,
+                },
+            ],
+            alt_motions: vec![AfncAltMotion {
+                mot_id: 1,
+                transform_channels: Vec::new(),
+                color_keys: vec![AfncColorKey {
+                    color: [0.0, 0.0, 0.0, 0.9],
+                    frames: 0.0,
+                }],
+            }],
+            transform_keys: Vec::new(),
+            follow: None,
+            texture_overrides: Vec::new(),
+            instances: Vec::new(),
+            color: [0.0, 0.0, 0.0, 0.86],
+            color_keys: vec![AfncColorKey {
+                color: [0.0, 0.0, 0.0, 0.86],
+                frames: 0.0,
+            }],
+            color_secondary: [1.0; 4],
+            color_keys_secondary: Vec::new(),
+            uv_scroll: [0.0; 2],
+            uv_scale: [1.0; 2],
+            uv1_scroll: [0.0; 2],
+            uv1_scale: [1.0; 2],
+            children: Vec::new(),
+        };
+
+        // Both mot 0 and alt mot 1 (which has empty transform_channels) must preserve `init` R*T.
+        for mot in [Some(0), Some(1)] {
+            let m = eval_node_local_matrix(&node, 0.0, false, mot, 0);
+            let near_pt = mat4_point(m, [0.0, -250.0, 0.0]);
+            let far_pt = mat4_point(m, [0.0, 250.0, 0.0]);
+            assert!((near_pt[1] - (-0.1)).abs() < 1e-3, "mot {mot:?} near Y={}", near_pt[1]);
+            assert!((far_pt[1] - (-0.1)).abs() < 1e-3, "mot {mot:?} far Y={}", far_pt[1]);
+            assert!(near_pt[2].abs() < 1e-3, "mot {mot:?} near Z={}", near_pt[2]);
+            assert!((far_pt[2] - (-500.0)).abs() < 1e-3, "mot {mot:?} far Z={}", far_pt[2]);
+        }
+    }
 }

@@ -40,6 +40,21 @@ pub fn air_height_to_y(height: i32) -> f64 {
     AIR_SCALE_Y * (f64::from(height) / 160.0)
 }
 
+/// Converts a `margrete-model` AIR height (`16` = `.c2s` height `1.0`, `80` = `5.0`) to CHUNITHM's
+/// exact world Y at Lumina's `16x` playfield scale (`chusanApp.exe:0x00b52890`:
+/// `(h_c2s - 1.0) * 3.8935 * 16.0 = (height / 16.0 - 1.0) * 62.296`).
+#[must_use]
+pub fn chu_air_height_to_y(height: i32) -> f64 {
+    ((f64::from(height) / 16.0) - 1.0) * 62.296
+}
+
+/// Converts a `margrete-model` AIR-CRUSH step height to CHUNITHM's exact AirLadder step bar Y
+/// (`chusanApp.exe:0x00b528b0`: `((h_c2s - 1.0) * 3.8935 + 0.15) * 16.0`).
+#[must_use]
+pub fn chu_air_crush_bar_y(height: i32) -> f64 {
+    chu_air_height_to_y(height) + 2.4
+}
+
 /// Converts a lane index (`0..16`) to its left world X coordinate (`64 * lane - 512`).
 #[must_use]
 pub fn lane_left_x(lane: f64) -> f64 {
@@ -170,6 +185,16 @@ mod tests {
     use gpui::size;
 
     use super::*;
+
+    #[test]
+    fn chu_air_height_matches_chusan_app_formulas() {
+        // `h_c2s = 1.0` (`height = 16`) sits flush on the deck (`y = 0`), step bar at `+2.4`.
+        assert!((chu_air_height_to_y(16) - 0.0).abs() < 1e-9);
+        assert!((chu_air_crush_bar_y(16) - 2.4).abs() < 1e-9);
+        // `h_c2s = 5.0` (`height = 80`): `(5.0 - 1.0) * 3.8935 * 16.0 = 249.184`.
+        assert!((chu_air_height_to_y(80) - 249.184).abs() < 1e-6);
+        assert!((chu_air_crush_bar_y(80) - 251.584).abs() < 1e-6);
+    }
 
     #[test]
     fn judgment_line_projects_centered_in_lower_half_of_viewport() {

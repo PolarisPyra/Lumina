@@ -80,6 +80,8 @@ pub(crate) struct Select {
     rows: Vec<AnyElement>,
     current: Option<usize>,
     trigger: Option<AnyElement>,
+    compact: bool,
+    compact_active: bool,
     pick: Rc<Pick>,
     disabled: bool,
     height: Pixels,
@@ -99,6 +101,8 @@ impl Select {
             trigger: Some(
                 model.current.and_then(|i| model.items.get(i)).map_or_else(|| div().into_any_element(), T::label),
             ),
+            compact: false,
+            compact_active: false,
             pick: Rc::new(move |index, _, cx| {
                 entity.update(cx, |model, cx| {
                     if let Some(item) = model.items.get(index) {
@@ -128,10 +132,54 @@ impl Select {
             labels,
             pick: Rc::new(pick),
             trigger: None,
+            compact: false,
+            compact_active: false,
             disabled: false,
             height: px(280.),
             width: px(144.),
         }
+    }
+    pub(crate) fn compact_trigger(
+        mut self,
+        prefix: impl Into<SharedString>,
+        value: impl Into<SharedString>,
+        active: bool,
+    ) -> Self {
+        let palette = ui();
+        let prefix = prefix.into();
+        let value = value.into();
+        self.compact = true;
+        self.compact_active = active;
+        self.trigger = Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .min_w_0()
+                .when(!prefix.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .type_caption()
+                            .text_color(if active { palette.text_secondary } else { palette.text_muted })
+                            .whitespace_nowrap()
+                            .child(prefix),
+                    )
+                })
+                .child(
+                    div()
+                        .type_caption()
+                        .font_weight(if active { gpui::FontWeight::SEMIBOLD } else { gpui::FontWeight::MEDIUM })
+                        .text_color(palette.text)
+                        .truncate()
+                        .child(value),
+                )
+                .into_any_element(),
+        );
+        self
+    }
+    pub(crate) fn with_rows(mut self, rows: Vec<AnyElement>) -> Self {
+        self.rows = rows;
+        self
     }
     pub(crate) fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
@@ -268,23 +316,45 @@ impl RenderOnce for Select {
         let state = window.use_keyed_state(self.id.clone(), cx, |window, cx| Popup::new(self.focus, window, cx));
         let popup = state.read(cx);
         let focus = popup.focus.clone();
-        let full = self.trigger.is_some();
+        let full = self.trigger.is_some() && !self.compact;
+        let compact = self.compact;
+        let compact_active = self.compact_active;
         let disabled = self.disabled || self.labels.is_empty();
+        let palette = ui();
+        let compact_bg = if compact_active { gpui::Hsla { a: 0.16, ..palette.accent } } else { palette.interactive };
+        let compact_hover = if compact_active { gpui::Hsla { a: 0.24, ..palette.accent } } else { palette.hover };
+        let compact_border =
+            if compact_active { gpui::Hsla { a: 0.60, ..palette.accent } } else { palette.border_strong };
         let mut button = div()
             .id(self.id)
             .relative()
             .flex()
             .items_center()
             .justify_between()
+            .gap(px(6.0))
             .min_w_0()
             .type_body()
-            .text_color(ui().text)
+            .text_color(palette.text)
             .rounded(px(radius::CONTROL))
             .when(full, |el| {
-                el.w_full().h(px(size::FIELD)).bg(ui().interactive).px_2().border_1().border_color(ui().border_strong)
+                el.w_full().h(px(size::FIELD)).bg(palette.interactive).px_2().border_1().border_color(palette.border_strong)
+            })
+            .when(compact, |el| {
+                el.h(px(28.0))
+                    .px(px(9.0))
+                    .bg(compact_bg)
+                    .border_1()
+                    .border_color(compact_border)
+                    .hover(move |s| s.bg(compact_hover))
             })
             .children(self.trigger)
-            .child(gpui::svg().path(IconName::ChevronDown.path()).text_color(ui().text_secondary).size_4().flex_none());
+            .child(
+                gpui::svg()
+                    .path(IconName::ChevronDown.path())
+                    .text_color(if compact_active { palette.text } else { palette.text_secondary })
+                    .size(px(if compact { 13.0 } else { 16.0 }))
+                    .flex_none(),
+            );
         if disabled {
             return button.opacity(0.5);
         }

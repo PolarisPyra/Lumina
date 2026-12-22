@@ -1239,32 +1239,67 @@ impl Workspace {
             ghost: self.ghost,
         };
         let cell = Rc::clone(&self.timeline_bounds);
+        let span = self.visible_beats().max(1.0);
+        let last_beat = self
+            .doc
+            .scene()
+            .notes
+            .iter()
+            .map(|n| n.beat)
+            .fold(0.0_f64, f64::max)
+            .max(self.cursor)
+            .max(self.bottom);
+        let max_bottom = ((last_beat / 16.0).ceil() * 16.0 + 16.0).max(span * 1.5).max(self.bottom);
+        let weak = cx.entity().downgrade();
+        let timeline_bar = crate::scroll_frame::TimelineScrollbar::new(
+            "sekai-timeline-scrollbar",
+            -2.0,
+            max_bottom,
+            span,
+            self.bottom,
+            move |target, _, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.bottom = target.max(-2.0);
+                    cx.notify();
+                });
+            },
+        )
+        .marker(self.cursor);
         div()
             .id("sekai-timeline")
             .size_full()
+            .flex()
+            .flex_row()
             .track_focus(&self.focus)
-            .cursor_crosshair()
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, (), window, cx| {
-                        cell.set(Some(bounds));
-                        let grid = timeline::layout(
-                            f64::from(f32::from(bounds.size.width)),
-                            f64::from(f32::from(bounds.size.height)),
-                            bottom,
-                            beat_px,
-                        );
-                        timeline::paint(bounds, &Marks { grid, ..parts }, window, cx);
-                    },
-                )
-                .size_full(),
-            )
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_down))
-            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_down))
-            .on_mouse_move(cx.listener(Self::on_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_up))
             .on_scroll(cx.listener(Self::on_scroll))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .cursor_crosshair()
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, (), window, cx| {
+                                cell.set(Some(bounds));
+                                let grid = timeline::layout(
+                                    f64::from(f32::from(bounds.size.width)),
+                                    f64::from(f32::from(bounds.size.height)),
+                                    bottom,
+                                    beat_px,
+                                );
+                                timeline::paint(bounds, &Marks { grid, ..parts }, window, cx);
+                            },
+                        )
+                        .size_full(),
+                    )
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_down))
+                    .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_down))
+                    .on_mouse_move(cx.listener(Self::on_move))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::on_up)),
+            )
+            .child(timeline_bar)
             .into_any_element()
     }
 

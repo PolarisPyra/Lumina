@@ -115,6 +115,10 @@ impl Texture {
         let pf_flags = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]);
         let fourcc = &bytes[84..88];
         let bpp = u32::from_le_bytes([bytes[88], bytes[89], bytes[90], bytes[91]]);
+        let r_mask = u32::from_le_bytes([bytes[92], bytes[93], bytes[94], bytes[95]]);
+        let g_mask = u32::from_le_bytes([bytes[96], bytes[97], bytes[98], bytes[99]]);
+        let b_mask = u32::from_le_bytes([bytes[100], bytes[101], bytes[102], bytes[103]]);
+        let a_mask = u32::from_le_bytes([bytes[104], bytes[105], bytes[106], bytes[107]]);
         let data = &bytes[128..];
 
         let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
@@ -123,6 +127,21 @@ impl Texture {
                 b"DXT1" => decode_dxt1(data, width as usize, height as usize, &mut rgba),
                 b"DXT5" => decode_dxt5(data, width as usize, height as usize, &mut rgba),
                 _ => return None,
+            }
+        } else if bpp == 16 && r_mask == 0x0f00 && g_mask == 0x00f0 && b_mask == 0x000f && a_mask == 0xf000 {
+            // Uncompressed 16-bit `A4R4G4B4` (used by CHUNITHM `.rfz` RFO bitmap font pages).
+            let count = (width as usize) * (height as usize);
+            for i in 0..count {
+                let s = i * 2;
+                if s + 2 > data.len() {
+                    break;
+                }
+                let px = u16::from_le_bytes([data[s], data[s + 1]]);
+                let d = i * 4;
+                rgba[d] = (((px >> 8) & 0x0f) * 17) as u8;
+                rgba[d + 1] = (((px >> 4) & 0x0f) * 17) as u8;
+                rgba[d + 2] = ((px & 0x0f) * 17) as u8;
+                rgba[d + 3] = (((px >> 12) & 0x0f) * 17) as u8;
             }
         } else if bpp == 24 {
             let count = (width as usize) * (height as usize);
@@ -494,5 +513,26 @@ mod tests {
 
         let bad = Texture::from_rgba(4, 4, vec![0u8; 3]);
         assert_eq!((bad.width, bad.height), (1, 1));
+    }
+
+    #[test]
+    fn decodes_a4r4g4b4_dds() {
+        let mut dds = vec![0u8; 128 + 4];
+        dds[0..4].copy_from_slice(b"DDS ");
+        dds[12..16].copy_from_slice(&1u32.to_le_bytes()); // height
+        dds[16..20].copy_from_slice(&2u32.to_le_bytes()); // width
+        dds[80..84].copy_from_slice(&0x41u32.to_le_bytes()); // DDPF_RGB | DDPF_ALPHAPIXELS
+        dds[88..92].copy_from_slice(&16u32.to_le_bytes()); // bpp
+        dds[92..96].copy_from_slice(&0x0f00u32.to_le_bytes());
+        dds[96..100].copy_from_slice(&0x00f0u32.to_le_bytes());
+        dds[100..104].copy_from_slice(&0x000fu32.to_le_bytes());
+        dds[104..108].copy_from_slice(&0xf000u32.to_le_bytes());
+        dds[128..130].copy_from_slice(&0xf842u16.to_le_bytes()); // A=15, R=8, G=4, B=2
+        dds[130..132].copy_from_slice(&0x0fffu16.to_le_bytes()); // A=0, R=15, G=15, B=15
+
+        let tex = Texture::from_dds_2d(&dds);
+        assert_eq!((tex.width, tex.height), (2, 1));
+        assert_eq!(&tex.rgba[0..4], &[8 * 17, 4 * 17, 2 * 17, 15 * 17]);
+        assert_eq!(&tex.rgba[4..8], &[255, 255, 255, 0]);
     }
 }

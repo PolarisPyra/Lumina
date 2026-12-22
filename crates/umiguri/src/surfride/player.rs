@@ -1,24 +1,34 @@
-//! SEGA SurfRide `.srd` runtime animation evaluator and 2D renderer.
+//! SEGA SurfRide `.srd` runtime animation evaluator and 2D/3D renderer.
 //!
-//! Renders any [`SrdLayer`] onto a [`Framebuffer`] in `1920x1080` virtual coordinates mapped to
-//! the framebuffer viewport, supporting:
-//! - Full hierarchical 2D transforms (`pos`, `rot.z`, `scale`), color & visibility inheritance.
-//! - Keyframe track evaluation (`Constant`, `Linear`, `Hermite`) across all SurfRide tracks.
-//! - `CIMG` image sprites (alpha & additive blend, 4-corner vertex colors, texel-clamped atlas
-//!   crops, horizontal fill clipping for gauges, solid untextured rects, runtime texture swaps).
-//! - `CSLI` / `SLIC` 3x1, 1x3, and 3x3 9-slice sprites.
+//! Renders any [`SrdLayer`] onto a [`Framebuffer`] in scene virtual coordinates (typically
+//! `1920x1080`) mapped to the framebuffer viewport, supporting:
+//! - Full hierarchical 2D (`TRS2`) and 3D perspective (`TRS3` + `CAM `) transforms with `NODE`
+//!   inheritance flags (`material`, `illum`, `display`), static & animated `illum` glow.
+//! - Keyframe track evaluation (`Constant`, `Linear`, `Hermite`) across all SurfRide tracks
+//!   including `RefFrame` (kind 23), signed frame bounds, per-track looping, and `AnimParamData`
+//!   `nextAnim` chaining.
+//! - Real stencil/mask layer clipping (`LAYR` `flags & 0x10` + tag `35` bitset and sibling `CRFD`
+//!   mask references) via exact Sutherland-Hodgman polygon clipping.
+//! - `CIMG` image sprites (alpha/additive/subtract/multiply + `ExtParamData` custom blend/post-fx,
+//!   4-corner vertex colors, dual-crop `CRE1` combining via `crop1_blend`, texel-clamped atlas
+//!   crops, horizontal fill clipping, solid untextured rects, runtime texture swaps).
+//! - `CSLI` / `SLIC` 3x1, 1x3, and 3x3 9-slice sprites with blend modes, vertex colors, and illum.
 //! - `CRFD` instanced reference layers (resolving within the same or another [`SrdProject`]).
-//! - `CNUM` bitmap digit rendering with alignment, thousands commas, and fractional digits.
-//! - `TEXT` and text-placeholder `CIMG` boxes collected into [`SurfRideTextSlot`]s for crisp
-//!   GPUI text rendering (supporting CJK titles/artists without requiring `.rfz` raster fonts).
+//! - `CNUM` bitmap digit rendering with alignment, thousands commas, +/- signs, zero-padding,
+//!   fractional digits, blend modes, vertex colors, and illum.
+//! - `TEXT` and text-placeholder `CIMG` boxes collected into [`SurfRideTextSlot`]s carrying full
+//!   `FontParamData` styling (outline, shadow, point size, bold/italic, scroll speed).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use crate::dds::Texture;
 use crate::raster::{BlendMode, Framebuffer, GpuTexture};
 
 use super::model::{
-    SrdAnimation, SrdBlendMode, SrdCast, SrdCastData, SrdCropRef, SrdImageData, SrdInterp, SrdKey, SrdKeyValue,
-    SrdLayer, SrdNumberData, SrdProject, SrdSliceData, SrdTrack, SrdTrackKind,
+    SrdAnimation, SrdBlendMode, SrdCamera, SrdCast, SrdCastData, SrdCropRef, SrdExtParam, SrdFontParam,
+    SrdImageData, SrdInterp, SrdKey, SrdKeyValue, SrdLayer, SrdNumberData, SrdProject, SrdScene,
+    SrdSliceData, SrdTrack, SrdTrackKind,
 };
 
 /// Dynamic texture override for a `CIMG` cast (e.g. Frame, Nameplate, Trophy, Character, Skill).
@@ -33,15 +43,24 @@ pub struct TextureOverride<'a> {
 #[derive(Debug, Clone, Copy)]
 pub enum NumberOverride {
     Int(u64),
+    SignedInt(i64),
     FixedDecimal { value: f32, frac_digits: u16 },
 }
 
-/// Text alignment emitted for a [`SurfRideTextSlot`].
+/// Horizontal text alignment emitted for a [`SurfRideTextSlot`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextSlotAlign {
     Left,
     Center,
     Right,
+}
+
+/// Vertical text alignment emitted for a [`SurfRideTextSlot`] (from SurfRide `pivot_type / 3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextSlotVAlign {
+    Top,
+    Middle,
+    Bottom,
 }
 
 /// One resolved screen-space text slot produced by a SurfRide `TEXT` or text-placeholder `CIMG`.
@@ -53,7 +72,11 @@ pub struct SurfRideTextSlot {
     pub rect: [f32; 4],
     pub color: [f32; 4],
     pub align: TextSlotAlign,
+    pub valign: TextSlotVAlign,
     pub font_scale: f32,
+    pub font_param: Option<SrdFontParam>,
+    /// `true` when already rendered directly into the framebuffer using authentic SEGA `.rfz` fonts.
+    pub rendered_by_rfo: bool,
 }
 
 /// Runtime overrides applied while rendering a SurfRide layer (and its referenced sub-layers).
@@ -77,6 +100,8 @@ pub struct SurfRideOverrides<'a> {
     pub scoped_color: HashMap<(String, String), [f32; 4]>,
     pub scoped_numbers: HashMap<(String, String), NumberOverride>,
     pub scoped_textures: HashMap<(String, String), TextureOverride<'a>>,
+    /// When `true`, skips automatic scene mask-layer clipping (useful in the SRD inspector).
+    pub disable_masks: bool,
 }
 
 /// Texture lookup trait bridging SurfRide's texture names to uploaded [`GpuTexture`]s.
@@ -90,12 +115,167 @@ pub trait SurfRideTextureResolver {
         _tex1: &str,
         _crop1: [f32; 4],
         _additive: bool,
-    ) -> Option<&GpuTexture> {
+    ) -> Option<GpuTexture> {
         None
+    }
+
+    fn resolve_masked_crop_mode(
+        &self,
+        tex0: &str,
+        crop0: [f32; 4],
+        tex1: &str,
+        crop1: [f32; 4],
+        additive: bool,
+        _crop1_blend: i16,
+    ) -> Option<GpuTexture> {
+        self.resolve_masked_crop(tex0, crop0, tex1, crop1, additive)
     }
 }
 
-/// 2D affine matrix `[[a, c, tx], [b, d, ty]]` mapping local `(x, y)` to scene `(X, Y)`.
+/// Key identifying a pre-baked dual-crop (`crop0` + `crop1`) composite texture.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MaskedCropKey {
+    tex0: String,
+    crop0: [i32; 4],
+    tex1: String,
+    crop1: [i32; 4],
+    additive: bool,
+    crop1_blend: i16,
+}
+
+impl MaskedCropKey {
+    #[must_use]
+    pub fn new(
+        tex0: &str,
+        crop0: [f32; 4],
+        tex1: &str,
+        crop1: [f32; 4],
+        additive: bool,
+        crop1_blend: i16,
+    ) -> Self {
+        Self {
+            tex0: tex0.to_owned(),
+            crop0: crop0.map(|v| v.round() as i32),
+            tex1: tex1.to_owned(),
+            crop1: crop1.map(|v| v.round() as i32),
+            additive,
+            crop1_blend,
+        }
+    }
+}
+
+fn sample_crop_bilinear(tex: &Texture, crop: [f32; 4], u: f32, v: f32) -> [f32; 4] {
+    let tw = tex.width.max(1) as f32;
+    let th = tex.height.max(1) as f32;
+    let cx0 = crop[0].clamp(0.0, tw - 1.0);
+    let cy0 = crop[1].clamp(0.0, th - 1.0);
+    let cx1 = crop[2].clamp(cx0 + 1.0, tw);
+    let cy1 = crop[3].clamp(cy0 + 1.0, th);
+    let fx = (cx0 + u * (cx1 - cx0) - 0.5).clamp(cx0, cx1 - 1.0);
+    let fy = (cy0 + v * (cy1 - cy0) - 0.5).clamp(cy0, cy1 - 1.0);
+    let x0 = fx.floor() as u32;
+    let y0 = fy.floor() as u32;
+    let x1 = (x0 + 1).min((cx1.ceil() as u32).saturating_sub(1)).min(tex.width - 1);
+    let y1 = (y0 + 1).min((cy1.ceil() as u32).saturating_sub(1)).min(tex.height - 1);
+    let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+    let ty = (fy - y0 as f32).clamp(0.0, 1.0);
+    let px = |x: u32, y: u32| -> [f32; 4] {
+        let i = ((y as usize) * (tex.width as usize) + (x as usize)) * 4;
+        [
+            f32::from(tex.rgba[i]) / 255.0,
+            f32::from(tex.rgba[i + 1]) / 255.0,
+            f32::from(tex.rgba[i + 2]) / 255.0,
+            f32::from(tex.rgba[i + 3]) / 255.0,
+        ]
+    };
+    let p00 = px(x0, y0);
+    let p10 = px(x1, y0);
+    let p01 = px(x0, y1);
+    let p11 = px(x1, y1);
+    std::array::from_fn(|c| {
+        let top = p00[c] + (p10[c] - p00[c]) * tx;
+        let bot = p01[c] + (p11[c] - p01[c]) * tx;
+        top + (bot - top) * ty
+    })
+}
+
+/// Combines a SurfRide dual-texture `CIMG` (`crop0` + `crop1`) according to `crop1_blend` (`tag 76`).
+#[must_use]
+pub fn bake_masked_crop(
+    tex0: &Texture,
+    crop0: [f32; 4],
+    tex1: &Texture,
+    crop1: [f32; 4],
+    additive: bool,
+    crop1_blend: i16,
+) -> Option<GpuTexture> {
+    let w0 = (crop0[2] - crop0[0]).round().max(0.0) as u32;
+    let h0 = (crop0[3] - crop0[1]).round().max(0.0) as u32;
+    let w1 = (crop1[2] - crop1[0]).round().max(0.0) as u32;
+    let h1 = (crop1[3] - crop1[1]).round().max(0.0) as u32;
+    if w0 == 0 || h0 == 0 || w1 == 0 || h1 == 0 {
+        return None;
+    }
+    let out_w = w0.max(w1).min(1024);
+    let out_h = h0.max(h1).min(1024);
+
+    let x1_start = (crop1[0].floor().max(0.0) as u32).min(tex1.width.saturating_sub(1));
+    let y1_start = (crop1[1].floor().max(0.0) as u32).min(tex1.height.saturating_sub(1));
+    let x1_end = (crop1[2].ceil().max(0.0) as u32).min(tex1.width);
+    let y1_end = (crop1[3].ceil().max(0.0) as u32).min(tex1.height);
+    let mut c1_has_alpha = false;
+    'scan: for y in y1_start..y1_end {
+        let row = (y as usize) * (tex1.width as usize);
+        for x in x1_start..x1_end {
+            if tex1.rgba[(row + x as usize) * 4 + 3] < 250 {
+                c1_has_alpha = true;
+                break 'scan;
+            }
+        }
+    }
+
+    let mut rgba = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+    for y in 0..out_h {
+        let v = (y as f32 + 0.5) / out_h as f32;
+        for x in 0..out_w {
+            let u = (x as f32 + 0.5) / out_w as f32;
+            let p0 = sample_crop_bilinear(tex0, crop0, u, v);
+            let p1 = sample_crop_bilinear(tex1, crop1, u, v);
+            let (r, g, b, a) = match crop1_blend {
+                // Mode 2: `crop0` shape filled/tinted by `crop1` gradient/color (e.g. `L_Playing_clear` banners).
+                2 => (p0[0] * p1[0], p0[1] * p1[1], p0[2] * p1[2], p0[3] * p1[3]),
+                // Mode 3: `crop0` swatch colored & masked by `crop1` aura/spark silhouette
+                // (e.g. `L_Common_Avatar_Cover_Eff_00`).
+                3 => {
+                    if c1_has_alpha {
+                        (p0[0] * p1[0], p0[1] * p1[1], p0[2] * p1[2], p0[3] * p1[3])
+                    } else {
+                        let luma = (p1[0] * 0.299 + p1[1] * 0.587 + p1[2] * 0.114).clamp(0.0, 1.0);
+                        (p0[0] * p1[0], p0[1] * p1[1], p0[2] * p1[2], p0[3] * luma)
+                    }
+                }
+                // Mode 1 / 4 / default: alpha or luminance mask.
+                _ => {
+                    if additive || c1_has_alpha {
+                        (p0[0] * p1[0], p0[1] * p1[1], p0[2] * p1[2], p0[3] * p1[3])
+                    } else {
+                        let luma = (p1[0] * 0.299 + p1[1] * 0.587 + p1[2] * 0.114).clamp(0.0, 1.0);
+                        (p0[0], p0[1], p0[2], p0[3] * luma)
+                    }
+                }
+            };
+            let idx = ((y as usize) * (out_w as usize) + (x as usize)) * 4;
+            rgba[idx] = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[idx + 1] = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[idx + 2] = (b.clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgba[idx + 3] = (a.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+
+    Some(GpuTexture::from_texture(Arc::new(Texture::from_rgba_2d(out_w, out_h, rgba))))
+}
+
+/// 2D affine matrix `[[a, c, tx], [b, d, ty]]` mapping local `(x, y)` to screen `(X, Y)`.
 #[derive(Debug, Clone, Copy)]
 struct Mat2D {
     a: f32,
@@ -129,6 +309,392 @@ impl Mat2D {
     }
 }
 
+/// Row-major 4x4 matrix for SurfRide 3D layers (`TRS3` + `CAM ` perspective projection).
+#[derive(Debug, Clone, Copy)]
+struct Mat4([[f32; 4]; 4]);
+
+impl Mat4 {
+    const fn identity() -> Self {
+        Self([
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+    }
+
+    fn mul(self, rhs: Self) -> Self {
+        Self(std::array::from_fn(|r| {
+            std::array::from_fn(|c| {
+                self.0[r][0] * rhs.0[0][c]
+                    + self.0[r][1] * rhs.0[1][c]
+                    + self.0[r][2] * rhs.0[2][c]
+                    + self.0[r][3] * rhs.0[3][c]
+            })
+        }))
+    }
+
+    /// `T(pos) * Rz(rot[2]) * Ry(rot[1]) * Rx(rot[0]) * S(scale)`.
+    fn from_trs(pos: [f32; 3], rot: [f32; 3], scale: [f32; 3]) -> Self {
+        let (sx, cx) = rot[0].sin_cos();
+        let (sy, cy) = rot[1].sin_cos();
+        let (sz, cz) = rot[2].sin_cos();
+
+        // R = Rz * Ry * Rx
+        let r00 = cz * cy;
+        let r01 = cz * sy * sx - sz * cx;
+        let r02 = cz * sy * cx + sz * sx;
+        let r10 = sz * cy;
+        let r11 = sz * sy * sx + cz * cx;
+        let r12 = sz * sy * cx - cz * sx;
+        let r20 = -sy;
+        let r21 = cy * sx;
+        let r22 = cy * cx;
+
+        Self([
+            [r00 * scale[0], r01 * scale[1], r02 * scale[2], pos[0]],
+            [r10 * scale[0], r11 * scale[1], r12 * scale[2], pos[1]],
+            [r20 * scale[0], r21 * scale[1], r22 * scale[2], pos[2]],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+    }
+
+    #[inline]
+    fn transform_vec4(self, v: [f32; 4]) -> [f32; 4] {
+        [
+            self.0[0][0] * v[0] + self.0[0][1] * v[1] + self.0[0][2] * v[2] + self.0[0][3] * v[3],
+            self.0[1][0] * v[0] + self.0[1][1] * v[1] + self.0[1][2] * v[2] + self.0[1][3] * v[3],
+            self.0[2][0] * v[0] + self.0[2][1] * v[1] + self.0[2][2] * v[2] + self.0[2][3] * v[3],
+            self.0[3][0] * v[0] + self.0[3][1] * v[1] + self.0[3][2] * v[2] + self.0[3][3] * v[3],
+        ]
+    }
+}
+
+/// Active 3D projection context for a `LAYR` with `is_3d() == true`.
+#[derive(Debug, Clone, Copy)]
+struct Camera3D {
+    view_proj: Mat4,
+    viewport: [f32; 4],
+    /// Additional 2D screen offset/scale when a 3D layer is embedded inside a 2D `CRFD` parent.
+    offset_px: [f32; 2],
+    scale_2d: [f32; 2],
+}
+
+impl Camera3D {
+    fn from_srd(cam: SrdCamera, scene_size: [f32; 2], viewport: [f32; 4]) -> Self {
+        let aspect = (scene_size[0] / scene_size[1].max(1.0)).max(0.1);
+        let f = 1.0 / (cam.fov_deg.clamp(5.0, 140.0).to_radians() * 0.5).tan();
+        let near = cam.near.max(0.1);
+        let far = cam.far.max(near + 10.0);
+        let proj = Mat4([
+            [f / aspect, 0.0, 0.0, 0.0],
+            [0.0, f, 0.0, 0.0],
+            [0.0, 0.0, (far + near) / (near - far), (2.0 * far * near) / (near - far)],
+            [0.0, 0.0, -1.0, 0.0],
+        ]);
+        let fwd_raw = [
+            cam.target[0] - cam.eye[0],
+            cam.target[1] - cam.eye[1],
+            cam.target[2] - cam.eye[2],
+        ];
+        let fwd_len = (fwd_raw[0] * fwd_raw[0] + fwd_raw[1] * fwd_raw[1] + fwd_raw[2] * fwd_raw[2]).sqrt().max(1e-6);
+        let fwd = [fwd_raw[0] / fwd_len, fwd_raw[1] / fwd_len, fwd_raw[2] / fwd_len];
+        let up = [0.0f32, 1.0, 0.0];
+        let rx_raw = [
+            fwd[1] * up[2] - fwd[2] * up[1],
+            fwd[2] * up[0] - fwd[0] * up[2],
+            fwd[0] * up[1] - fwd[1] * up[0],
+        ];
+        let r_len = (rx_raw[0] * rx_raw[0] + rx_raw[1] * rx_raw[1] + rx_raw[2] * rx_raw[2]).sqrt();
+        let right = if r_len < 1e-6 {
+            [1.0, 0.0, 0.0]
+        } else {
+            [rx_raw[0] / r_len, rx_raw[1] / r_len, rx_raw[2] / r_len]
+        };
+        let cam_up = [
+            right[1] * fwd[2] - right[2] * fwd[1],
+            right[2] * fwd[0] - right[0] * fwd[2],
+            right[0] * fwd[1] - right[1] * fwd[0],
+        ];
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let view = Mat4([
+            [right[0], right[1], right[2], -dot(right, cam.eye)],
+            [cam_up[0], cam_up[1], cam_up[2], -dot(cam_up, cam.eye)],
+            [-fwd[0], -fwd[1], -fwd[2], dot(fwd, cam.eye)],
+            [0.0, 0.0, 0.0, 1.0],
+        ]);
+        Self {
+            view_proj: proj.mul(view),
+            viewport,
+            offset_px: [0.0, 0.0],
+            scale_2d: [1.0, 1.0],
+        }
+    }
+
+    /// Projects a 3D world point to `(screen_x, screen_y, clip_w)`. Returns `None` if behind camera.
+    fn project(&self, world_pt: [f32; 3]) -> Option<[f32; 3]> {
+        let clip = self.view_proj.transform_vec4([world_pt[0], world_pt[1], world_pt[2], 1.0]);
+        if clip[3] <= 0.1 {
+            return None;
+        }
+        let inv_w = 1.0 / clip[3];
+        let ndc_x = clip[0] * inv_w;
+        let ndc_y = clip[1] * inv_w;
+        let cx = self.viewport[0] + self.viewport[2] * 0.5;
+        let cy = self.viewport[1] + self.viewport[3] * 0.5;
+        let sx = cx + (ndc_x * 0.5 * self.viewport[2]) * self.scale_2d[0] + self.offset_px[0];
+        let sy = cy - (ndc_y * 0.5 * self.viewport[3]) * self.scale_2d[1] + self.offset_px[1];
+        Some([sx, sy, clip[3]])
+    }
+}
+
+/// Active transform state for either a 2D or 3D SurfRide cast hierarchy.
+#[derive(Debug, Clone, Copy)]
+enum WorldTransform {
+    D2(Mat2D),
+    D3 { mat: Mat4, cam: Camera3D },
+}
+
+impl WorldTransform {
+    /// Projects a cast-local `(lx, ly)` where `lx` is right and `ly` is down (standard 2D `CIMG`
+    /// coordinates `[-px, w-px] x [-py, h-py]`) into `(screen_x, screen_y, clip_w)`.
+    /// In 3D (`+Y` up), `ly` is negated (`-ly`) so top-of-cast (`ly = -pivot_y`) maps to `+pivot_y`.
+    fn project_local(&self, lx: f32, ly: f32) -> Option<[f32; 3]> {
+        match *self {
+            Self::D2(m) => {
+                let p = m.transform_pt(lx, ly);
+                Some([p[0], p[1], 1.0])
+            }
+            Self::D3 { mat, cam } => {
+                let w = mat.transform_vec4([lx, -ly, 0.0, 1.0]);
+                cam.project([w[0], w[1], w[2]])
+            }
+        }
+    }
+
+    fn is_3d(&self) -> bool {
+        matches!(self, Self::D3 { .. })
+    }
+}
+
+/// Screen-space stencil mask region collected from one or more SurfRide mask layers.
+#[derive(Debug, Clone, Default)]
+pub struct MaskRegion {
+    /// Whether a mask layer with geometric casts is active. When `true` and `quads` is empty,
+    /// everything is clipped out.
+    pub active: bool,
+    /// Convex screen-space clip quads (normalized to clockwise winding in Y-down screen space).
+    pub quads: Vec<[[f32; 2]; 4]>,
+}
+
+impl MaskRegion {
+    fn normalize_quad(mut q: [[f32; 2]; 4]) -> Option<[[f32; 2]; 4]> {
+        let mut area2 = 0.0f32;
+        for i in 0..4 {
+            let a = q[i];
+            let b = q[(i + 1) & 3];
+            area2 += a[0] * b[1] - b[0] * a[1];
+        }
+        if area2.abs() < 0.25 {
+            return None;
+        }
+        if area2 < 0.0 {
+            q.reverse();
+        }
+        Some(q)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ClipPolyVert {
+    pos: [f32; 2],
+    uv: [f32; 2],
+    color: [f32; 4],
+}
+
+/// Sutherland-Hodgman clips a 2D polygon against a clockwise convex clip quad in Y-down screen space.
+fn clip_poly_against_quad(subject: &[ClipPolyVert], clip: &[[f32; 2]; 4]) -> Vec<ClipPolyVert> {
+    let mut input = subject.to_vec();
+    let mut output = Vec::with_capacity(8);
+    for e in 0..4 {
+        let a = clip[e];
+        let b = clip[(e + 1) & 3];
+        let ex = b[0] - a[0];
+        let ey = b[1] - a[1];
+        // In clockwise Y-down screen space, interior points satisfy `cross(edge, p - a) >= 0`.
+        let inside = |p: [f32; 2]| -> f32 { ex * (p[1] - a[1]) - ey * (p[0] - a[0]) };
+
+        output.clear();
+        if input.is_empty() {
+            break;
+        }
+        let mut s = *input.last().unwrap();
+        let mut ds = inside(s.pos);
+        for &p in &input {
+            let dp = inside(p.pos);
+            let s_in = ds >= -1e-4;
+            let p_in = dp >= -1e-4;
+            if p_in {
+                if !s_in {
+                    let denom = ds - dp;
+                    let t = if denom.abs() > 1e-6 { (ds / denom).clamp(0.0, 1.0) } else { 0.0 };
+                    output.push(lerp_clip_vert(s, p, t));
+                }
+                output.push(p);
+            } else if s_in {
+                let denom = ds - dp;
+                let t = if denom.abs() > 1e-6 { (ds / denom).clamp(0.0, 1.0) } else { 0.0 };
+                output.push(lerp_clip_vert(s, p, t));
+            }
+            s = p;
+            ds = dp;
+        }
+        std::mem::swap(&mut input, &mut output);
+    }
+    input
+}
+
+#[inline]
+fn lerp_clip_vert(a: ClipPolyVert, b: ClipPolyVert, t: f32) -> ClipPolyVert {
+    let s = 1.0 - t;
+    ClipPolyVert {
+        pos: [a.pos[0] * s + b.pos[0] * t, a.pos[1] * s + b.pos[1] * t],
+        uv: [a.uv[0] * s + b.uv[0] * t, a.uv[1] * s + b.uv[1] * t],
+        color: std::array::from_fn(|i| a.color[i] * s + b.color[i] * t),
+    }
+}
+
+/// Emits a textured quad onto `fb`, respecting both 3D perspective projection and optional stencil masks.
+#[expect(clippy::too_many_arguments, reason = "quad submission with optional mask and 3D w")]
+fn emit_textured_quad(
+    fb: &mut Framebuffer,
+    pts3: [[f32; 3]; 4],
+    is_3d: bool,
+    tex: &GpuTexture,
+    src: (f32, f32, f32, f32),
+    colors: [[f32; 4]; 4],
+    blend: BlendMode,
+    flip_x: bool,
+    flip_y: bool,
+    mask: &MaskRegion,
+) {
+    if mask.active {
+        if mask.quads.is_empty() {
+            return;
+        }
+        let (sx, sy, sw, sh) = src;
+        if sw <= 0.0 || sh <= 0.0 {
+            return;
+        }
+        let tw = tex.width as f32;
+        let th = tex.height as f32;
+        let (u0, u1) = if flip_x { ((sx + sw) / tw, sx / tw) } else { (sx / tw, (sx + sw) / tw) };
+        let (v0, v1) = if flip_y { ((sy + sh) / th, sy / th) } else { (sy / th, (sy + sh) / th) };
+        let uvs = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+        let subj: [ClipPolyVert; 4] = std::array::from_fn(|i| ClipPolyVert {
+            pos: [pts3[i][0], pts3[i][1]],
+            uv: uvs[i],
+            color: colors[i],
+        });
+        for mq in &mask.quads {
+            let clipped = clip_poly_against_quad(&subj, mq);
+            if clipped.len() >= 3 {
+                let verts: Vec<([f32; 2], [f32; 2], [f32; 4])> =
+                    clipped.into_iter().map(|v| (v.pos, v.uv, v.color)).collect();
+                fb.blit_2d_poly_clamped(&verts, tex, src, blend);
+            }
+        }
+        return;
+    }
+
+    if is_3d {
+        fb.blit_2d_quad_projected(pts3, tex, src, colors, blend, flip_x, flip_y);
+    } else {
+        let pts2 = std::array::from_fn(|i| [pts3[i][0], pts3[i][1]]);
+        fb.blit_2d_quad_clamped_flipped(pts2, tex, src, colors, blend, flip_x, flip_y);
+    }
+}
+
+/// Emits a solid quad onto `fb`, respecting optional stencil masks.
+fn emit_solid_quad(
+    fb: &mut Framebuffer,
+    pts3: [[f32; 3]; 4],
+    colors: [[f32; 4]; 4],
+    blend: BlendMode,
+    mask: &MaskRegion,
+) {
+    if mask.active {
+        if mask.quads.is_empty() {
+            return;
+        }
+        let subj: [ClipPolyVert; 4] = std::array::from_fn(|i| ClipPolyVert {
+            pos: [pts3[i][0], pts3[i][1]],
+            uv: [0.0, 0.0],
+            color: colors[i],
+        });
+        for mq in &mask.quads {
+            let clipped = clip_poly_against_quad(&subj, mq);
+            if clipped.len() >= 3 {
+                let verts: Vec<([f32; 2], [f32; 4])> = clipped.into_iter().map(|v| (v.pos, v.color)).collect();
+                fb.draw_2d_solid_poly(&verts, blend);
+            }
+        }
+        return;
+    }
+
+    let pts2 = std::array::from_fn(|i| [pts3[i][0], pts3[i][1]]);
+    fb.draw_2d_solid_quad(pts2, colors, blend);
+}
+
+/// Resolves effective `(BlendMode, color_mul_rgba)` from base SurfRide blend + `ExtParamData`
+/// (`blendMode` codes `0..=27`). Returns `None` when the cast is a screen-space refraction /
+/// distortion shader pass (`blendMode#27` -> `SSF_RefractionMap` in `chusanApp.exe:0x6d1a90`)
+/// that must not be approximated as an opaque/additive white sprite.
+fn resolve_blend_and_ext(
+    base: SrdBlendMode,
+    ext: Option<SrdExtParam>,
+    cast_name: &str,
+) -> Option<(BlendMode, [f32; 4])> {
+    let base_bm = match base {
+        SrdBlendMode::Alpha => BlendMode::Alpha,
+        SrdBlendMode::Additive => BlendMode::Additive,
+        SrdBlendMode::Subtract => BlendMode::Subtract,
+        SrdBlendMode::Multiply => BlendMode::Multiply,
+    };
+    let ext_bm = ext.map_or(0, |e| e.blend_mode);
+    match ext_bm {
+        0 | 3 => {
+            // Fallback name check for legacy casts that omit `ExtParamData`.
+            if cast_name.starts_with("EXT_distortion")
+                || cast_name.starts_with("EXP_distortion")
+                || cast_name.starts_with("distortion_")
+                || cast_name.starts_with("RefractionEff")
+            {
+                None
+            } else if cast_name.starts_with("EXT_blur") {
+                Some((BlendMode::Additive, [1.0, 1.0, 1.0, 0.20]))
+            } else {
+                Some((base_bm, [1.0; 4]))
+            }
+        }
+        // Lighten / Cloud rays
+        8 => Some((BlendMode::Additive, [1.0, 1.0, 1.0, 0.72])),
+        // Screen (`EXP_screen`)
+        9 => Some((BlendMode::Additive, [1.0, 1.0, 1.0, 0.85])),
+        // Overlay (`EXT_OverRay`)
+        10 => Some((BlendMode::Additive, [1.0, 1.0, 1.0, 0.55])),
+        // Backdrop dim / frosted veil (`C_device_hide`, `C_base`, `C_cover`)
+        20 | 21 => Some((BlendMode::Alpha, [0.85, 0.85, 0.90, 0.65])),
+        // Gaussian / bokeh blur (`EXT_blur_small`, `C_boke`)
+        24 | 25 => Some((BlendMode::Additive, [1.0, 1.0, 1.0, 0.22])),
+        // Screen refraction / shockwave distortion (`EXT_distortion*`, `C_Refraction_SSS`).
+        // The arcade client renders these with `SSF_RefractionMap` (normal-map UV warp of the
+        // scene behind), never as white additive rings.
+        27 => None,
+        _ => Some((base_bm, [1.0; 4])),
+    }
+}
+
 /// Evaluated local cast state for a single frame (after applying animation tracks + overrides).
 #[derive(Debug, Clone)]
 struct EvalCast {
@@ -142,8 +708,47 @@ struct EvalCast {
     height_override: Option<f32>,
     crop_idx0: Option<i32>,
     crop_idx1: Option<i32>,
+    /// Continuous UV crop-rect interpolation `(idx0, idx1, t)` for tracks with `(flags & 3) == 3`
+    /// (`chusanApp.exe:0xae3680` -> `0x12d84b0`).
+    crop_lerp0: Option<(i32, i32, f32)>,
+    crop_lerp1: Option<(i32, i32, f32)>,
     ref_frame: Option<f32>,
     vertex_colors: Option<[[f32; 4]; 4]>,
+}
+
+/// Resolves an animation name + frame, following `AnimParamData::next_anim` chains if `frame`
+/// exceeds the initial animation's duration.
+#[must_use]
+pub fn resolve_chained_anim<'a>(
+    layer: &'a SrdLayer,
+    anim_name: Option<&str>,
+    frame: f32,
+) -> (Option<&'a SrdAnimation>, f32) {
+    let Some(mut cur_anim) = anim_name
+        .and_then(|n| layer.anim_index_by_name.get(n).copied())
+        .and_then(|i| layer.animations.get(i))
+    else {
+        return (None, frame);
+    };
+    let mut cur_frame = frame;
+    for _ in 0..4 {
+        let max_f = cur_anim.max_frame();
+        let Some(next_name) = cur_anim.next_anim.as_deref() else { break };
+        if max_f <= 0.0 || cur_frame <= max_f {
+            break;
+        }
+        let Some(next_anim) = layer
+            .anim_index_by_name
+            .get(next_name)
+            .copied()
+            .and_then(|i| layer.animations.get(i))
+        else {
+            break;
+        };
+        cur_frame -= max_f;
+        cur_anim = next_anim;
+    }
+    (Some(cur_anim), cur_frame)
 }
 
 /// Evaluates a single [`SrdTrack`] at `frame`.
@@ -153,7 +758,7 @@ pub fn eval_track(track: &SrdTrack, frame: f32) -> Option<SrdKeyValue> {
         return None;
     }
     let start_f = track.start_frame as f32;
-    let span = if track.end_frame != u32::MAX && track.end_frame > track.start_frame {
+    let span = if track.end_frame != i32::MAX && track.end_frame > track.start_frame {
         (track.end_frame - track.start_frame) as f32
     } else {
         0.0
@@ -182,6 +787,70 @@ pub fn eval_track(track: &SrdTrack, frame: f32) -> Option<SrdKeyValue> {
         SrdInterp::Constant => Some(k0.value),
         SrdInterp::Linear => Some(lerp_key_value(k0.value, k1.value, t)),
         SrdInterp::Hermite => Some(hermite_key_value(k0, k1, t, dt)),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CropEval {
+    Discrete(i32),
+    Lerp(i32, i32, f32),
+}
+
+/// Evaluates a SurfRide `CropIdx0` / `CropIdx1` track matching `chusanApp.exe:0xae3680 -> 0x12d84b0`.
+/// When `(track.flags & 3) == 3` and the active keyframe uses non-constant interpolation, returns
+/// continuous `(idx0, idx1, t)` so the renderer linearly interpolates the 4 UV crop bounds.
+fn eval_crop_track(track: &SrdTrack, frame: f32) -> Option<CropEval> {
+    if track.keys.is_empty() {
+        return None;
+    }
+    if (track.flags & 0x03) != 0x03 {
+        return match eval_track(track, frame)? {
+            SrdKeyValue::Int(v) => Some(CropEval::Discrete(v)),
+            SrdKeyValue::Float(v) => Some(CropEval::Discrete(v.round() as i32)),
+            SrdKeyValue::Color(_) => None,
+        };
+    }
+    let key_idx = |v: SrdKeyValue| -> Option<i32> {
+        match v {
+            SrdKeyValue::Int(i) => Some(i),
+            SrdKeyValue::Float(f) => Some(f.round() as i32),
+            SrdKeyValue::Color(_) => None,
+        }
+    };
+    let start_f = track.start_frame as f32;
+    let span = if track.end_frame != i32::MAX && track.end_frame > track.start_frame {
+        (track.end_frame - track.start_frame) as f32
+    } else {
+        0.0
+    };
+    let frame = if track.is_loop() && span > 0.0 && frame > start_f {
+        start_f + (frame - start_f).rem_euclid(span)
+    } else {
+        frame
+    };
+    if track.keys.len() == 1 || frame <= track.keys[0].frame {
+        return key_idx(track.keys[0].value).map(CropEval::Discrete);
+    }
+    let last = track.keys.last()?;
+    if frame >= last.frame {
+        return key_idx(last.value).map(CropEval::Discrete);
+    }
+    let idx = track.keys.partition_point(|k| k.frame <= frame).saturating_sub(1);
+    let k0 = &track.keys[idx];
+    let k1 = &track.keys[idx + 1];
+    let i0 = key_idx(k0.value)?;
+    if k0.interp == SrdInterp::Constant {
+        return Some(CropEval::Discrete(i0));
+    }
+    let i1 = key_idx(k1.value)?;
+    let dt = (k1.frame - k0.frame).max(1e-6);
+    let t = ((frame - k0.frame) / dt).clamp(0.0, 1.0);
+    if i0 == i1 || t <= 1e-4 {
+        Some(CropEval::Discrete(i0))
+    } else if t >= 1.0 - 1e-4 {
+        Some(CropEval::Discrete(i1))
+    } else {
+        Some(CropEval::Lerp(i0, i1, t))
     }
 }
 
@@ -214,6 +883,153 @@ fn hermite_key_value(k0: &SrdKey, k1: &SrdKey, t: f32, dt: f32) -> SrdKeyValue {
     }
 }
 
+fn find_scene_for_layer<'a>(project: &'a SrdProject, layer: &SrdLayer) -> Option<(&'a SrdScene, usize)> {
+    for sc in &project.scenes {
+        for (i, ly) in sc.layers.iter().enumerate() {
+            if std::ptr::eq(ly, layer) {
+                return Some((sc, i));
+            }
+        }
+    }
+    None
+}
+
+/// Evaluates a SurfRide stencil mask layer (`is_mask() == true`) into screen-space convex clip quads.
+fn collect_mask_layer_quads(
+    layer: &SrdLayer,
+    anim: Option<&SrdAnimation>,
+    frame: f32,
+    root_xform: WorldTransform,
+    overrides: &SurfRideOverrides<'_>,
+    scope: Option<&str>,
+) -> MaskRegion {
+    let has_geom = layer
+        .casts
+        .iter()
+        .any(|c| matches!(c.data, SrdCastData::Image(_) | SrdCastData::Slice(_)));
+    if !has_geom {
+        return MaskRegion::default();
+    }
+    let evals = build_evals(layer, anim, frame, None, scope, overrides);
+    let mut region = MaskRegion { active: true, quads: Vec::new() };
+    let mut cur = 0i32;
+    let mut guard = 0usize;
+    while cur >= 0 && (cur as usize) < layer.casts.len() && guard < layer.casts.len() {
+        guard += 1;
+        let idx = cur as usize;
+        walk_mask_cast(layer, &evals, idx, root_xform, true, &mut region);
+        cur = layer.casts[idx].next_sibling;
+    }
+    region
+}
+
+fn walk_mask_cast(
+    layer: &SrdLayer,
+    evals: &[EvalCast],
+    idx: usize,
+    parent_xform: WorldTransform,
+    parent_visible: bool,
+    out: &mut MaskRegion,
+) {
+    let cast = &layer.casts[idx];
+    let ev = &evals[idx];
+    let world_visible = if cast.inherits_display() {
+        parent_visible && ev.visible
+    } else {
+        ev.visible
+    };
+    let world_xform = compose_world_transform(parent_xform, ev);
+
+    if world_visible {
+        let dims = match &cast.data {
+            SrdCastData::Image(img) => Some((
+                ev.width_override.unwrap_or(img.width),
+                ev.height_override.unwrap_or(img.height),
+                img.pivot,
+                img.width,
+                img.height,
+            )),
+            SrdCastData::Slice(sl) => Some((
+                ev.width_override.unwrap_or(sl.width),
+                ev.height_override.unwrap_or(sl.height),
+                sl.pivot,
+                sl.width,
+                sl.height,
+            )),
+            _ => None,
+        };
+        if let Some((w, h, pivot, orig_w, orig_h)) = dims
+            && w > 0.0
+            && h > 0.0
+        {
+            let px = if orig_w > 0.0 { pivot[0] * (w / orig_w) } else { pivot[0] };
+            let py = if orig_h > 0.0 { pivot[1] * (h / orig_h) } else { pivot[1] };
+            let x0 = -px;
+            let y0 = -py;
+            if let (Some(p0), Some(p1), Some(p2), Some(p3)) = (
+                world_xform.project_local(x0, y0),
+                world_xform.project_local(x0 + w, y0),
+                world_xform.project_local(x0 + w, y0 + h),
+                world_xform.project_local(x0, y0 + h),
+            ) && let Some(q) = MaskRegion::normalize_quad([
+                [p0[0], p0[1]],
+                [p1[0], p1[1]],
+                [p2[0], p2[1]],
+                [p3[0], p3[1]],
+            ]) {
+                out.quads.push(q);
+            }
+        }
+    }
+
+    let mut child = cast.first_child;
+    let mut guard = 0usize;
+    while child >= 0 && (child as usize) < layer.casts.len() && guard < layer.casts.len() {
+        guard += 1;
+        let cidx = child as usize;
+        walk_mask_cast(layer, evals, cidx, world_xform, world_visible, out);
+        child = layer.casts[cidx].next_sibling;
+    }
+}
+
+fn root_transform_for_layer(
+    layer: &SrdLayer,
+    camera: SrdCamera,
+    scene_size: [f32; 2],
+    viewport: [f32; 4],
+) -> WorldTransform {
+    if layer.is_3d() {
+        WorldTransform::D3 {
+            mat: Mat4::identity(),
+            cam: Camera3D::from_srd(camera, scene_size, viewport),
+        }
+    } else {
+        let scale_x = viewport[2] / scene_size[0].max(1.0);
+        let scale_y = viewport[3] / scene_size[1].max(1.0);
+        WorldTransform::D2(Mat2D {
+            a: scale_x,
+            b: 0.0,
+            c: 0.0,
+            d: scale_y,
+            tx: viewport[0],
+            ty: viewport[1],
+        })
+    }
+}
+
+fn compose_world_transform(parent: WorldTransform, ev: &EvalCast) -> WorldTransform {
+    match parent {
+        WorldTransform::D2(pm) => {
+            let local = Mat2D::from_trs(ev.pos[0], ev.pos[1], -ev.rot[2], ev.scale[0], ev.scale[1]);
+            WorldTransform::D2(pm.mul(local))
+        }
+        WorldTransform::D3 { mat, cam } => {
+            let local = Mat4::from_trs(ev.pos, ev.rot, ev.scale);
+            WorldTransform::D3 { mat: mat.mul(local), cam }
+        }
+    }
+}
+
 /// Renders one SurfRide layer onto `fb` mapped from the scene's virtual resolution (`1920x1080`)
 /// into `viewport = [vx, vy, vw, vh]` in framebuffer pixels.
 #[expect(clippy::too_many_arguments, reason = "SurfRide render context")]
@@ -229,35 +1045,83 @@ pub fn render_layer(
     overrides: &SurfRideOverrides<'_>,
     text_slots: &mut Vec<SurfRideTextSlot>,
 ) {
-    let anim = anim_name
-        .and_then(|n| layer.anim_index_by_name.get(n).copied())
-        .and_then(|i| layer.animations.get(i));
-    let scale_x = viewport[2] / scene_size[0].max(1.0);
-    let scale_y = viewport[3] / scene_size[1].max(1.0);
-    let is_3d = (layer.flags & 0x01) != 0;
-    let root_mat = if is_3d {
-        Mat2D {
-            a: scale_x,
-            b: 0.0,
-            c: 0.0,
-            d: scale_y,
-            tx: viewport[0] + scene_size[0] * 0.5 * scale_x,
-            ty: viewport[1] + scene_size[1] * 0.5 * scale_y,
+    render_layer_with_overlay(
+        fb,
+        project,
+        scene_size,
+        layer,
+        anim_name,
+        frame,
+        None,
+        viewport,
+        resolver,
+        overrides,
+        text_slots,
+    );
+}
+
+/// Like [`render_layer`], with an optional secondary overlay animation layered onto the same cast
+/// hierarchy (e.g. `L_Playing_player` combining `A_level_disp` with `A_rating_color_ef_loop`).
+#[expect(clippy::too_many_arguments, reason = "SurfRide render context with overlay animation")]
+pub fn render_layer_with_overlay(
+    fb: &mut Framebuffer,
+    project: &SrdProject,
+    scene_size: [f32; 2],
+    layer: &SrdLayer,
+    anim_name: Option<&str>,
+    frame: f32,
+    overlay_anim: Option<(&str, f32)>,
+    viewport: [f32; 4],
+    resolver: &dyn SurfRideTextureResolver,
+    overrides: &SurfRideOverrides<'_>,
+    text_slots: &mut Vec<SurfRideTextSlot>,
+) {
+    let (anim, eff_frame) = resolve_chained_anim(layer, anim_name, frame);
+    let overlay = overlay_anim.and_then(|(oname, oframe)| {
+        let (oa, of) = resolve_chained_anim(layer, Some(oname), oframe);
+        oa.map(|a| (a, of))
+    });
+
+    let scene_info = find_scene_for_layer(project, layer);
+    let cam = scene_info.map_or_else(SrdCamera::default, |(sc, _)| sc.active_camera());
+    let root_xform = root_transform_for_layer(layer, cam, scene_size, viewport);
+
+    // Automatically evaluate any scene stencil mask layers (`LAYR` tag 35 bitset) targeting this layer.
+    let mut mask = MaskRegion::default();
+    if !overrides.disable_masks
+        && let Some((scene, layer_idx)) = scene_info
+    {
+        for mask_idx in scene.mask_layers_for(layer_idx) {
+            let mlayer = &scene.layers[mask_idx];
+            let (manim, mframe) = anim_name
+                .and_then(|n| {
+                    let (a, f) = resolve_chained_anim(mlayer, Some(n), frame);
+                    a.map(|anim| (Some(anim), f))
+                })
+                .unwrap_or_else(|| (mlayer.animations.first(), 0.0));
+            let m_root = root_transform_for_layer(mlayer, cam, scene_size, viewport);
+            let sub = collect_mask_layer_quads(mlayer, manim, mframe, m_root, overrides, None);
+            if sub.active {
+                mask.active = true;
+                mask.quads.extend(sub.quads);
+            }
         }
-    } else {
-        Mat2D { a: scale_x, b: 0.0, c: 0.0, d: scale_y, tx: viewport[0], ty: viewport[1] }
-    };
+    }
 
     render_layer_inner(
         fb,
         project,
+        scene_size,
+        viewport,
         layer,
         anim,
-        frame,
-        None,
-        root_mat,
+        eff_frame,
+        overlay,
+        root_xform,
         [1.0; 4],
         [0.0; 4],
+        true,
+        &mask,
         None,
         resolver,
         overrides,
@@ -268,18 +1132,43 @@ pub fn render_layer(
 
 fn apply_anim_tracks(layer: &SrdLayer, evals: &mut [EvalCast], anim: &SrdAnimation, frame: f32) {
     // SurfRide TRK vertex color tracks (13..=16) are `[TL, TR, BL, BR]`,
-    // while static CIMG `vertex_colors` are stored in `[TL, BL, TR, BR]` order.
+    // while static CIMG/CSLI/CNUM `vertex_colors` are stored in `[TL, BL, TR, BR]` order.
     const TRK_VC_TO_CIMG: [usize; 4] = [0, 2, 1, 3];
     for mot in &anim.motions {
         let Ok(ci) = usize::try_from(mot.cast_idx) else { continue };
         let Some(ev) = evals.get_mut(ci) else { continue };
         let static_vcols = match &layer.casts[ci].data {
             SrdCastData::Image(img) => img.vertex_colors,
+            SrdCastData::Slice(sl) => sl.vertex_colors,
+            SrdCastData::Number(num) => num.vertex_colors,
             _ => [[1.0; 4]; 4],
         };
         let mut alpha_override: Option<f32> = None;
         let mut illum_alpha_override: Option<f32> = None;
         for trk in &mot.tracks {
+            if matches!(trk.kind, SrdTrackKind::CropIdx0 | SrdTrackKind::CropIdx1) {
+                let Some(ce) = eval_crop_track(trk, frame) else { continue };
+                match (trk.kind, ce) {
+                    (SrdTrackKind::CropIdx0, CropEval::Discrete(v)) => {
+                        ev.crop_idx0 = Some(v);
+                        ev.crop_lerp0 = None;
+                    }
+                    (SrdTrackKind::CropIdx0, CropEval::Lerp(i0, i1, t)) => {
+                        ev.crop_idx0 = Some(i0);
+                        ev.crop_lerp0 = Some((i0, i1, t));
+                    }
+                    (SrdTrackKind::CropIdx1, CropEval::Discrete(v)) => {
+                        ev.crop_idx1 = Some(v);
+                        ev.crop_lerp1 = None;
+                    }
+                    (SrdTrackKind::CropIdx1, CropEval::Lerp(i0, i1, t)) => {
+                        ev.crop_idx1 = Some(i0);
+                        ev.crop_lerp1 = Some((i0, i1, t));
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             let Some(val) = eval_track(trk, frame) else { continue };
             match (trk.kind, val) {
                 (SrdTrackKind::PosX, SrdKeyValue::Float(v)) => ev.pos[0] = v,
@@ -297,12 +1186,10 @@ fn apply_anim_tracks(layer: &SrdLayer, evals: &mut [EvalCast], anim: &SrdAnimati
                 (SrdTrackKind::Visible, SrdKeyValue::Float(v)) => ev.visible = v >= 0.5,
                 (SrdTrackKind::Width, SrdKeyValue::Float(v)) => ev.width_override = Some(v),
                 (SrdTrackKind::Height, SrdKeyValue::Float(v)) => ev.height_override = Some(v),
-                (SrdTrackKind::CropIdx0, SrdKeyValue::Int(v)) => ev.crop_idx0 = Some(v),
-                (SrdTrackKind::CropIdx0, SrdKeyValue::Float(v)) => ev.crop_idx0 = Some(v.round() as i32),
-                (SrdTrackKind::CropIdx1, SrdKeyValue::Int(v)) => ev.crop_idx1 = Some(v),
-                (SrdTrackKind::CropIdx1, SrdKeyValue::Float(v)) => ev.crop_idx1 = Some(v.round() as i32),
                 (SrdTrackKind::Alpha, SrdKeyValue::Float(v)) => alpha_override = Some(v.clamp(0.0, 1.0)),
                 (SrdTrackKind::IllumAlpha, SrdKeyValue::Float(v)) => illum_alpha_override = Some(v.clamp(0.0, 1.0)),
+                (SrdTrackKind::RefFrame, SrdKeyValue::Float(v)) => ev.ref_frame = Some(v),
+                (SrdTrackKind::RefFrame, SrdKeyValue::Int(v)) => ev.ref_frame = Some(v as f32),
                 (SrdTrackKind::VertexColor(vi), SrdKeyValue::Color(c)) if vi < 4 => {
                     let vc = ev.vertex_colors.get_or_insert(static_vcols);
                     vc[TRK_VC_TO_CIMG[vi as usize]] = c;
@@ -319,28 +1206,14 @@ fn apply_anim_tracks(layer: &SrdLayer, evals: &mut [EvalCast], anim: &SrdAnimati
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "recursive SurfRide layer render state")]
-fn render_layer_inner(
-    fb: &mut Framebuffer,
-    project: &SrdProject,
+fn build_evals(
     layer: &SrdLayer,
     anim: Option<&SrdAnimation>,
     frame: f32,
     overlay_anim: Option<(&SrdAnimation, f32)>,
-    parent_mat: Mat2D,
-    parent_color: [f32; 4],
-    parent_illum: [f32; 4],
     scope: Option<&str>,
-    resolver: &dyn SurfRideTextureResolver,
     overrides: &SurfRideOverrides<'_>,
-    text_slots: &mut Vec<SurfRideTextSlot>,
-    depth: u8,
-) {
-    if depth > 6 || layer.is_mask() || layer.casts.is_empty() {
-        return;
-    }
-
-    // Build per-cast evaluated state initialized from static `TRS2`/`TRS3`.
+) -> Vec<EvalCast> {
     let mut evals: Vec<EvalCast> = layer
         .casts
         .iter()
@@ -350,11 +1223,13 @@ fn render_layer_inner(
             scale: c.transform.scale,
             visible: c.transform.visible,
             color: c.transform.color,
-            illum_color: [0.0; 4],
+            illum_color: c.transform.illum,
             width_override: None,
             height_override: None,
             crop_idx0: None,
             crop_idx1: None,
+            crop_lerp0: None,
+            crop_lerp1: None,
             ref_frame: None,
             vertex_colors: None,
         })
@@ -367,7 +1242,6 @@ fn render_layer_inner(
         apply_anim_tracks(layer, &mut evals, ov_anim, ov_frame);
     }
 
-    // Apply runtime overrides.
     for (ci, cast) in layer.casts.iter().enumerate() {
         let ev = &mut evals[ci];
         if let Some(sc) = scope {
@@ -376,6 +1250,7 @@ fn render_layer_inner(
             }
             if let Some(&c) = overrides.scoped_crop_idx0.get(&(sc.to_owned(), cast.name.clone())) {
                 ev.crop_idx0 = Some(c);
+                ev.crop_lerp0 = None;
             }
             if let Some(&col) = overrides.scoped_color.get(&(sc.to_owned(), cast.name.clone())) {
                 ev.color = col;
@@ -386,9 +1261,11 @@ fn render_layer_inner(
         }
         if let Some(&c) = overrides.crop_idx0.get(&cast.name) {
             ev.crop_idx0 = Some(c);
+            ev.crop_lerp0 = None;
         }
         if let Some(&c) = overrides.crop_idx1.get(&cast.name) {
             ev.crop_idx1 = Some(c);
+            ev.crop_lerp1 = None;
         }
         if let Some(&col) = overrides.color.get(&cast.name) {
             ev.color = col;
@@ -402,7 +1279,37 @@ fn render_layer_inner(
         }
     }
 
-    // Walk cast tree starting from node 0 (and its top-level siblings).
+    evals
+}
+
+#[expect(clippy::too_many_arguments, reason = "recursive SurfRide layer render state")]
+fn render_layer_inner(
+    fb: &mut Framebuffer,
+    project: &SrdProject,
+    scene_size: [f32; 2],
+    viewport: [f32; 4],
+    layer: &SrdLayer,
+    anim: Option<&SrdAnimation>,
+    frame: f32,
+    overlay_anim: Option<(&SrdAnimation, f32)>,
+    parent_xform: WorldTransform,
+    parent_color: [f32; 4],
+    parent_illum: [f32; 4],
+    parent_visible: bool,
+    mask: &MaskRegion,
+    scope: Option<&str>,
+    resolver: &dyn SurfRideTextureResolver,
+    overrides: &SurfRideOverrides<'_>,
+    text_slots: &mut Vec<SurfRideTextSlot>,
+    depth: u8,
+) {
+    if depth > 6 || layer.is_mask() || layer.casts.is_empty() {
+        return;
+    }
+
+    let evals = build_evals(layer, anim, frame, overlay_anim, scope, overrides);
+    let mut sibling_mask = mask.clone();
+
     let mut cur = 0i32;
     let mut guard = 0usize;
     while cur >= 0 && (cur as usize) < layer.casts.len() && guard < layer.casts.len() {
@@ -411,12 +1318,16 @@ fn render_layer_inner(
         walk_cast(
             fb,
             project,
+            scene_size,
+            viewport,
             layer,
             &evals,
             idx,
-            parent_mat,
+            parent_xform,
             parent_color,
             parent_illum,
+            parent_visible,
+            &mut sibling_mask,
             scope,
             None,
             resolver,
@@ -432,12 +1343,16 @@ fn render_layer_inner(
 fn walk_cast(
     fb: &mut Framebuffer,
     project: &SrdProject,
+    scene_size: [f32; 2],
+    viewport: [f32; 4],
     layer: &SrdLayer,
     evals: &[EvalCast],
     idx: usize,
-    parent_mat: Mat2D,
+    parent_xform: WorldTransform,
     parent_color: [f32; 4],
     parent_illum: [f32; 4],
+    parent_visible: bool,
+    sibling_mask: &mut MaskRegion,
     scope: Option<&str>,
     parent_name: Option<&str>,
     resolver: &dyn SurfRideTextureResolver,
@@ -447,131 +1362,215 @@ fn walk_cast(
 ) {
     let cast = &layer.casts[idx];
     let ev = &evals[idx];
-    if !ev.visible {
-        return;
-    }
 
-    let world_color = std::array::from_fn(|i| (parent_color[i] * ev.color[i]).clamp(0.0, 1.0));
-    if world_color[3] <= 0.001 {
-        return;
-    }
-    let world_illum = [
-        (parent_illum[0] + ev.illum_color[0] * ev.illum_color[3]).clamp(0.0, 1.0),
-        (parent_illum[1] + ev.illum_color[1] * ev.illum_color[3]).clamp(0.0, 1.0),
-        (parent_illum[2] + ev.illum_color[2] * ev.illum_color[3]).clamp(0.0, 1.0),
-        parent_illum[3].max(ev.illum_color[3]).clamp(0.0, 1.0),
-    ];
-
-    let is_3d = (layer.flags & 0x01) != 0;
-    let local_mat = if is_3d {
-        let sx = ev.scale[0] * ev.rot[1].cos();
-        let sy = ev.scale[1] * ev.rot[0].cos();
-        Mat2D::from_trs(ev.pos[0], -ev.pos[1], -ev.rot[2], sx, sy)
+    let world_visible = if cast.inherits_display() {
+        parent_visible && ev.visible
     } else {
-        Mat2D::from_trs(ev.pos[0], ev.pos[1], -ev.rot[2], ev.scale[0], ev.scale[1])
+        ev.visible
     };
-    let world_mat = parent_mat.mul(local_mat);
 
-    match &cast.data {
-        SrdCastData::Null => {}
-        SrdCastData::Image(img) => {
-            draw_image_cast(fb, project, cast, ev, img, world_mat, world_color, world_illum, scope, resolver, overrides, text_slots);
-        }
-        SrdCastData::Slice(sl) => {
-            draw_slice_cast(fb, project, ev, sl, world_mat, world_color, resolver);
-        }
-        SrdCastData::Number(num) => {
-            draw_number_cast(
-                fb,
-                project,
-                cast,
-                ev,
-                num,
-                world_mat,
-                world_color,
-                scope,
-                parent_name,
-                resolver,
-                overrides,
-            );
-        }
-        SrdCastData::Reference(rf) => {
-            let target_proj = if rf.scene_name.is_empty() || rf.scene_name == project.name {
-                Some(project)
-            } else {
-                resolver.resolve_project(&rf.scene_name).or(Some(project))
-            };
-            if let Some(tp) = target_proj
-                && let Some((_, sub_layer)) = tp.find_layer(&rf.layer_name)
-                && !sub_layer.is_mask()
-            {
-                    let (sub_anim, sub_frame) = if let Some((an, fr)) = overrides.ref_anims.get(&cast.name) {
-                        let a = sub_layer
-                            .anim_index_by_name
-                            .get(an)
-                            .copied()
-                            .and_then(|i| sub_layer.animations.get(i));
-                        (a, *fr)
-                    } else {
-                        let a = if rf.anim_name.is_empty() {
-                            sub_layer.animations.get(usize::from(rf.anim_index))
-                        } else {
-                            sub_layer
-                                .anim_index_by_name
-                                .get(&rf.anim_name)
-                                .copied()
-                                .and_then(|i| sub_layer.animations.get(i))
-                        };
-                        (a, ev.ref_frame.unwrap_or(rf.frame))
-                    };
-                    let sub_overlay = overrides.ref_overlay_anims.get(&cast.name).and_then(|(an, fr)| {
-                        sub_layer
-                            .anim_index_by_name
-                            .get(an)
-                            .copied()
-                            .and_then(|i| sub_layer.animations.get(i))
-                            .map(|a| (a, *fr))
-                    });
-                    render_layer_inner(
-                        fb,
-                        tp,
-                        sub_layer,
-                        sub_anim,
-                        sub_frame,
-                        sub_overlay,
-                        world_mat,
-                        world_color,
-                        world_illum,
-                        Some(cast.name.as_str()),
-                        resolver,
-                        overrides,
-                        text_slots,
-                        depth + 1,
-                    );
-                }
-        }
-        SrdCastData::Text(txt) => {
-            let text = overrides.texts.get(&cast.name).cloned().unwrap_or_else(|| txt.default_text.clone());
-            if !text.is_empty() {
-                let p = world_mat.transform_pt(0.0, 0.0);
-                let align = match txt.align {
-                    1 | 4 => TextSlotAlign::Center,
-                    2 | 5 => TextSlotAlign::Right,
-                    _ => TextSlotAlign::Left,
+    let world_color = if cast.inherits_material_color() {
+        std::array::from_fn(|i| (parent_color[i] * ev.color[i]).clamp(0.0, 1.0))
+    } else {
+        ev.color.map(|c| c.clamp(0.0, 1.0))
+    };
+
+    let world_illum = if cast.inherits_illum_color() {
+        [
+            (parent_illum[0] + ev.illum_color[0] * ev.illum_color[3]).clamp(0.0, 1.0),
+            (parent_illum[1] + ev.illum_color[1] * ev.illum_color[3]).clamp(0.0, 1.0),
+            (parent_illum[2] + ev.illum_color[2] * ev.illum_color[3]).clamp(0.0, 1.0),
+            parent_illum[3].max(ev.illum_color[3]).clamp(0.0, 1.0),
+        ]
+    } else {
+        [
+            (ev.illum_color[0] * ev.illum_color[3]).clamp(0.0, 1.0),
+            (ev.illum_color[1] * ev.illum_color[3]).clamp(0.0, 1.0),
+            (ev.illum_color[2] * ev.illum_color[3]).clamp(0.0, 1.0),
+            ev.illum_color[3].clamp(0.0, 1.0),
+        ]
+    };
+
+    let world_xform = compose_world_transform(parent_xform, ev);
+
+    if world_visible && world_color[3] > 0.001 && cast.is_display_enabled() {
+        match &cast.data {
+            SrdCastData::Null => {}
+            SrdCastData::Image(img) => {
+                draw_image_cast(
+                    fb,
+                    project,
+                    cast,
+                    ev,
+                    img,
+                    world_xform,
+                    world_color,
+                    world_illum,
+                    sibling_mask,
+                    scope,
+                    resolver,
+                    overrides,
+                    text_slots,
+                );
+            }
+            SrdCastData::Slice(sl) => {
+                draw_slice_cast(
+                    fb,
+                    project,
+                    cast,
+                    ev,
+                    sl,
+                    world_xform,
+                    world_color,
+                    world_illum,
+                    sibling_mask,
+                    resolver,
+                );
+            }
+            SrdCastData::Number(num) => {
+                draw_number_cast(
+                    fb,
+                    project,
+                    cast,
+                    ev,
+                    num,
+                    world_xform,
+                    world_color,
+                    world_illum,
+                    sibling_mask,
+                    scope,
+                    parent_name,
+                    resolver,
+                    overrides,
+                );
+            }
+            SrdCastData::Reference(rf) => {
+                let target_proj = if rf.scene_name.is_empty() || rf.scene_name == project.name {
+                    Some(project)
+                } else {
+                    resolver.resolve_project(&rf.scene_name).or(Some(project))
                 };
-                text_slots.push(SurfRideTextSlot {
-                    cast_name: cast.name.clone(),
-                    text,
-                    rect: [p[0], p[1], 320.0 * world_mat.a.abs(), 24.0 * world_mat.d.abs()],
-                    color: world_color,
-                    align,
-                    font_scale: txt.scale[1].max(0.5) * world_mat.d.abs(),
-                });
+                if let Some(tp) = target_proj
+                    && let Some((sub_scene, sub_layer)) = tp.find_layer(&rf.layer_name)
+                {
+                    let (sub_anim, sub_frame) = if let Some((an, fr)) = overrides.ref_anims.get(&cast.name) {
+                        resolve_chained_anim(sub_layer, Some(an.as_str()), *fr)
+                    } else {
+                        let base_anim = if rf.anim_name.is_empty() {
+                            sub_layer.animations.get(usize::from(rf.anim_index)).map(|a| a.name.as_str())
+                        } else {
+                            Some(rf.anim_name.as_str())
+                        };
+                        resolve_chained_anim(sub_layer, base_anim, ev.ref_frame.unwrap_or(rf.frame))
+                    };
+
+                    // Sibling mask `CRFD` (e.g. `REF_Avatar_Mask` -> `L_Mask_UpperBody`) updates
+                    // `sibling_mask` so subsequent sibling casts under the same parent are clipped.
+                    if sub_layer.is_mask() {
+                        if !overrides.disable_masks {
+                            let sub_mask = collect_mask_layer_quads(
+                                sub_layer,
+                                sub_anim,
+                                sub_frame,
+                                world_xform,
+                                overrides,
+                                Some(cast.name.as_str()),
+                            );
+                            if sub_mask.active {
+                                sibling_mask.active = true;
+                                sibling_mask.quads.extend(sub_mask.quads);
+                            }
+                        }
+                    } else {
+                        let sub_overlay = overrides.ref_overlay_anims.get(&cast.name).and_then(|(an, fr)| {
+                            let (oa, of) = resolve_chained_anim(sub_layer, Some(an.as_str()), *fr);
+                            oa.map(|a| (a, of))
+                        });
+                        let sub_scene_size = [sub_scene.width, sub_scene.height];
+                        let sub_xform = match (world_xform, sub_layer.is_3d()) {
+                            (WorldTransform::D2(m2), true) => {
+                                // Transition from 2D parent into a 3D referenced layer.
+                                let mut cam = Camera3D::from_srd(sub_scene.active_camera(), sub_scene_size, viewport);
+                                let cx = viewport[0] + viewport[2] * 0.5;
+                                let cy = viewport[1] + viewport[3] * 0.5;
+                                let anchor = m2.transform_pt(0.0, 0.0);
+                                let sx = viewport[2] / scene_size[0].max(1.0);
+                                let sy = viewport[3] / scene_size[1].max(1.0);
+                                cam.offset_px = [anchor[0] - cx, anchor[1] - cy];
+                                cam.scale_2d = [(m2.a / sx.max(1e-4)).abs().max(1e-3), (m2.d / sy.max(1e-4)).abs().max(1e-3)];
+                                WorldTransform::D3 { mat: Mat4::identity(), cam }
+                            }
+                            (WorldTransform::D3 { mat, cam }, false) => {
+                                // Transition from 3D parent into a 2D referenced layer.
+                                let w = mat.transform_vec4([0.0, 0.0, 0.0, 1.0]);
+                                let p = cam.project([w[0], w[1], w[2]]).unwrap_or([
+                                    viewport[0] + viewport[2] * 0.5,
+                                    viewport[1] + viewport[3] * 0.5,
+                                    1.0,
+                                ]);
+                                let sx = viewport[2] / sub_scene_size[0].max(1.0);
+                                let sy = viewport[3] / sub_scene_size[1].max(1.0);
+                                WorldTransform::D2(Mat2D { a: sx, b: 0.0, c: 0.0, d: sy, tx: p[0], ty: p[1] })
+                            }
+                            (x, _) => x,
+                        };
+                        render_layer_inner(
+                            fb,
+                            tp,
+                            sub_scene_size,
+                            viewport,
+                            sub_layer,
+                            sub_anim,
+                            sub_frame,
+                            sub_overlay,
+                            sub_xform,
+                            world_color,
+                            world_illum,
+                            world_visible,
+                            sibling_mask,
+                            Some(cast.name.as_str()),
+                            resolver,
+                            overrides,
+                            text_slots,
+                            depth + 1,
+                        );
+                    }
+                }
+            }
+            SrdCastData::Text(txt) => {
+                let text = overrides
+                    .texts
+                    .get(&cast.name)
+                    .cloned()
+                    .unwrap_or_else(|| txt.default_text.clone());
+                if !text.is_empty()
+                    && let Some(p) = world_xform.project_local(0.0, 0.0)
+                {
+                    let (sx, sy) = match world_xform {
+                        WorldTransform::D2(m) => (m.a.abs(), m.d.abs()),
+                        WorldTransform::D3 { .. } => (
+                            viewport[2] / scene_size[0].max(1.0),
+                            viewport[3] / scene_size[1].max(1.0),
+                        ),
+                    };
+                    text_slots.push(SurfRideTextSlot {
+                        cast_name: cast.name.clone(),
+                        text,
+                        rect: [p[0], p[1], 320.0 * sx, 24.0 * sy],
+                        color: world_color,
+                        align: TextSlotAlign::Left,
+                        valign: TextSlotVAlign::Middle,
+                        font_scale: txt.scale[1].max(0.5) * sy,
+                        font_param: cast.font_param,
+                        rendered_by_rfo: false,
+                    });
+                }
             }
         }
     }
 
-    // Recurse into children.
+    // Recurse into children with a fresh child-scoped mask initialized from the inherited mask.
+    let mut child_mask = sibling_mask.clone();
     let mut child = cast.first_child;
     let mut guard = 0usize;
     while child >= 0 && (child as usize) < layer.casts.len() && guard < layer.casts.len() {
@@ -580,12 +1579,16 @@ fn walk_cast(
         walk_cast(
             fb,
             project,
+            scene_size,
+            viewport,
             layer,
             evals,
             cidx,
-            world_mat,
+            world_xform,
             world_color,
             world_illum,
+            world_visible,
+            &mut child_mask,
             scope,
             Some(cast.name.as_str()),
             resolver,
@@ -597,14 +1600,6 @@ fn walk_cast(
     }
 }
 
-fn is_engine_postfx_cast(name: &str) -> bool {
-    name.starts_with("EXT_distortion")
-        || name.starts_with("EXP_distortion")
-        || name.starts_with("EXT_blur")
-        || name.starts_with("distortion_")
-        || name.starts_with("RefractionEff")
-}
-
 #[expect(clippy::too_many_arguments, reason = "SurfRide CIMG draw parameters")]
 fn draw_image_cast(
     fb: &mut Framebuffer,
@@ -612,17 +1607,15 @@ fn draw_image_cast(
     cast: &SrdCast,
     ev: &EvalCast,
     img: &SrdImageData,
-    world_mat: Mat2D,
+    world_xform: WorldTransform,
     world_color: [f32; 4],
     world_illum: [f32; 4],
+    mask: &MaskRegion,
     scope: Option<&str>,
     resolver: &dyn SurfRideTextureResolver,
     overrides: &SurfRideOverrides<'_>,
     text_slots: &mut Vec<SurfRideTextSlot>,
 ) {
-    if is_engine_postfx_cast(&cast.name) {
-        return;
-    }
     let w = ev.width_override.unwrap_or(img.width);
     let h = ev.height_override.unwrap_or(img.height);
     if w <= 0.0 || h <= 0.0 {
@@ -640,8 +1633,7 @@ fn draw_image_cast(
     let x0 = -pivot_x;
     let y0 = -pivot_y;
 
-    // Text-placeholder `CIMG` (e.g. `T_music_title`, `T_player_name`, `T_team_name`, `T_credit_txt_00`):
-    // emit a screen-space `SurfRideTextSlot` for crisp GPUI text rendering instead of drawing a white box.
+    // Text-placeholder `CIMG`: emit a screen-space `SurfRideTextSlot` carrying `FontParamData`.
     if img.is_text_placeholder() {
         let maybe_text = overrides
             .texts
@@ -649,31 +1641,44 @@ fn draw_image_cast(
             .cloned()
             .or_else(|| img.text.as_ref().map(|t| t.default_text.clone()));
         if let Some(text) = maybe_text
-            && !text.is_empty() {
-                let tl = world_mat.transform_pt(x0, y0);
-                let br = world_mat.transform_pt(x0 + w, y0 + h);
-                let rx0 = tl[0].min(br[0]);
-                let ry0 = tl[1].min(br[1]);
-                let rw = (br[0] - tl[0]).abs();
-                let rh = (br[1] - tl[1]).abs();
-                let align = img
-                    .text
-                    .as_ref()
-                    .map_or(TextSlotAlign::Left, |t| match t.align {
-                        1 | 4 => TextSlotAlign::Center,
-                        2 | 5 => TextSlotAlign::Right,
-                        _ => TextSlotAlign::Left,
-                    });
-                let font_scale = img.text.as_ref().map_or(1.0, |t| t.scale[1].max(0.5));
-                text_slots.push(SurfRideTextSlot {
-                    cast_name: cast.name.clone(),
-                    text,
-                    rect: [rx0, ry0, rw, rh],
-                    color: world_color,
-                    align,
-                    font_scale,
-                });
-            }
+            && !text.is_empty()
+            && let (Some(tl), Some(br)) = (
+                world_xform.project_local(x0, y0),
+                world_xform.project_local(x0 + w, y0 + h),
+            )
+        {
+            let rx0 = tl[0].min(br[0]);
+            let ry0 = tl[1].min(br[1]);
+            let rw = (br[0] - tl[0]).abs();
+            let rh = (br[1] - tl[1]).abs();
+            // SurfRide encodes text box alignment in `CIMG.pivot_type` (0..=8 = 3x3 anchor grid:
+            // `0..2` Top, `3..5` Middle, `6..8` Bottom; `% 3`: `0` Left, `1` Center, `2` Right).
+            // `TEXT` tag 121 is the font preset index, NOT horizontal alignment (e.g. `T_player_name`
+            // has `pivot_type = 6` [Bottom-Left] and `tag 121 = 2` [32pt]).
+            let (align, valign) = match img.pivot_type {
+                0 => (TextSlotAlign::Left, TextSlotVAlign::Top),
+                1 => (TextSlotAlign::Center, TextSlotVAlign::Top),
+                2 => (TextSlotAlign::Right, TextSlotVAlign::Top),
+                4 => (TextSlotAlign::Center, TextSlotVAlign::Middle),
+                5 => (TextSlotAlign::Right, TextSlotVAlign::Middle),
+                6 => (TextSlotAlign::Left, TextSlotVAlign::Bottom),
+                7 => (TextSlotAlign::Center, TextSlotVAlign::Bottom),
+                8 => (TextSlotAlign::Right, TextSlotVAlign::Bottom),
+                _ => (TextSlotAlign::Left, TextSlotVAlign::Middle),
+            };
+            let font_scale = img.text.as_ref().map_or(1.0, |t| t.scale[1].max(0.5));
+            text_slots.push(SurfRideTextSlot {
+                cast_name: cast.name.clone(),
+                text,
+                rect: [rx0, ry0, rw, rh],
+                color: world_color,
+                align,
+                valign,
+                font_scale,
+                font_param: cast.font_param,
+                rendered_by_rfo: false,
+            });
+        }
         return;
     }
 
@@ -684,49 +1689,61 @@ fn draw_image_cast(
     }
     let eff_w = w * fill_x;
 
-    let pts = [
-        world_mat.transform_pt(x0, y0),
-        world_mat.transform_pt(x0 + eff_w, y0),
-        world_mat.transform_pt(x0 + eff_w, y0 + h),
-        world_mat.transform_pt(x0, y0 + h),
-    ];
+    let (Some(p0), Some(p1), Some(p2), Some(p3)) = (
+        world_xform.project_local(x0, y0),
+        world_xform.project_local(x0 + eff_w, y0),
+        world_xform.project_local(x0 + eff_w, y0 + h),
+        world_xform.project_local(x0, y0 + h),
+    ) else {
+        return;
+    };
+    let pts = [p0, p1, p2, p3];
+    let is_3d = world_xform.is_3d();
 
+    let Some((blend, ext_mul)) = resolve_blend_and_ext(img.blend_mode(), cast.ext_param, &cast.name) else {
+        return;
+    };
     let raw_vcols = ev.vertex_colors.unwrap_or(img.vertex_colors);
     // SurfRide stores CIMG vertex colors in `[TL, BL, TR, BR]` order; map to clockwise `[TL, TR, BR, BL]`.
     let vcols = [raw_vcols[0], raw_vcols[2], raw_vcols[3], raw_vcols[1]];
     let colors: [[f32; 4]; 4] = std::array::from_fn(|i| {
-        std::array::from_fn(|ch| (world_color[ch] * vcols[i][ch]).clamp(0.0, 1.0))
+        std::array::from_fn(|ch| (world_color[ch] * vcols[i][ch] * ext_mul[ch]).clamp(0.0, 1.0))
     });
-    let blend = match img.blend_mode() {
-        SrdBlendMode::Alpha => BlendMode::Alpha,
-        SrdBlendMode::Additive => BlendMode::Additive,
-        SrdBlendMode::Subtract => BlendMode::Subtract,
-        SrdBlendMode::Multiply => BlendMode::Multiply,
-    };
     let flip_x = img.flip_x();
     let flip_y = img.flip_y();
 
-    // Resolve optional secondary mask crop (`crops1`).
+    // Resolve optional secondary mask/combine crop (`crops1`), supporting continuous UV crop lerp.
     let mut active_c1: Option<(&str, [f32; 4])> = None;
     if !img.crops1.is_empty() {
-        let c1i = ev.crop_idx1.unwrap_or(img.crop_idx1);
-        if c1i >= 0
-            && let Some(c1_ref) = img.crops1.get(c1i as usize)
-        {
-            if c1_ref.tex_idx < 0 || c1_ref.crop_idx < 0 {
-                return;
+        if let Some((i0, i1, t)) = ev.crop_lerp1 {
+            if let (Ok(u0), Ok(u1)) = (usize::try_from(i0), usize::try_from(i1))
+                && let (Some(&r0), Some(&r1)) = (img.crops1.get(u0), img.crops1.get(u1))
+            {
+                if r0.tex_idx < 0 || r0.crop_idx < 0 {
+                    return;
+                }
+                active_c1 = resolve_lerped_crop(project, r0, r1, t);
             }
-            active_c1 = project.resolve_crop(*c1_ref);
+        } else {
+            let c1i = ev.crop_idx1.unwrap_or(img.crop_idx1);
+            if c1i >= 0
+                && let Some(c1_ref) = img.crops1.get(c1i as usize)
+            {
+                if c1_ref.tex_idx < 0 || c1_ref.crop_idx < 0 {
+                    return;
+                }
+                active_c1 = project.resolve_crop(*c1_ref);
+            }
         }
     }
 
     let illum_active = world_illum[3] > 0.005
         && (world_illum[0] + world_illum[1] + world_illum[2]) > 0.005;
     let illum_col = [
-        world_illum[0],
-        world_illum[1],
-        world_illum[2],
-        world_color[3].clamp(0.0, 1.0),
+        (world_illum[0] * ext_mul[0]).clamp(0.0, 1.0),
+        (world_illum[1] * ext_mul[1]).clamp(0.0, 1.0),
+        (world_illum[2] * ext_mul[2]).clamp(0.0, 1.0),
+        (world_color[3] * ext_mul[3]).clamp(0.0, 1.0),
     ];
 
     // 1. Check scoped or global runtime texture override (Frame, Nameplate, Trophy, Character, Skill, Jacket).
@@ -734,54 +1751,79 @@ fn draw_image_cast(
         .and_then(|sc| overrides.scoped_textures.get(&(sc.to_owned(), cast.name.clone())))
         .or_else(|| overrides.textures.get(&cast.name));
     if let Some(ov) = tex_override {
+        let crop_idx = ev.crop_idx0.unwrap_or(img.crop_idx0);
         let (sx, sy, sw, sh) = ov
             .src
-            .or_else(|| placeholder_crop_on(project, img, ov.tex))
+            .or_else(|| placeholder_crop_on(project, img, crop_idx, ov.tex))
             .unwrap_or((0.0, 0.0, ov.tex.width as f32, ov.tex.height as f32));
-        fb.blit_2d_quad_clamped_flipped(pts, ov.tex, (sx, sy, sw * fill_x, sh), colors, blend, flip_x, flip_y);
+        emit_textured_quad(fb, pts, is_3d, ov.tex, (sx, sy, sw * fill_x, sh), colors, blend, flip_x, flip_y, mask);
         if illum_active {
-            fb.blit_2d_quad_clamped_flipped(
+            emit_textured_quad(
+                fb,
                 pts,
+                is_3d,
                 ov.tex,
                 (sx, sy, sw * fill_x, sh),
                 [illum_col; 4],
                 BlendMode::Additive,
                 flip_x,
                 flip_y,
+                mask,
             );
         }
         return;
     }
 
-    // 2. Otherwise resolve crop from `CREF`.
+    // 2. Otherwise resolve crop from `CREF`, supporting continuous UV crop-rect interpolation.
     if img.crops0.is_empty() {
-        fb.draw_2d_solid_quad(pts, colors, blend);
+        emit_solid_quad(fb, pts, colors, blend, mask);
         return;
     }
 
-    let ci = ev.crop_idx0.unwrap_or(img.crop_idx0).clamp(0, img.crops0.len().saturating_sub(1) as i32) as usize;
-    let crop_ref = img.crops0[ci];
-    if crop_ref.tex_idx < 0 || crop_ref.crop_idx < 0 {
-        fb.draw_2d_solid_quad(pts, colors, blend);
-        return;
-    }
-    if let Some((tex_name, c0_rect)) = project.resolve_crop(crop_ref) {
+    let max_c0 = img.crops0.len().saturating_sub(1) as i32;
+    let resolved_c0 = if let Some((i0, i1, t)) = ev.crop_lerp0 {
+        let r0 = img.crops0[i0.clamp(0, max_c0) as usize];
+        let r1 = img.crops0[i1.clamp(0, max_c0) as usize];
+        if r0.tex_idx < 0 || r0.crop_idx < 0 {
+            emit_solid_quad(fb, pts, colors, blend, mask);
+            return;
+        }
+        resolve_lerped_crop(project, r0, r1, t)
+    } else {
+        let ci = ev.crop_idx0.unwrap_or(img.crop_idx0).clamp(0, max_c0) as usize;
+        let crop_ref = img.crops0[ci];
+        if crop_ref.tex_idx < 0 || crop_ref.crop_idx < 0 {
+            emit_solid_quad(fb, pts, colors, blend, mask);
+            return;
+        }
+        project.resolve_crop(crop_ref)
+    };
+    if let Some((tex_name, c0_rect)) = resolved_c0 {
         if let Some((t1_name, c1_rect)) = active_c1
-            && let Some(masked) =
-                resolver.resolve_masked_crop(tex_name, c0_rect, t1_name, c1_rect, blend == BlendMode::Additive)
+            && let Some(masked) = resolver.resolve_masked_crop_mode(
+                tex_name,
+                c0_rect,
+                t1_name,
+                c1_rect,
+                blend == BlendMode::Additive,
+                img.crop1_blend,
+            )
         {
             let sw = masked.width as f32 * fill_x;
             let sh = masked.height as f32;
-            fb.blit_2d_quad_clamped_flipped(pts, masked, (0.0, 0.0, sw, sh), colors, blend, flip_x, flip_y);
+            emit_textured_quad(fb, pts, is_3d, &masked, (0.0, 0.0, sw, sh), colors, blend, flip_x, flip_y, mask);
             if illum_active {
-                fb.blit_2d_quad_clamped_flipped(
+                emit_textured_quad(
+                    fb,
                     pts,
-                    masked,
+                    is_3d,
+                    &masked,
                     (0.0, 0.0, sw, sh),
                     [illum_col; 4],
                     BlendMode::Additive,
                     flip_x,
                     flip_y,
+                    mask,
                 );
             }
             return;
@@ -791,16 +1833,19 @@ fn draw_image_cast(
             let sw = (cx1 - cx0).max(0.0) * fill_x;
             let sh = (cy1 - cy0).max(0.0);
             if sw > 0.0 && sh > 0.0 {
-                fb.blit_2d_quad_clamped_flipped(pts, tex, (cx0, cy0, sw, sh), colors, blend, flip_x, flip_y);
+                emit_textured_quad(fb, pts, is_3d, tex, (cx0, cy0, sw, sh), colors, blend, flip_x, flip_y, mask);
                 if illum_active {
-                    fb.blit_2d_quad_clamped_flipped(
+                    emit_textured_quad(
+                        fb,
                         pts,
+                        is_3d,
                         tex,
                         (cx0, cy0, sw, sh),
                         [illum_col; 4],
                         BlendMode::Additive,
                         flip_x,
                         flip_y,
+                        mask,
                     );
                 }
             }
@@ -808,9 +1853,31 @@ fn draw_image_cast(
     }
 }
 
+/// Linearly interpolates the 4 UV crop-rect bounds between `r0` and `r1` at factor `t`
+/// (`chusanApp.exe:0x12d8646..0x12d86af`), falling back to `r0` if `r1` cannot be resolved.
+fn resolve_lerped_crop(
+    project: &SrdProject,
+    r0: SrdCropRef,
+    r1: SrdCropRef,
+    t: f32,
+) -> Option<(&str, [f32; 4])> {
+    let (tex0, rect0) = project.resolve_crop(r0)?;
+    let Some((_, rect1)) = project.resolve_crop(r1) else {
+        return Some((tex0, rect0));
+    };
+    let s = 1.0 - t;
+    Some((tex0, std::array::from_fn(|i| rect0[i] * s + rect1[i] * t)))
+}
+
 /// The cast's own crop, as a fraction of its placeholder texture, mapped onto `tex`.
-fn placeholder_crop_on(project: &SrdProject, img: &SrdImageData, tex: &GpuTexture) -> Option<(f32, f32, f32, f32)> {
-    let crop_ref = *img.crops0.first()?;
+fn placeholder_crop_on(
+    project: &SrdProject,
+    img: &SrdImageData,
+    crop_idx: i32,
+    tex: &GpuTexture,
+) -> Option<(f32, f32, f32, f32)> {
+    let idx = crop_idx.clamp(0, img.crops0.len().saturating_sub(1) as i32) as usize;
+    let crop_ref = *img.crops0.get(idx).or_else(|| img.crops0.first())?;
     let ti = usize::try_from(crop_ref.tex_idx).ok()?;
     let placeholder = project.textures.get(ti)?;
     let (_, [x0, y0, x1, y1]) = project.resolve_crop(crop_ref)?;
@@ -822,13 +1889,17 @@ fn placeholder_crop_on(project: &SrdProject, img: &SrdImageData, tex: &GpuTextur
     Some((x0 / pw * tw, y0 / ph * th, (x1 - x0) / pw * tw, (y1 - y0) / ph * th))
 }
 
+#[expect(clippy::too_many_arguments, reason = "SurfRide CSLI draw parameters")]
 fn draw_slice_cast(
     fb: &mut Framebuffer,
     project: &SrdProject,
+    cast: &SrdCast,
     ev: &EvalCast,
     sl: &SrdSliceData,
-    world_mat: Mat2D,
+    world_xform: WorldTransform,
     world_color: [f32; 4],
+    world_illum: [f32; 4],
+    mask: &MaskRegion,
     resolver: &dyn SurfRideTextureResolver,
 ) {
     let w = ev.width_override.unwrap_or(sl.width);
@@ -839,7 +1910,6 @@ fn draw_slice_cast(
         return;
     }
 
-    // Compute column widths and row heights from fixed cells vs stretch cells.
     let mut col_w = [0.0f32; 3];
     let mut fixed_w_sum = 0.0f32;
     let mut flex_cols = 0usize;
@@ -892,36 +1962,90 @@ fn draw_slice_cast(
         }
     }
 
+    let Some((blend, ext_mul)) = resolve_blend_and_ext(sl.blend_mode(), cast.ext_param, &cast.name) else {
+        return;
+    };
+    let raw_vcols = ev.vertex_colors.unwrap_or(sl.vertex_colors);
+    // Corner vertex colors in `[TL, TR, BR, BL]` order for bilinear sampling across cells.
+    let c_tl = raw_vcols[0];
+    let c_tr = raw_vcols[2];
+    let c_br = raw_vcols[3];
+    let c_bl = raw_vcols[1];
+    let sample_vc = |u: f32, v: f32| -> [f32; 4] {
+        std::array::from_fn(|k| {
+            let top = c_tl[k] + (c_tr[k] - c_tl[k]) * u;
+            let bot = c_bl[k] + (c_br[k] - c_bl[k]) * u;
+            top + (bot - top) * v
+        })
+    };
+    let illum_active = world_illum[3] > 0.005
+        && (world_illum[0] + world_illum[1] + world_illum[2]) > 0.005;
+    let illum_col = [
+        (world_illum[0] * ext_mul[0]).clamp(0.0, 1.0),
+        (world_illum[1] * ext_mul[1]).clamp(0.0, 1.0),
+        (world_illum[2] * ext_mul[2]).clamp(0.0, 1.0),
+        (world_color[3] * ext_mul[3]).clamp(0.0, 1.0),
+    ];
+    let is_3d = world_xform.is_3d();
+
     let mut y_cur = -sl.pivot[1];
+    let mut y_acc = 0.0f32;
     for (ry, &ch) in row_h.iter().enumerate().take(vc) {
+        let v0 = (y_acc / h).clamp(0.0, 1.0);
+        let v1 = ((y_acc + ch) / h).clamp(0.0, 1.0);
         let mut x_cur = -sl.pivot[0];
+        let mut x_acc = 0.0f32;
         for (cx, &cw) in col_w.iter().enumerate().take(hc) {
+            let u0 = (x_acc / w).clamp(0.0, 1.0);
+            let u1 = ((x_acc + cw) / w).clamp(0.0, 1.0);
             let cell = &sl.cells[ry * hc + cx];
             if cw > 0.5 && ch > 0.5 {
                 let ci = usize::try_from(cell.crop_idx).ok();
                 if let Some(crop_ref) = ci.and_then(|i| sl.crops.get(i).copied())
                     && let Some((tex_name, [sx0, sy0, sx1, sy1])) = project.resolve_crop(crop_ref)
-                        && let Some(tex) = resolver.resolve_texture(tex_name) {
-                            let pts = [
-                                world_mat.transform_pt(x_cur, y_cur),
-                                world_mat.transform_pt(x_cur + cw, y_cur),
-                                world_mat.transform_pt(x_cur + cw, y_cur + ch),
-                                world_mat.transform_pt(x_cur, y_cur + ch),
-                            ];
-                            let tint: [f32; 4] =
-                                std::array::from_fn(|k| (world_color[k] * cell.color[k]).clamp(0.0, 1.0));
-                            fb.blit_2d_quad_clamped(
-                                pts,
-                                tex,
-                                (sx0, sy0, (sx1 - sx0).max(0.0), (sy1 - sy0).max(0.0)),
-                                [tint; 4],
-                                BlendMode::Alpha,
-                            );
-                        }
+                    && let Some(tex) = resolver.resolve_texture(tex_name)
+                    && let (Some(p0), Some(p1), Some(p2), Some(p3)) = (
+                        world_xform.project_local(x_cur, y_cur),
+                        world_xform.project_local(x_cur + cw, y_cur),
+                        world_xform.project_local(x_cur + cw, y_cur + ch),
+                        world_xform.project_local(x_cur, y_cur + ch),
+                    )
+                {
+                    let pts = [p0, p1, p2, p3];
+                    let corners = [
+                        sample_vc(u0, v0),
+                        sample_vc(u1, v0),
+                        sample_vc(u1, v1),
+                        sample_vc(u0, v1),
+                    ];
+                    let cols: [[f32; 4]; 4] = std::array::from_fn(|i| {
+                        std::array::from_fn(|k| {
+                            (world_color[k] * cell.color[k] * corners[i][k] * ext_mul[k]).clamp(0.0, 1.0)
+                        })
+                    });
+                    let src = (sx0, sy0, (sx1 - sx0).max(0.0), (sy1 - sy0).max(0.0));
+                    emit_textured_quad(fb, pts, is_3d, tex, src, cols, blend, false, false, mask);
+                    if illum_active {
+                        emit_textured_quad(
+                            fb,
+                            pts,
+                            is_3d,
+                            tex,
+                            src,
+                            [illum_col; 4],
+                            BlendMode::Additive,
+                            false,
+                            false,
+                            mask,
+                        );
+                    }
+                }
             }
             x_cur += cw;
+            x_acc += cw;
         }
         y_cur += ch;
+        y_acc += ch;
     }
 }
 
@@ -932,8 +2056,10 @@ fn draw_number_cast(
     cast: &SrdCast,
     ev: &EvalCast,
     num: &SrdNumberData,
-    world_mat: Mat2D,
+    world_xform: WorldTransform,
     world_color: [f32; 4],
+    world_illum: [f32; 4],
+    mask: &MaskRegion,
     scope: Option<&str>,
     parent_name: Option<&str>,
     resolver: &dyn SurfRideTextureResolver,
@@ -957,6 +2083,7 @@ fn draw_number_cast(
             }
         });
 
+    let zero_pad = (num.num_flags & 0x01) != 0;
     let comma_idx = if (num.num_flags & 0x02) != 0 && num.crops.len() >= 11 {
         usize::try_from(num.comma_crop).ok().map(|i| {
             if i < num.crops.len() { i } else { num.crops.len() - 1 }
@@ -966,9 +2093,12 @@ fn draw_number_cast(
     };
 
     // Build glyph sequence: `(crop_ref, width, height, is_punct)`.
-    let mut glyphs: Vec<(SrdCropRef, f32, f32, bool)> = Vec::with_capacity(12);
-    let push_int_digits = |n: u64, with_comma: Option<usize>, out: &mut Vec<(SrdCropRef, f32, f32, bool)>| {
-        let s = n.to_string();
+    let mut glyphs: Vec<(SrdCropRef, f32, f32, bool)> = Vec::with_capacity(14);
+    let push_int_digits = |n: u64, with_comma: Option<usize>, pad_to: usize, out: &mut Vec<(SrdCropRef, f32, f32, bool)>| {
+        let mut s = n.to_string();
+        if pad_to > s.len() {
+            s = format!("{n:0pad_to$}");
+        }
         let bytes = s.as_bytes();
         for (i, &b) in bytes.iter().enumerate() {
             if let Some(ci) = with_comma
@@ -983,22 +2113,39 @@ fn draw_number_cast(
         }
     };
 
+    let pad_digits = if zero_pad { usize::from(num.max_digits) } else { 0 };
     match val {
         NumberOverride::Int(n) => {
-            push_int_digits(n, comma_idx, &mut glyphs);
+            push_int_digits(n, comma_idx, pad_digits, &mut glyphs);
+        }
+        NumberOverride::SignedInt(n) => {
+            let sign_crop = if n < 0 { num.minus_crop } else { num.plus_crop };
+            if let Ok(si) = usize::try_from(sign_crop)
+                && let Some(&cr) = num.crops.get(si)
+            {
+                glyphs.push((cr, num.punct_w, num.punct_h, true));
+            }
+            push_int_digits(n.unsigned_abs(), comma_idx, pad_digits, &mut glyphs);
         }
         NumberOverride::FixedDecimal { value, frac_digits } => {
+            if value < 0.0
+                && let Ok(si) = usize::try_from(num.minus_crop)
+                && let Some(&cr) = num.crops.get(si)
+            {
+                glyphs.push((cr, num.punct_w, num.punct_h, true));
+            }
             let scale = 10_f64.powi(i32::from(frac_digits));
-            let scaled = (f64::from(value.max(0.0)) * scale).round() as u64;
+            let scaled = (f64::from(value.abs()) * scale).round() as u64;
             let div = scale as u64;
             let int_part = scaled / div.max(1);
             let frac_part = scaled % div.max(1);
-            push_int_digits(int_part, None, &mut glyphs);
+            push_int_digits(int_part, None, 0, &mut glyphs);
             if frac_digits > 0 {
                 if let Ok(di) = usize::try_from(num.dot_crop)
-                    && let Some(&cr) = num.crops.get(di) {
-                        glyphs.push((cr, num.punct_w, num.punct_h, true));
-                    }
+                    && let Some(&cr) = num.crops.get(di)
+                {
+                    glyphs.push((cr, num.punct_w, num.punct_h, true));
+                }
                 let frac_str = format!("{frac_part:0width$}", width = usize::from(frac_digits));
                 for &b in frac_str.as_bytes() {
                     let d = usize::from(b.saturating_sub(b'0')).min(9);
@@ -1012,7 +2159,6 @@ fn draw_number_cast(
         return;
     }
 
-    // Compute total advance width using digit & punctuation kerning.
     let mut total_w = 0.0f32;
     for (i, &(_, gw, _, is_p)) in glyphs.iter().enumerate() {
         total_w += gw;
@@ -1034,27 +2180,650 @@ fn draw_number_cast(
         _ => x_box0 + (box_w - total_w) * 0.5,
     };
 
+    let Some((blend, ext_mul)) = resolve_blend_and_ext(num.blend_mode(), cast.ext_param, &cast.name) else {
+        return;
+    };
+    let raw_vcols = ev.vertex_colors.unwrap_or(num.vertex_colors);
+    let vcols = [raw_vcols[0], raw_vcols[2], raw_vcols[3], raw_vcols[1]];
+    let colors: [[f32; 4]; 4] = std::array::from_fn(|i| {
+        std::array::from_fn(|ch| (world_color[ch] * vcols[i][ch] * ext_mul[ch]).clamp(0.0, 1.0))
+    });
+    let illum_active = world_illum[3] > 0.005
+        && (world_illum[0] + world_illum[1] + world_illum[2]) > 0.005;
+    let illum_col = [
+        (world_illum[0] * ext_mul[0]).clamp(0.0, 1.0),
+        (world_illum[1] * ext_mul[1]).clamp(0.0, 1.0),
+        (world_illum[2] * ext_mul[2]).clamp(0.0, 1.0),
+        (world_color[3] * ext_mul[3]).clamp(0.0, 1.0),
+    ];
+    let is_3d = world_xform.is_3d();
+
     let mut cur_x = start_x;
     for (i, &(crop_ref, gw, gh, is_p)) in glyphs.iter().enumerate() {
         if let Some((tex_name, [sx0, sy0, sx1, sy1])) = project.resolve_crop(crop_ref)
-            && let Some(tex) = resolver.resolve_texture(tex_name) {
-                // Punctuation (dots/commas) align to the bottom baseline of digits.
-                let gy = if is_p { y_box0 + (box_h - gh) } else { y_box0 + (box_h - gh) * 0.5 };
-                let pts = [
-                    world_mat.transform_pt(cur_x, gy),
-                    world_mat.transform_pt(cur_x + gw, gy),
-                    world_mat.transform_pt(cur_x + gw, gy + gh),
-                    world_mat.transform_pt(cur_x, gy + gh),
-                ];
-                fb.blit_2d_quad_clamped(
-                    pts,
-                    tex,
-                    (sx0, sy0, (sx1 - sx0).max(0.0), (sy1 - sy0).max(0.0)),
-                    [world_color; 4],
-                    BlendMode::Alpha,
-                );
+            && let Some(tex) = resolver.resolve_texture(tex_name)
+        {
+            let gy = if is_p { y_box0 + (box_h - gh) } else { y_box0 + (box_h - gh) * 0.5 };
+            if let (Some(p0), Some(p1), Some(p2), Some(p3)) = (
+                world_xform.project_local(cur_x, gy),
+                world_xform.project_local(cur_x + gw, gy),
+                world_xform.project_local(cur_x + gw, gy + gh),
+                world_xform.project_local(cur_x, gy + gh),
+            ) {
+                let pts = [p0, p1, p2, p3];
+                let src = (sx0, sy0, (sx1 - sx0).max(0.0), (sy1 - sy0).max(0.0));
+                emit_textured_quad(fb, pts, is_3d, tex, src, colors, blend, false, false, mask);
+                if illum_active {
+                    emit_textured_quad(
+                        fb,
+                        pts,
+                        is_3d,
+                        tex,
+                        src,
+                        [illum_col; 4],
+                        BlendMode::Additive,
+                        false,
+                        false,
+                        mask,
+                    );
+                }
             }
+        }
         let next_p = glyphs.get(i + 1).is_some_and(|g| g.3);
         cur_x += gw + if is_p || next_p { num.punct_spacing } else { num.digit_spacing };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::raster::rasterize_mesh_rgba;
+    use crate::surfride::model::{SrdMotion, SrdTexture, SrdTransform};
+    use crate::surfride::preview::SrdCorpusPreviewer;
+
+    struct DummyResolver {
+        textures: HashMap<String, GpuTexture>,
+    }
+
+    impl SurfRideTextureResolver for DummyResolver {
+        fn resolve_texture(&self, tex_name: &str) -> Option<&GpuTexture> {
+            self.textures.get(tex_name)
+        }
+
+        fn resolve_project(&self, _scene_name: &str) -> Option<&SrdProject> {
+            None
+        }
+    }
+
+    fn make_solid_cast(name: &str, w: f32, h: f32, color: [f32; 4], node_flags: u32) -> SrdCast {
+        SrdCast {
+            name: name.to_owned(),
+            node_flags,
+            first_child: -1,
+            next_sibling: -1,
+            transform: SrdTransform { color, ..SrdTransform::default() },
+            data: SrdCastData::Image(SrdImageData {
+                flags: 0,
+                width: w,
+                height: h,
+                pivot: [w * 0.5, h * 0.5],
+                pivot_type: 0,
+                crop_idx0: -1,
+                crop_idx1: -1,
+                crop1_blend: 0,
+                vertex_colors: [[1.0; 4]; 4],
+                crops0: Vec::new(),
+                crops1: Vec::new(),
+                text: None,
+            }),
+            ext_param: None,
+            font_param: None,
+        }
+    }
+
+    fn rasterize_fb(fb: &Framebuffer) -> Vec<u8> {
+        let mut rgba = vec![0u8; (fb.width * fb.height * 4) as usize];
+        let mut zbuf = vec![0.0f32; (fb.width * fb.height) as usize];
+        let mut cache = Vec::new();
+        rasterize_mesh_rgba(fb.mesh(), fb.width, fb.height, &mut rgba, &mut zbuf, &mut cache);
+        rgba
+    }
+
+    fn count_lit_pixels(rgba: &[u8], w: u32, h: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> usize {
+        let mut lit = 0usize;
+        for y in y0..y1.min(h) {
+            for x in x0..x1.min(w) {
+                let idx = ((y * w + x) * 4) as usize;
+                if rgba[idx] > 10 || rgba[idx + 1] > 10 || rgba[idx + 2] > 10 {
+                    lit += 1;
+                }
+            }
+        }
+        lit
+    }
+
+    #[test]
+    fn signed_track_frame_bounds_and_max_frame() {
+        let anim = SrdAnimation {
+            name: "A_test".to_owned(),
+            end_frame: 0,
+            next_anim: None,
+            callback_name: None,
+            callback_frame: None,
+            motions: vec![SrdMotion {
+                cast_idx: 0,
+                tracks: vec![
+                    SrdTrack {
+                        kind: SrdTrackKind::PosX,
+                        flags: 0,
+                        start_frame: -10,
+                        end_frame: 30,
+                        keys: vec![
+                            SrdKey {
+                                frame: -10.0,
+                                value: SrdKeyValue::Float(-100.0),
+                                interp: SrdInterp::Linear,
+                                in_slope: 0.0,
+                                out_slope: 0.0,
+                            },
+                            SrdKey {
+                                frame: 30.0,
+                                value: SrdKeyValue::Float(100.0),
+                                interp: SrdInterp::Linear,
+                                in_slope: 0.0,
+                                out_slope: 0.0,
+                            },
+                        ],
+                    },
+                    SrdTrack {
+                        kind: SrdTrackKind::Visible,
+                        flags: 0,
+                        start_frame: -5,
+                        end_frame: i32::MAX,
+                        keys: vec![SrdKey {
+                            frame: -5.0,
+                            value: SrdKeyValue::Int(1),
+                            interp: SrdInterp::Constant,
+                            in_slope: 0.0,
+                            out_slope: 0.0,
+                        }],
+                    },
+                ],
+            }],
+        };
+
+        assert!((anim.max_frame() - 30.0).abs() < 0.01);
+        let pos_track = &anim.motions[0].tracks[0];
+        let v_mid = match eval_track(pos_track, 10.0) {
+            Some(SrdKeyValue::Float(v)) => v,
+            other => panic!("expected Float, got {other:?}"),
+        };
+        assert!((v_mid - 0.0).abs() < 0.01, "expected midpoint 0.0, got {v_mid}");
+        let v_neg = match eval_track(pos_track, -10.0) {
+            Some(SrdKeyValue::Float(v)) => v,
+            other => panic!("expected Float, got {other:?}"),
+        };
+        assert!((v_neg - (-100.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn resolve_chained_anim_follows_next_anim() {
+        let mut anim_index_by_name = HashMap::new();
+        anim_index_by_name.insert("A_in".to_owned(), 0);
+        anim_index_by_name.insert("A_loop".to_owned(), 1);
+        let layer = SrdLayer {
+            name: "L_chain".to_owned(),
+            flags: 0,
+            mask_bitset: Vec::new(),
+            casts: Vec::new(),
+            animations: vec![
+                SrdAnimation {
+                    name: "A_in".to_owned(),
+                    end_frame: 30,
+                    next_anim: Some("A_loop".to_owned()),
+                    callback_name: None,
+                    callback_frame: None,
+                    motions: Vec::new(),
+                },
+                SrdAnimation {
+                    name: "A_loop".to_owned(),
+                    end_frame: 60,
+                    next_anim: None,
+                    callback_name: None,
+                    callback_frame: None,
+                    motions: Vec::new(),
+                },
+            ],
+            cast_index_by_name: HashMap::new(),
+            anim_index_by_name,
+        };
+
+        let (a1, f1) = resolve_chained_anim(&layer, Some("A_in"), 15.0);
+        assert_eq!(a1.map(|a| a.name.as_str()), Some("A_in"));
+        assert!((f1 - 15.0).abs() < 0.01);
+
+        let (a2, f2) = resolve_chained_anim(&layer, Some("A_in"), 45.0);
+        assert_eq!(a2.map(|a| a.name.as_str()), Some("A_loop"));
+        assert!((f2 - 15.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn node_inheritance_flags_respect_color_illum_display() {
+        let mut parent = make_solid_cast("parent", 0.0, 0.0, [0.5, 0.5, 0.5, 1.0], 0x700);
+        parent.transform.visible = false;
+        parent.first_child = 1;
+
+        // Child 1 inherits color (0x100) only, NOT display (0x400), so it stays visible even when
+        // parent is hidden.
+        let mut child_keep_vis = make_solid_cast("keep_vis", 40.0, 40.0, [1.0, 1.0, 1.0, 1.0], 0x100);
+        child_keep_vis.transform.pos = [30.0, 30.0, 0.0];
+        child_keep_vis.next_sibling = 2;
+
+        // Child 2 inherits all (0x700), so parent's visible=false hides it.
+        let mut child_hide = make_solid_cast("hide_me", 40.0, 40.0, [1.0, 1.0, 1.0, 1.0], 0x700);
+        child_hide.transform.pos = [130.0, 30.0, 0.0];
+
+        let layer = SrdLayer {
+            name: "L_inherit".to_owned(),
+            flags: 0,
+            mask_bitset: Vec::new(),
+            casts: vec![parent, child_keep_vis, child_hide],
+            animations: Vec::new(),
+            cast_index_by_name: HashMap::new(),
+            anim_index_by_name: HashMap::new(),
+        };
+        let proj = SrdProject {
+            name: "P".to_owned(),
+            scenes: vec![SrdScene {
+                name: "S".to_owned(),
+                width: 200.0,
+                height: 100.0,
+                cameras: Vec::new(),
+                scene_anims: Vec::new(),
+                layers: vec![layer],
+            }],
+            textures: Vec::new(),
+            fonts: Vec::new(),
+            tex_index_by_name: HashMap::new(),
+        };
+        let mut fb = Framebuffer::new(200, 100);
+        fb.begin_frame();
+        let resolver = DummyResolver { textures: HashMap::new() };
+        let mut slots = Vec::new();
+        render_layer(
+            &mut fb,
+            &proj,
+            [200.0, 100.0],
+            &proj.scenes[0].layers[0],
+            None,
+            0.0,
+            [0.0, 0.0, 200.0, 100.0],
+            &resolver,
+            &SurfRideOverrides::default(),
+            &mut slots,
+        );
+        let rgba = rasterize_fb(&fb);
+
+        assert!(
+            count_lit_pixels(&rgba, 200, 100, 10, 10, 50, 50) > 1000,
+            "child without display-inherit must render"
+        );
+        assert_eq!(
+            count_lit_pixels(&rgba, 200, 100, 110, 10, 150, 50),
+            0,
+            "child with display-inherit must stay hidden"
+        );
+    }
+
+    #[test]
+    fn mask_layer_clips_target_layer_and_respects_disable_masks() {
+        let mut bg = make_solid_cast("bg", 100.0, 100.0, [1.0, 1.0, 1.0, 1.0], 0x700);
+        bg.transform.pos = [50.0, 50.0, 0.0];
+        let target_layer = SrdLayer {
+            name: "L_target".to_owned(),
+            flags: 0,
+            mask_bitset: Vec::new(),
+            casts: vec![bg],
+            animations: Vec::new(),
+            cast_index_by_name: HashMap::new(),
+            anim_index_by_name: HashMap::new(),
+        };
+
+        let mut mask_cast = make_solid_cast("mask_box", 50.0, 100.0, [1.0, 1.0, 1.0, 1.0], 0x700);
+        mask_cast.transform.pos = [25.0, 50.0, 0.0];
+        let mask_layer = SrdLayer {
+            name: "L_mask".to_owned(),
+            flags: 0x10,
+            mask_bitset: vec![0x01],
+            casts: vec![mask_cast],
+            animations: Vec::new(),
+            cast_index_by_name: HashMap::new(),
+            anim_index_by_name: HashMap::new(),
+        };
+
+        let scene = SrdScene {
+            name: "S_mask".to_owned(),
+            width: 100.0,
+            height: 100.0,
+            cameras: Vec::new(),
+            scene_anims: Vec::new(),
+            layers: vec![target_layer, mask_layer],
+        };
+        assert_eq!(scene.mask_layers_for(0), vec![1]);
+
+        let proj = SrdProject {
+            name: "P".to_owned(),
+            scenes: vec![scene],
+            textures: Vec::new(),
+            fonts: Vec::new(),
+            tex_index_by_name: HashMap::new(),
+        };
+        let resolver = DummyResolver { textures: HashMap::new() };
+        let mut slots = Vec::new();
+
+        // With masks enabled: only left half (x < 50) should be lit.
+        let mut fb_masked = Framebuffer::new(100, 100);
+        fb_masked.begin_frame();
+        render_layer(
+            &mut fb_masked,
+            &proj,
+            [100.0, 100.0],
+            &proj.scenes[0].layers[0],
+            None,
+            0.0,
+            [0.0, 0.0, 100.0, 100.0],
+            &resolver,
+            &SurfRideOverrides::default(),
+            &mut slots,
+        );
+        let rgba_masked = rasterize_fb(&fb_masked);
+        assert!(count_lit_pixels(&rgba_masked, 100, 100, 5, 10, 45, 90) > 2500);
+        assert_eq!(count_lit_pixels(&rgba_masked, 100, 100, 55, 10, 95, 90), 0);
+
+        // With disable_masks = true: both halves should be lit.
+        let mut fb_unmasked = Framebuffer::new(100, 100);
+        fb_unmasked.begin_frame();
+        let ov = SurfRideOverrides { disable_masks: true, ..SurfRideOverrides::default() };
+        render_layer(
+            &mut fb_unmasked,
+            &proj,
+            [100.0, 100.0],
+            &proj.scenes[0].layers[0],
+            None,
+            0.0,
+            [0.0, 0.0, 100.0, 100.0],
+            &resolver,
+            &ov,
+            &mut slots,
+        );
+        let rgba_unmasked = rasterize_fb(&fb_unmasked);
+        assert!(count_lit_pixels(&rgba_unmasked, 100, 100, 55, 10, 95, 90) > 2500);
+    }
+
+    #[test]
+    fn layer_3d_projects_with_scene_camera() {
+        let mut card = make_solid_cast("card3d", 200.0, 200.0, [0.2, 0.8, 1.0, 1.0], 0x700);
+        card.transform.rot = [0.25, 0.35, 0.0];
+        let layer = SrdLayer {
+            name: "L_3d".to_owned(),
+            flags: 0x01,
+            mask_bitset: Vec::new(),
+            casts: vec![card],
+            animations: Vec::new(),
+            cast_index_by_name: HashMap::new(),
+            anim_index_by_name: HashMap::new(),
+        };
+        assert!(layer.is_3d());
+
+        let proj = SrdProject {
+            name: "P3D".to_owned(),
+            scenes: vec![SrdScene {
+                name: "S3D".to_owned(),
+                width: 400.0,
+                height: 400.0,
+                cameras: vec![SrdCamera {
+                    eye: [0.0, 0.0, 600.0],
+                    target: [0.0, 0.0, 0.0],
+                    fov_deg: 45.0,
+                    near: 10.0,
+                    far: 10_000.0,
+                }],
+                scene_anims: Vec::new(),
+                layers: vec![layer],
+            }],
+            textures: Vec::new(),
+            fonts: Vec::new(),
+            tex_index_by_name: HashMap::new(),
+        };
+        let mut fb = Framebuffer::new(200, 200);
+        fb.begin_frame();
+        let resolver = DummyResolver { textures: HashMap::new() };
+        let mut slots = Vec::new();
+        render_layer(
+            &mut fb,
+            &proj,
+            [400.0, 400.0],
+            &proj.scenes[0].layers[0],
+            None,
+            0.0,
+            [0.0, 0.0, 200.0, 200.0],
+            &resolver,
+            &SurfRideOverrides::default(),
+            &mut slots,
+        );
+        let rgba = rasterize_fb(&fb);
+        // Center of 200x200 viewport must have projected pixels from the 3D card.
+        assert!(count_lit_pixels(&rgba, 200, 200, 60, 60, 140, 140) > 1500);
+    }
+
+    #[test]
+    fn bake_masked_crop_handles_blend_modes() {
+        let base = Texture { width: 4, height: 4, rgba: [200, 100, 50, 255].repeat(16), mips: Vec::new() };
+        let mask = Texture { width: 4, height: 4, rgba: [128, 255, 0, 128].repeat(16), mips: Vec::new() };
+
+        let sample_interior = |tex: GpuTexture| -> [u8; 4] {
+            let mut fb = Framebuffer::new(8, 8);
+            fb.begin_frame();
+            fb.blit_2d_sprite(
+                &tex,
+                (0.0, 0.0, tex.width as f32, tex.height as f32),
+                (0.0, 0.0, 8.0, 8.0),
+                [1.0; 4],
+                BlendMode::Alpha,
+            );
+            let rgba = rasterize_fb(&fb);
+            // Sample off the main quad diagonal `(2, 5)` so only one triangle covers it.
+            let i = (5 * 8 + 2) * 4;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+
+        // Mode 2: base RGBA modulated by mask RGBA (R=200*0.5=100, G=100*1.0=100, B=0, A=0.5 => over black ~50, 50, 0).
+        let m2 = bake_masked_crop(&base, [0.0, 0.0, 4.0, 4.0], &mask, [0.0, 0.0, 4.0, 4.0], false, 2)
+            .expect("mode 2 should bake");
+        assert_eq!((m2.width, m2.height), (4, 4));
+        let p2 = sample_interior(m2);
+        assert!((i32::from(p2[0]) - 50).abs() <= 4, "mode 2 r={}", p2[0]);
+        assert!((i32::from(p2[1]) - 50).abs() <= 4, "mode 2 g={}", p2[1]);
+        assert!(p2[2] <= 2, "mode 2 b={}", p2[2]);
+
+        // Mode 3 with opaque mask uses luminance alpha fallback.
+        let opaque_mask = Texture { width: 4, height: 4, rgba: [128, 128, 128, 255].repeat(16), mips: Vec::new() };
+        let m3 = bake_masked_crop(&base, [0.0, 0.0, 4.0, 4.0], &opaque_mask, [0.0, 0.0, 4.0, 4.0], false, 3)
+            .expect("mode 3 should bake");
+        let p3 = sample_interior(m3);
+        // R = 200*0.5 = 100, alpha = luma(0.5) => over black ~50.
+        assert!((i32::from(p3[0]) - 50).abs() <= 4, "mode 3 r={}", p3[0]);
+        assert!((i32::from(p3[1]) - 25).abs() <= 4, "mode 3 g={}", p3[1]);
+
+        // Mode 4 with opaque mask preserves base RGB and uses mask luminance as alpha.
+        let m4 = bake_masked_crop(&base, [0.0, 0.0, 4.0, 4.0], &opaque_mask, [0.0, 0.0, 4.0, 4.0], false, 4)
+            .expect("mode 4 should bake");
+        let p4 = sample_interior(m4);
+        // R = 200, alpha = luma(0.5) => over black ~100; G = 100 * 0.5 => ~50.
+        assert!((i32::from(p4[0]) - 100).abs() <= 4, "mode 4 r={}", p4[0]);
+        assert!((i32::from(p4[1]) - 50).abs() <= 4, "mode 4 g={}", p4[1]);
+
+        // Smoke-check resolve_crop + RefFrame track kind mapping.
+        let proj = SrdProject {
+            name: "P".to_owned(),
+            scenes: Vec::new(),
+            textures: vec![SrdTexture {
+                name: "t0".to_owned(),
+                width: 4,
+                height: 4,
+                crops: vec![[0.0, 0.0, 4.0, 4.0]],
+            }],
+            fonts: Vec::new(),
+            tex_index_by_name: HashMap::new(),
+        };
+        assert!(proj.resolve_crop(SrdCropRef { tex_idx: 0, crop_idx: 0 }).is_some());
+    }
+
+    #[test]
+    fn corpus_all_93_srd_files_parse_and_render() {
+        let data_root = Path::new("/home/polaris/Documents/Chunithm Mate Plus/App/data");
+        if !data_root.join("surfboard").is_dir() {
+            eprintln!("skipping corpus test: {} not accessible", data_root.display());
+            return;
+        }
+        let mut previewer = SrdCorpusPreviewer::scan_data_dir(data_root);
+        assert_eq!(
+            previewer.files.len(),
+            93,
+            "expected all 93 CHUNITHM .srd files in surfboard/"
+        );
+
+        let mut total_scenes = 0usize;
+        let mut total_layers = 0usize;
+        let mut cameras_found = 0usize;
+        let mut mask_layers_found = 0usize;
+        let mut ext_params_found = 0usize;
+        let mut font_params_found = 0usize;
+        let mut next_anims_found = 0usize;
+
+        let mut fb = Framebuffer::new(320, 180);
+        for fi in 0..previewer.files.len() {
+            let rel = previewer.files[fi].rel_path.clone();
+            let proj = previewer.load_file(fi).unwrap_or_else(|| {
+                panic!("failed to load {rel}");
+            });
+            let scene_count = proj.scenes.len();
+            assert!(scene_count > 0, "{rel} parsed with 0 scenes");
+            for s in &proj.scenes {
+                total_scenes += 1;
+                cameras_found += s.cameras.len();
+                for l in &s.layers {
+                    total_layers += 1;
+                    if l.is_mask() {
+                        mask_layers_found += 1;
+                    }
+                    for c in &l.casts {
+                        if c.ext_param.is_some() {
+                            ext_params_found += 1;
+                        }
+                        if c.font_param.is_some() {
+                            font_params_found += 1;
+                        }
+                    }
+                    for a in &l.animations {
+                        if a.next_anim.is_some() {
+                            next_anims_found += 1;
+                        }
+                    }
+                }
+            }
+            // Render every scene of every .srd file at t=0f and t=15f without panicking.
+            for si in 0..scene_count {
+                fb.begin_frame();
+                let _ = previewer.render_preview(
+                    &mut fb,
+                    fi,
+                    si,
+                    None,
+                    None,
+                    0.0,
+                    [0.0, 0.0, 320.0, 180.0],
+                    false,
+                    true,
+                );
+                fb.begin_frame();
+                let _ = previewer.render_preview(
+                    &mut fb,
+                    fi,
+                    si,
+                    None,
+                    None,
+                    15.0,
+                    [0.0, 0.0, 320.0, 180.0],
+                    false,
+                    true,
+                );
+            }
+        }
+
+        assert!(total_scenes >= 93);
+        assert!(total_layers >= 300);
+        assert!(cameras_found > 0, "expected 3D CAM blocks in corpus");
+        assert!(mask_layers_found > 0, "expected stencil mask layers in corpus");
+        assert!(ext_params_found > 0, "expected ExtParamData casts in corpus");
+        assert!(font_params_found > 0, "expected FontParamData casts in corpus");
+        eprintln!(
+            "corpus OK: {} files, {total_scenes} scenes, {total_layers} layers, \
+             {cameras_found} cameras, {mask_layers_found} mask layers, \
+             {ext_params_found} ext_params, {font_params_found} font_params, \
+             {next_anims_found} next_anims",
+            previewer.files.len()
+        );
+        assert!(next_anims_found > 0, "expected AnimParamData nextAnim chains in corpus");
+    }
+
+    #[test]
+    fn crop_track_interpolates_uv_rects_when_flags_low_bits_are_3() {
+        let project = SrdProject {
+            name: "test".into(),
+            scenes: Vec::new(),
+            textures: vec![super::super::model::SrdTexture {
+                name: "atlas".into(),
+                width: 2048,
+                height: 1024,
+                crops: vec![[1908.0, 335.0, 1922.0, 348.0], [1824.0, 335.0, 1838.0, 348.0]],
+            }],
+            fonts: Vec::new(),
+            tex_index_by_name: HashMap::new(),
+        };
+        let lerp_trk = SrdTrack {
+            kind: SrdTrackKind::CropIdx0,
+            flags: 0x23,
+            start_frame: 40,
+            end_frame: 180,
+            keys: vec![
+                SrdKey { frame: 40.0, value: SrdKeyValue::Int(0), interp: SrdInterp::Linear, in_slope: 0.0, out_slope: 0.0 },
+                SrdKey { frame: 180.0, value: SrdKeyValue::Int(1), interp: SrdInterp::Linear, in_slope: 0.0, out_slope: 0.0 },
+            ],
+        };
+        match eval_crop_track(&lerp_trk, 110.0) {
+            Some(CropEval::Lerp(0, 1, t)) => {
+                assert!((t - 0.5).abs() < 1e-4);
+                let (tname, rect) = resolve_lerped_crop(
+                    &project,
+                    SrdCropRef { tex_idx: 0, crop_idx: 0 },
+                    SrdCropRef { tex_idx: 0, crop_idx: 1 },
+                    t,
+                )
+                .unwrap();
+                assert_eq!(tname, "atlas");
+                assert!((rect[0] - 1866.0).abs() < 1e-3);
+                assert!((rect[2] - 1880.0).abs() < 1e-3);
+            }
+            other => panic!("expected continuous crop lerp, got {other:?}"),
+        }
+
+        let const_trk = SrdTrack {
+            flags: 0x20,
+            ..lerp_trk
+        };
+        assert!(matches!(eval_crop_track(&const_trk, 110.0), Some(CropEval::Discrete(1))));
     }
 }

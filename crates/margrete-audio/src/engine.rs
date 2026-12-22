@@ -111,11 +111,16 @@ const CHU_SE_POLY: usize = 4;
 struct ChunithmSePool {
     voices: [Voice; CHU_SE_POLY],
     next: std::sync::atomic::AtomicUsize,
+    monophonic: bool,
 }
 
 impl ChunithmSePool {
     fn trigger(&self, gain: f32) {
-        let idx = self.next.fetch_add(1, Ordering::Relaxed) % CHU_SE_POLY;
+        let idx = if self.monophonic {
+            0
+        } else {
+            self.next.fetch_add(1, Ordering::Relaxed) % CHU_SE_POLY
+        };
         let voice = &self.voices[idx];
         voice.set_volume(gain);
         voice.restart();
@@ -293,8 +298,11 @@ impl Engine {
         let bank_starts = Arc::new(AtomicU64::new(0));
         let mut bank_voices: Vec<BankVoice> = Vec::with_capacity(UmiguriSe::COUNT * CHU_SE_POLY);
         let mut slots: [Option<ChunithmSePool>; UmiguriSe::COUNT] = [const { None }; UmiguriSe::COUNT];
-        for (slot, dec) in slots.iter_mut().zip(bank.voices) {
+        for ((slot, kind), dec) in slots.iter_mut().zip(UmiguriSe::ALL).zip(bank.voices) {
             if let Some(dec) = dec {
+                // `chusanApp.exe:0x00aaab90` (`FixSE_Airhold_Jcritical` slot 18) & `chu.acb`
+                // `se_air_cut_break` (`Op 79 = 1` Cue Limit = 1): choke previous crush tail on retrigger.
+                let monophonic = kind == UmiguriSe::AirCrush;
                 let samples: Arc<[f32]> = dec.samples.into();
                 let channels = NonZero::new(dec.channels.max(1)).expect("non-zero channel count");
                 let rate = NonZero::new(dec.sample_rate.max(1)).expect("non-zero sample rate");
@@ -309,12 +317,13 @@ impl Engine {
                             bank_starts: Some(Arc::clone(&bank_starts)),
                         }),
                     };
-                    bank_voices.push(BankVoice::from_voice(&voice));
+                    bank_voices.push(BankVoice::from_voice_ex(&voice, monophonic));
                     voice
                 });
                 *slot = Some(ChunithmSePool {
                     voices,
                     next: std::sync::atomic::AtomicUsize::new(0),
+                    monophonic,
                 });
             }
         }
@@ -350,6 +359,12 @@ impl Engine {
         if self.music.as_ref().is_none_or(|music| music.path != path) {
             self.music = music_length(path).map(|length| LoadedMusic { path: path.to_owned(), length, player: None });
         }
+        self.music.as_ref().map(|music| music.length)
+    }
+
+    /// Length in seconds of the currently loaded music, if any.
+    #[must_use]
+    pub fn music_length(&self) -> Option<f64> {
         self.music.as_ref().map(|music| music.length)
     }
 
@@ -515,10 +530,15 @@ struct BankVoice {
     cursors: [usize; BANK_VOICE_POLYPHONY],
     vols: [f32; BANK_VOICE_POLYPHONY],
     next_slot: usize,
+    monophonic: bool,
 }
 
 impl BankVoice {
     fn from_voice(voice: &Voice) -> Self {
+        Self::from_voice_ex(voice, false)
+    }
+
+    fn from_voice_ex(voice: &Voice, monophonic: bool) -> Self {
         let src_ch = usize::from(voice.channels.get()).max(1);
         let src_rate = voice.rate.get();
         let src_frames = voice.samples.len() / src_ch;
@@ -571,6 +591,7 @@ impl BankVoice {
             cursors: [len; BANK_VOICE_POLYPHONY],
             vols: [0.0; BANK_VOICE_POLYPHONY],
             next_slot: 0,
+            monophonic,
         }
     }
 }
@@ -617,16 +638,23 @@ impl Iterator for VoiceBankSource {
                     v.starts = s;
                     if v.stereo.len() >= 2 && i < 64 {
                         let vol = f32::from_bits(v.state.volume.load(Ordering::Relaxed));
-                        let recent = v.cursors.iter().position(|&c| c < 1100);
-                        if let Some(slot) = recent {
-                            v.cursors[slot] = 0;
-                            v.vols[slot] = v.vols[slot].max(vol);
+                        if v.monophonic {
+                            v.cursors = [v.stereo.len(); BANK_VOICE_POLYPHONY];
+                            v.cursors[0] = 0;
+                            v.vols[0] = vol;
+                            v.next_slot = 0;
                         } else {
-                            let active_count = v.cursors.iter().filter(|&&c| c + 1 < v.stereo.len()).count();
-                            let slot = v.next_slot;
-                            v.cursors[slot] = 0;
-                            v.vols[slot] = if active_count > 0 { vol * 0.7 } else { vol };
-                            v.next_slot = (slot + 1) % BANK_VOICE_POLYPHONY;
+                            let recent = v.cursors.iter().position(|&c| c < 1100);
+                            if let Some(slot) = recent {
+                                v.cursors[slot] = 0;
+                                v.vols[slot] = v.vols[slot].max(vol);
+                            } else {
+                                let active_count = v.cursors.iter().filter(|&&c| c + 1 < v.stereo.len()).count();
+                                let slot = v.next_slot;
+                                v.cursors[slot] = 0;
+                                v.vols[slot] = if active_count > 0 { vol * 0.7 } else { vol };
+                                v.next_slot = (slot + 1) % BANK_VOICE_POLYPHONY;
+                            }
                         }
                         self.active_mask |= 1u64 << i;
                     }
@@ -909,6 +937,127 @@ fn synthesize_umiguri_se(kind: UmiguriSe) -> Vec<f32> {
     }
     normalize_peak(&mut samples, 0.85);
     samples
+}
+
+/// Resamples interleaved PCM (`src_ch` channels at `src_rate`) into interleaved stereo at `dst_rate`.
+#[must_use]
+pub fn resample_to_stereo(samples: &[f32], src_ch: u16, src_rate: u32, dst_rate: u32) -> Vec<f32> {
+    let ch = usize::from(src_ch.max(1));
+    let src_frames = samples.len() / ch;
+    if src_frames == 0 || src_rate == 0 || dst_rate == 0 {
+        return Vec::new();
+    }
+    if src_rate == dst_rate {
+        let mut out = Vec::with_capacity(src_frames * 2);
+        if ch == 1 {
+            for &s in samples {
+                out.push(s);
+                out.push(s);
+            }
+        } else {
+            for frame in samples.chunks_exact(ch) {
+                out.push(frame[0]);
+                out.push(frame[1]);
+            }
+        }
+        return out;
+    }
+    let dst_frames = ((src_frames as u64 * u64::from(dst_rate)) / u64::from(src_rate)).max(1) as usize;
+    let step = f64::from(src_rate) / f64::from(dst_rate);
+    let mut out = Vec::with_capacity(dst_frames * 2);
+    for i in 0..dst_frames {
+        #[expect(clippy::cast_precision_loss, reason = "audio frame index fits well within f64 precision")]
+        let pos = i as f64 * step;
+        let i0 = (pos as usize).min(src_frames - 1);
+        let i1 = (i0 + 1).min(src_frames - 1);
+        #[expect(clippy::cast_precision_loss, reason = "fractional interpolation weight in 0..1")]
+        let frac = (pos - i0 as f64) as f32;
+        let l0 = samples[i0 * ch];
+        let l1 = samples[i1 * ch];
+        let r0 = samples[i0 * ch + usize::from(ch > 1)];
+        let r1 = samples[i1 * ch + usize::from(ch > 1)];
+        out.push(l0 + (l1 - l0) * frac);
+        out.push(r0 + (r1 - r0) * frac);
+    }
+    out
+}
+
+/// Decodes an audio file (WAV/MP3/OGG/FLAC/MP4) into stereo interleaved `f32` PCM at `dst_rate`.
+///
+/// # Errors
+/// Returns an error string if the file cannot be opened or decoded.
+pub fn decode_audio_stereo_f32(path: &Path, dst_rate: u32) -> Result<Vec<f32>, String> {
+    let file = File::open(path).map_err(|e| format!("Failed to open audio {}: {e}", path.display()))?;
+    let decoder = Decoder::try_from(file).map_err(|e| format!("Failed to decode audio {}: {e}", path.display()))?;
+    let src_ch = decoder.channels().get();
+    let src_rate = decoder.sample_rate().get();
+    let samples: Vec<f32> = decoder.collect();
+    Ok(resample_to_stereo(&samples, src_ch, src_rate, dst_rate))
+}
+
+/// Decodes a built-in UMIGURI sound effect into stereo interleaved `f32` PCM at `dst_rate`.
+#[must_use]
+pub fn decode_umiguri_se_stereo(kind: UmiguriSe, dst_rate: u32) -> Vec<f32> {
+    let voice = load_umiguri_se_voice_shared(kind, None, 1.0);
+    resample_to_stereo(&voice.samples, voice.channels.get(), voice.rate.get(), dst_rate)
+}
+
+/// Mixes stereo interleaved `src` into `dst` starting at stereo frame `start_frame` with linear `gain`.
+pub fn mix_stereo_at(dst: &mut [f32], src: &[f32], start_frame: usize, gain: f32) {
+    if gain <= 0.0 || src.len() < 2 {
+        return;
+    }
+    let start_sample = start_frame.saturating_mul(2);
+    if start_sample >= dst.len() {
+        return;
+    }
+    let avail = (dst.len() - start_sample).min(src.len()) & !1;
+    for (d, &s) in dst[start_sample..start_sample + avail].iter_mut().zip(&src[..avail]) {
+        *d += s * gain;
+    }
+}
+
+/// Writes soft-clipped stereo interleaved `f32` PCM samples as a 16-bit PCM WAV file.
+///
+/// # Errors
+/// Returns an error string if the file cannot be created or written.
+pub fn write_wav_stereo_i16(path: &Path, samples: &[f32], sample_rate: u32) -> Result<(), String> {
+    use std::io::{BufWriter, Write as _};
+
+    let sample_count = samples.len() & !1;
+    let data_bytes =
+        u32::try_from(sample_count * 2).map_err(|_err| "Audio buffer exceeds WAV size limit".to_owned())?;
+    let riff_size = 36_u32.checked_add(data_bytes).ok_or_else(|| "Audio buffer exceeds WAV size limit".to_owned())?;
+    let byte_rate = sample_rate * 4;
+
+    let file = File::create(path).map_err(|e| format!("Failed to create temp WAV {}: {e}", path.display()))?;
+    let mut w = BufWriter::new(file);
+    let write_err = |e: std::io::Error| format!("Failed to write temp WAV {}: {e}", path.display());
+    w.write_all(b"RIFF").map_err(write_err)?;
+    w.write_all(&riff_size.to_le_bytes()).map_err(write_err)?;
+    w.write_all(b"WAVEfmt ").map_err(write_err)?;
+    w.write_all(&16_u32.to_le_bytes()).map_err(write_err)?;
+    w.write_all(&1_u16.to_le_bytes()).map_err(write_err)?; // PCM
+    w.write_all(&2_u16.to_le_bytes()).map_err(write_err)?; // stereo
+    w.write_all(&sample_rate.to_le_bytes()).map_err(write_err)?;
+    w.write_all(&byte_rate.to_le_bytes()).map_err(write_err)?;
+    w.write_all(&4_u16.to_le_bytes()).map_err(write_err)?; // block align
+    w.write_all(&16_u16.to_le_bytes()).map_err(write_err)?; // bits per sample
+    w.write_all(b"data").map_err(write_err)?;
+    w.write_all(&data_bytes.to_le_bytes()).map_err(write_err)?;
+
+    let mut chunk_buf = Vec::with_capacity(8192);
+    for chunk in samples[..sample_count].chunks(4096) {
+        chunk_buf.clear();
+        for &s in chunk {
+            let clamped = soft_clip(s).clamp(-1.0, 1.0);
+            let q = (clamped * 32767.0).round() as i16;
+            chunk_buf.extend_from_slice(&q.to_le_bytes());
+        }
+        w.write_all(&chunk_buf).map_err(write_err)?;
+    }
+    w.flush().map_err(write_err)?;
+    Ok(())
 }
 
 #[cfg(test)]

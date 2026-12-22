@@ -268,6 +268,11 @@ impl Shell {
                     entry(i18n::ui("Proofread", "校閲"), Some("F4"), Command::TogglePane(super::panes::PaneKind::Proofread)),
                     entry(i18n::ui("Calculate Combo", "コンボ数計算"), None, Command::CalculateCombo),
                     entry(i18n::ui("BPM Analyze", "BPM 解析"), None, Command::BpmAnalyze),
+                    entry(
+                        i18n::ui("SurfRide (.srd) Previewer...", "SurfRide (.srd) プレビューア..."),
+                        None,
+                        Command::SrdPreviewer,
+                    ),
                     Row::Separator,
                     entry(i18n::ui("Preferences...", "環境設定..."), None, Command::Preferences),
                     entry(i18n::ui("About Lumina...", "Lumina について..."), None, Command::About),
@@ -276,24 +281,15 @@ impl Shell {
         }
     }
 
-    /// Streamlined File menu with `Chart Browser...` and a proper format-specific `Import >` submenu.
+    /// Streamlined File menu with a format-specific `Import >` submenu and exports.
     fn file_menu_rows(&self, items: &[Item], cx: &App) -> Vec<Row> {
         let mut rows = Vec::new();
         for item in items {
             match *item {
                 // Drop `New window` clutter from File menu.
                 Item::Command { id: 33024, .. } => {}
-                // Replace generic `Import Other Format File...` with `Chart Browser...` + `Import >` submenu.
+                // Replace generic `Import Other Format File...` with `Import >` submenu & exports.
                 Item::Command { id: 32782, .. } => {
-                    rows.push(Row::Entry(Entry {
-                        label: i18n::ui("Chart Browser...", "譜面ブラウザ...").into(),
-                        shortcut: None,
-                        icon: None,
-                        mark: Mark::None,
-                        enabled: true,
-                        command: Some(Command::ChartBrowser),
-                        nested: None,
-                    }));
                     rows.push(Self::import_submenu_row());
                     rows.push(Row::Entry(Entry {
                         label: i18n::ui("Export as CHUNITHM (.c2s)...", "CHUNITHM (.c2s) に書き出し...").into(),
@@ -305,12 +301,12 @@ impl Shell {
                         nested: None,
                     }));
                     rows.push(Row::Entry(Entry {
-                        label: i18n::ui("Export Gameplay Clip (.mp4 / .gif)...", "プレイ動画を書き出し (.mp4 / .gif)...").into(),
+                        label: i18n::ui("Export Chart as Video...", "譜面を動画として書き出し...").into(),
                         shortcut: None,
                         icon: None,
                         mark: Mark::None,
-                        enabled: true,
-                        command: Some(Command::ExportClip),
+                        enabled: self.video_export.is_none(),
+                        command: Some(Command::ExportChartVideo),
                         nested: None,
                     }));
                 }

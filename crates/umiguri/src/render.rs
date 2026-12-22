@@ -21,7 +21,7 @@ use margrete_model::{CRUSH_COLOUR_NONE, Difficulty, Direction};
 use crate::assets::UmiguriAssets;
 use crate::camera::{
     AIR_BASE_Y, FIELD_HALF_WIDTH, FIELD_LANE_WIDTH, FIELD_RAIL_HALF_WIDTH, FIELD_Z_FAR, FIELD_Z_NEAR,
-    FIELD_Z_SPAN, air_height_to_y, lane_center_x, lane_left_x, slant_j,
+    FIELD_Z_SPAN, air_height_to_y, chu_air_height_to_y, lane_center_x, lane_left_x, slant_j,
 };
 use crate::chart::{CompiledChart, CompiledNote, PathNode, PlayNoteKind};
 use crate::dds::WrapMode;
@@ -37,7 +37,9 @@ use crate::surfride::SurfRideTextSlot;
 /// Visible scroll progress range (`Pg ∈ [-0.0625, 0.84]`, `game_pretty.js` line 178806).
 const PG_MIN: f64 = -0.0625;
 const PG_AIR_MIN: f64 = -0.25;
-const CHU_PG_AIR_MIN: f64 = -0.08;
+/// CHUNITHM past air clip (`z = +1664`, strictly in front of CHUNITHM eye at `z = +1744`,
+/// preventing mid-air truncation of high `ASC`/`ALD` segments like `chusanApp.exe:0x195a93c`).
+const CHU_PG_AIR_MIN: f64 = -0.26;
 const PG_MAX: f64 = 0.84;
 const CHU_PG_MAX: f64 = 6960.0 / 6400.0;
 
@@ -125,9 +127,12 @@ pub fn render_3d_scene_with_text(
     } else {
         None
     };
-    let pg_max = if chu_pack.is_some() { CHU_PG_MAX } else { PG_MAX };
     let air_clip_lo = if chu_pack.is_some() { CHU_PG_AIR_MIN } else { PG_AIR_MIN };
-    let wall_pg = settings.field_wall_progress().min(pg_max);
+    let wall_pg = if chu_pack.is_some() {
+        settings.field_wall_progress_with_max(CHU_PG_MAX)
+    } else {
+        settings.field_wall_progress().min(PG_MAX)
+    };
     fb.set_chunithm_playfield_mode(chu_pack.is_some());
     let chu_pf = chu_pack.as_ref().map(|p| p.playfield_tex());
     let chu_models = chu_pack.as_ref().map(|p| p.note_models());
@@ -390,13 +395,16 @@ pub fn render_3d_scene_with_text(
     }
     air_order.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-    // 9a. Dedicated AirSlide ground shadows (`k.dc`) BEFORE all AirSlide/AirHold bodies,
+    // 9a. Dedicated UMIGURI AirSlide ground shadows (`k.dc`) BEFORE all AirSlide/AirHold bodies,
     // followed by AirAction ground shadows & bottom beams, AirSlide bodies, and ground posts.
-    for &(_, idx) in &air_order {
-        let note = &chart.notes[idx];
-        let st = &engine.states[idx];
-        if matches!(note.kind, PlayNoteKind::AirSlide { .. }) && st.long_state < 5 {
-            paint_air_slide_shadows(fb, chart, note, visual_time, hi_div, wall_pg, z_span);
+    // (`chusanApp.exe:0x00c3ffa0` builds only roof + center line for AirSlide; no ground strip.)
+    if chu_pack.is_none() {
+        for &(_, idx) in &air_order {
+            let note = &chart.notes[idx];
+            let st = &engine.states[idx];
+            if matches!(note.kind, PlayNoteKind::AirSlide { .. }) && st.long_state < 5 {
+                paint_air_slide_shadows(fb, chart, note, visual_time, hi_div, wall_pg, z_span);
+            }
         }
     }
     for &(_, idx) in &air_order {
@@ -568,6 +576,7 @@ fn frame_cache_key(
     mix(u64::from(settings.auto_play));
     mix(settings.skin_mode as u64);
     mix(u64::from(settings.acro_vfx_enabled));
+    mix(u64::from(settings.skip_entry_anim));
     mix(u64::from(settings.player_level));
     mix(u64::from(settings.player_rating_x100));
     for s in [
@@ -608,8 +617,9 @@ fn frame_cache_key(
     h | 1
 }
 
-/// Visibility of CHUNITHM's green AIR string line: full while an AIR long is held, and after any
-/// AIR hit it stays up briefly and then fades over the scene's 5-frame color ramp.
+/// Visibility of CHUNITHM's green AIR string line (`EF_Airhold_Float`): active only during
+/// AIR-HOLD / AIR-SLIDE / AIR-CRUSH notes (verified in `chusanApp.exe` where standalone AIR-UP /
+/// AIR-DOWN notes never activate the air judge line), fading out over the 5-frame color ramp.
 fn air_line_visibility(engine: &GameEngine) -> f32 {
     const HOLD_SEC: f64 = 0.1;
     const FADE_SEC: f64 = 5.0 / 60.0;
@@ -620,9 +630,7 @@ fn air_line_visibility(engine: &GameEngine) -> f32 {
         .filter(|f| {
             matches!(
                 f.kind,
-                HitEffectKind::AirUp
-                    | HitEffectKind::AirDown
-                    | HitEffectKind::AirAction
+                HitEffectKind::AirAction
                     | HitEffectKind::AirActionEnd
                     | HitEffectKind::AirHoldEnd
                     | HitEffectKind::AirCrush
@@ -1265,87 +1273,90 @@ fn paint_ground_long_body(
     for seg in note.path.windows(2).rev() {
         let a = seg[0];
         let b = seg[1];
-        let mut pg0 = chart.note_progress(a.timeline, a.note_speed, visual_time, a.time, hi_div);
-        let mut pg1 = chart.note_progress(b.timeline, b.note_speed, visual_time, b.time, hi_div);
-        if (pg0 < PG_MIN && pg1 < PG_MIN) || (pg0 > wall_pg && pg1 > wall_pg) {
-            continue;
-        }
-        let mut l0 = a.lane;
-        let mut w0 = a.width;
-        let mut t0 = a.time;
-        let mut l1 = b.lane;
-        let mut w1 = b.width;
-        let mut t1 = b.time;
-
-        // Clip bottom of held long note at judgment line (`Pg = 0`).
-        let clip_lo = if active { 0.0 } else { PG_MIN };
-        if pg0 < clip_lo && pg1 > clip_lo {
-            let t = (clip_lo - pg0) / (pg1 - pg0);
-            l0 += (l1 - l0) * t;
-            w0 += (w1 - w0) * t;
-            t0 += (t1 - t0) * t;
-            pg0 = clip_lo;
-        }
-        let clip_hi = wall_pg;
-        if pg1 > clip_hi && pg0 < clip_hi {
-            let t = (clip_hi - pg0) / (pg1 - pg0);
-            l1 = l0 + (l1 - l0) * t;
-            w1 = w0 + (w1 - w0) * t;
-            t1 = t0 + (t1 - t0) * t;
-            pg1 = clip_hi;
-        }
-        if pg1 <= pg0 + 1e-6 {
-            continue;
-        }
-
-        let z0 = (-pg0 * z_span) as f32;
-        let z1 = (-pg1 * z_span) as f32;
-        let x0_l = lane_left_x(l0) as f32;
-        let x0_r = lane_left_x(l0 + w0) as f32;
-        let x1_l = lane_left_x(l1) as f32;
-        let x1_r = lane_left_x(l1 + w1) as f32;
-        let v0 = (1.0 - (t0 - t_start) / total_dur).clamp(0.0, 1.0) as f32;
-        let v1 = (1.0 - (t1 - t_start) / total_dur).clamp(0.0, 1.0) as f32;
-        let (bv0, bv1, bg_wrap) = if chu_pf.is_some() {
-            (pg0 as f32, pg1 as f32, (WrapMode::Clamp, WrapMode::Repeat))
-        } else {
-            (1.0 - v0, 1.0 - v1, repeat)
-        };
-        let bg_quad = [
-            Vertex::new([x1_l, 0.0, z1], [0.0, bv1]),
-            Vertex::new([x1_r, 0.0, z1], [1.0, bv1]),
-            Vertex::new([x0_r, 0.0, z0], [1.0, bv0]),
-            Vertex::new([x0_l, 0.0, z0], [0.0, bv0]),
-        ];
-
-        fb.draw_quad_textured(bg_quad, bg_tex, bg_wrap, BlendMode::Alpha, [pulse, pulse, pulse, opacity]);
-
-        if is_slide && active && let Some(active_tex) = active_tex {
-            let act_quad = [
-                Vertex::new([x1_l, 0.0, z1], [0.0, v1]),
-                Vertex::new([x1_r, 0.0, z1], [1.0, v1]),
-                Vertex::new([x0_r, 0.0, z0], [1.0, v0]),
-                Vertex::new([x0_l, 0.0, z0], [0.0, v0]),
-            ];
-            if chu_pf.is_some() {
-                let eff_a = 0.14 + 0.05 * (anim_time as f32 * PI * 5.0).sin();
-                fb.draw_quad_textured(act_quad, active_tex, clamp, BlendMode::Alpha, [1.0, 1.0, 1.0, eff_a]);
-            } else {
-                fb.draw_quad_textured(act_quad, active_tex, clamp, BlendMode::Alpha, [1.0; 4]);
+        let (pieces, count) = split_path_segment_at_judge(chart, a, b, 0.0, 0.0, visual_time, hi_div);
+        for piece in pieces[..count].iter().rev() {
+            let mut pg0 = piece.pg0;
+            let mut pg1 = piece.pg1;
+            if (pg0 < PG_MIN && pg1 < PG_MIN) || (pg0 > wall_pg && pg1 > wall_pg) {
+                continue;
             }
-        }
+            let mut l0 = piece.l0;
+            let mut w0 = piece.w0;
+            let mut t0 = piece.t0;
+            let mut l1 = piece.l1;
+            let mut w1 = piece.w1;
+            let mut t1 = piece.t1;
 
-        if is_slide && let Some(center_tex) = center_tex {
-            let c0 = f32::midpoint(x0_l, x0_r);
-            let c1 = f32::midpoint(x1_l, x1_r);
-            let cquad = [
-                Vertex::new([c1 - 34.0, 0.0, z1], [0.0, 0.0]),
-                Vertex::new([c1 + 34.0, 0.0, z1], [1.0, 0.0]),
-                Vertex::new([c0 + 34.0, 0.0, z0], [1.0, 1.0]),
-                Vertex::new([c0 - 34.0, 0.0, z0], [0.0, 1.0]),
+            // Clip bottom of held long note at judgment line (`Pg = 0`).
+            let clip_lo = if active { 0.0 } else { PG_MIN };
+            if pg0 < clip_lo && pg1 > clip_lo {
+                let t = (clip_lo - pg0) / (pg1 - pg0);
+                l0 += (l1 - l0) * t;
+                w0 += (w1 - w0) * t;
+                t0 += (t1 - t0) * t;
+                pg0 = clip_lo;
+            }
+            let clip_hi = wall_pg;
+            if pg1 > clip_hi && pg0 < clip_hi {
+                let t = (clip_hi - pg0) / (pg1 - pg0);
+                l1 = l0 + (l1 - l0) * t;
+                w1 = w0 + (w1 - w0) * t;
+                t1 = t0 + (t1 - t0) * t;
+                pg1 = clip_hi;
+            }
+            if pg1 <= pg0 + 1e-6 {
+                continue;
+            }
+
+            let z0 = (-pg0 * z_span) as f32;
+            let z1 = (-pg1 * z_span) as f32;
+            let x0_l = lane_left_x(l0) as f32;
+            let x0_r = lane_left_x(l0 + w0) as f32;
+            let x1_l = lane_left_x(l1) as f32;
+            let x1_r = lane_left_x(l1 + w1) as f32;
+            let v0 = (1.0 - (t0 - t_start) / total_dur).clamp(0.0, 1.0) as f32;
+            let v1 = (1.0 - (t1 - t_start) / total_dur).clamp(0.0, 1.0) as f32;
+            let (bv0, bv1, bg_wrap) = if chu_pf.is_some() {
+                (pg0 as f32, pg1 as f32, (WrapMode::Clamp, WrapMode::Repeat))
+            } else {
+                (1.0 - v0, 1.0 - v1, repeat)
+            };
+            let bg_quad = [
+                Vertex::new([x1_l, 0.0, z1], [0.0, bv1]),
+                Vertex::new([x1_r, 0.0, z1], [1.0, bv1]),
+                Vertex::new([x0_r, 0.0, z0], [1.0, bv0]),
+                Vertex::new([x0_l, 0.0, z0], [0.0, bv0]),
             ];
-            let line_blend = if chu_pf.is_some() { BlendMode::Additive } else { BlendMode::Alpha };
-            fb.draw_quad_textured(cquad, center_tex, clamp, line_blend, [1.0; 4]);
+
+            fb.draw_quad_textured(bg_quad, bg_tex, bg_wrap, BlendMode::Alpha, [pulse, pulse, pulse, opacity]);
+
+            if is_slide && active && let Some(active_tex) = active_tex {
+                let act_quad = [
+                    Vertex::new([x1_l, 0.0, z1], [0.0, v1]),
+                    Vertex::new([x1_r, 0.0, z1], [1.0, v1]),
+                    Vertex::new([x0_r, 0.0, z0], [1.0, v0]),
+                    Vertex::new([x0_l, 0.0, z0], [0.0, v0]),
+                ];
+                if chu_pf.is_some() {
+                    let eff_a = 0.14 + 0.05 * (anim_time as f32 * PI * 5.0).sin();
+                    fb.draw_quad_textured(act_quad, active_tex, clamp, BlendMode::Alpha, [1.0, 1.0, 1.0, eff_a]);
+                } else {
+                    fb.draw_quad_textured(act_quad, active_tex, clamp, BlendMode::Alpha, [1.0; 4]);
+                }
+            }
+
+            if is_slide && let Some(center_tex) = center_tex {
+                let c0 = f32::midpoint(x0_l, x0_r);
+                let c1 = f32::midpoint(x1_l, x1_r);
+                let cquad = [
+                    Vertex::new([c1 - 34.0, 0.0, z1], [0.0, 0.0]),
+                    Vertex::new([c1 + 34.0, 0.0, z1], [1.0, 0.0]),
+                    Vertex::new([c0 + 34.0, 0.0, z0], [1.0, 1.0]),
+                    Vertex::new([c0 - 34.0, 0.0, z0], [0.0, 1.0]),
+                ];
+                let line_blend = if chu_pf.is_some() { BlendMode::Additive } else { BlendMode::Alpha };
+                fb.draw_quad_textured(cquad, center_tex, clamp, line_blend, [1.0; 4]);
+            }
         }
     }
 }
@@ -1712,6 +1723,90 @@ fn is_air_action_judged(note: &CompiledNote, st: &NoteState, action: &PathNode) 
     note.ticks[st.next_tick].time > action.time + 1e-4
 }
 
+/// One or two sub-segments produced by splitting a path segment `(a, b)` at `t = visual_time` (`pg = 0.0`).
+///
+/// Matches `chusanApp.exe` `AirSlide` (`0x00c4076e..0x00c409d5`) and `AirLadder`
+/// (`0x00c42da2..0x00c42f96`): when a segment straddles `visual_time` under a scroll-speed
+/// modifier (`SFL`), past vertices scroll at `1.0x` (`apply_past = 0`) while future vertices
+/// scroll at the integrated `SFL` rate. Splitting at `raw_dt = 0` (`ratio = (visual_time - a.time)
+/// / (b.time - a.time)`, `pg_mid = 0.0`) preserves exact lane/width/height at the judgment plane.
+#[derive(Debug, Clone, Copy)]
+struct SplitSeg {
+    pg0: f64,
+    l0: f64,
+    w0: f64,
+    y0: f64,
+    t0: f64,
+    pg1: f64,
+    l1: f64,
+    w1: f64,
+    y1: f64,
+    t1: f64,
+    starts_at_a: bool,
+}
+
+fn split_path_segment_at_judge(
+    chart: &CompiledChart,
+    a: PathNode,
+    b: PathNode,
+    y_a: f64,
+    y_b: f64,
+    visual_time: f64,
+    hi_div: f64,
+) -> ([SplitSeg; 2], usize) {
+    let pg_a = chart.note_progress(a.timeline, a.note_speed, visual_time, a.time, hi_div);
+    let pg_b = chart.note_progress(b.timeline, b.note_speed, visual_time, b.time, hi_div);
+    let dt = b.time - a.time;
+    if a.time < visual_time && b.time > visual_time && dt > 1e-6 {
+        let ratio = ((visual_time - a.time) / dt).clamp(0.0, 1.0);
+        let l_mid = a.lane + (b.lane - a.lane) * ratio;
+        let w_mid = a.width + (b.width - a.width) * ratio;
+        let y_mid = y_a + (y_b - y_a) * ratio;
+        let past = SplitSeg {
+            pg0: pg_a,
+            l0: a.lane,
+            w0: a.width,
+            y0: y_a,
+            t0: a.time,
+            pg1: 0.0,
+            l1: l_mid,
+            w1: w_mid,
+            y1: y_mid,
+            t1: visual_time,
+            starts_at_a: true,
+        };
+        let future = SplitSeg {
+            pg0: 0.0,
+            l0: l_mid,
+            w0: w_mid,
+            y0: y_mid,
+            t0: visual_time,
+            pg1: pg_b,
+            l1: b.lane,
+            w1: b.width,
+            y1: y_b,
+            t1: b.time,
+            starts_at_a: false,
+        };
+        ([past, future], 2)
+    } else {
+        let single = SplitSeg {
+            pg0: pg_a,
+            l0: a.lane,
+            w0: a.width,
+            y0: y_a,
+            t0: a.time,
+            pg1: pg_b,
+            l1: b.lane,
+            w1: b.width,
+            y1: y_b,
+            t1: b.time,
+            starts_at_a: true,
+        };
+        ([single, single], 1)
+    }
+}
+
 fn paint_air_slide_shadows(
     fb: &mut Framebuffer,
     chart: &CompiledChart,
@@ -1729,47 +1824,58 @@ fn paint_air_slide_shadows(
     for seg in note.path.windows(2).rev() {
         let a = seg[0];
         let b = seg[1];
-        let mut pg0 = chart.note_progress(a.timeline, a.note_speed, visual_time, a.time, hi_div);
-        let mut pg1 = chart.note_progress(b.timeline, b.note_speed, visual_time, b.time, hi_div);
-        if (pg0 < PG_MIN && pg1 < PG_MIN) || (pg0 > clip_hi && pg1 > clip_hi) {
-            continue;
+        let (pieces, count) = split_path_segment_at_judge(
+            chart,
+            a,
+            b,
+            air_height_to_y(a.height),
+            air_height_to_y(b.height),
+            visual_time,
+            hi_div,
+        );
+        for piece in pieces[..count].iter().rev() {
+            let mut pg0 = piece.pg0;
+            let mut pg1 = piece.pg1;
+            if (pg0 < PG_MIN && pg1 < PG_MIN) || (pg0 > clip_hi && pg1 > clip_hi) {
+                continue;
+            }
+            let mut l0 = piece.l0;
+            let mut w0 = piece.w0;
+            let mut y0 = piece.y0;
+            let mut l1 = piece.l1;
+            let mut w1 = piece.w1;
+            let mut y1 = piece.y1;
+            if pg0 < PG_MIN && pg1 > PG_MIN {
+                let t = (PG_MIN - pg0) / (pg1 - pg0);
+                l0 += (l1 - l0) * t;
+                w0 += (w1 - w0) * t;
+                y0 += (y1 - y0) * t;
+                pg0 = PG_MIN;
+            }
+            if pg1 > clip_hi && pg0 < clip_hi {
+                let t = (clip_hi - pg0) / (pg1 - pg0);
+                l1 = l0 + (l1 - l0) * t;
+                w1 = w0 + (w1 - w0) * t;
+                y1 = y0 + (y1 - y0) * t;
+                pg1 = clip_hi;
+            }
+            if pg1 <= pg0 + 1e-6 {
+                continue;
+            }
+            let c0 = lane_center_x(l0, w0) as f32;
+            let c1 = lane_center_x(l1, w1) as f32;
+            let taper0 = (-0.25 * (y0 / 466.0) + 1.0).clamp(0.5, 1.0) as f32;
+            let taper1 = (-0.25 * (y1 / 466.0) + 1.0).clamp(0.5, 1.0) as f32;
+            let hw0 = (w0 as f32 * 64.0 * 0.734_375 * taper0) * 0.5;
+            let hw1 = (w1 as f32 * 64.0 * 0.734_375 * taper1) * 0.5;
+            let sq = [
+                Vertex::with_color([c1 - hw1, 0.0, (-pg1 * z_span) as f32], [0.0, 0.0], sh),
+                Vertex::with_color([c1 + hw1, 0.0, (-pg1 * z_span) as f32], [1.0, 0.0], sh),
+                Vertex::with_color([c0 + hw0, 0.0, (-pg0 * z_span) as f32], [1.0, 1.0], sh),
+                Vertex::with_color([c0 - hw0, 0.0, (-pg0 * z_span) as f32], [0.0, 1.0], sh),
+            ];
+            fb.draw_quad_solid(sq, BlendMode::Alpha);
         }
-        let mut l0 = a.lane;
-        let mut w0 = a.width;
-        let mut y0 = air_height_to_y(a.height);
-        let mut l1 = b.lane;
-        let mut w1 = b.width;
-        let mut y1 = air_height_to_y(b.height);
-        if pg0 < PG_MIN && pg1 > PG_MIN {
-            let t = (PG_MIN - pg0) / (pg1 - pg0);
-            l0 += (l1 - l0) * t;
-            w0 += (w1 - w0) * t;
-            y0 += (y1 - y0) * t;
-            pg0 = PG_MIN;
-        }
-        if pg1 > clip_hi && pg0 < clip_hi {
-            let t = (clip_hi - pg0) / (pg1 - pg0);
-            l1 = l0 + (l1 - l0) * t;
-            w1 = w0 + (w1 - w0) * t;
-            y1 = y0 + (y1 - y0) * t;
-            pg1 = clip_hi;
-        }
-        if pg1 <= pg0 + 1e-6 {
-            continue;
-        }
-        let c0 = lane_center_x(l0, w0) as f32;
-        let c1 = lane_center_x(l1, w1) as f32;
-        let taper0 = (-0.25 * (y0 / 466.0) + 1.0).clamp(0.5, 1.0) as f32;
-        let taper1 = (-0.25 * (y1 / 466.0) + 1.0).clamp(0.5, 1.0) as f32;
-        let hw0 = (w0 as f32 * 64.0 * 0.734_375 * taper0) * 0.5;
-        let hw1 = (w1 as f32 * 64.0 * 0.734_375 * taper1) * 0.5;
-        let sq = [
-            Vertex::with_color([c1 - hw1, 0.0, (-pg1 * z_span) as f32], [0.0, 0.0], sh),
-            Vertex::with_color([c1 + hw1, 0.0, (-pg1 * z_span) as f32], [1.0, 0.0], sh),
-            Vertex::with_color([c0 + hw0, 0.0, (-pg0 * z_span) as f32], [1.0, 1.0], sh),
-            Vertex::with_color([c0 - hw0, 0.0, (-pg0 * z_span) as f32], [0.0, 1.0], sh),
-        ];
-        fb.draw_quad_solid(sq, BlendMode::Alpha);
     }
 }
 
@@ -1882,11 +1988,12 @@ fn paint_air_long_post(
 
     // Ground post (`k.uc`, `J.$o`, `txAirHoldCenter/R` or CHUNITHM `ntt_ahline*.dds`, Alpha only, alpha 1.0):
     // ALWAYS at head `(first.lane, first.width, transZ = -(Pg|Og)*z_span)`.
+    let air_min = if is_chu_line { CHU_PG_AIR_MIN } else { PG_AIR_MIN };
     let pg = chart.note_progress(first.timeline, first.note_speed, visual_time, first.time, hi_div);
-    if pg > PG_AIR_MIN && pg <= wall_pg {
+    if pg > air_min && pg <= wall_pg {
         let cx = lane_center_x(first.lane, first.width) as f32;
         let z = (-pg * z_span) as f32;
-        let y_top = air_height_to_y(first.height) as f32;
+        let y_top = if is_chu_line { chu_air_height_to_y(first.height) } else { air_height_to_y(first.height) } as f32;
         let z_top = if is_chu_line { z } else { z + slant_j(f64::from(y_top)) as f32 };
         let post = [
             Vertex::new([cx - line_hw, y_top, z_top], [0.0, 0.0]),
@@ -1940,107 +2047,125 @@ fn paint_air_long_body(
     let line_hw = if is_chu_line { 31.36_f32 } else { 34.0_f32 };
     let cover_blend = BlendMode::Alpha;
     let eff_cover_alpha = if is_chu_cover {
-        if active { 0.46_f32 } else if missed { 0.0 } else { 0.24_f32 }
+        // Exact `chusanApp.exe:0x00c40f87..0x00c40fe7` AirHold/AirSlide roof vertex alpha:
+        // active `0x50/255`, unjudged `0x1b/255`, missed `0x03/255`.
+        if active {
+            80.0_f32 / 255.0
+        } else if missed {
+            3.0_f32 / 255.0
+        } else {
+            27.0_f32 / 255.0
+        }
     } else {
         cover_alpha
     };
     let clamp = (WrapMode::Clamp, WrapMode::Clamp);
     let repeat = (WrapMode::Repeat, WrapMode::Repeat);
     let clip_hi = wall_pg;
+    let air_min = if is_chu_line { CHU_PG_AIR_MIN } else { PG_AIR_MIN };
 
-    // 3D ribbon segments (`k._c`), iterated far-to-near and clipped at `PG_AIR_MIN = -0.25` even while active.
+    // 3D ribbon segments (`k._c` / `chusanApp.exe:0x00c3ffa0`), split at `t = visual_time` (`pg = 0`)
+    // and iterated far-to-near so `SFL` speed discontinuities bend cleanly at the judgment plane.
     for (seg_idx, seg) in note.path.windows(2).enumerate().rev() {
         let a = seg[0];
         let b = seg[1];
-        let mut pg0 = chart.note_progress(a.timeline, a.note_speed, visual_time, a.time, hi_div);
-        let mut pg1 = chart.note_progress(b.timeline, b.note_speed, visual_time, b.time, hi_div);
-        if (pg0 < PG_AIR_MIN && pg1 < PG_AIR_MIN) || (pg0 > clip_hi && pg1 > clip_hi) {
-            continue;
-        }
-        let mut l0 = a.lane;
-        let mut w0 = a.width;
-        let mut y0 = air_height_to_y(a.height);
-        let mut l1 = b.lane;
-        let mut w1 = b.width;
-        let mut y1 = air_height_to_y(b.height);
-
-        if pg0 < PG_AIR_MIN && pg1 > PG_AIR_MIN {
-            let t = (PG_AIR_MIN - pg0) / (pg1 - pg0);
-            l0 += (l1 - l0) * t;
-            w0 += (w1 - w0) * t;
-            y0 += (y1 - y0) * t;
-            pg0 = PG_AIR_MIN;
-        }
-        if pg1 > clip_hi && pg0 < clip_hi {
-            let t = (clip_hi - pg0) / (pg1 - pg0);
-            l1 = l0 + (l1 - l0) * t;
-            w1 = w0 + (w1 - w0) * t;
-            y1 = y0 + (y1 - y0) * t;
-            pg1 = clip_hi;
-        }
-        if pg1 <= pg0 + 1e-6 {
-            continue;
-        }
-
-        let z0 = if is_chu_line { (-pg0 * z_span) as f32 } else { (-pg0 * z_span + slant_j(y0)) as f32 };
-        let z1 = if is_chu_line { (-pg1 * z_span) as f32 } else { (-pg1 * z_span + slant_j(y1)) as f32 };
-        let c0 = lane_center_x(l0, w0) as f32;
-        let c1 = lane_center_x(l1, w1) as f32;
-
-        let draw_cover = |fb: &mut Framebuffer| {
-            if eff_cover_alpha <= 0.01 {
-                return;
+        let y_a = if is_chu_line { chu_air_height_to_y(a.height) } else { air_height_to_y(a.height) };
+        let y_b = if is_chu_line { chu_air_height_to_y(b.height) } else { air_height_to_y(b.height) };
+        let (pieces, count) = split_path_segment_at_judge(chart, a, b, y_a, y_b, visual_time, hi_div);
+        for piece in pieces[..count].iter().rev() {
+            let mut pg0 = piece.pg0;
+            let mut pg1 = piece.pg1;
+            if (pg0 < air_min && pg1 < air_min) || (pg0 > clip_hi && pg1 > clip_hi) {
+                continue;
             }
-            let cover_hw = |w: f64| -> f32 {
-                let ratio = if is_slide {
-                    0.734_375_f32
-                } else {
-                    AIR_WIDTH_RATIO[(w.round() as i32).clamp(1, 16) as usize].min(0.734_375)
+            let mut l0 = piece.l0;
+            let mut w0 = piece.w0;
+            let mut y0 = piece.y0;
+            let mut l1 = piece.l1;
+            let mut w1 = piece.w1;
+            let mut y1 = piece.y1;
+
+            if pg0 < air_min && pg1 > air_min {
+                let t = (air_min - pg0) / (pg1 - pg0);
+                l0 += (l1 - l0) * t;
+                w0 += (w1 - w0) * t;
+                y0 += (y1 - y0) * t;
+                pg0 = air_min;
+            }
+            if pg1 > clip_hi && pg0 < clip_hi {
+                let t = (clip_hi - pg0) / (pg1 - pg0);
+                l1 = l0 + (l1 - l0) * t;
+                w1 = w0 + (w1 - w0) * t;
+                y1 = y0 + (y1 - y0) * t;
+                pg1 = clip_hi;
+            }
+            if pg1 <= pg0 + 1e-6 {
+                continue;
+            }
+
+            let z0 = if is_chu_line { (-pg0 * z_span) as f32 } else { (-pg0 * z_span + slant_j(y0)) as f32 };
+            let z1 = if is_chu_line { (-pg1 * z_span) as f32 } else { (-pg1 * z_span + slant_j(y1)) as f32 };
+            let c0 = lane_center_x(l0, w0) as f32;
+            let c1 = lane_center_x(l1, w1) as f32;
+
+            let draw_cover = |fb: &mut Framebuffer| {
+                if eff_cover_alpha <= 0.01 {
+                    return;
+                }
+                let cover_hw = |w: f64| -> f32 {
+                    let ratio = if is_chu_cover {
+                        // `chusanApp.exe:0x00c40f87`: AirHold/AirSlide roof width ratio `0.75`.
+                        0.75_f32
+                    } else if is_slide {
+                        0.734_375_f32
+                    } else {
+                        AIR_WIDTH_RATIO[(w.round() as i32).clamp(1, 16) as usize].min(0.734_375)
+                    };
+                    (w as f32 * 64.0 * ratio) * 0.5
                 };
-                (w as f32 * 64.0 * ratio) * 0.5
+                let hw0 = cover_hw(w0);
+                let hw1 = cover_hw(w1);
+                // UMIGURI `J.wl.colors`: AirHold start-segment cover tapers alpha from `0.0` at the head edge.
+                if !is_slide && seg_idx == 0 && piece.starts_at_a {
+                    let far_c = [1.0, 1.0, 1.0, eff_cover_alpha];
+                    let near_c = [1.0, 1.0, 1.0, 0.0];
+                    let quad = [
+                        Vertex::with_color([c1 - hw1, y1 as f32, z1], [0.0, 0.0], far_c),
+                        Vertex::with_color([c1 + hw1, y1 as f32, z1], [1.0, 0.0], far_c),
+                        Vertex::with_color([c0 + hw0, y0 as f32, z0], [1.0, 1.0], near_c),
+                        Vertex::with_color([c0 - hw0, y0 as f32, z0], [0.0, 1.0], near_c),
+                    ];
+                    fb.draw_quad_textured(quad, cover_tex, repeat, cover_blend, [1.0; 4]);
+                } else {
+                    let quad = [
+                        Vertex::new([c1 - hw1, y1 as f32, z1], [0.0, 0.0]),
+                        Vertex::new([c1 + hw1, y1 as f32, z1], [1.0, 0.0]),
+                        Vertex::new([c0 + hw0, y0 as f32, z0], [1.0, 1.0]),
+                        Vertex::new([c0 - hw0, y0 as f32, z0], [0.0, 1.0]),
+                    ];
+                    fb.draw_quad_textured(quad, cover_tex, repeat, cover_blend, [1.0, 1.0, 1.0, eff_cover_alpha]);
+                }
             };
-            let hw0 = cover_hw(w0);
-            let hw1 = cover_hw(w1);
-            // UMIGURI `J.wl.colors`: AirHold start-segment cover tapers alpha from `0.0` at the head edge.
-            if !is_slide && seg_idx == 0 {
-                let far_c = [1.0, 1.0, 1.0, eff_cover_alpha];
-                let near_c = [1.0, 1.0, 1.0, 0.0];
-                let quad = [
-                    Vertex::with_color([c1 - hw1, y1 as f32, z1], [0.0, 0.0], far_c),
-                    Vertex::with_color([c1 + hw1, y1 as f32, z1], [1.0, 0.0], far_c),
-                    Vertex::with_color([c0 + hw0, y0 as f32, z0], [1.0, 1.0], near_c),
-                    Vertex::with_color([c0 - hw0, y0 as f32, z0], [0.0, 1.0], near_c),
+
+            let draw_center = |fb: &mut Framebuffer| {
+                let cquad = [
+                    Vertex::new([c1 - line_hw, y1 as f32, z1], [0.0, 0.0]),
+                    Vertex::new([c1 + line_hw, y1 as f32, z1], [1.0, 0.0]),
+                    Vertex::new([c0 + line_hw, y0 as f32, z0], [1.0, 1.0]),
+                    Vertex::new([c0 - line_hw, y0 as f32, z0], [0.0, 1.0]),
                 ];
-                fb.draw_quad_textured(quad, cover_tex, repeat, cover_blend, [1.0; 4]);
+                fb.draw_quad_textured(cquad, center_tex, clamp, BlendMode::Alpha, [1.0, 1.0, 1.0, center_a]);
+            };
+
+            // CHUNITHM & UMIGURI AirSlide draw Cover then Center so the glowing center beam stays crisp on top;
+            // UMIGURI AirHold (`ue`) draws Center then Cover.
+            if is_slide || is_chu_line {
+                draw_cover(fb);
+                draw_center(fb);
             } else {
-                let quad = [
-                    Vertex::new([c1 - hw1, y1 as f32, z1], [0.0, 0.0]),
-                    Vertex::new([c1 + hw1, y1 as f32, z1], [1.0, 0.0]),
-                    Vertex::new([c0 + hw0, y0 as f32, z0], [1.0, 1.0]),
-                    Vertex::new([c0 - hw0, y0 as f32, z0], [0.0, 1.0]),
-                ];
-                fb.draw_quad_textured(quad, cover_tex, repeat, cover_blend, [1.0, 1.0, 1.0, eff_cover_alpha]);
+                draw_center(fb);
+                draw_cover(fb);
             }
-        };
-
-        let draw_center = |fb: &mut Framebuffer| {
-            let cquad = [
-                Vertex::new([c1 - line_hw, y1 as f32, z1], [0.0, 0.0]),
-                Vertex::new([c1 + line_hw, y1 as f32, z1], [1.0, 0.0]),
-                Vertex::new([c0 + line_hw, y0 as f32, z0], [1.0, 1.0]),
-                Vertex::new([c0 - line_hw, y0 as f32, z0], [0.0, 1.0]),
-            ];
-            fb.draw_quad_textured(cquad, center_tex, clamp, BlendMode::Alpha, [1.0, 1.0, 1.0, center_a]);
-        };
-
-        // CHUNITHM & UMIGURI AirSlide draw Cover then Center so the glowing center beam stays crisp on top;
-        // UMIGURI AirHold (`ue`) draws Center then Cover.
-        if is_slide || is_chu_line {
-            draw_cover(fb);
-            draw_center(fb);
-        } else {
-            draw_center(fb);
-            draw_cover(fb);
         }
     }
 }
@@ -2311,15 +2436,15 @@ fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 /// Computes camera-facing unit perpendicular `normalize(cross(seg_dir, view_dir))` for an
-/// Air-Crush trace ribbon (eye = `(0, 850, 850)`), preserving `(±1, 0, 0)` for Z-running traces
+/// Air-Crush trace ribbon from the active camera eye, preserving `(±1, 0, 0)` for Z-running traces
 /// while giving horizontal XY-plane strokes full perpendicular thickness.
 #[inline]
-fn air_trace_unit_perp(p0: [f32; 3], p1: [f32; 3]) -> [f32; 3] {
+fn air_trace_unit_perp(p0: [f32; 3], p1: [f32; 3], eye: [f32; 3]) -> [f32; 3] {
     let seg = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
     let view = [
-        f32::midpoint(p0[0], p1[0]),
-        f32::midpoint(p0[1], p1[1]) - 850.0,
-        f32::midpoint(p0[2], p1[2]) - 850.0,
+        f32::midpoint(p0[0], p1[0]) - eye[0],
+        f32::midpoint(p0[1], p1[1]) - eye[1],
+        f32::midpoint(p0[2], p1[2]) - eye[2],
     ];
     let cx = seg[1] * view[2] - seg[2] * view[1];
     let cy = seg[2] * view[0] - seg[0] * view[2];
@@ -2419,19 +2544,8 @@ fn paint_air_crush_trace(
             return;
         };
         let row: u8 = match color_idx {
-            1 => 15,
-            2 => 14,
-            3 => 13,
-            4 => 12,
-            5 => 11,
-            6 => 10,
-            7 => 9,
-            8 => 8,
-            9 => 7,
-            10 => 6,
-            11 => 5,
-            12 => 3,
-            13 => 0,
+            1..=13 => 16 - color_idx,
+            14 => 0,
             _ => 2,
         };
         (tex, (f32::from(row) + 0.5) / 16.0)
@@ -2443,68 +2557,83 @@ fn paint_air_crush_trace(
         };
         (&*assets.air_trace, v)
     };
-    let hw = if color_idx == 0 { 14.0_f32 } else { 7.0_f32 };
+    // `chusanApp.exe:0x00c415cd..0x00c41604` (`AirLadderLine`): half-width `1.96` (`DEF`) / `0.98`
+    // (colored) in cabinet units, scaled by `16.0` (`CHU_FIELD_Z_SPAN = 6400`), matching
+    // `ntt_airlad_line.dds` whose outer 25% on each side is transparent alpha padding.
+    let hw = if chu_pf.is_some() {
+        if color_idx == 0 { 31.36_f32 } else { 15.68_f32 }
+    } else if color_idx == 0 {
+        14.0_f32
+    } else {
+        7.0_f32
+    };
     let clip_hi = wall_pg;
 
     let air_min = if chu_pf.is_some() { CHU_PG_AIR_MIN } else { PG_AIR_MIN };
+    let (eye, _) = fb.active_camera_eye_target();
     let mut segs = std::mem::take(&mut fb.trace_segs_scratch);
     segs.clear();
     for seg in note.path.windows(2) {
         let a = seg[0];
         let b = seg[1];
-        let mut pg0 = chart.note_progress(a.timeline, a.note_speed, visual_time, a.time, hi_div);
-        let mut pg1 = chart.note_progress(b.timeline, b.note_speed, visual_time, b.time, hi_div);
-        if (pg0 < air_min && pg1 < air_min) || (pg0 > clip_hi && pg1 > clip_hi) {
-            continue;
+        let y_a = if chu_pf.is_some() { chu_air_height_to_y(a.height) } else { air_height_to_y(a.height) };
+        let y_b = if chu_pf.is_some() { chu_air_height_to_y(b.height) } else { air_height_to_y(b.height) };
+        let (pieces, count) = split_path_segment_at_judge(chart, a, b, y_a, y_b, visual_time, hi_div);
+        for piece in &pieces[..count] {
+            let mut pg0 = piece.pg0;
+            let mut pg1 = piece.pg1;
+            if (pg0 < air_min && pg1 < air_min) || (pg0 > clip_hi && pg1 > clip_hi) {
+                continue;
+            }
+            let mut l0 = piece.l0;
+            let mut w0 = piece.w0;
+            let mut y0 = piece.y0;
+            let mut l1 = piece.l1;
+            let mut w1 = piece.w1;
+            let mut y1 = piece.y1;
+            if pg0 < air_min && pg1 > air_min {
+                let t = (air_min - pg0) / (pg1 - pg0);
+                l0 += (l1 - l0) * t;
+                w0 += (w1 - w0) * t;
+                y0 += (y1 - y0) * t;
+                pg0 = air_min;
+            } else if pg1 < air_min && pg0 > air_min {
+                let t = (air_min - pg0) / (pg1 - pg0);
+                l1 = l0 + (l1 - l0) * t;
+                w1 = w0 + (w1 - w0) * t;
+                y1 = y0 + (y1 - y0) * t;
+                pg1 = air_min;
+            }
+            if pg1 > clip_hi && pg0 < clip_hi {
+                let t = (clip_hi - pg0) / (pg1 - pg0);
+                l1 = l0 + (l1 - l0) * t;
+                w1 = w0 + (w1 - w0) * t;
+                y1 = y0 + (y1 - y0) * t;
+                pg1 = clip_hi;
+            } else if pg0 > clip_hi && pg1 < clip_hi {
+                let t = (clip_hi - pg0) / (pg1 - pg0);
+                l0 += (l1 - l0) * t;
+                w0 += (w1 - w0) * t;
+                y0 += (y1 - y0) * t;
+                pg0 = clip_hi;
+            }
+            let p0 = [
+                lane_center_x(l0, w0) as f32,
+                y0 as f32,
+                if chu_pf.is_some() { (-pg0 * z_span) as f32 } else { (-pg0 * z_span + slant_j(y0)) as f32 },
+            ];
+            let p1 = [
+                lane_center_x(l1, w1) as f32,
+                y1 as f32,
+                if chu_pf.is_some() { (-pg1 * z_span) as f32 } else { (-pg1 * z_span + slant_j(y1)) as f32 },
+            ];
+            if dist_sq3(p0, p1) < 1e-4 {
+                continue;
+            }
+            let perp = air_trace_unit_perp(p0, p1, eye);
+            let off = [perp[0] * hw, perp[1] * hw, perp[2] * hw];
+            segs.push(TraceSeg { p0, p1, perp, off0: off, off1: off });
         }
-        let mut l0 = a.lane;
-        let mut w0 = a.width;
-        let mut y0 = air_height_to_y(a.height);
-        let mut l1 = b.lane;
-        let mut w1 = b.width;
-        let mut y1 = air_height_to_y(b.height);
-        if pg0 < air_min && pg1 > air_min {
-            let t = (air_min - pg0) / (pg1 - pg0);
-            l0 += (l1 - l0) * t;
-            w0 += (w1 - w0) * t;
-            y0 += (y1 - y0) * t;
-            pg0 = air_min;
-        } else if pg1 < air_min && pg0 > air_min {
-            let t = (air_min - pg0) / (pg1 - pg0);
-            l1 = l0 + (l1 - l0) * t;
-            w1 = w0 + (w1 - w0) * t;
-            y1 = y0 + (y1 - y0) * t;
-            pg1 = air_min;
-        }
-        if pg1 > clip_hi && pg0 < clip_hi {
-            let t = (clip_hi - pg0) / (pg1 - pg0);
-            l1 = l0 + (l1 - l0) * t;
-            w1 = w0 + (w1 - w0) * t;
-            y1 = y0 + (y1 - y0) * t;
-            pg1 = clip_hi;
-        } else if pg0 > clip_hi && pg1 < clip_hi {
-            let t = (clip_hi - pg0) / (pg1 - pg0);
-            l0 += (l1 - l0) * t;
-            w0 += (w1 - w0) * t;
-            y0 += (y1 - y0) * t;
-            pg0 = clip_hi;
-        }
-        let p0 = [
-            lane_center_x(l0, w0) as f32,
-            y0 as f32,
-            if chu_pf.is_some() { (-pg0 * z_span) as f32 } else { (-pg0 * z_span + slant_j(y0)) as f32 },
-        ];
-        let p1 = [
-            lane_center_x(l1, w1) as f32,
-            y1 as f32,
-            if chu_pf.is_some() { (-pg1 * z_span) as f32 } else { (-pg1 * z_span + slant_j(y1)) as f32 },
-        ];
-        if dist_sq3(p0, p1) < 1e-4 {
-            continue;
-        }
-        let perp = air_trace_unit_perp(p0, p1);
-        let off = [perp[0] * hw, perp[1] * hw, perp[2] * hw];
-        segs.push(TraceSeg { p0, p1, perp, off0: off, off1: off });
     }
     if segs.is_empty() {
         fb.trace_segs_scratch = segs;
@@ -2922,7 +3051,9 @@ fn paint_slide_sustain_fx(
     for &idx in visible {
         let note = &chart.notes[idx];
         let st = &engine.states[idx];
-        if !matches!(note.kind, PlayNoteKind::Slide | PlayNoteKind::Hold) || st.long_state != 1 {
+        // `NotesEffectTableRecord.bin` assigns `keep = 44` (`CHU_EF_Slide_Keep_v10.afb`) only to
+        // Slide / SlideChain / SlideEnd; Hold / HoldEnd have `keep = 0` (no sustain keep VFX).
+        if note.kind != PlayNoteKind::Slide || st.long_state != 1 {
             continue;
         }
         let Some((lane, width, _)) = note.sample_path_at(visual_time) else { continue };
@@ -2931,29 +3062,19 @@ fn paint_slide_sustain_fx(
         if is_chu {
             if let Some(sc) = chu_vfx.and_then(|v| v.hold_keep.as_ref()) {
                 const KEEP_CYCLE_SEC: f32 = 40.0 / 60.0;
-                let tint = if note.kind == PlayNoteKind::Slide {
-                    [1.0, 1.0, 1.0, 0.85]
-                } else {
-                    [1.0, 0.85, 0.45, 0.65]
-                };
-                for phase in [0.0_f32, KEEP_CYCLE_SEC * 0.5] {
-                    let t = (engine.anim_time as f32 + phase).rem_euclid(KEEP_CYCLE_SEC);
-                    crate::acroarts::paint_vfx_instance_tagged(
-                        fb,
-                        sc,
-                        [cx, 4.0, 0.0],
-                        [16.0, 16.0, 16.0],
-                        t,
-                        tint,
-                        true,
-                        None,
-                        None,
-                    );
-                }
+                let t = (engine.anim_time as f32).rem_euclid(KEEP_CYCLE_SEC);
+                crate::acroarts::paint_vfx_instance_tagged(
+                    fb,
+                    sc,
+                    [cx, 4.0, 0.0],
+                    [16.0, 16.0, 16.0],
+                    t,
+                    [1.0, 1.0, 1.0, 0.85],
+                    true,
+                    None,
+                    None,
+                );
             }
-            continue;
-        }
-        if note.kind != PlayNoteKind::Slide {
             continue;
         }
 
@@ -5042,6 +5163,25 @@ pub(crate) fn paint_centered_text(
     let _ = shaped.paint(origin, px(font_size * 1.2), gpui::TextAlign::Left, None, window, cx);
 }
 
+pub(crate) fn paint_right_text(
+    text_cache: &mut HudTextCache,
+    window: &mut Window,
+    cx: &mut App,
+    right_top: Point<Pixels>,
+    text: &str,
+    font_size: f32,
+    color: Hsla,
+    weight: FontWeight,
+) {
+    let key = hud_text_key(text, font_size, color, weight);
+    let shaped = text_cache.get_or_shape(key, || {
+        let run = TextRun { len: text.len(), font: ui_font(weight), color, background_color: None, underline: None, strikethrough: None };
+        window.text_system().shape_line(SharedString::from(text.to_owned()), px(font_size), &[run], None)
+    });
+    let origin = point(right_top.x - shaped.width, right_top.y);
+    let _ = shaped.paint(origin, px(font_size * 1.2), gpui::TextAlign::Left, None, window, cx);
+}
+
 #[cfg(test)]
 mod tests {
     use margrete_model::{Chart, LongAttr, Note, NoteKind, Tick};
@@ -5096,25 +5236,26 @@ mod tests {
     #[test]
     fn air_trace_mitered_joints_are_seamless_and_clamped() {
         let hw = 14.0_f32;
+        let eye = [0.0, 850.0, 850.0];
         // Standard Z-running trace: perpendicular stays purely along world X.
-        let p_z = air_trace_unit_perp([0.0, 233.0, -500.0], [0.0, 233.0, -1500.0]);
+        let p_z = air_trace_unit_perp([0.0, 233.0, -500.0], [0.0, 233.0, -1500.0], eye);
         assert!((p_z[0].abs() - 1.0).abs() < 1e-3);
         assert!(p_z[1].abs() < 1e-3 && p_z[2].abs() < 1e-3);
 
         // Horizontal XY-plane bar: perpendicular is in YZ instead of collapsing along X.
-        let p_h = air_trace_unit_perp([-256.0, 291.25, -1000.0], [256.0, 291.25, -1000.0]);
+        let p_h = air_trace_unit_perp([-256.0, 291.25, -1000.0], [256.0, 291.25, -1000.0], eye);
         assert!(p_h[0].abs() < 1e-3);
         assert!(p_h[1].abs() > 0.85);
 
         // Degenerate zero-length segment falls back cleanly to `[1, 0, 0]`.
-        assert_eq!(air_trace_unit_perp([0.0, 200.0, -500.0], [0.0, 200.0, -500.0]), [1.0, 0.0, 0.0]);
+        assert_eq!(air_trace_unit_perp([0.0, 200.0, -500.0], [0.0, 200.0, -500.0], eye), [1.0, 0.0, 0.0]);
 
         // Seamless 90-degree corner: shared vertex offsets match bit-for-bit and stay <= 2*hw.
         let a0 = [-100.0, 200.0, -1000.0];
         let corner = [100.0, 200.0, -1000.0];
         let b1 = [100.0, 380.0, -1000.0];
-        let pa = air_trace_unit_perp(a0, corner);
-        let pb = air_trace_unit_perp(corner, b1);
+        let pa = air_trace_unit_perp(a0, corner, eye);
+        let pb = air_trace_unit_perp(corner, b1, eye);
         let mut segs = vec![
             TraceSeg { p0: a0, p1: corner, perp: pa, off0: [pa[0] * hw, pa[1] * hw, pa[2] * hw], off1: [pa[0] * hw, pa[1] * hw, pa[2] * hw] },
             TraceSeg { p0: corner, p1: b1, perp: pb, off0: [pb[0] * hw, pb[1] * hw, pb[2] * hw], off1: [pb[0] * hw, pb[1] * hw, pb[2] * hw] },
@@ -5125,5 +5266,97 @@ mod tests {
         assert_eq!(segs[0].off1, segs[1].off0, "shared corner vertices must match identically");
         let miter_len = dot3(segs[0].off1, segs[0].off1).sqrt();
         assert!(miter_len >= hw && miter_len <= 2.0 * hw + 1e-3, "miter length {miter_len} out of bounds");
+    }
+
+    #[test]
+    fn split_path_segment_splits_at_judge_plane_under_sfl() {
+        let mut chart = Chart::new_default();
+        chart.events.scroll_speeds.push(margrete_model::ScrollSpeedChange {
+            id: margrete_model::ObjectId::new(),
+            tick: Tick(0),
+            timeline: 0,
+            speed: 0.05,
+        });
+        let compiled = CompiledChart::compile(&chart, false, true);
+        let a = PathNode {
+            tick: 0,
+            time: 1.0,
+            lane: 2.0,
+            width: 2.0,
+            height: 80,
+            timeline: 0,
+            note_speed: 1.0,
+            is_action_or_relay: false,
+            is_end: false,
+            hidden_tail: false,
+            has_air_child: false,
+        };
+        let b = PathNode {
+            tick: 1920,
+            time: 3.0,
+            lane: 10.0,
+            width: 2.0,
+            height: 240,
+            timeline: 0,
+            note_speed: 1.0,
+            is_action_or_relay: false,
+            is_end: true,
+            hidden_tail: false,
+            has_air_child: false,
+        };
+        // At visual_time = 2.0 (exact midpoint in time), past scrolls at 1.0x (`pg_a = -1.0`)
+        // while future scrolls at 0.05x (`pg_b = +0.05`). Splitting at `t = visual_time` must
+        // put the midpoint at `pg = 0.0`, `lane = 6.0`, `y = midpoint(y_a, y_b)`.
+        let y_a = chu_air_height_to_y(a.height);
+        let y_b = chu_air_height_to_y(b.height);
+        let (pieces, count) = split_path_segment_at_judge(&compiled, a, b, y_a, y_b, 2.0, 1.0);
+        assert_eq!(count, 2);
+        assert!((pieces[0].pg0 - (-1.0)).abs() < 1e-6);
+        assert!((pieces[0].pg1 - 0.0).abs() < 1e-9);
+        assert!((pieces[0].l1 - 6.0).abs() < 1e-6);
+        assert!((pieces[0].y1 - f64::midpoint(y_a, y_b)).abs() < 1e-6);
+        assert!(pieces[0].starts_at_a);
+
+        assert!((pieces[1].pg0 - 0.0).abs() < 1e-9);
+        assert!((pieces[1].pg1 - 0.05).abs() < 1e-6);
+        assert!((pieces[1].l0 - 6.0).abs() < 1e-6);
+        assert!((pieces[1].y0 - f64::midpoint(y_a, y_b)).abs() < 1e-6);
+        assert!(!pieces[1].starts_at_a);
+    }
+
+    #[test]
+    fn air_line_visibility_ignores_standalone_air_up_down() {
+        let chart = Chart::new_default();
+        let compiled = CompiledChart::compile(&chart, false, true);
+        let mut engine = GameEngine::new(&compiled);
+        let make_flash = |kind: HitEffectKind| crate::engine::HitFlash {
+            lane_center: 8.0,
+            width: 4.0,
+            height: 80,
+            color: 0xFF_00FF00,
+            judgment: crate::engine::Judgment::JusticeCritical,
+            is_air: true,
+            kind,
+            age: 0.02,
+        };
+
+        // Standalone AirUp and AirDown must NOT activate the air judge line.
+        engine.flashes = vec![make_flash(HitEffectKind::AirUp), make_flash(HitEffectKind::AirDown)];
+        assert_eq!(air_line_visibility(&engine), 0.0);
+
+        // AirAction / AirHoldEnd / AirCrush flashes and active air_hold_active DO show it.
+        for kind in [
+            HitEffectKind::AirAction,
+            HitEffectKind::AirActionEnd,
+            HitEffectKind::AirHoldEnd,
+            HitEffectKind::AirCrush,
+        ] {
+            engine.flashes = vec![make_flash(kind)];
+            assert!(air_line_visibility(&engine) > 0.9, "expected visible air line for {kind:?}");
+        }
+        engine.flashes.clear();
+        engine.air_hold_active = true;
+        engine.air_line_alpha = 1.0;
+        assert_eq!(air_line_visibility(&engine), 1.0);
     }
 }

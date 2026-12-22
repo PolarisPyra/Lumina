@@ -77,9 +77,11 @@ mod property_dialog;
 mod script_dialog;
 mod snap_dialog;
 mod split_view;
+mod srd_preview_dialog;
 mod titlebar;
 mod toolbar;
 mod value_dialog;
+pub(crate) mod video_export;
 
 /// The end of the window title (`FUN_1400e89a0`).
 const APP_TITLE: &str = "Lumina";
@@ -505,15 +507,13 @@ impl ImportFormat {
 enum Command {
     New,
     Open,
-    /// File > Chart Browser...: browse and play all CHUNITHM game charts.
-    ChartBrowser,
     Import,
     /// File > Import > <format>: imports a specific chart format with its extensions.
     ImportFormat(ImportFormat),
     /// File > Export as CHUNITHM (.c2s)...
     ExportC2s,
-    /// File > Export Gameplay Clip (.mp4 / .gif)...
-    ExportClip,
+    /// File > Export Chart as Video...
+    ExportChartVideo,
     /// File > Import Music...: chooses an audio file, applies its path to Chart Property and
     /// fills metadata from MusicBrainz Picard / audio tags.
     ImportMusic,
@@ -523,6 +523,8 @@ enum Command {
     ChartProperty,
     /// Tools > Preference (32904): opens the General / Play preferences dialog.
     Preferences,
+    /// Tools > SurfRide (.srd) Previewer...: browse and preview all CHUNITHM `.srd` animations.
+    SrdPreviewer,
     /// `F3` (33033): toggles the native embedded UMIGURI Play pane.
     ToggleUmiguriPlay,
     /// File > Export (`F5`, 32783) or Export As... (32901): writes the chart as `.ugc`.
@@ -1040,6 +1042,15 @@ pub struct Shell {
     update: titlebar::Update,
     /// The release channel the updater follows, which Preferences > Updates picks.
     update_channel: crate::update::Channel,
+    /// Active background chart-to-video export, shown as a progress bar in the status bar.
+    video_export: Option<ActiveVideoExport>,
+}
+
+/// Active background video export handle owned by [`Shell`].
+#[derive(Debug)]
+struct ActiveVideoExport {
+    progress: video_export::VideoExportProgress,
+    _poll: Task<()>,
 }
 
 impl Shell {
@@ -1213,6 +1224,7 @@ impl Shell {
             ipc_guard,
             update: titlebar::Update::default(),
             update_channel: crate::update::channel(),
+            video_export: None,
         };
         if let Some(error) = settings_error {
             shell.message = format!("Cannot read the preferences in {}: {error}", shell.settings_dir.display()).into();
@@ -1609,69 +1621,96 @@ impl Shell {
         .detach();
     }
 
-    fn choose_and_export_clip(window: &Window, cx: &Context<Self>) {
-        let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let chosen = cx.prompt_for_new_path(&dir, Some("gameplay_clip.mp4"));
+    fn cancel_video_export(&mut self, cx: &mut Context<Self>) {
+        if let Some(active) = &self.video_export {
+            active.progress.request_cancel();
+            cx.notify();
+        }
+    }
+
+    fn choose_and_export_video(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.video_export.is_some() {
+            return;
+        }
+        let dir = self
+            .path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let suggested = video_export::suggested_export_filename(self.path.as_deref(), &self.chart.meta.title);
+        let chosen = cx.prompt_for_new_path(&dir, Some(&suggested));
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(path))) = chosen.await else { return };
-            let Ok(job) = this.update_in(cx, |this, window, cx| {
-                use crate::design::{Tone, toast};
-                let (start_tick, end_tick) = match (this.loop_a, this.loop_b) {
-                    (Some(a), Some(b)) if a < b => (a.max(0), b.max(0)),
-                    _ => {
-                        let s = this.cursor.max(0);
-                        let start_secs = this.chart.events.seconds_at(Tick(s));
-                        let end_t = this.chart.events.tick_at_seconds(start_secs + 10.0).0;
-                        (s, end_t.max(s + 480))
-                    }
+            let path = match chosen.await {
+                Ok(Ok(Some(path))) => video_export::ensure_mp4_extension(path),
+                Ok(Ok(None)) | Err(_) => return,
+                Ok(Err(err)) => {
+                    let _ = this.update_in(cx, |_, window, cx| {
+                        use crate::design::{Tone, toast};
+                        toast(
+                            window,
+                            cx,
+                            Tone::Error,
+                            i18n::ui("Video export failed", "動画の書き出しに失敗しました"),
+                            Some(err.to_string().into()),
+                        );
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let Ok(Some((params, progress))) = this.update_in(cx, |this, _, cx| {
+                if this.video_export.is_some() {
+                    return None;
+                }
+                let progress = video_export::VideoExportProgress::new();
+                let poll = Self::every(Duration::from_millis(100), cx, |_, cx| cx.notify());
+                this.video_export = Some(ActiveVideoExport { progress: progress.clone(), _poll: poll });
+                let params = video_export::ExportParams {
+                    chart: (*this.chart).clone(),
+                    chart_path: this.path.clone(),
+                    umiguri: this.settings.umiguri.clone(),
+                    fixed_judge: this.settings.force_fixed_judgment,
+                    music_path: this.music_path(),
+                    volumes: playback::volumes(&this.settings),
+                    out_path: path.clone(),
+                    max_duration_secs: None,
                 };
-                let start_secs = this.chart.events.seconds_at(Tick(start_tick));
-                let end_secs = this.chart.events.seconds_at(Tick(end_tick)).max(start_secs + 1.0);
-                let chart = (*this.chart).clone();
-                let u_settings = this.settings.umiguri.clone();
-                let fixed_judge = this.settings.force_fixed_judgment;
-                let music = this.music_path();
-                toast(
-                    window,
-                    cx,
-                    Tone::Info,
-                    i18n::ui("Rendering gameplay clip...", "プレイ動画を書き出し中..."),
-                    Some(format!("{start_secs:.1}s → {end_secs:.1}s").into()),
-                );
-                (chart, u_settings, fixed_judge, start_secs, end_secs, music)
+                cx.notify();
+                Some((params, progress))
             }) else {
                 return;
             };
-            let out_path = path.clone();
+
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    render_gameplay_clip(
-                        &job.0,
-                        &job.1,
-                        job.2,
-                        job.3,
-                        job.4,
-                        job.5.as_deref(),
-                        &out_path,
-                    )
-                })
+                .spawn(async move { video_export::export_chart_video(&params, &progress) })
                 .await;
-            this.update_in(cx, |_, window, cx| {
+
+            this.update_in(cx, |this, window, cx| {
                 use crate::design::{Tone, toast};
+                this.video_export = None;
                 match result {
                     Ok(()) => toast(
                         window,
                         cx,
                         Tone::Success,
-                        i18n::ui("Gameplay clip exported", "プレイ動画を書き出しました"),
+                        i18n::ui("Chart exported as video", "譜面を動画として書き出しました"),
                         Some(path.display().to_string().into()),
                     ),
-                    Err(err) => toast(
+                    Err(video_export::ExportError::Cancelled) => toast(
+                        window,
+                        cx,
+                        Tone::Info,
+                        i18n::ui("Video export cancelled", "動画の書き出しをキャンセルしました"),
+                        None,
+                    ),
+                    Err(video_export::ExportError::Failed(err)) => toast(
                         window,
                         cx,
                         Tone::Error,
-                        i18n::ui("Clip export failed", "動画の書き出しに失敗しました"),
+                        i18n::ui("Video export failed", "動画の書き出しに失敗しました"),
                         Some(err.into()),
                     ),
                 }
@@ -1896,15 +1935,15 @@ impl Shell {
     fn is_window_command(command: Command) -> bool {
         match command {
             Command::Open
-            | Command::ChartBrowser
             | Command::ImportFormat(_)
             | Command::ExportC2s
-            | Command::ExportClip
+            | Command::ExportChartVideo
             | Command::OpenRecent(_)
             | Command::ChooseLanguage(_)
             | Command::Quit
             | Command::About
             | Command::Preferences
+            | Command::SrdPreviewer
             | Command::ToggleStatusBar
             | Command::ResetLayout
             | Command::ToggleToolbar(_)
@@ -1932,11 +1971,10 @@ impl Shell {
                 this.show(new_chart(&this.settings.default_notes_designer), None);
             }),
             Command::Open => Self::choose_and_load(true, window, cx),
-            Command::ChartBrowser => self.open_chart_browser(window, cx),
             Command::Import => Self::choose_and_load(false, window, cx),
             Command::ImportFormat(format) => Self::choose_and_import_format(format, window, cx),
             Command::ExportC2s => Self::choose_and_export_c2s(window, cx),
-            Command::ExportClip => Self::choose_and_export_clip(window, cx),
+            Command::ExportChartVideo => self.choose_and_export_video(window, cx),
             Command::ImportMusic => Self::choose_and_import_music(window, cx),
             Command::OpenRecent(index) => self.open_recent(index, window, cx),
             Command::ChooseLanguage(index) => self.choose_language(index, window, cx),
@@ -1944,6 +1982,7 @@ impl Shell {
             Command::SaveAs => cx.spawn_in(window, async |this, cx| Self::save(this, cx, None).await).detach(),
             Command::ChartProperty => self.open_chart_property(window, cx),
             Command::Preferences => self.open_preference_dialog(false, window, cx),
+            Command::SrdPreviewer => self.open_srd_preview_dialog(window, cx),
             Command::ToggleUmiguriPlay => {
                 self.panes.toggle(panes::PaneKind::Umiguri);
                 if self.panes.is_shown(panes::PaneKind::Umiguri) {
@@ -2363,6 +2402,16 @@ impl Shell {
             return;
         }
         let typing = window.is_text_input_focused();
+        if !typing
+            && event.keystroke.key == "o"
+            && event.keystroke.modifiers.control
+            && event.keystroke.modifiers.shift
+            && !event.keystroke.modifiers.alt
+        {
+            self.open_chart_browser(window, cx);
+            cx.stop_propagation();
+            return;
+        }
         // `F8` shows/hides the UMIGURI quick-controls strip while the 3D view is open.
         if !typing
             && event.keystroke.key == "f8"
@@ -5165,29 +5214,24 @@ impl Shell {
         };
         let hud =
             active.then(|| self.render_preset_placer_hud(cx).or_else(|| self.render_curved_slide_hud(cx))).flatten();
-        let view_div = div()
-            .min_h_0()
-            .overflow_hidden()
+        let canvas_pane = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .relative()
-            .bg(crate::palette::colorref(crate::palette::BACKGROUND, 1.0))
+            .overflow_hidden()
             .cursor(style)
-            .child(
-                div().relative().size_full().overflow_hidden().child(view.size_full()).children(icons).children(hud),
-            );
-        if active {
-            view_div
-                .on_scroll(cx.listener(Self::on_wheel))
+            .child(view.size_full())
+            .children(icons)
+            .children(hud);
+        let canvas_pane = if active {
+            canvas_pane
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::on_view_down))
                 .on_mouse_up(MouseButton::Right, cx.listener(Self::on_view_right_up))
         } else {
             // A press in a view activates it and goes on to it (`MA_ACTIVATE`). Windows gives the
             // wheel to the window under the pointer, which stays inactive.
-            view_div
-                .on_scroll(cx.listener(|this, event, window, cx| {
-                    this.swap_panes();
-                    this.on_wheel(event, window, cx);
-                    this.swap_panes();
-                }))
+            canvas_pane
                 .on_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     this.swap_panes();
                     if event.button == MouseButton::Left {
@@ -5196,6 +5240,50 @@ impl Shell {
                     cx.notify();
                 }))
                 .on_mouse_up(MouseButton::Right, cx.listener(Self::on_view_right_up))
+        };
+        let pane_cursor = inactive.map_or(self.cursor, |pane| pane.cursor);
+        let scroll_range = self.scroll_range(pane_cursor);
+        let furthest = scrollbar::furthest(scroll_range, &layout).max(scroll).max(1);
+        let scrollbar_id = if active { "timeline-scrollbar-active" } else { "timeline-scrollbar-inactive" };
+        let shell_weak = cx.entity().downgrade();
+        let timeline_bar = crate::scroll_frame::TimelineScrollbar::new(
+            scrollbar_id,
+            0.0,
+            f64::from(furthest),
+            f64::from(layout.span.max(1)),
+            f64::from(scroll),
+            move |target, _, cx| {
+                let tick = target.round() as i32;
+                let _ = shell_weak.update(cx, |this, cx| {
+                    if active {
+                        this.scroll_to(tick);
+                    } else if this.split.is_some() {
+                        this.swap_panes();
+                        this.scroll_to(tick);
+                        this.swap_panes();
+                    }
+                    cx.notify();
+                });
+            },
+        )
+        .marker(f64::from(options.cursor));
+        let view_div = div()
+            .min_h_0()
+            .overflow_hidden()
+            .relative()
+            .flex()
+            .flex_row()
+            .bg(crate::palette::colorref(crate::palette::BACKGROUND, 1.0))
+            .child(canvas_pane)
+            .child(timeline_bar);
+        if active {
+            view_div.on_scroll(cx.listener(Self::on_wheel))
+        } else {
+            view_div.on_scroll(cx.listener(|this, event, window, cx| {
+                this.swap_panes();
+                this.on_wheel(event, window, cx);
+                this.swap_panes();
+            }))
         }
     }
 
@@ -6361,113 +6449,6 @@ fn open_new_window(window: &Window, cx: &App) {
         Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
         Err(error) => eprintln!("Cannot start a new window: {error}"),
     }
-}
-
-fn render_gameplay_clip(
-    chart: &Chart,
-    settings: &umiguri::UmiguriSettings,
-    fixed_judge: bool,
-    start_secs: f64,
-    end_secs: f64,
-    music_path: Option<&Path>,
-    out_path: &Path,
-) -> Result<(), String> {
-    use std::io::Write as _;
-    use std::process::{Command as ProcessCommand, Stdio};
-
-    let is_gif = out_path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"));
-    let (width, height, fps) = if is_gif { (960_u32, 540_u32, 30_u32) } else { (1280_u32, 720_u32, 60_u32) };
-    let duration = (end_secs - start_secs).clamp(0.5, 180.0);
-    let total_frames = ((duration * f64::from(fps)).ceil() as usize).max(1);
-    let dt = 1.0 / f64::from(fps);
-
-    let compiled = umiguri::CompiledChart::compile(chart, settings.mirror, fixed_judge);
-    let mut engine = umiguri::GameEngine::new(&compiled);
-    engine.seek(&compiled, start_secs);
-    let input = umiguri::InputState::default();
-    let meta = umiguri::ChartMeta {
-        title: if chart.meta.title.is_empty() { "Untitled".into() } else { chart.meta.title.clone() },
-        artist: chart.meta.artist.clone(),
-        difficulty: chart.meta.difficulty,
-        level: chart.meta.play_level.clone(),
-        we_attribute: chart.meta.we_attribute.clone(),
-    };
-
-    let mut fb = umiguri::raster::Framebuffer::new(width, height);
-    if let Some(jacket_path) = (!chart.meta.jacket.is_empty()).then(|| Path::new(&chart.meta.jacket))
-        && jacket_path.is_file()
-        && let Some(tex) = panes::decode_jacket_texture(jacket_path)
-    {
-        fb.set_jacket(Some(tex), 1);
-    }
-
-    let mut cmd = ProcessCommand::new("ffmpeg");
-    cmd.args([
-        "-y",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgba",
-        "-s",
-        &format!("{width}x{height}"),
-        "-r",
-        &fps.to_string(),
-        "-i",
-        "pipe:0",
-    ]);
-    let has_audio = !is_gif && music_path.is_some_and(Path::is_file);
-    if has_audio && let Some(audio) = music_path {
-        cmd.args([
-            "-ss",
-            &format!("{start_secs:.3}"),
-            "-t",
-            &format!("{duration:.3}"),
-            "-i",
-            &audio.to_string_lossy(),
-        ]);
-    }
-    if is_gif {
-        cmd.args([
-            "-vf",
-            "split[s0][s1];[s0]palettegen=max_colors=128[p];[s1][p]paletteuse=dither=bayer",
-            "-loop",
-            "0",
-        ]);
-    } else {
-        cmd.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p"]);
-        if has_audio {
-            cmd.args(["-c:a", "aac", "-b:a", "192k", "-shortest"]);
-        }
-    }
-    cmd.arg(out_path);
-    cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
-
-    let mut child = cmd.spawn().map_err(|err| format!("Failed to launch ffmpeg: {err}"))?;
-    let mut stdin = child.stdin.take().ok_or_else(|| "Failed to open ffmpeg stdin".to_owned())?;
-
-    let mut rgba = vec![0_u8; (width * height * 4) as usize];
-    let mut zbuf = vec![0.0_f32; (width * height) as usize];
-    let mut tex_cache = Vec::new();
-
-    for frame_idx in 0..total_frames {
-        let t = start_secs + (frame_idx as f64) * dt;
-        let _ = engine.update(&compiled, t, dt, &input, settings, true);
-        let text_slots = umiguri::render::render_3d_scene_with_text(&mut fb, &compiled, &meta, &engine, &input, settings);
-        let mesh = fb.finish_frame();
-        umiguri::raster::rasterize_mesh_rgba(&mesh, width, height, &mut rgba, &mut zbuf, &mut tex_cache);
-        umiguri::raster::apply_bloom_rgba(&mut rgba, width, height, 0.22);
-        umiguri::raster::draw_text_slots_rgba(&mut rgba, width, height, &text_slots);
-        stdin.write_all(&rgba).map_err(|err| format!("ffmpeg write failed at frame {frame_idx}: {err}"))?;
-    }
-    drop(stdin);
-
-    let output = child.wait_with_output().map_err(|err| format!("ffmpeg wait failed: {err}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let tail = stderr.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
-        return Err(format!("ffmpeg exited with {}: {tail}", output.status));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

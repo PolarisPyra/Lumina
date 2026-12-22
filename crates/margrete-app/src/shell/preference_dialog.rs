@@ -296,11 +296,21 @@ fn build_chara_options(catalog: Option<&ChunithmCatalog>, filter: &str, current:
     out
 }
 
-fn build_skill_options(catalog: Option<&ChunithmCatalog>) -> Vec<CatalogOption> {
-    if let Some(cat) = catalog {
-        return cat.skills.iter().map(|s| CatalogOption::new(s.id.clone(), s.name.clone())).collect();
+fn build_skill_options(catalog: Option<&ChunithmCatalog>, filter: &str, current: &str) -> Vec<CatalogOption> {
+    let Some(cat) = catalog else {
+        return vec![CatalogOption::new("skill000000", "スキルなし")];
+    };
+    let resolved_id = cat.find_skill(current).map_or(current, |s| s.id.as_str());
+    let mut out = Vec::new();
+    for s in &cat.skills {
+        if s.id == resolved_id || matches_catalog_filter(filter, &s.id, &s.name) {
+            out.push(CatalogOption::new(s.id.clone(), s.name.clone()));
+        }
     }
-    vec![CatalogOption::new("none", "None")]
+    if out.is_empty() {
+        out.push(CatalogOption::new("skill000000", "スキルなし"));
+    }
+    out
 }
 
 fn select_index_for(options: &[CatalogOption], current: &str) -> Option<usize> {
@@ -654,9 +664,12 @@ impl PreferenceDialog {
             window,
             cx,
         );
+        let resolved_skill_id = cat_ref
+            .and_then(|c| c.find_skill(&settings.umiguri.skill_id))
+            .map_or(settings.umiguri.skill_id.as_str(), |s| s.id.as_str());
         let skill_select = make_catalog_select(
-            build_skill_options(cat_ref),
-            &settings.umiguri.skill_id,
+            build_skill_options(cat_ref, "", resolved_skill_id),
+            resolved_skill_id,
             |s, id| s.skill_id = id,
             &mut subscriptions,
             window,
@@ -745,7 +758,15 @@ impl PreferenceDialog {
             cx,
         );
         update_select(&self.chara_select, build_chara_options(cat, &filter, &u.character_id), &u.character_id, cx);
-        update_select(&self.skill_select, build_skill_options(cat), &u.skill_id, cx);
+        let resolved_skill_id = cat
+            .and_then(|c| c.find_skill(&u.skill_id))
+            .map_or(u.skill_id.as_str(), |s| s.id.as_str());
+        update_select(
+            &self.skill_select,
+            build_skill_options(cat, &filter, resolved_skill_id),
+            resolved_skill_id,
+            cx,
+        );
         cx.notify();
     }
 
@@ -1156,12 +1177,13 @@ impl PreferenceDialog {
 
         let catalog_status: SharedString = match self.catalog.as_deref() {
             Some(cat) => format!(
-                "Loaded: {} stages, {} frames, {} nameplates, {} trophies, {} characters",
+                "Loaded: {} stages, {} frames, {} nameplates, {} trophies, {} characters, {} skills",
                 cat.stages.len(),
                 cat.frames.len(),
                 cat.nameplates.len(),
                 cat.trophies.len(),
                 cat.characters.len(),
+                cat.skills.len(),
             )
             .into(),
             None => "Point to a local CHUNITHM folder (containing App/data).".into(),
@@ -1198,7 +1220,15 @@ impl PreferenceDialog {
                 .child(Self::catalog_row("umi-scene-trophy1", "Trophy (Primary):", &self.trophy1_select, cx))
                 .child(Self::catalog_row("umi-scene-trophy2", "Trophy (Secondary):", &self.trophy2_select, cx))
                 .child(Self::catalog_row("umi-scene-chara", "Character:", &self.chara_select, cx))
-                .child(Self::catalog_row("umi-scene-skill", "Skill Emblem:", &self.skill_select, cx))
+                .child(Self::catalog_row("umi-scene-skill", "Skill:", &self.skill_select, cx))
+                .child(Self::switch_row(
+                    "umi-scene-skip-entry",
+                    u.skip_entry_anim,
+                    "Skip Entry Animation",
+                    Some("Skip the pre-chart skill cut-in and ARE YOU READY? intro and start immediately."),
+                    |this| this.draft.umiguri.skip_entry_anim = !this.draft.umiguri.skip_entry_anim,
+                    cx,
+                ))
                 .child(Self::switch_row(
                     "umi-scene-vfx",
                     u.acro_vfx_enabled,

@@ -187,14 +187,17 @@ impl CompiledChart {
 
         let rules = Rules::for_chart(chart, force_fixed_judgment);
         let easy_tap = matches!(chart.meta.difficulty, Difficulty::Basic | Difficulty::Advanced);
+        let mut sorted_note_speeds: Vec<(Tick, usize, f64)> = chart
+            .events
+            .note_speeds
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.tick, i, s.speed))
+            .collect();
+        sorted_note_speeds.sort_by_key(|&(t, i, _)| (t, i));
         let note_speed_at = |_timeline: i32, tick: Tick| -> f64 {
-            chart
-                .events
-                .note_speeds
-                .iter()
-                .rev()
-                .find(|s| s.tick == tick)
-                .map_or(1.0, |s| s.speed)
+            let idx = sorted_note_speeds.partition_point(|&(t, _, _)| t <= tick);
+            if idx == 0 { 1.0 } else { sorted_note_speeds[idx - 1].2 }
         };
 
         let mut notes = Vec::new();
@@ -542,6 +545,9 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
                 ticks: Vec::new(),
                 end_time: time,
             });
+            for child in &note.children {
+                compile_note_tree(chart, child, Some(NoteKind::Damage), mirror, rules, note_speed_at, next_id, out);
+            }
         }
         NoteKind::Air => {
             let down = matches!(note.direction, Direction::Down | Direction::DownLeft | Direction::DownRight);
@@ -1144,5 +1150,28 @@ mod tests {
         let mid = note.path[note.path.len() / 2];
         assert!(mid.height > 90 && mid.height <= 120, "unexpected midpoint height {}", mid.height);
         assert!(note.ticks.iter().any(|t| t.kind == LongTickKind::AirActionEnd));
+    }
+
+    #[test]
+    fn damage_notes_compile_attached_air_and_air_slide_children() {
+        let mut mine = Note::new(NoteKind::Damage, LongAttr::None, Tick(480), -16, 4);
+        let mut air = Note::new(NoteKind::Air, LongAttr::None, Tick(480), -16, 4);
+        air.direction = Direction::DownRight;
+        let mut slide = Note::new(NoteKind::AirSlide, LongAttr::Begin, Tick(480), -16, 4);
+        slide.height = 80;
+        let mut end = Note::new(NoteKind::AirSlide, LongAttr::EndNoAction, Tick(960), -12, 4);
+        end.height = 80;
+        slide.children.push(end);
+        air.children.push(slide);
+        mine.children.push(air);
+
+        let mut chart = Chart { notes: vec![mine], ..Chart::default() };
+        chart.meta.extended_field = true;
+        let compiled = CompiledChart::compile(&chart, false, true);
+        assert_eq!(compiled.notes.len(), 3, "Damage + Air + AirSlide must all compile");
+        assert!(matches!(compiled.notes[0].kind, PlayNoteKind::Damage));
+        assert_eq!(compiled.notes[0].lane, -16);
+        assert!(matches!(compiled.notes[1].kind, PlayNoteKind::Air { dir: Direction::DownRight, .. }));
+        assert!(matches!(compiled.notes[2].kind, PlayNoteKind::AirSlide { .. }));
     }
 }

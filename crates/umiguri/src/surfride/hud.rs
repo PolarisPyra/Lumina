@@ -17,14 +17,15 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::dds::Texture;
 use crate::raster::{Framebuffer, GpuTexture};
 
 use super::model::SrdProject;
 use super::player::{
-    NumberOverride, SurfRideOverrides, SurfRideTextSlot, SurfRideTextureResolver, TextureOverride, render_layer,
+    MaskedCropKey, NumberOverride, SurfRideOverrides, SurfRideTextSlot, SurfRideTextureResolver,
+    TextureOverride, bake_masked_crop, render_layer, render_layer_with_overlay,
 };
 
 /// Live gameplay state fed into [`ChunithmSurfRideHud::render`] each frame.
@@ -66,8 +67,16 @@ pub struct ChunithmHudState<'a> {
     pub trophy_rare_type: u32,
     /// Optional `DIS_skill` crop index inside `CHU_UI_SkillData_00.dds` (e.g. `0..=16`).
     pub skill_crop_idx: Option<i32>,
-    /// Equipped skill display name for the result screen skill card.
+    /// Equipped skill display name for the cut-in and result screen skill card.
     pub skill_name: &'a str,
+    /// Raw CHUNITHM skill description (supports `$c[RRGGBBAA]...$c` color spans and `$n` line breaks).
+    pub skill_detail: &'a str,
+    /// `PAT_version` crop index (`0..=6`; `0` hides the version corner badge).
+    pub skill_version: i32,
+    /// Whether the skill displays the limit-counter frame (`DIS_PAT_skill_limit`).
+    pub skill_use_limit: bool,
+    /// Limit count shown in `DIS_NUM_limit` (`0` with `skill_use_limit` displays `DIS_infinity`).
+    pub skill_use_num: u32,
     /// Optional runtime texture overrides loaded from the CHUNITHM folder (or chart jacket).
     pub frame_tex: Option<&'a GpuTexture>,
     pub nameplate_tex: Option<&'a GpuTexture>,
@@ -90,7 +99,6 @@ pub struct ChunithmHudState<'a> {
     pub last_gauge_stock_age: f32,
     pub clear_reached_age: Option<f32>,
     pub song_finish_age: Option<f32>,
-    pub last_skill_age: Option<f32>,
     pub last_hit_age: f32,
     pub last_miss_age: f32,
 }
@@ -106,25 +114,25 @@ pub const fn result_phase1_duration(is_all_justice: bool, is_full_combo: bool) -
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct MaskedCropKey {
-    tex0: String,
-    crop0: [i32; 4],
-    tex1: String,
-    crop1: [i32; 4],
-    additive: bool,
-}
-
-impl MaskedCropKey {
-    fn new(tex0: &str, crop0: [f32; 4], tex1: &str, crop1: [f32; 4], additive: bool) -> Self {
-        Self {
-            tex0: tex0.to_owned(),
-            crop0: crop0.map(|v| v.round() as i32),
-            tex1: tex1.to_owned(),
-            crop1: crop1.map(|v| v.round() as i32),
-            additive,
-        }
-    }
+/// Exact pre-chart intro timeline derived from `PlayMusicInfoObject` State 1 (skill cut-in) and
+/// State 2 (`L_Playing_start` track banner) in `chusanApp.exe`, combined with the loaded `.srd`
+/// animation lengths. Chart time runs from `-total_dur` to `0.0` before gameplay (State 3) begins.
+#[derive(Debug, Clone, Copy)]
+pub struct PreChartIntroTimeline {
+    /// Offset from intro start (`song_time == -total_dur`) when `L_Playing_skill_*` begins (`0.5s`).
+    pub skill_start: f32,
+    /// Duration of `L_Playing_skill_character::A_skill_window_in` in seconds (`0.0` without a skill).
+    pub skill_dur: f32,
+    /// Offset from intro start when `L_Playing_start::A_in` begins.
+    pub start_banner_start: f32,
+    /// Duration of `L_Playing_start::A_in` in seconds.
+    pub start_in_dur: f32,
+    /// Hold duration between `L_Playing_start::A_in` and `A_out` (`0.5s` in `chusanApp.exe:0xD1C630`).
+    pub start_hold_dur: f32,
+    /// Duration of `L_Playing_start::A_out` in seconds.
+    pub start_out_dur: f32,
+    /// Total pre-chart intro duration in seconds.
+    pub total_dur: f32,
 }
 
 /// Loaded SurfRide projects and their companion `texture/*.dds` atlases from a CHUNITHM folder.
@@ -133,11 +141,22 @@ pub struct ChunithmSurfRideHud {
     pub playing_00: SrdProject,
     pub playing_01: Option<SrdProject>,
     pub player_data: Option<SrdProject>,
+    pub avatar_pos: Option<SrdProject>,
+    pub trophy_rank: Option<SrdProject>,
+    pub version_logo: Option<SrdProject>,
+    pub transition: Option<SrdProject>,
     pub common_bk: Option<SrdProject>,
     pub result_00: Option<SrdProject>,
     pub result_01: Option<SrdProject>,
+    pub result_05: Option<SrdProject>,
     textures: HashMap<String, GpuTexture>,
-    masked_textures: HashMap<MaskedCropKey, GpuTexture>,
+    masked_cpu_textures: HashMap<String, Arc<Texture>>,
+    masked_textures: Mutex<HashMap<MaskedCropKey, GpuTexture>>,
+    /// Official default avatar accessory textures (`01100001`..=`01700001`, indexed `0..7`) matching
+    /// `AvatarController::init` (`cat * 100_000 + 1_000_001`) in `chusanApp.exe`.
+    default_avatar_accessories: [Option<GpuTexture>; 7],
+    /// Authentic SEGA Kaku Gothic DB bitmap fonts (`A000/font/RFO_SEGAKAKUGOTHIC_DB_*pt.rfz`).
+    rfo_fonts: Option<Arc<crate::rfo_font::RfoFontPack>>,
 }
 
 impl ChunithmSurfRideHud {
@@ -145,6 +164,127 @@ impl ChunithmSurfRideHud {
     pub const fn has_result_srd(&self) -> bool {
         self.result_00.is_some() && self.result_01.is_some()
     }
+
+    /// Computes the exact pre-chart intro phase boundaries for `PlayMusicInfoObject` State 1 & 2.
+    #[must_use]
+    pub fn pre_chart_intro_timeline(&self, has_skill: bool) -> PreChartIntroTimeline {
+        const PRE_SKILL_PAUSE: f32 = 0.5;
+        const POST_SKILL_PAUSE: f32 = 0.5;
+        const START_HOLD_PAUSE: f32 = 0.5;
+
+        let (skill_start, skill_dur, start_banner_start) = if has_skill {
+            let max_f = self
+                .playing_00
+                .find_layer("L_Playing_skill_character")
+                .map_or(200.0, |(_, l)| anim_max_frame(l, "A_skill_window_in").max(60.0));
+            let dur = max_f / 60.0;
+            (PRE_SKILL_PAUSE, dur, PRE_SKILL_PAUSE + dur + POST_SKILL_PAUSE)
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+
+        let (start_in_dur, start_out_dur) = self
+            .playing_00
+            .find_layer("L_Playing_start")
+            .map_or((1.0, 0.75), |(_, l)| {
+                let in_f = anim_max_frame(l, "A_in").max(20.0);
+                let out_f = anim_max_frame(l, "A_out").max(20.0);
+                (in_f / 60.0, out_f / 60.0)
+            });
+
+        let total_dur = start_banner_start + start_in_dur + START_HOLD_PAUSE + start_out_dur;
+        PreChartIntroTimeline {
+            skill_start,
+            skill_dur,
+            start_banner_start,
+            start_in_dur,
+            start_hold_dur: START_HOLD_PAUSE,
+            start_out_dur,
+            total_dur,
+        }
+    }
+
+    /// Applies the official default avatar accessory overrides (`AvatarController::setAccessories`
+    /// in `chusanApp.exe`) onto a referenced `L_Common_Avatar_00` cast (`LINK_ref_Avatar` or
+    /// `LINK_ref_Avatar_00`). Hides empty/unused placeholder accessory casts (`PAT_FaceCover`,
+    /// `PAT_item00`, `PAT_item01`, `PAT_back`, and `DMY_Front_Item`) so placeholder balloons,
+    /// wisps, glasses, and the front banner never appear in gameplay.
+    fn apply_default_avatar_accessories<'a>(&'a self, ov: &mut SurfRideOverrides<'a>, ref_cast: &str) {
+        let scope = |cast: &str| (ref_cast.to_owned(), cast.to_owned());
+        if let Some(wear) = &self.default_avatar_accessories[0] {
+            ov.scoped_textures.insert(scope("PAT_Wear"), TextureOverride { tex: wear, src: None });
+        }
+        if let Some(head) = &self.default_avatar_accessories[1] {
+            ov.scoped_textures.insert(scope("PAT_Head"), TextureOverride { tex: head, src: None });
+        }
+        if let Some(skin) = &self.default_avatar_accessories[3] {
+            for cast in ["PAT_Skin", "PAT_Skin_Foot_00", "PAT_Skin_Foot_01"] {
+                ov.scoped_textures.insert(scope(cast), TextureOverride { tex: skin, src: None });
+            }
+        }
+        // Categories 3 (FaceCover), 5 (Item L/R), 6 (Front — explicitly NULL in gameplay), and
+        // 7 (Back) default to empty transparent slots (`01300001`, `01500001`, `01600001`, `01700001`).
+        for cast in ["PAT_FaceCover", "PAT_item00", "PAT_item01", "DMY_Front_Item", "PAT_back"] {
+            ov.scoped_visible.insert(scope(cast), false);
+        }
+    }
+    /// Applies the official `L_SkillData` icon overrides (`chusanApp.exe:0xc750f0`) onto a
+    /// referenced skill icon cast (`LINK_ref_skill` or `LINK_ref_skillData`):
+    /// - switches between `DIS_skill` and `DIS_PAT_skill_limit` based on `skill_use_limit`
+    /// - populates `DIS_NUM_limit` or `DIS_infinity` when `skill_use_limit` is enabled
+    /// - sets `PAT_version` when `skill_version > 0`
+    /// - hides `C_SkillSeedData_control` (seed-only sub-tree).
+    fn apply_skill_data_overrides<'a>(
+        ov: &mut SurfRideOverrides<'a>,
+        ref_cast: &str,
+        state: &ChunithmHudState<'a>,
+    ) {
+        let scope = |cast: &str| (ref_cast.to_owned(), cast.to_owned());
+        ov.scoped_visible.insert(scope("C_SkillSeedData_control"), false);
+
+        if let Some(skill) = state.skill_tex {
+            ov.scoped_textures.insert(scope("DIS_skill"), TextureOverride { tex: skill, src: None });
+            ov.scoped_visible.insert(scope("DIS_skill"), true);
+            ov.scoped_visible.insert(scope("DIS_PAT_skill_limit"), false);
+            ov.scoped_visible.insert(scope("DIS_NUM_limit"), false);
+            ov.scoped_visible.insert(scope("DIS_infinity"), false);
+        } else if let Some(crop_idx) = state.skill_crop_idx {
+            if state.skill_use_limit {
+                ov.scoped_visible.insert(scope("DIS_skill"), false);
+                ov.scoped_visible.insert(scope("DIS_PAT_skill_limit"), true);
+                ov.scoped_crop_idx0.insert(scope("DIS_PAT_skill_limit"), crop_idx);
+                if state.skill_use_num > 0 {
+                    ov.scoped_visible.insert(scope("DIS_NUM_limit"), true);
+                    ov.scoped_numbers
+                        .insert(scope("DIS_NUM_limit"), NumberOverride::Int(u64::from(state.skill_use_num)));
+                    ov.scoped_visible.insert(scope("DIS_infinity"), false);
+                } else {
+                    ov.scoped_visible.insert(scope("DIS_NUM_limit"), false);
+                    ov.scoped_visible.insert(scope("DIS_infinity"), true);
+                }
+            } else {
+                ov.scoped_visible.insert(scope("DIS_skill"), true);
+                ov.scoped_crop_idx0.insert(scope("DIS_skill"), crop_idx);
+                ov.scoped_visible.insert(scope("DIS_PAT_skill_limit"), false);
+                ov.scoped_visible.insert(scope("DIS_NUM_limit"), false);
+                ov.scoped_visible.insert(scope("DIS_infinity"), false);
+            }
+        } else {
+            ov.scoped_visible.insert(scope("DIS_skill"), false);
+            ov.scoped_visible.insert(scope("DIS_PAT_skill_limit"), false);
+            ov.scoped_visible.insert(scope("DIS_NUM_limit"), false);
+            ov.scoped_visible.insert(scope("DIS_infinity"), false);
+        }
+
+        let has_skill = state.skill_tex.is_some() || state.skill_crop_idx.is_some();
+        if has_skill && state.skill_version > 0 {
+            ov.scoped_visible.insert(scope("PAT_version"), true);
+            ov.scoped_crop_idx0.insert(scope("PAT_version"), state.skill_version.clamp(0, 6));
+        } else {
+            ov.scoped_visible.insert(scope("PAT_version"), false);
+        }
+    }
+
     /// Loads the gameplay HUD `.srd` files and every texture atlas referenced by their `TEXL`
     /// tables from `<data_dir>/surfboard/`.
     #[must_use]
@@ -160,6 +300,18 @@ impl ChunithmSurfRideHud {
         let player_data = std::fs::read(surfboard.join("common/playerData/CHU_UI_PlayerData_00_v10.srd"))
             .ok()
             .and_then(|b| SrdProject::parse(&b));
+        let avatar_pos = std::fs::read(surfboard.join("common/commonAvatar/CHU_UI_Common_Avatar_Position_00.srd"))
+            .ok()
+            .and_then(|b| SrdProject::parse(&b));
+        let trophy_rank = std::fs::read(surfboard.join("common/trophyRank/CHU_UI_Character_title_rank_00_v10.srd"))
+            .ok()
+            .and_then(|b| SrdProject::parse(&b));
+        let version_logo = std::fs::read(surfboard.join("common/versionLogo/CHU_UI_Common_VersionLogo_00.srd"))
+            .ok()
+            .and_then(|b| SrdProject::parse(&b));
+        let transition = std::fs::read(surfboard.join("common/transition/CHU_UI_Transition_00_v10.srd"))
+            .ok()
+            .and_then(|b| SrdProject::parse(&b));
         let common_bk = std::fs::read(surfboard.join("common/commonBackGround/CHU_UI_Common_BK_00_v11.srd"))
             .ok()
             .and_then(|b| SrdProject::parse(&b));
@@ -169,6 +321,23 @@ impl ChunithmSurfRideHud {
         let result_01 = std::fs::read(surfboard.join("play/result/CHU_UI_Result_01_v10.srd"))
             .ok()
             .and_then(|b| SrdProject::parse(&b));
+        let result_05 = std::fs::read(surfboard.join("play/result/CHU_UI_Result_05_v10.srd"))
+            .ok()
+            .and_then(|b| SrdProject::parse(&b));
+
+        // Load the 7 official default avatar accessory textures (`01100001`..=`01700001`) from
+        // `A000/avatarAccessory/`, matching `AvatarController::init` (`cat * 100_000 + 1_000_001`).
+        let default_avatar_accessories: [Option<GpuTexture>; 7] = std::array::from_fn(|idx| {
+            let cat = idx + 1;
+            let id = cat * 100_000 + 1_000_001;
+            let path = data_dir
+                .join("A000/avatarAccessory")
+                .join(format!("avatarAccessory{id:08}"))
+                .join(format!("CHU_UI_Avatar_Tex_{id:08}.dds"));
+            let bytes = std::fs::read(&path).ok()?;
+            Texture::dds_dimensions(&bytes)?;
+            Some(GpuTexture::from_texture(Arc::new(Texture::from_dds_mips(&bytes, 3))))
+        });
 
         let mut textures = HashMap::new();
         let search_dirs = [
@@ -177,6 +346,10 @@ impl ChunithmSurfRideHud {
             surfboard.join("play/musicInfoChara/texture"),
             surfboard.join("play/result/texture"),
             surfboard.join("common/playerData/texture"),
+            surfboard.join("common/commonAvatar/texture"),
+            surfboard.join("common/trophyRank/texture"),
+            surfboard.join("common/versionLogo/texture"),
+            surfboard.join("common/transition/texture"),
             surfboard.join("common/commonBackGround/texture"),
             surfboard.join("common/texture"),
             surfboard.join("play/texture"),
@@ -227,6 +400,9 @@ impl ChunithmSurfRideHud {
                 "L_Playing_music",
                 "L_Playing_start",
                 "L_Playing_clear",
+                "L_Playing_skill_background",
+                "L_Playing_skill_background_3D",
+                "L_Playing_skill_character",
                 "L_Common_Avatar_00",
             ],
             &mut needed,
@@ -246,6 +422,26 @@ impl ChunithmSurfRideHud {
         }
         if let Some(pd) = &player_data {
             collect_layer_tex(pd, &["L_Playing_player", "L_CHU_UI_Common_Rating_00"], &mut needed);
+        }
+        if let Some(ap) = &avatar_pos {
+            collect_layer_tex(
+                ap,
+                &["L_Common_Avatar_00", "L_Common_Avatar_Cover_Eff_00", "L_Mask_UpperBody"],
+                &mut needed,
+            );
+        }
+        if let Some(tr) = &trophy_rank {
+            collect_layer_tex(
+                tr,
+                &["L_title_sp_effect_cmn", "L_title_sp_effect_00", "L_title_sp_effect_01"],
+                &mut needed,
+            );
+        }
+        if let Some(vl) = &version_logo {
+            collect_layer_tex(vl, &["L_CHU_UI_Common_VersionLogo_00"], &mut needed);
+        }
+        if let Some(tn) = &transition {
+            collect_layer_tex(tn, &["L_Transition_eff"], &mut needed);
         }
         if let Some(bk) = &common_bk {
             collect_layer_tex(bk, &["L_Background_Default"], &mut needed);
@@ -275,6 +471,9 @@ impl ChunithmSurfRideHud {
                 &mut needed,
             );
         }
+        if let Some(r05) = &result_05 {
+            collect_layer_tex(r05, &["L_Result_gauge_eff"], &mut needed);
+        }
 
         needed.sort();
         needed.dedup();
@@ -295,6 +494,7 @@ impl ChunithmSurfRideHud {
             }
         }
 
+        let mut masked_cpu_textures: HashMap<String, Arc<Texture>> = HashMap::new();
         let mut masked_textures: HashMap<MaskedCropKey, GpuTexture> = HashMap::new();
         let mut bake_layer_masks = |proj: &SrdProject, layer_names: &[&str]| {
             for &lname in layer_names {
@@ -308,14 +508,16 @@ impl ChunithmSurfRideHud {
                     for &c0 in &img.crops0 {
                         let Some((t0_name, r0)) = proj.resolve_crop(c0) else { continue };
                         let Some(t0_cpu) = cpu_textures.get(t0_name) else { continue };
+                        masked_cpu_textures.entry(t0_name.to_owned()).or_insert_with(|| Arc::clone(t0_cpu));
                         for &c1 in &img.crops1 {
                             let Some((t1_name, r1)) = proj.resolve_crop(c1) else { continue };
                             let Some(t1_cpu) = cpu_textures.get(t1_name) else { continue };
-                            let key = MaskedCropKey::new(t0_name, r0, t1_name, r1, additive);
+                            masked_cpu_textures.entry(t1_name.to_owned()).or_insert_with(|| Arc::clone(t1_cpu));
+                            let key = MaskedCropKey::new(t0_name, r0, t1_name, r1, additive, img.crop1_blend);
                             if masked_textures.contains_key(&key) {
                                 continue;
                             }
-                            if let Some(baked) = bake_masked_crop(t0_cpu, r0, t1_cpu, r1, additive) {
+                            if let Some(baked) = bake_masked_crop(t0_cpu, r0, t1_cpu, r1, additive, img.crop1_blend) {
                                 masked_textures.insert(key, baked);
                             }
                         }
@@ -333,6 +535,9 @@ impl ChunithmSurfRideHud {
                 "L_Playing_music",
                 "L_Playing_start",
                 "L_Playing_clear",
+                "L_Playing_skill_background",
+                "L_Playing_skill_background_3D",
+                "L_Playing_skill_character",
                 "L_Common_Avatar_00",
             ],
         );
@@ -341,6 +546,15 @@ impl ChunithmSurfRideHud {
         }
         if let Some(pd) = &player_data {
             bake_layer_masks(pd, &["L_Playing_player", "L_CHU_UI_Common_Rating_00"]);
+        }
+        if let Some(ap) = &avatar_pos {
+            bake_layer_masks(ap, &["L_Common_Avatar_00", "L_Common_Avatar_Cover_Eff_00"]);
+        }
+        if let Some(tr) = &trophy_rank {
+            bake_layer_masks(tr, &["L_title_sp_effect_cmn", "L_title_sp_effect_00", "L_title_sp_effect_01"]);
+        }
+        if let Some(tn) = &transition {
+            bake_layer_masks(tn, &["L_Transition_eff"]);
         }
         if let Some(bk) = &common_bk {
             bake_layer_masks(bk, &["L_Background_Default"]);
@@ -368,16 +582,29 @@ impl ChunithmSurfRideHud {
                 ],
             );
         }
+        if let Some(r05) = &result_05 {
+            bake_layer_masks(r05, &["L_Result_gauge_eff"]);
+        }
+
+        let rfo_fonts = crate::rfo_font::RfoFontPack::load_from_data_dir(data_dir).map(Arc::new);
 
         Some(Self {
             playing_00,
             playing_01,
             player_data,
+            avatar_pos,
+            trophy_rank,
+            version_logo,
+            transition,
             common_bk,
             result_00,
             result_01,
+            result_05,
             textures,
-            masked_textures,
+            masked_cpu_textures,
+            masked_textures: Mutex::new(masked_textures),
+            default_avatar_accessories,
+            rfo_fonts,
         })
     }
 
@@ -392,9 +619,93 @@ impl ChunithmSurfRideHud {
         let diff_crop = map_difficulty_to_srd_crop(state.difficulty);
         let phase1_dur = result_phase1_duration(state.is_all_justice, state.is_full_combo);
         let in_result = state.song_finish_age.is_some_and(|age| state.show_result_overlay && age >= phase1_dur);
+        let has_skill = state.skill_crop_idx.is_some() || state.skill_tex.is_some();
+        let intro = self.pre_chart_intro_timeline(has_skill);
+        let intro_elapsed = if state.playing && state.song_time < 0.0 {
+            let elapsed = state.song_time + intro.total_dur;
+            (elapsed >= 0.0).then_some(elapsed)
+        } else {
+            None
+        };
+        // In `PlayMusicInfoObject`, `L_Playing_character` and `L_Playing_Avatar` stay hidden
+        // during State 1 (the skill cut-in) and animate in starting at State 2 (`L_Playing_start`).
+        let in_skill_cutin = intro_elapsed.is_some_and(|e| e < intro.start_banner_start);
 
         if in_result && let Some(finish_age) = state.song_finish_age {
             self.render_result_screen(fb, viewport, state, finish_age - phase1_dur, &mut text_slots);
+        }
+
+        // 0. Pre-chart skill activation cut-in (`PlayMusicInfoObject` State 1 in `chusanApp.exe`:
+        //    `L_Playing_skill_background` + `_3D` + `_character` with `A_skill_window_in`).
+        //    Drawn BEFORE the top HUD (`L_Playing_difficulty`, `L_Playing_gauge`, `L_Playing_music`,
+        //    `L_Playing_player`) matching the `.srd` layer order so the top HUD always sits on top.
+        if !in_result
+            && has_skill
+            && let Some(elapsed) = intro_elapsed
+            && elapsed >= intro.skill_start
+            && elapsed < intro.skill_start + intro.skill_dur
+        {
+            let skill_f = (elapsed - intro.skill_start) * 60.0;
+            if let Some((scene, layer)) = self.playing_00.find_layer("L_Playing_skill_background") {
+                let ov = SurfRideOverrides::default();
+                let max_f = anim_max_frame(layer, "A_skill_window_in").max(200.0);
+                if skill_f < max_f {
+                    render_layer(
+                        fb,
+                        &self.playing_00,
+                        [scene.width, scene.height],
+                        layer,
+                        Some("A_skill_window_in"),
+                        skill_f,
+                        viewport,
+                        self,
+                        &ov,
+                        &mut text_slots,
+                    );
+                }
+            }
+            if let Some((scene, layer)) = self.playing_00.find_layer("L_Playing_skill_background_3D") {
+                let ov = SurfRideOverrides::default();
+                let max_f = anim_max_frame(layer, "A_skill_window_in").max(190.0);
+                if skill_f < max_f {
+                    render_layer(
+                        fb,
+                        &self.playing_00,
+                        [scene.width, scene.height],
+                        layer,
+                        Some("A_skill_window_in"),
+                        skill_f,
+                        viewport,
+                        self,
+                        &ov,
+                        &mut text_slots,
+                    );
+                }
+            }
+            if let Some((scene, layer)) = self.playing_00.find_layer("L_Playing_skill_character") {
+                let mut ov = SurfRideOverrides::default();
+                if let Some(bust) = state.chara_bust_tex {
+                    ov.textures.insert("DMY_character_main".into(), TextureOverride { tex: bust, src: None });
+                }
+                Self::apply_skill_data_overrides(&mut ov, "LINK_ref_skillData", state);
+                ov.texts.insert("TXT_skill_name".into(), state.skill_name.to_owned());
+                ov.texts.insert("TXT_skill_detail".into(), state.skill_detail.to_owned());
+                let max_f = anim_max_frame(layer, "A_skill_window_in").max(200.0);
+                if skill_f < max_f {
+                    render_layer(
+                        fb,
+                        &self.playing_00,
+                        [scene.width, scene.height],
+                        layer,
+                        Some("A_skill_window_in"),
+                        skill_f,
+                        viewport,
+                        self,
+                        &ov,
+                        &mut text_slots,
+                    );
+                }
+            }
         }
 
         // 1. `L_Playing_difficulty`: top wing banners, judgment header bar, shadow, zero covers.
@@ -528,6 +839,10 @@ impl ChunithmSurfRideHud {
             }
             ov.texts.insert("T_music_title".into(), state.title.to_owned());
             ov.texts.insert("T_music_artist".into(), state.artist.to_owned());
+            // Shift `T_music_artist` (`Y = [143, 159]`) below the `PAT_base_right` divider line
+            // (`Y = 146`) so it sits cleanly in the `[150, 166]` artist strip aligned with the
+            // jacket bottom (`Y = 167`).
+            ov.pos_offset.insert("T_music_artist".into(), [0.0, 7.0]);
 
             let (lvl_num, has_plus) = parse_level_display(state.level_text);
             let is_we = state.difficulty == 5;
@@ -578,59 +893,43 @@ impl ChunithmSurfRideHud {
             );
         }
 
-        // 4. `L_Playing_character` + `L_SkillData` (skipped on the result screen, which renders
-        //    the full-height character on the right + skill result card, and no bottom-left avatar).
+        // 4. `L_Playing_character` + `L_SkillData` (hidden during State 1 skill cut-in and on the
+        //    result screen; animates in with `A_in_1` starting at State 2 `L_Playing_start`).
         if !in_result
+            && !in_skill_cutin
             && let Some(p01) = &self.playing_01
-            && let Some((scene, layer)) = p01.find_layer("L_Playing_character") {
-                let mut ov = SurfRideOverrides::default();
-                if let Some(bust) = state.chara_bust_tex {
-                    ov.textures.insert("C_character_bust".into(), TextureOverride { tex: bust, src: None });
-                }
-                if let Some(skill) = state.skill_tex {
-                    ov.scoped_textures.insert(
-                        ("LINK_ref_skill".into(), "DIS_skill".into()),
-                        TextureOverride { tex: skill, src: None },
-                    );
-                } else if let Some(crop_idx) = state.skill_crop_idx {
-                    ov.scoped_crop_idx0.insert(("LINK_ref_skill".into(), "DIS_skill".into()), crop_idx);
-                } else {
-                    // Explicit "none" skill hides the skill icon slot cleanly.
-                    ov.scoped_visible.insert(("LINK_ref_skill".into(), "DIS_skill".into()), false);
-                }
-                ov.scoped_visible.insert(("LINK_ref_skill".into(), "DIS_PAT_skill_limit".into()), false);
-                ov.scoped_visible.insert(("LINK_ref_skill".into(), "PAT_version".into()), false);
-                ov.scoped_visible.insert(("LINK_ref_skill".into(), "C_SkillSeedData_control".into()), false);
-
-                let (chara_anim, chara_frame) = if let Some(age) = state.last_skill_age {
-                    if age < 0.7 {
-                        ("A_start_skill_in", (age * 60.0).min(42.0))
-                    } else if age < 1.2 {
-                        ("A_start_skill_out", ((age - 0.7) * 60.0).min(30.0))
-                    } else {
-                        ("A_in_1", 20.0)
-                    }
-                } else {
-                    ("A_in_1", 20.0)
-                };
-                render_layer(
-                    fb,
-                    p01,
-                    [scene.width, scene.height],
-                    layer,
-                    Some(chara_anim),
-                    chara_frame,
-                    viewport,
-                    self,
-                    &ov,
-                    &mut text_slots,
-                );
+            && let Some((scene, layer)) = p01.find_layer("L_Playing_character")
+        {
+            let mut ov = SurfRideOverrides::default();
+            if let Some(bust) = state.chara_bust_tex {
+                ov.textures.insert("C_character_bust".into(), TextureOverride { tex: bust, src: None });
             }
+            Self::apply_skill_data_overrides(&mut ov, "LINK_ref_skill", state);
+            let in_max = anim_max_frame(layer, "A_in_1").max(20.0);
+            let chara_frame = if let Some(elapsed) = intro_elapsed {
+                ((elapsed - intro.start_banner_start) * 60.0).clamp(0.0, in_max)
+            } else {
+                in_max
+            };
+            render_layer(
+                fb,
+                p01,
+                [scene.width, scene.height],
+                layer,
+                Some("A_in_1"),
+                chara_frame,
+                viewport,
+                self,
+                &ov,
+                &mut text_slots,
+            );
+        }
 
         let in_clear_celebration = state.song_finish_age.is_some_and(|a| a < phase1_dur)
             && (state.is_all_justice || state.is_full_combo);
 
         if !in_result
+            && !in_skill_cutin
             && !in_clear_celebration
             && state.show_avatar
             && let Some(p01) = &self.playing_01
@@ -660,9 +959,10 @@ impl ChunithmSurfRideHud {
                 let anim = "001_Default_loop";
                 let frame = av_layer.map_or(0.0, |l| loop_anim_frame(l, anim, state.anim_time));
                 (anim, frame)
-            } else if state.song_time < 0.0 {
-                let intro_f = (state.song_time + 2.2) * 60.0;
+            } else if let Some(elapsed) = intro_elapsed {
+                let banner_t = elapsed - intro.start_banner_start;
                 let start_max = av_layer.map_or(50.0, |l| anim_max_frame(l, "019_Play_Start_00").max(1.0));
+                let intro_f = banner_t * 60.0;
                 if intro_f >= 0.0 && intro_f < start_max {
                     ("019_Play_Start_00", intro_f)
                 } else {
@@ -691,12 +991,20 @@ impl ChunithmSurfRideHud {
                 (anim, frame)
             };
             ov.ref_anims.insert("LINK_ref_Avatar".into(), (avatar_motion.into(), avatar_frame));
+            self.apply_default_avatar_accessories(&mut ov, "LINK_ref_Avatar");
             let (wrapper_anim, wrapper_frame) = if let Some(finish_age) = state.song_finish_age {
                 let max_f = anim_max_frame(layer, "A_Avatar_out").max(80.0);
                 ("A_Avatar_out", (finish_age * 60.0).min(max_f))
-            } else if state.playing && state.song_time < 0.0 && state.song_time >= -2.2 {
+            } else if let Some(elapsed) = intro_elapsed
+                && elapsed >= intro.start_banner_start
+            {
                 let max_f = anim_max_frame(layer, "A_Avatar_in").max(35.0);
-                ("A_Avatar_in", ((state.song_time + 2.2) * 60.0).min(max_f))
+                let in_f = (elapsed - intro.start_banner_start) * 60.0;
+                if in_f < max_f {
+                    ("A_Avatar_in", in_f)
+                } else {
+                    ("A_Avatar_loop", loop_anim_frame(layer, "A_Avatar_loop", state.anim_time))
+                }
             } else {
                 ("A_Avatar_loop", loop_anim_frame(layer, "A_Avatar_loop", state.anim_time))
             };
@@ -747,15 +1055,21 @@ impl ChunithmSurfRideHud {
                 let team_trimmed = state.player_team.trim();
                 ov.visible.insert("C_teamemblem".into(), !team_trimmed.is_empty());
                 ov.texts.insert("T_team_name".into(), team_trimmed.to_owned());
-                // Hide ticket/emblem/rating-up sparkle overlays for a clean chart preview.
+                // Hide ticket/emblem overlays for a clean chart preview, while driving authentic
+                // rating aura & sparkle casts (`C_rating_eff`, `C_rainbow_eff`, `C_rating_eff_top`).
                 ov.visible.insert("C_ticket".into(), false);
                 ov.visible.insert("C_emblem".into(), false);
                 ov.visible.insert("C_OM_emblem".into(), false);
-                ov.visible.insert("C_rating_eff_top_up".into(), false);
                 ov.visible.insert("C_star".into(), false);
                 ov.visible.insert("C_no_disp".into(), false);
                 ov.visible.insert("C_player_level_num".into(), true);
                 ov.numbers.insert("C_player_level_num".into(), NumberOverride::Int(u64::from(state.player_level)));
+
+                let has_rating_aura = state.player_rating >= 13.25;
+                ov.visible.insert("C_rating_eff".into(), has_rating_aura);
+                ov.visible.insert("C_rainbow_eff".into(), state.player_rating >= 17.0);
+                ov.visible.insert("C_rating_eff_top".into(), state.player_rating >= 15.25);
+                ov.visible.insert("C_rating_eff_top_up".into(), state.player_rating >= 17.0);
 
                 // Drive `L_CHU_UI_Common_Rating_00` color tier via `A_rating_change_color`.
                 let tier_frame = rating_to_color_frame(state.player_rating);
@@ -774,53 +1088,148 @@ impl ChunithmSurfRideHud {
                     ov.scoped_numbers.insert(("LINK_Ref_player_rating".into(), num_name.into()), r_ov);
                 }
 
-                let (player_anim, player_frame) = if state.player_rating >= 16.0 {
-                    ("A_rating_color_ef_loop", loop_anim_frame(layer, "A_rating_color_ef_loop", state.anim_time))
+                if has_rating_aura {
+                    let eff_tier_frame = rating_to_aura_tier_frame(state.player_rating);
+                    let loop_frame = loop_anim_frame(layer, "A_rating_color_ef_loop", state.anim_time);
+                    render_layer_with_overlay(
+                        fb,
+                        pd,
+                        [scene.width, scene.height],
+                        layer,
+                        Some("A_rating_change_eff"),
+                        eff_tier_frame,
+                        Some(("A_rating_color_ef_loop", loop_frame)),
+                        viewport,
+                        self,
+                        &ov,
+                        &mut text_slots,
+                    );
                 } else {
-                    ("A_level_disp", 1.0)
+                    render_layer(
+                        fb,
+                        pd,
+                        [scene.width, scene.height],
+                        layer,
+                        Some("A_level_disp"),
+                        1.0,
+                        viewport,
+                        self,
+                        &ov,
+                        &mut text_slots,
+                    );
+                }
+
+                // Trophy special shimmer & rotating star overlays (`CHU_UI_Character_title_rank_00_v10`).
+                let has_trophy = state.trophy_tex.is_some() || !state.trophy_text.trim().is_empty();
+                if has_trophy
+                    && state.trophy_rare_type >= 3
+                    && let Some(tr) = &self.trophy_rank
+                    && let Some((tx, ty, tw, th)) = trophy_cast_scene_rect(layer)
+                {
+                    let vp_sx = viewport[2] / scene.width.max(1.0);
+                    let vp_sy = viewport[3] / scene.height.max(1.0);
+                    let screen_cx = viewport[0] + tx * vp_sx;
+                    let screen_cy = viewport[1] + ty * vp_sy;
+                    let screen_w = tw * vp_sx;
+                    let screen_h = th * vp_sy;
+                    let trophy_vp = [
+                        screen_cx,
+                        screen_cy,
+                        screen_w * (1920.0 / 608.0),
+                        screen_h * (1080.0 / 72.0),
+                    ];
+                    if let Some((tsc, tly)) = tr.find_layer("L_title_sp_effect_cmn") {
+                        let mut tov = SurfRideOverrides::default();
+                        tov.visible.insert("C_effect_sp_head".into(), false);
+                        tov.visible.insert("C_effect_cmn_head".into(), true);
+                        let lf = loop_anim_frame(tly, "A_loop", state.anim_time);
+                        render_layer(
+                            fb,
+                            tr,
+                            [tsc.width, tsc.height],
+                            tly,
+                            Some("A_loop"),
+                            lf,
+                            trophy_vp,
+                            self,
+                            &tov,
+                            &mut text_slots,
+                        );
+                    }
+                    if state.trophy_rare_type >= 4
+                        && let Some((tsc, tly)) = tr.find_layer("L_title_sp_effect_00")
+                    {
+                        let tov = SurfRideOverrides::default();
+                        let lf = loop_anim_frame(tly, "A_loop", state.anim_time);
+                        render_layer(
+                            fb,
+                            tr,
+                            [tsc.width, tsc.height],
+                            tly,
+                            Some("A_loop"),
+                            lf,
+                            trophy_vp,
+                            self,
+                            &tov,
+                            &mut text_slots,
+                        );
+                    }
+                    if state.trophy_rare_type >= 5
+                        && let Some((tsc, tly)) = tr.find_layer("L_title_sp_effect_01")
+                    {
+                        let tov = SurfRideOverrides::default();
+                        let lf = loop_anim_frame(tly, "A_loop", state.anim_time);
+                        render_layer(
+                            fb,
+                            tr,
+                            [tsc.width, tsc.height],
+                            tly,
+                            Some("A_loop"),
+                            lf,
+                            trophy_vp,
+                            self,
+                            &tov,
+                            &mut text_slots,
+                        );
+                    }
+                }
+            }
+
+        // 5b. Pre-chart track start banner (`PlayMusicInfoObject` State 2 in `chusanApp.exe`:
+        //     `L_Playing_start::A_in` -> 500 ms hold -> `A_out`).
+        if !in_result
+            && let Some(elapsed) = intro_elapsed
+            && elapsed >= intro.start_banner_start
+            && let Some((scene, layer)) = self.playing_00.find_layer("L_Playing_start")
+        {
+            let banner_t = elapsed - intro.start_banner_start;
+            let hold_end = intro.start_in_dur + intro.start_hold_dur;
+            if banner_t < hold_end + intro.start_out_dur {
+                let mut ov = SurfRideOverrides::default();
+                ov.crop_idx0.insert("PAT_difficulty".into(), diff_crop);
+                ov.crop_idx0.insert("C_start_tracks_num".into(), (state.track_number.saturating_sub(1).min(8)) as i32);
+                ov.numbers.insert("NUM_ClearBlock".into(), NumberOverride::Int(3));
+                ov.visible.insert("C_start_course_condition_head".into(), false);
+                let (anim, frame) = if banner_t < hold_end {
+                    let max_f = anim_max_frame(layer, "A_in").max(20.0);
+                    ("A_in", (banner_t * 60.0).min(max_f))
+                } else {
+                    let max_f = anim_max_frame(layer, "A_out").max(20.0);
+                    ("A_out", ((banner_t - hold_end) * 60.0).min(max_f))
                 };
                 render_layer(
                     fb,
-                    pd,
+                    &self.playing_00,
                     [scene.width, scene.height],
                     layer,
-                    Some(player_anim),
-                    player_frame,
+                    Some(anim),
+                    frame,
                     viewport,
                     self,
                     &ov,
                     &mut text_slots,
                 );
             }
-
-        if state.playing && state.song_time < 0.0 && state.song_time >= -2.2
-            && let Some((scene, layer)) = self.playing_00.find_layer("L_Playing_start")
-        {
-            let start_t = state.song_time + 2.2;
-            let mut ov = SurfRideOverrides::default();
-            ov.crop_idx0.insert("PAT_difficulty".into(), diff_crop);
-            ov.crop_idx0.insert("C_start_tracks_num".into(), (state.track_number.saturating_sub(1).min(8)) as i32);
-            ov.numbers.insert("NUM_ClearBlock".into(), NumberOverride::Int(3));
-            ov.visible.insert("C_start_course_condition_head".into(), false);
-            let (anim, frame) = if start_t < 1.35 {
-                let max_f = anim_max_frame(layer, "A_in").max(60.0);
-                ("A_in", (start_t * 60.0).min(max_f))
-            } else {
-                let max_f = anim_max_frame(layer, "A_out").max(45.0);
-                ("A_out", ((start_t - 1.35) * 60.0).min(max_f))
-            };
-            render_layer(
-                fb,
-                &self.playing_00,
-                [scene.width, scene.height],
-                layer,
-                Some(anim),
-                frame,
-                viewport,
-                self,
-                &ov,
-                &mut text_slots,
-            );
         }
 
         if !in_result
@@ -837,6 +1246,7 @@ impl ChunithmSurfRideHud {
             };
             let clear_frame = (finish_age * 60.0).min(anim_max_frame(layer, anim).max(120.0));
             ov.ref_anims.insert("LINK_ref_Avatar_00".into(), (av_motion.into(), (finish_age * 60.0).max(0.0)));
+            self.apply_default_avatar_accessories(&mut ov, "LINK_ref_Avatar_00");
             if !state.show_avatar {
                 ov.visible.insert("Avatar_POS_head".into(), false);
             }
@@ -852,6 +1262,41 @@ impl ChunithmSurfRideHud {
                 &ov,
                 &mut text_slots,
             );
+        }
+
+        // 3D transition shutter wipe (`L_Transition_eff`) bridging gameplay into the result screen.
+        if state.show_result_overlay
+            && let Some(finish_age) = state.song_finish_age
+            && let Some(tn) = &self.transition
+            && let Some((scene, layer)) = tn.find_layer("L_Transition_eff")
+        {
+            let wipe_start = (phase1_dur - 0.16).max(0.0);
+            let wipe_dur = 0.34_f32;
+            if finish_age >= wipe_start && finish_age <= wipe_start + wipe_dur {
+                let max_f = anim_max_frame(layer, "A_in_01").max(20.0);
+                let wf = ((finish_age - wipe_start) / wipe_dur).clamp(0.0, 1.0) * max_f;
+                let ov = SurfRideOverrides::default();
+                render_layer(
+                    fb,
+                    tn,
+                    [scene.width, scene.height],
+                    layer,
+                    Some("A_in_01"),
+                    wf,
+                    viewport,
+                    self,
+                    &ov,
+                    &mut text_slots,
+                );
+            }
+        }
+
+        if let Some(fonts) = &self.rfo_fonts {
+            for slot in &mut text_slots {
+                if fonts.draw_text_slot(fb, viewport, slot, state.anim_time) {
+                    slot.rendered_by_rfo = true;
+                }
+            }
         }
 
         text_slots
@@ -1235,7 +1680,7 @@ impl ChunithmSurfRideHud {
                     ov.visible.insert("L_Result_sco_rating_small_num".into(), false);
                     ov.visible.insert("C_rating_arrow".into(), false);
                     ov.visible.insert("C_hide".into(), false);
-                    ov.visible.insert("L_verop_logo".into(), false);
+                    ov.visible.insert("L_verop_logo".into(), self.version_logo.is_some());
                     let max_f = anim_max_frame(layer, "A_score_in").max(30.0);
                     render_layer(
                         fb,
@@ -1276,6 +1721,60 @@ impl ChunithmSurfRideHud {
                         text_slots,
                     );
                 }
+
+                // Result skill card (`L_Result_player_info` + `L_Skill_num_gauge` + `L_SkillData`).
+                if (state.skill_crop_idx.is_some() || state.skill_tex.is_some() || !state.skill_name.is_empty())
+                    && let Some((scene, layer)) = r01.find_layer("L_Result_player_info")
+                {
+                    let mut ov = SurfRideOverrides::default();
+                    Self::apply_skill_data_overrides(&mut ov, "LINK_ref_skillData", state);
+                    ov.scoped_visible.insert(("C_SkillResult_ref".into(), "C_skill_num_minus".into()), false);
+                    ov.scoped_visible.insert(("C_SkillResult_ref".into(), "C_death".into()), false);
+                    ov.scoped_visible.insert(("C_SkillResult_ref".into(), "C_skill_num_plus".into()), true);
+                    let skill_bonus = (state.gauge_blocks * 1000.0).round().max(0.0) as u64;
+                    ov.scoped_numbers.insert(
+                        ("C_SkillResult_ref".into(), "C_skill_num_plus".into()),
+                        NumberOverride::Int(skill_bonus),
+                    );
+                    ov.texts.insert("TXT_skill_name".into(), state.skill_name.to_owned());
+                    ov.texts.insert("TXT_skill_detail".into(), state.skill_detail.to_owned());
+                    let max_f = anim_max_frame(layer, "A_score_in").max(150.0);
+                    render_layer(
+                        fb,
+                        r01,
+                        [scene.width, scene.height],
+                        layer,
+                        Some("A_score_in"),
+                        (detail_f + 135.0).min(max_f),
+                        viewport,
+                        self,
+                        &ov,
+                        text_slots,
+                    );
+                }
+            }
+        }
+
+        // Phase 2 clear gauge burst effect (`L_Result_gauge_eff` in `CHU_UI_Result_05_v10.srd`).
+        if cleared
+            && let Some(r05) = &self.result_05
+            && let Some((scene, layer)) = r05.find_layer("L_Result_gauge_eff")
+        {
+            let max_f = anim_max_frame(layer, "A_Block_inout").max(175.0);
+            if res_frame < max_f {
+                let ov = SurfRideOverrides::default();
+                render_layer(
+                    fb,
+                    r05,
+                    [scene.width, scene.height],
+                    layer,
+                    Some("A_Block_inout"),
+                    res_frame,
+                    viewport,
+                    self,
+                    &ov,
+                    text_slots,
+                );
             }
         }
 
@@ -1318,24 +1817,60 @@ impl SurfRideTextureResolver for ChunithmSurfRideHud {
         tex1: &str,
         crop1: [f32; 4],
         additive: bool,
-    ) -> Option<&GpuTexture> {
-        let key = MaskedCropKey::new(tex0, crop0, tex1, crop1, additive);
-        self.masked_textures.get(&key)
+    ) -> Option<GpuTexture> {
+        self.resolve_masked_crop_mode(tex0, crop0, tex1, crop1, additive, 1)
+    }
+
+    fn resolve_masked_crop_mode(
+        &self,
+        tex0: &str,
+        crop0: [f32; 4],
+        tex1: &str,
+        crop1: [f32; 4],
+        additive: bool,
+        crop1_blend: i16,
+    ) -> Option<GpuTexture> {
+        let key = MaskedCropKey::new(tex0, crop0, tex1, crop1, additive, crop1_blend);
+        if let Ok(cache) = self.masked_textures.lock()
+            && let Some(hit) = cache.get(&key)
+        {
+            return Some(hit.clone());
+        }
+        let (t0, t1) = (self.masked_cpu_textures.get(tex0)?, self.masked_cpu_textures.get(tex1)?);
+        let baked = bake_masked_crop(t0, crop0, t1, crop1, additive, crop1_blend)?;
+        if let Ok(mut cache) = self.masked_textures.lock() {
+            if cache.len() >= 512 {
+                cache.clear();
+            }
+            cache.insert(key, baked.clone());
+        }
+        Some(baked)
     }
 
     fn resolve_project(&self, scene_name: &str) -> Option<&SrdProject> {
-        if self.playing_00.name == scene_name || self.playing_00.scenes.iter().any(|s| s.name == scene_name) {
+        let matches = |p: &SrdProject| p.name == scene_name || p.scenes.iter().any(|s| s.name == scene_name);
+        if matches(&self.playing_00) {
             Some(&self.playing_00)
-        } else if self.playing_01.as_ref().is_some_and(|p| p.name == scene_name || p.scenes.iter().any(|s| s.name == scene_name)) {
+        } else if self.playing_01.as_ref().is_some_and(matches) {
             self.playing_01.as_ref()
-        } else if self.player_data.as_ref().is_some_and(|p| p.name == scene_name || p.scenes.iter().any(|s| s.name == scene_name)) {
+        } else if self.player_data.as_ref().is_some_and(matches) {
             self.player_data.as_ref()
-        } else if self.common_bk.as_ref().is_some_and(|p| p.name == scene_name || p.scenes.iter().any(|s| s.name == scene_name)) {
+        } else if self.avatar_pos.as_ref().is_some_and(matches) {
+            self.avatar_pos.as_ref()
+        } else if self.trophy_rank.as_ref().is_some_and(matches) {
+            self.trophy_rank.as_ref()
+        } else if self.version_logo.as_ref().is_some_and(matches) {
+            self.version_logo.as_ref()
+        } else if self.transition.as_ref().is_some_and(matches) {
+            self.transition.as_ref()
+        } else if self.common_bk.as_ref().is_some_and(matches) {
             self.common_bk.as_ref()
-        } else if self.result_00.as_ref().is_some_and(|p| p.name == scene_name || p.scenes.iter().any(|s| s.name == scene_name)) {
+        } else if self.result_00.as_ref().is_some_and(matches) {
             self.result_00.as_ref()
-        } else if self.result_01.as_ref().is_some_and(|p| p.name == scene_name || p.scenes.iter().any(|s| s.name == scene_name)) {
+        } else if self.result_01.as_ref().is_some_and(matches) {
             self.result_01.as_ref()
+        } else if self.result_05.as_ref().is_some_and(matches) {
+            self.result_05.as_ref()
         } else {
             None
         }
@@ -1426,6 +1961,68 @@ fn parse_level_display(level_text: &str) -> (u64, bool) {
     (num, has_plus)
 }
 
+/// Maps CHUNITHM player rating to `L_Playing_player :: A_rating_change_eff` tier frame (`0..=5`).
+#[must_use]
+fn rating_to_aura_tier_frame(rating: f32) -> f32 {
+    if rating >= 18.0 {
+        5.0
+    } else if rating >= 17.0 {
+        4.0
+    } else if rating >= 16.0 {
+        3.0
+    } else if rating >= 15.25 {
+        2.0
+    } else if rating >= 14.5 {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// Computes `(center_x, center_y, width, height)` in scene pixels for `C_player_character_title_rank`
+/// inside `L_Playing_player` by accumulating its ancestor `TRS2` transforms.
+fn trophy_cast_scene_rect(layer: &super::model::SrdLayer) -> Option<(f32, f32, f32, f32)> {
+    let target_idx = layer.casts.iter().position(|c| c.name == "C_player_character_title_rank")?;
+    let mut parent = vec![None; layer.casts.len()];
+    for (p_idx, cast) in layer.casts.iter().enumerate() {
+        let mut child = cast.first_child;
+        let mut guard = 0usize;
+        while child >= 0 && (child as usize) < layer.casts.len() && guard < layer.casts.len() {
+            let c_idx = child as usize;
+            parent[c_idx] = Some(p_idx);
+            child = layer.casts[c_idx].next_sibling;
+            guard += 1;
+        }
+    }
+    let mut chain = Vec::new();
+    let mut cur = Some(target_idx);
+    while let Some(idx) = cur {
+        chain.push(idx);
+        cur = parent[idx];
+    }
+    chain.reverse();
+    let mut wx = 0.0_f32;
+    let mut wy = 0.0_f32;
+    let mut sx = 1.0_f32;
+    let mut sy = 1.0_f32;
+    for idx in chain {
+        let tr = &layer.casts[idx].transform;
+        wx += tr.pos[0] * sx;
+        wy += tr.pos[1] * sy;
+        sx *= tr.scale[0];
+        sy *= tr.scale[1];
+    }
+    let super::model::SrdCastData::Image(img) = &layer.casts[target_idx].data else {
+        return None;
+    };
+    let w = (img.width * sx).abs();
+    let h = (img.height * sy).abs();
+    if w < 1.0 || h < 1.0 {
+        return None;
+    }
+    Some((wx, wy, w, h))
+}
+
 /// Maps CHUNITHM player rating to `L_CHU_UI_Common_Rating_00 :: A_rating_change_color` frame index.
 #[must_use]
 fn rating_to_color_frame(rating: f32) -> f32 {
@@ -1468,97 +2065,6 @@ const RESULT_RATING_TIERS: [&str; 11] = [
     "L_Result_sco_rating_num_kiwami",
 ];
 
-fn sample_crop_bilinear(tex: &Texture, crop: [f32; 4], u: f32, v: f32) -> [f32; 4] {
-    let tw = tex.width.max(1) as f32;
-    let th = tex.height.max(1) as f32;
-    let cx0 = crop[0].clamp(0.0, tw - 1.0);
-    let cy0 = crop[1].clamp(0.0, th - 1.0);
-    let cx1 = crop[2].clamp(cx0 + 1.0, tw);
-    let cy1 = crop[3].clamp(cy0 + 1.0, th);
-    let fx = (cx0 + u * (cx1 - cx0) - 0.5).clamp(cx0, cx1 - 1.0);
-    let fy = (cy0 + v * (cy1 - cy0) - 0.5).clamp(cy0, cy1 - 1.0);
-    let x0 = fx.floor() as u32;
-    let y0 = fy.floor() as u32;
-    let x1 = (x0 + 1).min((cx1.ceil() as u32).saturating_sub(1)).min(tex.width - 1);
-    let y1 = (y0 + 1).min((cy1.ceil() as u32).saturating_sub(1)).min(tex.height - 1);
-    let tx = (fx - x0 as f32).clamp(0.0, 1.0);
-    let ty = (fy - y0 as f32).clamp(0.0, 1.0);
-    let px = |x: u32, y: u32| -> [f32; 4] {
-        let i = ((y as usize) * (tex.width as usize) + (x as usize)) * 4;
-        [
-            f32::from(tex.rgba[i]) / 255.0,
-            f32::from(tex.rgba[i + 1]) / 255.0,
-            f32::from(tex.rgba[i + 2]) / 255.0,
-            f32::from(tex.rgba[i + 3]) / 255.0,
-        ]
-    };
-    let p00 = px(x0, y0);
-    let p10 = px(x1, y0);
-    let p01 = px(x0, y1);
-    let p11 = px(x1, y1);
-    std::array::from_fn(|c| {
-        let top = p00[c] + (p10[c] - p00[c]) * tx;
-        let bot = p01[c] + (p11[c] - p01[c]) * tx;
-        top + (bot - top) * ty
-    })
-}
-
-fn bake_masked_crop(
-    tex0: &Texture,
-    crop0: [f32; 4],
-    tex1: &Texture,
-    crop1: [f32; 4],
-    additive: bool,
-) -> Option<GpuTexture> {
-    let w0 = (crop0[2] - crop0[0]).round().max(0.0) as u32;
-    let h0 = (crop0[3] - crop0[1]).round().max(0.0) as u32;
-    let w1 = (crop1[2] - crop1[0]).round().max(0.0) as u32;
-    let h1 = (crop1[3] - crop1[1]).round().max(0.0) as u32;
-    if w0 == 0 || h0 == 0 || w1 == 0 || h1 == 0 {
-        return None;
-    }
-    let out_w = w0.max(w1).min(512);
-    let out_h = h0.max(h1).min(512);
-
-    let x1_start = (crop1[0].floor().max(0.0) as u32).min(tex1.width.saturating_sub(1));
-    let y1_start = (crop1[1].floor().max(0.0) as u32).min(tex1.height.saturating_sub(1));
-    let x1_end = (crop1[2].ceil().max(0.0) as u32).min(tex1.width);
-    let y1_end = (crop1[3].ceil().max(0.0) as u32).min(tex1.height);
-    let mut c1_has_alpha = false;
-    'scan: for y in y1_start..y1_end {
-        let row = (y as usize) * (tex1.width as usize);
-        for x in x1_start..x1_end {
-            if tex1.rgba[(row + x as usize) * 4 + 3] < 250 {
-                c1_has_alpha = true;
-                break 'scan;
-            }
-        }
-    }
-
-    let mut rgba = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
-    for y in 0..out_h {
-        let v = (y as f32 + 0.5) / out_h as f32;
-        for x in 0..out_w {
-            let u = (x as f32 + 0.5) / out_w as f32;
-            let p0 = sample_crop_bilinear(tex0, crop0, u, v);
-            let p1 = sample_crop_bilinear(tex1, crop1, u, v);
-            let (r, g, b, a) = if additive || c1_has_alpha {
-                (p0[0] * p1[0], p0[1] * p1[1], p0[2] * p1[2], p0[3] * p1[3])
-            } else {
-                let luma = (p1[0] * 0.299 + p1[1] * 0.587 + p1[2] * 0.114).clamp(0.0, 1.0);
-                (p0[0], p0[1], p0[2], p0[3] * luma)
-            };
-            let idx = ((y as usize) * (out_w as usize) + (x as usize)) * 4;
-            rgba[idx] = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
-            rgba[idx + 1] = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
-            rgba[idx + 2] = (b.clamp(0.0, 1.0) * 255.0).round() as u8;
-            rgba[idx + 3] = (a.clamp(0.0, 1.0) * 255.0).round() as u8;
-        }
-    }
-
-    Some(GpuTexture::from_texture(Arc::new(Texture::from_rgba_2d(out_w, out_h, rgba))))
-}
-
 /// Maps CHUNITHM player rating to the color-tier `CNUM` cast inside `L_Result_sco_rating`.
 #[must_use]
 fn rating_to_result_cast_name(rating: f32) -> &'static str {
@@ -1584,5 +2090,163 @@ fn rating_to_result_cast_name(rating: f32) -> &'static str {
         "L_Result_sco_rating_num_co_green"
     } else {
         "L_Result_sco_rating_num_co_bule"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_hud_state<'a>(song_time: f32, clear_reached_age: Option<f32>) -> ChunithmHudState<'a> {
+        ChunithmHudState {
+            difficulty: 3,
+            level_text: "14",
+            we_attribute: "",
+            track_number: 1,
+            title: "Test Track",
+            artist: "Test Artist",
+            scroll_speed: 10.0,
+            is_sonic: false,
+            mirror: false,
+            current_combo: 10,
+            max_combo: 10,
+            total_notes: 100,
+            score: 500_000,
+            justice_critical: 10,
+            justice: 0,
+            attack: 0,
+            miss: 0,
+            gauge_blocks: 3.5,
+            player_name: "Polaris",
+            player_team: "",
+            player_level: 71,
+            player_rating: 9.89,
+            trophy_text: "",
+            trophy_rare_type: 0,
+            skill_crop_idx: Some(6),
+            skill_name: "【HARD】オーバージャッジ",
+            skill_detail: "ゲージ上昇UP $c[0000FFFF](230.00%)$c$nMISS判定10回で強制終了",
+            skill_version: 5,
+            skill_use_limit: true,
+            skill_use_num: 10,
+            frame_tex: None,
+            nameplate_tex: None,
+            trophy_tex: None,
+            chara_bust_tex: None,
+            chara_icon_tex: None,
+            skill_tex: None,
+            jacket_tex: None,
+            show_avatar: true,
+            show_result_overlay: false,
+            anim_time: 1.0,
+            song_time,
+            playing: true,
+            fast: 0,
+            late: 0,
+            is_full_combo: false,
+            is_all_justice: false,
+            is_all_justice_critical: false,
+            last_gauge_stock_idx: None,
+            last_gauge_stock_age: 10.0,
+            clear_reached_age,
+            song_finish_age: None,
+            last_hit_age: 10.0,
+            last_miss_age: 10.0,
+        }
+    }
+
+    #[test]
+    fn gameplay_avatar_and_pre_chart_skill_cut_in_match_arcade_parity() {
+        let data_dir = Path::new("/home/polaris/Documents/Chunithm Mate Plus/App/data");
+        if !data_dir.join("surfboard/play/musicInfo/CHU_UI_Playing_00_v10.srd").is_file() {
+            return;
+        }
+        let hud = ChunithmSurfRideHud::load_from_data_dir(data_dir).expect("HUD loads from CHUNITHM data dir");
+
+        // 1. Default avatar accessories (Wear=0, Head=1, Skin=3) loaded from A000/avatarAccessory/.
+        assert!(hud.default_avatar_accessories[0].is_some(), "default Wear texture should load");
+        assert!(hud.default_avatar_accessories[1].is_some(), "default Head texture should load");
+        assert!(hud.default_avatar_accessories[3].is_some(), "default Skin texture should load");
+
+        // 2. Gameplay `L_Playing_Avatar::LINK_ref_Avatar` uses its own `CHU_UI_Common_Avatar_01`
+        //    (not `CHU_UI_Common_Avatar_00` with the lobby cover aura).
+        let p01 = hud.playing_01.as_ref().expect("CHU_UI_Playing_01_v10 loaded");
+        let (_, av_layer) = p01.find_layer("L_Playing_Avatar").expect("L_Playing_Avatar exists");
+        let ref_cast = av_layer.casts.iter().find(|c| c.name == "LINK_ref_Avatar").expect("LINK_ref_Avatar exists");
+        let super::super::model::SrdCastData::Reference(ref r) = ref_cast.data else {
+            panic!("LINK_ref_Avatar must be a Reference cast");
+        };
+        assert_ne!(r.scene_name, "CHU_UI_Common_Avatar_00", "gameplay avatar must not rewrite to lobby cover-aura scene");
+
+        // 3. Pre-chart timeline runs State 1 (skill cut-in) -> State 2 (L_Playing_start) -> t = 0.0.
+        let with_skill = hud.pre_chart_intro_timeline(true);
+        let no_skill = hud.pre_chart_intro_timeline(false);
+        assert!(with_skill.skill_dur > 1.0, "skill cut-in duration should come from A_skill_window_in");
+        assert!(with_skill.start_banner_start > with_skill.skill_start + with_skill.skill_dur);
+        assert!(with_skill.total_dur > no_skill.total_dur);
+        assert_eq!(no_skill.skill_dur, 0.0);
+
+        // 4. Skill cut-in emits `TXT_skill_name` during pre-chart State 1, NEVER mid-song at CLEAR.
+        let mut fb = Framebuffer::new(960, 540);
+        let vp = [0.0, 0.0, 960.0, 540.0];
+
+        fb.begin_frame();
+        let mid_song = test_hud_state(12.0, Some(0.5));
+        let mid_slots = hud.render(&mut fb, vp, &mid_song);
+        assert!(
+            !mid_slots.iter().any(|s| s.cast_name == "TXT_skill_name"),
+            "skill cut-in must not trigger mid-song when CLEAR is reached"
+        );
+        let _ = fb.finish_frame();
+
+        fb.begin_frame();
+        let pre_chart_t = -with_skill.total_dur + with_skill.skill_start + 1.5;
+        let pre_state = test_hud_state(pre_chart_t, None);
+        let pre_slots = hud.render(&mut fb, vp, &pre_state);
+        assert!(
+            pre_slots.iter().any(|s| s.cast_name == "TXT_skill_name"),
+            "skill cut-in must trigger during pre-chart State 1 before notes begin"
+        );
+        assert!(
+            pre_slots.iter().any(|s| s.cast_name == "TXT_skill_detail" && s.text.contains("MISS")),
+            "skill cut-in must emit real TXT_skill_detail during State 1"
+        );
+        let _ = fb.finish_frame();
+
+        // 5. Avatar and character card stay hidden during State 1 and appear in State 2.
+        let mut fb_state1 = Framebuffer::new(960, 540);
+        fb_state1.begin_frame();
+        let mut s1 = test_hud_state(-with_skill.total_dur + 0.1, None);
+        s1.show_avatar = true;
+        let _ = hud.render(&mut fb_state1, vp, &s1);
+        let s1_mesh = fb_state1.finish_frame();
+        let mut rgba = vec![0u8; 960 * 540 * 4];
+        let mut zbuf = vec![0.0f32; 960 * 540];
+        let mut tcache = Vec::new();
+        crate::raster::rasterize_mesh_rgba(&s1_mesh, 960, 540, &mut rgba, &mut zbuf, &mut tcache);
+        let avatar_luma_state1 = sample_rect_max_luma(&rgba, 960, 540, 20, 360, 140, 520);
+        assert_eq!(avatar_luma_state1, 0, "avatar must remain hidden during State 1 before State 2");
+
+        let mut fb_state2 = Framebuffer::new(960, 540);
+        fb_state2.begin_frame();
+        let s2 = test_hud_state(-with_skill.total_dur + with_skill.start_banner_start + 0.6, None);
+        let _ = hud.render(&mut fb_state2, vp, &s2);
+        let s2_mesh = fb_state2.finish_frame();
+        crate::raster::rasterize_mesh_rgba(&s2_mesh, 960, 540, &mut rgba, &mut zbuf, &mut tcache);
+        let avatar_luma_state2 = sample_rect_max_luma(&rgba, 960, 540, 20, 360, 140, 520);
+        assert!(avatar_luma_state2 > 128, "avatar must appear during State 2 ARE YOU READY?");
+    }
+
+    fn sample_rect_max_luma(rgba: &[u8], w: u32, h: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> u8 {
+        let mut max_v = 0u8;
+        for y in y0.min(h)..y1.min(h) {
+            for x in x0.min(w)..x1.min(w) {
+                let idx = ((y * w + x) * 4) as usize;
+                if idx + 2 < rgba.len() {
+                    max_v = max_v.max(rgba[idx]).max(rgba[idx + 1]).max(rgba[idx + 2]);
+                }
+            }
+        }
+        max_v
     }
 }

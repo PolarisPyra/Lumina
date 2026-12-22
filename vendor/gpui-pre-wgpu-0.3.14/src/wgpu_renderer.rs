@@ -121,6 +121,7 @@ struct MeshParams {
     bounds: [f32; 4],
     viewport: [f32; 4],
     tex: [f32; 4],
+    tex1: [f32; 4],
     mode: [u32; 4],
 }
 
@@ -169,6 +170,7 @@ struct MeshCall {
     depth_write: bool,
     params_offset: u32,
     texture: wgpu::BindGroup,
+    texture1: wgpu::BindGroup,
     vertices: Range<u32>,
 }
 
@@ -1222,6 +1224,7 @@ impl WgpuRendererCore {
                 Some(&layouts.globals),
                 Some(&layouts.mesh_params),
                 Some(&layouts.texture),
+                Some(&layouts.texture),
             ],
             immediate_size: 0,
         });
@@ -2088,11 +2091,13 @@ impl WgpuRendererCore {
         let meshes = &mut resources.meshes;
         let mut missing: Vec<&Arc<MeshTexture>> = Vec::new();
         for mesh in &scene.meshes {
-            for texture in mesh.data.draws.iter().filter_map(|draw| draw.texture.as_ref()) {
-                if !meshes.textures.contains_key(&texture.id())
-                    && !missing.iter().any(|other| other.id() == texture.id())
-                {
-                    missing.push(texture);
+            for draw in &mesh.data.draws {
+                for texture in [draw.texture.as_ref(), draw.texture1.as_ref()].into_iter().flatten() {
+                    if !meshes.textures.contains_key(&texture.id())
+                        && !missing.iter().any(|other| other.id() == texture.id())
+                    {
+                        missing.push(texture);
+                    }
                 }
             }
         }
@@ -2191,76 +2196,83 @@ impl WgpuRendererCore {
                 if draw.count == 0 || draw.first.saturating_add(draw.count) > mesh_vertices {
                     continue;
                 }
-                let entry = match &draw.texture {
-                    Some(texture) => match meshes.textures.get_mut(&texture.id()) {
-                        Some(entry) => entry,
-                        None => continue,
-                    },
-                    None => match meshes.white.as_mut() {
-                        Some(white) => white,
-                        None => continue,
-                    },
-                };
-                let tex = if draw.texture.is_some() {
-                    let max_lod = draw.max_lod.min(entry.levels - 1);
-                    [entry.width as f32, entry.height as f32, max_lod as f32, 0.0]
-                } else {
-                    [1.0, 1.0, 0.0, 0.0]
-                };
-                let linear = matches!(draw.shade, MeshShade::TexturedLinear | MeshShade::FieldLine);
-                let key = (linear, draw.wrap[0], draw.wrap[1]);
-                let sampler = meshes.samplers.entry(key).or_insert_with(|| {
-                    let address_mode = |wrap: MeshWrap| match wrap {
-                        MeshWrap::Clamp => wgpu::AddressMode::ClampToEdge,
-                        MeshWrap::Repeat => wgpu::AddressMode::Repeat,
-                        MeshWrap::Mirror => wgpu::AddressMode::MirrorRepeat,
+                let linear = matches!(
+                    draw.shade,
+                    MeshShade::TexturedLinear | MeshShade::TexturedDualMultiply | MeshShade::FieldLine
+                );
+                let mut bind_mesh_tex = |tex_opt: Option<&Arc<MeshTexture>>, wrap: [MeshWrap; 2], max_lod: u32| -> Option<([f32; 4], wgpu::BindGroup)> {
+                    let entry = match tex_opt {
+                        Some(texture) => meshes.textures.get_mut(&texture.id())?,
+                        None => meshes.white.as_mut()?,
                     };
-                    let filter = if linear {
-                        wgpu::FilterMode::Linear
+                    let tex_info = if tex_opt.is_some() {
+                        let clamped_lod = max_lod.min(entry.levels - 1);
+                        [entry.width as f32, entry.height as f32, clamped_lod as f32, 0.0]
                     } else {
-                        wgpu::FilterMode::Nearest
+                        [1.0, 1.0, 0.0, 0.0]
                     };
-                    device.create_sampler(&wgpu::SamplerDescriptor {
-                        label: Some("mesh_sampler"),
-                        address_mode_u: address_mode(draw.wrap[0]),
-                        address_mode_v: address_mode(draw.wrap[1]),
-                        address_mode_w: wgpu::AddressMode::ClampToEdge,
-                        mag_filter: filter,
-                        min_filter: filter,
-                        mipmap_filter: if linear {
-                            wgpu::MipmapFilterMode::Linear
+                    let key = (linear, wrap[0], wrap[1]);
+                    let sampler = meshes.samplers.entry(key).or_insert_with(|| {
+                        let address_mode = |w: MeshWrap| match w {
+                            MeshWrap::Clamp => wgpu::AddressMode::ClampToEdge,
+                            MeshWrap::Repeat => wgpu::AddressMode::Repeat,
+                            MeshWrap::Mirror => wgpu::AddressMode::MirrorRepeat,
+                        };
+                        let filter = if linear {
+                            wgpu::FilterMode::Linear
                         } else {
-                            wgpu::MipmapFilterMode::Nearest
-                        },
-                        ..Default::default()
-                    })
-                });
-                let texture = entry
-                    .bind_groups
-                    .entry(key)
-                    .or_insert_with(|| {
-                        device.create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: Some("mesh_texture_bind_group"),
-                            layout: &resources.bind_group_layouts.texture,
-                            entries: &[
-                                wgpu::BindGroupEntry {
-                                    binding: 0,
-                                    resource: wgpu::BindingResource::TextureView(&entry.view),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 1,
-                                    resource: wgpu::BindingResource::Sampler(sampler),
-                                },
-                            ],
+                            wgpu::FilterMode::Nearest
+                        };
+                        device.create_sampler(&wgpu::SamplerDescriptor {
+                            label: Some("mesh_sampler"),
+                            address_mode_u: address_mode(wrap[0]),
+                            address_mode_v: address_mode(wrap[1]),
+                            address_mode_w: wgpu::AddressMode::ClampToEdge,
+                            mag_filter: filter,
+                            min_filter: filter,
+                            mipmap_filter: if linear {
+                                wgpu::MipmapFilterMode::Linear
+                            } else {
+                                wgpu::MipmapFilterMode::Nearest
+                            },
+                            ..Default::default()
                         })
-                    })
-                    .clone();
+                    });
+                    let bind_group = entry
+                        .bind_groups
+                        .entry(key)
+                        .or_insert_with(|| {
+                            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some("mesh_texture_bind_group"),
+                                layout: &resources.bind_group_layouts.texture,
+                                entries: &[
+                                    wgpu::BindGroupEntry {
+                                        binding: 0,
+                                        resource: wgpu::BindingResource::TextureView(&entry.view),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 1,
+                                        resource: wgpu::BindingResource::Sampler(sampler),
+                                    },
+                                ],
+                            })
+                        })
+                        .clone();
+                    Some((tex_info, bind_group))
+                };
+                let Some((tex, texture)) = bind_mesh_tex(draw.texture.as_ref(), draw.wrap, draw.max_lod) else {
+                    continue;
+                };
+                let Some((tex1, texture1)) = bind_mesh_tex(draw.texture1.as_ref(), draw.wrap1, draw.max_lod1) else {
+                    continue;
+                };
                 let shade = match draw.shade {
                     MeshShade::Solid => 0,
                     MeshShade::Textured => 1,
                     MeshShade::TexturedLinear => 2,
                     MeshShade::FieldLine => 3,
                     MeshShade::HLine => 4,
+                    MeshShade::TexturedDualMultiply => 5,
                 };
                 let depth_test = draw.blend.uses_depth() && !draw.cover;
                 let depth_write = draw.blend.writes_depth() && !draw.cover;
@@ -2270,6 +2282,7 @@ impl WgpuRendererCore {
                     bounds,
                     viewport,
                     tex,
+                    tex1,
                     mode: [shade, u32::from(draw.cover), u32::from(depth_test), u32::from(multiply)],
                 }));
                 params.resize((params_offset + params_stride) as usize, 0);
@@ -2282,6 +2295,7 @@ impl WgpuRendererCore {
                     depth_write,
                     params_offset: params_offset as u32,
                     texture,
+                    texture1,
                     vertices: start..start + draw.count,
                 });
             }
@@ -2424,6 +2438,7 @@ impl WgpuRendererCore {
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(1, params_bind_group, &[call.params_offset]);
                 pass.set_bind_group(2, &call.texture, &[]);
+                pass.set_bind_group(3, &call.texture1, &[]);
                 pass.draw(call.vertices.clone(), 0..1);
             }
         }

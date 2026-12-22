@@ -20,7 +20,10 @@ mod waveform;
 
 pub use bpm::{BpmAnalysis, BpmOptions};
 pub use chunithm_se::ChunithmSeBank;
-pub use engine::{Engine, UmiguriSe, Volumes};
+pub use engine::{
+    Engine, UmiguriSe, Volumes, decode_audio_stereo_f32, decode_umiguri_se_stereo, mix_stereo_at, resample_to_stereo,
+    write_wav_stereo_i16,
+};
 pub use schedule::{Action, Cue, Music, Schedule};
 pub use session::{Session, Status, Step};
 pub use tags::{MusicTags, read_tags};

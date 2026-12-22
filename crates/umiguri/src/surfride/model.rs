@@ -14,7 +14,104 @@ pub struct SrdProject {
     pub name: String,
     pub scenes: Vec<SrdScene>,
     pub textures: Vec<SrdTexture>,
+    pub fonts: Vec<SrdFont>,
     pub tex_index_by_name: HashMap<String, usize>,
+}
+
+/// One font definition (`FONT`) in a SurfRide project.
+#[derive(Debug, Clone)]
+pub struct SrdFont {
+    pub name: String,
+    pub flags: u32,
+    pub size_px: u16,
+}
+
+/// One 3D camera (`CAM `) attached to a SurfRide scene (`SCN `).
+#[derive(Debug, Clone, Copy)]
+pub struct SrdCamera {
+    pub eye: [f32; 3],
+    pub target: [f32; 3],
+    /// Vertical field of view in degrees (decoded from SurfRide fixed-point `0x10000 = 360°`).
+    pub fov_deg: f32,
+    pub near: f32,
+    pub far: f32,
+}
+
+impl Default for SrdCamera {
+    fn default() -> Self {
+        Self {
+            eye: [0.0, 0.0, 1000.0],
+            target: [0.0, 0.0, 0.0],
+            fov_deg: 45.0,
+            near: 10.0,
+            far: 100_000.0,
+        }
+    }
+}
+
+/// One layer entry inside a scene-level animation preset (`SANM`).
+#[derive(Debug, Clone)]
+pub struct SrdSceneAnimLayer {
+    pub anim_name: String,
+    pub enabled: bool,
+}
+
+/// One scene-level animation preset (`ANMS`).
+#[derive(Debug, Clone)]
+pub struct SrdSceneAnim {
+    pub name: String,
+    pub start_frame: i32,
+    pub end_frame: i32,
+    pub layers: Vec<SrdSceneAnimLayer>,
+}
+
+/// Extended shader/compositing parameters parsed from `CATL`/`CATR` `ExtParamData`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SrdExtParam {
+    pub blend_mode: u8,
+    pub layer_kind: i32,
+    pub layer: i32,
+    pub layer_level: i32,
+}
+
+/// Extended font/text styling parameters parsed from `CATL`/`CATR` `FontParamData`.
+#[derive(Debug, Clone, Copy)]
+pub struct SrdFontParam {
+    pub face_id: i32,
+    pub vertical: bool,
+    pub monospaced: bool,
+    pub word_wrap: bool,
+    pub display_shadow: bool,
+    pub shadow_offset: [f32; 2],
+    pub shadow_color: [f32; 4],
+    pub point_size: [f32; 2],
+    pub outline: f32,
+    pub outline_color: [f32; 4],
+    pub italic: bool,
+    pub bold: bool,
+    pub scroll_speed: f32,
+    pub scroll_wait: f32,
+}
+
+impl Default for SrdFontParam {
+    fn default() -> Self {
+        Self {
+            face_id: 0,
+            vertical: false,
+            monospaced: false,
+            word_wrap: true,
+            display_shadow: false,
+            shadow_offset: [0.0, 0.0],
+            shadow_color: [0.0, 0.0, 0.0, 1.0],
+            point_size: [32.0, 32.0],
+            outline: 0.0,
+            outline_color: [0.0, 0.0, 0.0, 1.0],
+            italic: false,
+            bold: false,
+            scroll_speed: 40.0,
+            scroll_wait: 2.0,
+        }
+    }
 }
 
 /// One texture atlas (`TEX `) and its rectangle crop list (`CROP`).
@@ -33,7 +130,29 @@ pub struct SrdScene {
     pub name: String,
     pub width: f32,
     pub height: f32,
+    pub cameras: Vec<SrdCamera>,
+    pub scene_anims: Vec<SrdSceneAnim>,
     pub layers: Vec<SrdLayer>,
+}
+
+impl SrdScene {
+    /// Returns the primary 3D camera for this scene (or SurfRide's standard default camera).
+    #[must_use]
+    pub fn active_camera(&self) -> SrdCamera {
+        self.cameras.first().copied().unwrap_or_default()
+    }
+
+    /// Returns indices of all stencil mask layers in this scene that clip `layer_idx`.
+    #[must_use]
+    pub fn mask_layers_for(&self, layer_idx: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        for (i, ly) in self.layers.iter().enumerate() {
+            if ly.is_mask() && ly.targets_layer(layer_idx) {
+                out.push(i);
+            }
+        }
+        out
+    }
 }
 
 /// One SurfRide layer (`LAYR`) containing a cast hierarchy and named animations.
@@ -41,6 +160,8 @@ pub struct SrdScene {
 pub struct SrdLayer {
     pub name: String,
     pub flags: u32,
+    /// `LAYR` tag 35: 64-byte bitset linking mask layers (`is_mask()`) to target scene layer indices.
+    pub mask_bitset: Vec<u8>,
     pub casts: Vec<SrdCast>,
     pub animations: Vec<SrdAnimation>,
     pub cast_index_by_name: HashMap<String, usize>,
@@ -48,11 +169,23 @@ pub struct SrdLayer {
 }
 
 impl SrdLayer {
+    /// Returns whether this layer uses 3D perspective transforms (`flags & 0x01 != 0`).
+    #[must_use]
+    pub const fn is_3d(&self) -> bool {
+        (self.flags & 0x01) != 0
+    }
+
     /// Returns whether this layer is a SurfRide stencil mask layer (`flags & 0x10 != 0`),
     /// which defines a clipping region rather than drawing color pixels.
     #[must_use]
     pub const fn is_mask(&self) -> bool {
         (self.flags & 0x10) != 0
+    }
+
+    /// Returns whether bit `layer_idx` is set in `mask_bitset` (`LAYR` tag 35).
+    #[must_use]
+    pub fn targets_layer(&self, layer_idx: usize) -> bool {
+        self.mask_bitset.get(layer_idx / 8).is_some_and(|&byte| (byte & (1 << (layer_idx % 8))) != 0)
     }
 }
 
@@ -65,6 +198,40 @@ pub struct SrdCast {
     pub next_sibling: i32,
     pub transform: SrdTransform,
     pub data: SrdCastData,
+    pub ext_param: Option<SrdExtParam>,
+    pub font_param: Option<SrdFontParam>,
+}
+
+impl SrdCast {
+    /// Returns whether this cast's own static display bit (`NODE` flag `0x100`) is enabled.
+    ///
+    /// Verified in `chusanApp.exe` (`SrCast::Initialize:0xae3fdd` / `SrCast::Draw:0xae4676`):
+    /// bit 8 (`0x100`) of `SRS_CASTNODE->flags` initializes `SrCast->flags & 0x4`, and `SrCast::Draw`
+    /// returns immediately when that bit is clear (e.g. disabled rings `Add_ring` / `Add_ring02`).
+    /// Synthetic casts with `node_flags == 0` default to enabled.
+    #[must_use]
+    pub const fn is_display_enabled(&self) -> bool {
+        self.node_flags == 0 || (self.node_flags & 0x100) != 0
+    }
+
+    /// Returns whether this cast inherits its parent's material color (`NODE` flag `0x100`).
+    /// Synthetic casts with `node_flags == 0` default to inheriting.
+    #[must_use]
+    pub const fn inherits_material_color(&self) -> bool {
+        (self.node_flags & 0x700) == 0 || (self.node_flags & 0x100) != 0
+    }
+
+    /// Returns whether this cast inherits its parent's illumination color (`NODE` flag `0x200`).
+    #[must_use]
+    pub const fn inherits_illum_color(&self) -> bool {
+        (self.node_flags & 0x700) == 0 || (self.node_flags & 0x200) != 0
+    }
+
+    /// Returns whether this cast inherits its parent's visibility (`NODE` flag `0x400`).
+    #[must_use]
+    pub const fn inherits_display(&self) -> bool {
+        (self.node_flags & 0x700) == 0 || (self.node_flags & 0x400) != 0
+    }
 }
 
 /// Local transform and display state of a cast (`TRS2` or `TRS3`).
@@ -128,8 +295,11 @@ pub struct SrdImageData {
     pub width: f32,
     pub height: f32,
     pub pivot: [f32; 2],
+    pub pivot_type: u8,
     pub crop_idx0: i32,
     pub crop_idx1: i32,
+    /// `CIMG` tag 76: dual-texture combine mode for `crops1` (`0` = none, `1..=4` = mask/modulate/fill).
+    pub crop1_blend: i16,
     pub vertex_colors: [[f32; 4]; 4],
     pub crops0: Vec<SrdCropRef>,
     pub crops1: Vec<SrdCropRef>,
@@ -177,14 +347,28 @@ pub struct SrdSliceCell {
 /// `CSLI` 9-slice / 3-slice cast.
 #[derive(Debug, Clone)]
 pub struct SrdSliceData {
+    pub flags: u32,
     pub width: f32,
     pub height: f32,
     pub pivot: [f32; 2],
+    pub pivot_type: u8,
     pub h_count: u8,
     pub v_count: u8,
     pub vertex_colors: [[f32; 4]; 4],
     pub crops: Vec<SrdCropRef>,
     pub cells: Vec<SrdSliceCell>,
+}
+
+impl SrdSliceData {
+    #[must_use]
+    pub const fn blend_mode(&self) -> SrdBlendMode {
+        match self.flags & 0x03 {
+            1 => SrdBlendMode::Additive,
+            2 => SrdBlendMode::Subtract,
+            3 => SrdBlendMode::Multiply,
+            _ => SrdBlendMode::Alpha,
+        }
+    }
 }
 
 /// `CRFD` reference cast instantiating another layer (within the same or another scene).
@@ -200,9 +384,12 @@ pub struct SrdRefData {
 /// `CNUM` bitmap number cast.
 #[derive(Debug, Clone)]
 pub struct SrdNumberData {
+    pub flags: u32,
     pub width: f32,
     pub height: f32,
     pub pivot: [f32; 2],
+    pub pivot_type: u8,
+    pub vertex_colors: [[f32; 4]; 4],
     pub num_flags: u32,
     pub align_flags: u32,
     pub default_int: u32,
@@ -222,6 +409,18 @@ pub struct SrdNumberData {
     pub crops: Vec<SrdCropRef>,
 }
 
+impl SrdNumberData {
+    #[must_use]
+    pub const fn blend_mode(&self) -> SrdBlendMode {
+        match self.flags & 0x03 {
+            1 => SrdBlendMode::Additive,
+            2 => SrdBlendMode::Subtract,
+            3 => SrdBlendMode::Multiply,
+            _ => SrdBlendMode::Alpha,
+        }
+    }
+}
+
 /// `TEXT` cast payload (standalone or attached to a `CIMG`).
 #[derive(Debug, Clone)]
 pub struct SrdTextData {
@@ -236,6 +435,9 @@ pub struct SrdTextData {
 pub struct SrdAnimation {
     pub name: String,
     pub end_frame: u32,
+    pub next_anim: Option<String>,
+    pub callback_name: Option<String>,
+    pub callback_frame: Option<i32>,
     pub motions: Vec<SrdMotion>,
 }
 
@@ -245,13 +447,18 @@ impl SrdAnimation {
         let mut max_f = 0.0_f32;
         for m in &self.motions {
             for t in &m.tracks {
-                if t.end_frame != u32::MAX {
+                if t.end_frame >= 0 && t.end_frame != i32::MAX {
                     max_f = max_f.max(t.end_frame as f32);
                 }
-                if let Some(last) = t.keys.last() {
+                if let Some(last) = t.keys.last()
+                    && last.frame >= 0.0
+                {
                     max_f = max_f.max(last.frame);
                 }
             }
+        }
+        if max_f <= 0.0 && self.end_frame > 0 && self.end_frame < 1_000_000 {
+            max_f = self.end_frame as f32;
         }
         max_f
     }
@@ -286,6 +493,7 @@ pub enum SrdTrackKind {
     CropIdx1,
     Alpha,
     IllumAlpha,
+    RefFrame,
     Unknown(u16),
 }
 
@@ -315,6 +523,7 @@ impl SrdTrackKind {
             20 => Self::CropIdx1,
             21 => Self::Alpha,
             22 => Self::IllumAlpha,
+            23 => Self::RefFrame,
             other => Self::Unknown(other),
         }
     }
@@ -351,8 +560,8 @@ pub struct SrdKey {
 pub struct SrdTrack {
     pub kind: SrdTrackKind,
     pub flags: u32,
-    pub start_frame: u32,
-    pub end_frame: u32,
+    pub start_frame: i32,
+    pub end_frame: i32,
     pub keys: Vec<SrdKey>,
 }
 
@@ -374,6 +583,7 @@ impl SrdProject {
 
         let mut scenes = Vec::new();
         let mut textures = Vec::new();
+        let mut fonts = Vec::new();
         let mut tex_index_by_name = HashMap::new();
 
         for ch in &proj.children {
@@ -391,11 +601,18 @@ impl SrdProject {
                         }
                     }
                 }
-                _ => {}
+                b"FONT" => fonts.push(parse_font(ch)),
+                _ => {
+                    for sub in &ch.children {
+                        if &sub.tag == b"FONT" {
+                            fonts.push(parse_font(sub));
+                        }
+                    }
+                }
             }
         }
 
-        Some(Self { name, scenes, textures, tex_index_by_name })
+        Some(Self { name, scenes, textures, fonts, tex_index_by_name })
     }
 
     /// Finds a layer by name across all scenes in this project.
@@ -438,31 +655,213 @@ fn parse_texture(node: &VtbfNode) -> SrdTexture {
     SrdTexture { name, width, height, crops }
 }
 
+fn parse_font(node: &VtbfNode) -> SrdFont {
+    SrdFont {
+        name: node.str_field(3).to_owned(),
+        flags: node.u32_field(112),
+        size_px: node.u32_field(113) as u16,
+    }
+}
+
+fn parse_camera(node: &VtbfNode) -> SrdCamera {
+    let eye = node.field(18).and_then(VtbfValue::as_vec3).unwrap_or([0.0, 0.0, 1000.0]);
+    let target = node.field(19).and_then(VtbfValue::as_vec3).unwrap_or([0.0, 0.0, 0.0]);
+    let fov_raw = node.i32_field(20);
+    let fov_deg = if fov_raw > 0 {
+        (fov_raw as f32) * (360.0 / 65536.0)
+    } else {
+        45.0
+    };
+    let near = node.f32_field(21);
+    let far = node.f32_field(22);
+    SrdCamera {
+        eye,
+        target,
+        fov_deg: fov_deg.clamp(5.0, 140.0),
+        near: if near > 0.0 { near } else { 10.0 },
+        far: if far > near.max(0.0) { far } else { 100_000.0 },
+    }
+}
+
+fn parse_scene_anim(node: &VtbfNode) -> SrdSceneAnim {
+    let name = node.str_field(3).to_owned();
+    let start_frame = node.i32_field(24);
+    let end_frame = node.i32_field(25);
+    let mut layers = Vec::new();
+    for ch in &node.children {
+        if &ch.tag == b"SANM" {
+            layers.push(SrdSceneAnimLayer {
+                anim_name: ch.str_field(3).to_owned(),
+                enabled: ch.field(15).and_then(VtbfValue::as_bool).unwrap_or(true),
+            });
+        }
+    }
+    SrdSceneAnim { name, start_frame, end_frame, layers }
+}
+
 fn parse_scene(node: &VtbfNode) -> SrdScene {
     let name = node.str_field(3).to_owned();
     let width = node.u32_field(64).max(1) as f32;
     let height = node.u32_field(65).max(1) as f32;
+    let mut cameras = Vec::new();
+    let mut scene_anims = Vec::new();
     let mut layers = Vec::new();
     for ch in &node.children {
-        if &ch.tag == b"LAYR" {
-            layers.push(parse_layer(ch));
+        match &ch.tag {
+            b"CAM " => cameras.push(parse_camera(ch)),
+            b"ANMS" => scene_anims.push(parse_scene_anim(ch)),
+            b"LAYR" => layers.push(parse_layer(ch)),
+            _ => {}
         }
     }
-    SrdScene { name, width, height, layers }
+    SrdScene { name, width, height, cameras, scene_anims, layers }
+}
+
+fn decode_argb_i32(raw: &str) -> Option<[f32; 4]> {
+    let signed: i32 = raw.trim().parse().ok()?;
+    let u = signed as u32;
+    Some([
+        f32::from(((u >> 16) & 0xff) as u8) / 255.0,
+        f32::from(((u >> 8) & 0xff) as u8) / 255.0,
+        f32::from((u & 0xff) as u8) / 255.0,
+        f32::from(((u >> 24) & 0xff) as u8) / 255.0,
+    ])
+}
+
+fn parse_ext_param(val: &str) -> SrdExtParam {
+    let mut out = SrdExtParam::default();
+    for part in val.split(',') {
+        let Some((k, v)) = part.split_once('#') else { continue };
+        match k.trim() {
+            "blendMode" => out.blend_mode = v.trim().parse::<u8>().unwrap_or(0),
+            "layerKind" => out.layer_kind = v.trim().parse::<i32>().unwrap_or(0),
+            "layer" => out.layer = v.trim().parse::<i32>().unwrap_or(-1),
+            "layerLevel" => out.layer_level = v.trim().parse::<i32>().unwrap_or(0),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn parse_font_param(val: &str) -> SrdFontParam {
+    let mut out = SrdFontParam::default();
+    for part in val.split(',') {
+        let Some((k, v)) = part.split_once('#') else { continue };
+        let v = v.trim();
+        match k.trim() {
+            "faceId" => out.face_id = v.parse().unwrap_or(0),
+            "vertical" => out.vertical = v.eq_ignore_ascii_case("true") || v == "1",
+            "monospaced" => out.monospaced = v.eq_ignore_ascii_case("true") || v == "1",
+            "wordWrap" => out.word_wrap = v.eq_ignore_ascii_case("true") || v == "1",
+            "diplayShadow" | "displayShadow" => {
+                out.display_shadow = v.eq_ignore_ascii_case("true") || v == "1";
+            }
+            "shadowX" => out.shadow_offset[0] = v.parse().unwrap_or(0.0),
+            "shadowY" => out.shadow_offset[1] = v.parse().unwrap_or(0.0),
+            "shadowColor" => {
+                if let Some(c) = decode_argb_i32(v) {
+                    out.shadow_color = c;
+                }
+            }
+            "pointX" => out.point_size[0] = v.parse().unwrap_or(32.0),
+            "pointY" => out.point_size[1] = v.parse().unwrap_or(32.0),
+            "outline" => out.outline = v.parse().unwrap_or(0.0),
+            "outlineColor" => {
+                if let Some(c) = decode_argb_i32(v) {
+                    out.outline_color = c;
+                }
+            }
+            "italic" => out.italic = v != "0" && !v.eq_ignore_ascii_case("false"),
+            "bold" => out.bold = v != "0" && !v.eq_ignore_ascii_case("false"),
+            "scrollSpeed" => out.scroll_speed = v.parse().unwrap_or(40.0),
+            "scrollWait" => out.scroll_wait = v.parse().unwrap_or(2.0),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn parse_anim_param(val: &str) -> (Option<String>, Option<String>, Option<i32>) {
+    let mut next_anim = None;
+    let mut cb_name = None;
+    let mut cb_frame = None;
+    for part in val.split(',') {
+        let Some((k, v)) = part.split_once('#') else { continue };
+        let v = v.trim();
+        match k.trim() {
+            "nextAnim" if !v.is_empty() => next_anim = Some(v.to_owned()),
+            "callbackName" if !v.is_empty() => cb_name = Some(v.to_owned()),
+            "callbackFrame" => cb_frame = v.parse::<i32>().ok(),
+            _ => {}
+        }
+    }
+    (next_anim, cb_name, cb_frame)
+}
+
+fn apply_catl(node: &VtbfNode, casts: &mut [SrdCast], animations: &mut [SrdAnimation]) {
+    for ch in &node.children {
+        if &ch.tag != b"CATR" {
+            continue;
+        }
+        let target_idx = ch.field(81).and_then(VtbfValue::as_u32).map(|v| v as usize);
+        let mut i = 0;
+        while i < ch.fields.len() {
+            if ch.fields[i].tag == 3 {
+                let key = ch.fields[i].value.as_str().unwrap_or("");
+                let val = ch.fields.get(i + 1).and_then(|f| f.value.as_str()).unwrap_or("");
+                match key {
+                    "ExtParamData" => {
+                        if let Some(idx) = target_idx
+                            && let Some(cast) = casts.get_mut(idx)
+                        {
+                            cast.ext_param = Some(parse_ext_param(val));
+                        }
+                    }
+                    "FontParamData" => {
+                        if let Some(idx) = target_idx
+                            && let Some(cast) = casts.get_mut(idx)
+                        {
+                            cast.font_param = Some(parse_font_param(val));
+                        }
+                    }
+                    "AnimParamData" => {
+                        if let Some(idx) = target_idx
+                            && let Some(anim) = animations.get_mut(idx)
+                        {
+                            let (next, cb, cbf) = parse_anim_param(val);
+                            anim.next_anim = next;
+                            anim.callback_name = cb;
+                            anim.callback_frame = cbf;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+    }
 }
 
 fn parse_layer(node: &VtbfNode) -> SrdLayer {
     let name = node.str_field(3).to_owned();
     let flags = node.u32_field(32);
+    let mask_bitset = node.bytes_field(35).to_vec();
     let mut casts = Vec::new();
     let mut animations = Vec::new();
+    let mut catl_nodes = Vec::new();
 
     for ch in &node.children {
         match &ch.tag {
             b"CAST" => casts = parse_casts(ch),
             b"ANIM" => animations.push(parse_animation(ch)),
+            b"CATL" => catl_nodes.push(ch),
             _ => {}
         }
+    }
+    for catl in catl_nodes {
+        apply_catl(catl, &mut casts, &mut animations);
     }
 
     let mut cast_index_by_name = HashMap::with_capacity(casts.len());
@@ -474,7 +873,7 @@ fn parse_layer(node: &VtbfNode) -> SrdLayer {
         anim_index_by_name.entry(a.name.clone()).or_insert(i);
     }
 
-    SrdLayer { name, flags, casts, animations, cast_index_by_name, anim_index_by_name }
+    SrdLayer { name, flags, mask_bitset, casts, animations, cast_index_by_name, anim_index_by_name }
 }
 
 fn rec_field<'a>(rec: &[&'a VtbfField], tag: u8) -> Option<&'a VtbfValue> {
@@ -553,7 +952,22 @@ fn parse_casts(cast_node: &VtbfNode) -> Vec<SrdCast> {
         }
 
         let data = data_map.remove(&idx).unwrap_or(SrdCastData::Null);
-        casts.push(SrdCast { name, node_flags, first_child, next_sibling, transform, data });
+        casts.push(SrdCast {
+            name,
+            node_flags,
+            first_child,
+            next_sibling,
+            transform,
+            data,
+            ext_param: None,
+            font_param: None,
+        });
+    }
+
+    for ch in &cast_node.children {
+        if &ch.tag == b"CATL" {
+            apply_catl(ch, &mut casts, &mut []);
+        }
     }
 
     casts
@@ -605,8 +1019,10 @@ fn parse_cast_data(item: &VtbfNode) -> Option<SrdCastData> {
                 width: item.f32_field(64),
                 height: item.f32_field(65),
                 pivot: [item.f32_field(66), item.f32_field(67)],
+                pivot_type: item.u32_field(75) as u8,
                 crop_idx0: item.i32_field(70),
                 crop_idx1: item.i32_field(78),
+                crop1_blend: item.i32_field(76) as i16,
                 vertex_colors: collect_vertex_colors(item),
                 crops0: collect_crop_refs(item, *b"CREF"),
                 crops1: collect_crop_refs(item, *b"CRE1"),
@@ -670,9 +1086,11 @@ fn parse_cast_data(item: &VtbfNode) -> Option<SrdCastData> {
                 }
             }
             Some(SrdCastData::Slice(SrdSliceData {
+                flags: item.u32_field(73),
                 width: item.f32_field(64),
                 height: item.f32_field(65),
                 pivot: [item.f32_field(66), item.f32_field(67)],
+                pivot_type: item.u32_field(75) as u8,
                 h_count,
                 v_count,
                 vertex_colors: collect_vertex_colors(item),
@@ -688,9 +1106,12 @@ fn parse_cast_data(item: &VtbfNode) -> Option<SrdCastData> {
             frame: item.f32_field(132),
         })),
         b"CNUM" => Some(SrdCastData::Number(SrdNumberData {
+            flags: item.u32_field(73),
             width: item.f32_field(64),
             height: item.f32_field(65),
             pivot: [item.f32_field(66), item.f32_field(67)],
+            pivot_type: item.u32_field(75) as u8,
+            vertex_colors: collect_vertex_colors(item),
             num_flags: item.u32_field(128),
             align_flags: item.u32_field(120),
             default_int: item.u32_field(129),
@@ -718,26 +1139,65 @@ fn parse_animation(node: &VtbfNode) -> SrdAnimation {
     let name = node.str_field(3).to_owned();
     let end_frame = node.u32_field(80);
     let mut motions = Vec::new();
+    let mut next_anim = None;
+    let mut callback_name = None;
+    let mut callback_frame = None;
     for ch in &node.children {
-        if &ch.tag == b"MOT " {
-            let cast_idx = ch.i32_field(81);
-            let mut tracks = Vec::new();
-            for trk in &ch.children {
-                if &trk.tag == b"TRK " {
-                    tracks.push(parse_track(trk));
+        match &ch.tag {
+            b"MOT " => {
+                let cast_idx = ch.i32_field(81);
+                let mut tracks = Vec::new();
+                for trk in &ch.children {
+                    if &trk.tag == b"TRK " {
+                        tracks.push(parse_track(trk));
+                    }
+                }
+                motions.push(SrdMotion { cast_idx, tracks });
+            }
+            b"CATR" => {
+                let mut i = 0;
+                while i < ch.fields.len() {
+                    if ch.fields[i].tag == 3 {
+                        if ch.fields[i].value.as_str() == Some("AnimParamData") {
+                            let val = ch.fields.get(i + 1).and_then(|f| f.value.as_str()).unwrap_or("");
+                            (next_anim, callback_name, callback_frame) = parse_anim_param(val);
+                        }
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
                 }
             }
-            motions.push(SrdMotion { cast_idx, tracks });
+            b"CATL" => {
+                for catr in &ch.children {
+                    if &catr.tag != b"CATR" {
+                        continue;
+                    }
+                    let mut i = 0;
+                    while i < catr.fields.len() {
+                        if catr.fields[i].tag == 3 {
+                            if catr.fields[i].value.as_str() == Some("AnimParamData") {
+                                let val = catr.fields.get(i + 1).and_then(|f| f.value.as_str()).unwrap_or("");
+                                (next_anim, callback_name, callback_frame) = parse_anim_param(val);
+                            }
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    SrdAnimation { name, end_frame, motions }
+    SrdAnimation { name, end_frame, next_anim, callback_name, callback_frame, motions }
 }
 
 fn parse_track(node: &VtbfNode) -> SrdTrack {
     let kind = SrdTrackKind::from_raw(node.u32_field(83) as u16);
     let flags = node.u32_field(84);
-    let start_frame = node.u32_field(88);
-    let end_frame = node.u32_field(89);
+    let start_frame = node.i32_field(88);
+    let end_frame = node.i32_field(89);
     let mut keys = Vec::new();
 
     let is_rot = matches!(kind, SrdTrackKind::RotX | SrdTrackKind::RotY | SrdTrackKind::RotZ);

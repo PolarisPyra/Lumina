@@ -24,6 +24,7 @@ pub mod engine;
 pub mod input;
 pub mod raster;
 pub mod render;
+pub mod rfo_font;
 pub mod settings;
 pub mod surfride;
 pub mod windows;
@@ -35,7 +36,8 @@ pub use engine::{
     GameEngine, Judgment, LaneGlow, LaneGlowKind, PopupEvent, Rank, ScoreSummary, SoundEvent, TimingDetail,
 };
 pub use input::{AIR_SENSOR_COUNT, GROUND_SENSOR_COUNT, InputState, TOTAL_SENSORS};
-pub use raster::{GpuTexture, RendererCache};
+pub use chunithm_skin::{paint_surfride_text_slots, pre_chart_intro_secs};
+pub use raster::{Framebuffer, GpuTexture, HudTextCache, RendererCache};
 pub use render::{ChartMeta, paint_game_view};
 pub use settings::{
     ChunithmFps, DEFAULT_KEYMAP, FieldBgTheme, FieldInfo, FieldLineColor, FieldLines, JudgeDetail, JudgePos,

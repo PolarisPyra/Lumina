@@ -646,6 +646,8 @@ pub struct UmiguriSettings {
     pub show_avatar: bool,
     /// Show the post-song Result Screen overlay (rank, AJ/FC badge, judgment breakdown) when playback completes.
     pub show_result_overlay: bool,
+    /// Skip the pre-chart CHUNITHM skill cut-in and `ARE YOU READY?` entry animation.
+    pub skip_entry_anim: bool,
     /// Target playback frame rate (`60 FPS` legacy cabinet or `120 FPS` NEW+ cabinet).
     pub chunithm_fps: ChunithmFps,
 }
@@ -693,6 +695,7 @@ impl Default for UmiguriSettings {
             acro_vfx_enabled: true,
             show_avatar: true,
             show_result_overlay: true,
+            skip_entry_anim: false,
             chunithm_fps: ChunithmFps::Fps120,
         }
     }
@@ -801,11 +804,18 @@ impl UmiguriSettings {
     /// `wall == 16 ? -0.02 : (15 - wall) / 15 * 0.8`.
     #[must_use]
     pub fn field_wall_progress(&self) -> f64 {
+        self.field_wall_progress_with_max(0.8)
+    }
+
+    /// Field wall normalized progress scaled to a skin-specific full lane extent `full_pg`
+    /// (`0.8` for UMIGURI's `Z = -3840`, `6960 / 6400 = 1.0875` for CHUNITHM's `Z = -6960`).
+    #[must_use]
+    pub fn field_wall_progress_with_max(&self, full_pg: f64) -> f64 {
         let wall = self.field_wall.min(16);
         if wall == 16 {
             -0.02
         } else {
-            f64::from(15 - wall) / 15.0 * 0.8
+            f64::from(15 - wall) / 15.0 * full_pg
         }
     }
 
@@ -870,6 +880,7 @@ impl UmiguriSettings {
         let _ = writeln!(out, "AcroVfxEnabled={}", i32::from(self.acro_vfx_enabled));
         let _ = writeln!(out, "ShowAvatar={}", i32::from(self.show_avatar));
         let _ = writeln!(out, "ShowResultOverlay={}", i32::from(self.show_result_overlay));
+        let _ = writeln!(out, "SkipEntryAnim={}", i32::from(self.skip_entry_anim));
         let _ = writeln!(out, "ChunithmFps={}", self.chunithm_fps.as_u32());
         out
     }
@@ -945,6 +956,7 @@ impl UmiguriSettings {
             acro_vfx_enabled: flag("AcroVfxEnabled", defaults.acro_vfx_enabled),
             show_avatar: flag("ShowAvatar", defaults.show_avatar),
             show_result_overlay: flag("ShowResultOverlay", defaults.show_result_overlay),
+            skip_entry_anim: flag("SkipEntryAnim", defaults.skip_entry_anim),
             chunithm_fps: ChunithmFps::from_code(int("ChunithmFps", defaults.chunithm_fps as i32)),
         }
     }
@@ -970,10 +982,13 @@ mod tests {
     fn field_wall_progress_matches_umiguri_si() {
         let mut s = UmiguriSettings { field_wall: 0, ..UmiguriSettings::default() };
         assert!((s.field_wall_progress() - 0.8).abs() < 1e-9);
+        assert!((s.field_wall_progress_with_max(6960.0 / 6400.0) - 1.0875).abs() < 1e-9);
         s.field_wall = 15;
         assert!((s.field_wall_progress() - 0.0).abs() < 1e-9);
+        assert!((s.field_wall_progress_with_max(6960.0 / 6400.0) - 0.0).abs() < 1e-9);
         s.field_wall = 16;
         assert!((s.field_wall_progress() - (-0.02)).abs() < 1e-9);
+        assert!((s.field_wall_progress_with_max(6960.0 / 6400.0) - (-0.02)).abs() < 1e-9);
     }
 
     #[test]
@@ -1019,6 +1034,7 @@ mod tests {
             acro_vfx_enabled: false,
             show_avatar: false,
             show_result_overlay: false,
+            skip_entry_anim: true,
             chunithm_fps: ChunithmFps::Fps60,
         };
         let ini = orig.to_ini_section();

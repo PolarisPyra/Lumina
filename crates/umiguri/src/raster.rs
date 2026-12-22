@@ -335,6 +335,7 @@ const fn mesh_wrap(w: WrapMode) -> MeshWrap {
 pub struct Vertex {
     pub pos: [f32; 3],
     pub uv: [f32; 2],
+    pub uv1: [f32; 2],
     pub color: [f32; 4],
 }
 
@@ -342,13 +343,19 @@ impl Vertex {
     #[inline]
     #[must_use]
     pub const fn new(pos: [f32; 3], uv: [f32; 2]) -> Self {
-        Self { pos, uv, color: [1.0, 1.0, 1.0, 1.0] }
+        Self { pos, uv, uv1: [0.0, 0.0], color: [1.0, 1.0, 1.0, 1.0] }
     }
 
     #[inline]
     #[must_use]
     pub const fn with_color(pos: [f32; 3], uv: [f32; 2], color: [f32; 4]) -> Self {
-        Self { pos, uv, color }
+        Self { pos, uv, uv1: [0.0, 0.0], color }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_color_uv1(pos: [f32; 3], uv: [f32; 2], uv1: [f32; 2], color: [f32; 4]) -> Self {
+        Self { pos, uv, uv1, color }
     }
 }
 
@@ -477,6 +484,7 @@ impl fmt::Debug for GpuTexture {
 struct ClipVert {
     clip: [f32; 4],
     uv: [f32; 2],
+    uv1: [f32; 2],
     fog: f32,
     color: [f32; 4],
     aa: [f32; 4],
@@ -494,6 +502,7 @@ impl ClipVert {
                 a.clip[3] * s + b.clip[3] * t,
             ],
             uv: [a.uv[0] * s + b.uv[0] * t, a.uv[1] * s + b.uv[1] * t],
+            uv1: [a.uv1[0] * s + b.uv1[0] * t, a.uv1[1] * s + b.uv1[1] * t],
             fog: a.fog * s + b.fog * t,
             color: [
                 a.color[0] * s + b.color[0] * t,
@@ -512,7 +521,7 @@ impl ClipVert {
             uv: [self.uv[0], self.uv[1], self.fog, 0.0],
             color: self.color,
             aa: self.aa,
-            extra: [0.0; 4],
+            extra: [0.0, 0.0, self.uv1[0], self.uv1[1]],
         }
     }
 }
@@ -971,11 +980,14 @@ impl Framebuffer {
             first: 0,
             count: 0,
             texture: tex.map(|t| Arc::clone(&t.mesh)),
+            texture1: None,
             blend,
             shade,
             cover: false,
             wrap,
+            wrap1: [MeshWrap::Clamp; 2],
             max_lod,
+            max_lod1: 0,
         }
     }
 
@@ -1230,6 +1242,109 @@ impl Framebuffer {
         self.push_quad(&q, Self::state(None, blend.mesh(), MeshShade::Solid, [MeshWrap::Clamp; 2], 0));
     }
 
+    /// Draws a perspective-projected textured quad `[tl, tr, br, bl]` where each point carries
+    /// `(screen_x, screen_y, clip_w)` so the GPU performs perspective-correct UV/color interpolation.
+    pub fn blit_2d_quad_projected(
+        &mut self,
+        pts: [[f32; 3]; 4],
+        tex: &GpuTexture,
+        src: (f32, f32, f32, f32),
+        colors: [[f32; 4]; 4],
+        blend: BlendMode,
+        flip_x: bool,
+        flip_y: bool,
+    ) {
+        let (sx, sy, sw, sh) = src;
+        if sw <= 0.0 || sh <= 0.0 || colors.iter().all(|c| c[3] <= 0.001) {
+            return;
+        }
+        let tw = tex.width as f32;
+        let th = tex.height as f32;
+        let (u0, u1) = if flip_x { ((sx + sw) / tw, sx / tw) } else { (sx / tw, (sx + sw) / tw) };
+        let (v0, v1) = if flip_y { ((sy + sh) / th, sy / th) } else { (sy / th, (sy + sh) / th) };
+        let uvs = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+        let x_min = sx.floor().clamp(0.0, tw - 1.0);
+        let x_max = (sx + sw - 1.0).ceil().clamp(x_min, tw - 1.0);
+        let y_min = sy.floor().clamp(0.0, th - 1.0);
+        let y_max = (sy + sh - 1.0).ceil().clamp(y_min, th - 1.0);
+        let q: [MeshVertex; 4] = std::array::from_fn(|i| {
+            let w = pts[i][2].max(1e-4);
+            let clip = self.px_clip(pts[i][0], pts[i][1]);
+            MeshVertex {
+                pos: [clip[0] * w, clip[1] * w, 0.0, w],
+                uv: [uvs[i][0], uvs[i][1], 0.0, 0.0],
+                color: colors[i].map(|c| c.clamp(0.0, 1.0)),
+                aa: [x_min, y_min, x_max, y_max],
+                extra: [1.0, 0.0, 0.0, 0.0],
+            }
+        });
+        let full_tex = sw >= tw - 1.0 && sh >= th - 1.0;
+        let min_dim = sw.min(sh);
+        let safe_crop_lod = if min_dim >= 32.0 { 2 } else { u32::from(min_dim >= 12.0) };
+        let max_lod = if full_tex { tex.mips } else { tex.mips.min(safe_crop_lod) };
+        self.push_quad(&q, Self::state(Some(tex), blend.mesh(), MeshShade::TexturedLinear, [MeshWrap::Clamp; 2], max_lod));
+    }
+
+    /// Draws a clipped convex 2D textured polygon (fan-triangulated) with texel clamping to `src`.
+    /// Each vertex is `(screen_x, screen_y, u, v, color)`.
+    pub fn blit_2d_poly_clamped(
+        &mut self,
+        verts: &[([f32; 2], [f32; 2], [f32; 4])],
+        tex: &GpuTexture,
+        src: (f32, f32, f32, f32),
+        blend: BlendMode,
+    ) {
+        let (sx, sy, sw, sh) = src;
+        if verts.len() < 3 || sw <= 0.0 || sh <= 0.0 || verts.iter().all(|v| v.2[3] <= 0.001) {
+            return;
+        }
+        let tw = tex.width as f32;
+        let th = tex.height as f32;
+        let x_min = sx.floor().clamp(0.0, tw - 1.0);
+        let x_max = (sx + sw - 1.0).ceil().clamp(x_min, tw - 1.0);
+        let y_min = sy.floor().clamp(0.0, th - 1.0);
+        let y_max = (sy + sh - 1.0).ceil().clamp(y_min, th - 1.0);
+        let to_mv = |v: ([f32; 2], [f32; 2], [f32; 4])| MeshVertex {
+            pos: self.px_clip(v.0[0], v.0[1]),
+            uv: [v.1[0], v.1[1], 0.0, 0.0],
+            color: v.2.map(|c| c.clamp(0.0, 1.0)),
+            aa: [x_min, y_min, x_max, y_max],
+            extra: [1.0, 0.0, 0.0, 0.0],
+        };
+        let mut tris = Vec::with_capacity((verts.len() - 2) * 3);
+        let v0 = to_mv(verts[0]);
+        for i in 1..(verts.len() - 1) {
+            tris.push(v0);
+            tris.push(to_mv(verts[i]));
+            tris.push(to_mv(verts[i + 1]));
+        }
+        let full_tex = sw >= tw - 1.0 && sh >= th - 1.0;
+        let min_dim = sw.min(sh);
+        let safe_crop_lod = if min_dim >= 32.0 { 2 } else { u32::from(min_dim >= 12.0) };
+        let max_lod = if full_tex { tex.mips } else { tex.mips.min(safe_crop_lod) };
+        self.push(&tris, Self::state(Some(tex), blend.mesh(), MeshShade::TexturedLinear, [MeshWrap::Clamp; 2], max_lod));
+    }
+
+    /// Draws a clipped convex 2D solid/vertex-colored polygon (fan-triangulated).
+    pub(crate) fn draw_2d_solid_poly(&mut self, verts: &[([f32; 2], [f32; 4])], blend: BlendMode) {
+        if verts.len() < 3 || verts.iter().all(|v| v.1[3] <= 0.001) {
+            return;
+        }
+        let to_mv = |v: ([f32; 2], [f32; 4])| MeshVertex {
+            pos: self.px_clip(v.0[0], v.0[1]),
+            color: v.1.map(|c| c.clamp(0.0, 1.0)),
+            ..MeshVertex::default()
+        };
+        let mut tris = Vec::with_capacity((verts.len() - 2) * 3);
+        let v0 = to_mv(verts[0]);
+        for i in 1..(verts.len() - 1) {
+            tris.push(v0);
+            tris.push(to_mv(verts[i]));
+            tris.push(to_mv(verts[i + 1]));
+        }
+        self.push(&tris, Self::state(None, blend.mesh(), MeshShade::Solid, [MeshWrap::Clamp; 2], 0));
+    }
+
     /// Draws a 3D textured quad (`[v0, v1, v2, v3]` in winding order `0-1-2`, `0-2-3`).
     pub fn draw_quad_textured(
         &mut self,
@@ -1389,6 +1504,79 @@ impl Framebuffer {
         fog_color: [f32; 3],
         alpha_cutoff: f32,
     ) {
+        self.draw_indexed_mesh_3d_inner(
+            verts,
+            indices,
+            tex,
+            wrap,
+            None,
+            blend,
+            depth,
+            bilinear,
+            cull_back,
+            eye_pos,
+            z_clip,
+            fog_factors,
+            fog_color,
+            alpha_cutoff,
+        );
+    }
+
+    /// Submits a 3D indexed mesh using single-pass dual-texture multiply (`tex0 * tex1 * vcol`).
+    #[expect(clippy::too_many_arguments, reason = "batched dual-textured 3D mesh submission")]
+    pub fn draw_indexed_mesh_3d_dual_multiply(
+        &mut self,
+        verts: &[Vertex],
+        indices: &[u32],
+        tex0: &GpuTexture,
+        wrap0: (WrapMode, WrapMode),
+        tex1: &GpuTexture,
+        wrap1: (WrapMode, WrapMode),
+        blend: BlendMode,
+        depth: DepthMode,
+        cull_back: bool,
+        eye_pos: [f32; 3],
+        z_clip: Option<(f32, f32)>,
+        fog_factors: Option<&[f32]>,
+        fog_color: [f32; 3],
+        alpha_cutoff: f32,
+    ) {
+        self.draw_indexed_mesh_3d_inner(
+            verts,
+            indices,
+            Some(tex0),
+            wrap0,
+            Some((tex1, wrap1)),
+            blend,
+            depth,
+            true,
+            cull_back,
+            eye_pos,
+            z_clip,
+            fog_factors,
+            fog_color,
+            alpha_cutoff,
+        );
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "shared indexed 3D mesh emitter for single and dual textures")]
+    fn draw_indexed_mesh_3d_inner(
+        &mut self,
+        verts: &[Vertex],
+        indices: &[u32],
+        tex: Option<&GpuTexture>,
+        wrap: (WrapMode, WrapMode),
+        dual_mul_tex1: Option<(&GpuTexture, (WrapMode, WrapMode))>,
+        blend: BlendMode,
+        depth: DepthMode,
+        bilinear: bool,
+        cull_back: bool,
+        eye_pos: [f32; 3],
+        z_clip: Option<(f32, f32)>,
+        fog_factors: Option<&[f32]>,
+        fog_color: [f32; 3],
+        alpha_cutoff: f32,
+    ) {
         if verts.is_empty() || indices.len() < 3 {
             return;
         }
@@ -1403,8 +1591,21 @@ impl Framebuffer {
             clip_buf.push(cv);
         }
 
-        let d = match tex {
-            Some(tex) => {
+        let d = match (tex, dual_mul_tex1) {
+            (Some(tex0), Some((tex1, wrap1))) => {
+                let mut draw = Self::state(
+                    Some(tex0),
+                    blend.mesh_with_depth(depth),
+                    MeshShade::TexturedDualMultiply,
+                    [mesh_wrap(wrap.0), mesh_wrap(wrap.1)],
+                    tex0.mips.min(4),
+                );
+                draw.texture1 = Some(Arc::clone(&tex1.mesh));
+                draw.wrap1 = [mesh_wrap(wrap1.0), mesh_wrap(wrap1.1)];
+                draw.max_lod1 = tex1.mips.min(4);
+                draw
+            }
+            (Some(tex), None) => {
                 let max_lod = if bilinear { tex.mips.min(4) } else { tex.mips.min(3) };
                 let shade = if bilinear { MeshShade::TexturedLinear } else { MeshShade::Textured };
                 Self::state(
@@ -1415,7 +1616,7 @@ impl Framebuffer {
                     max_lod,
                 )
             }
-            None => Self::state(None, blend.mesh_with_depth(depth), MeshShade::Solid, [MeshWrap::Clamp; 2], 0),
+            (None, _) => Self::state(None, blend.mesh_with_depth(depth), MeshShade::Solid, [MeshWrap::Clamp; 2], 0),
         };
 
         let start_vert = self.mesh.vertices.len();
@@ -1431,16 +1632,6 @@ impl Framebuffer {
             let a = &verts[i0];
             let b = &verts[i1];
             let c = &verts[i2];
-            if let Some((z_min, z_max)) = z_clip
-                && (a.pos[2] < z_min
-                    || a.pos[2] > z_max
-                    || b.pos[2] < z_min
-                    || b.pos[2] > z_max
-                    || c.pos[2] < z_min
-                    || c.pos[2] > z_max)
-            {
-                continue;
-            }
             if cull_back {
                 let e1 = [b.pos[0] - a.pos[0], b.pos[1] - a.pos[1], b.pos[2] - a.pos[2]];
                 let e2 = [c.pos[0] - a.pos[0], c.pos[1] - a.pos[1], c.pos[2] - a.pos[2]];
@@ -1454,31 +1645,39 @@ impl Framebuffer {
                     continue;
                 }
             }
-            let c0 = clip_buf[i0];
-            let c1 = clip_buf[i1];
-            let c2 = clip_buf[i2];
-            if (c0.clip[0] < -c0.clip[3] && c1.clip[0] < -c1.clip[3] && c2.clip[0] < -c2.clip[3])
-                || (c0.clip[0] > c0.clip[3] && c1.clip[0] > c1.clip[3] && c2.clip[0] > c2.clip[3])
-                || (c0.clip[1] < -c0.clip[3] && c1.clip[1] < -c1.clip[3] && c2.clip[1] < -c2.clip[3])
-                || (c0.clip[1] > c0.clip[3] && c1.clip[1] > c1.clip[3] && c2.clip[1] > c2.clip[3])
-                || (c0.clip[2] < 0.0 && c1.clip[2] < 0.0 && c2.clip[2] < 0.0)
-                || (c0.clip[2] > c0.clip[3] && c1.clip[2] > c1.clip[3] && c2.clip[2] > c2.clip[3])
-            {
-                continue;
-            }
-            if c0.clip[3] >= 1.0 && c1.clip[3] >= 1.0 && c2.clip[3] >= 1.0 {
-                self.mesh.vertices.push(c0.mesh());
-                self.mesh.vertices.push(c1.mesh());
-                self.mesh.vertices.push(c2.mesh());
-            } else {
-                let mut clipped = [c0; 6];
-                let n = clip_near_plane(&[c0, c1, c2], &mut clipped);
-                for i in 1..n.saturating_sub(1) {
-                    self.mesh.vertices.push(clipped[0].mesh());
-                    self.mesh.vertices.push(clipped[i].mesh());
-                    self.mesh.vertices.push(clipped[i + 1].mesh());
+
+            if let Some((z_min, z_max)) = z_clip {
+                let za = a.pos[2];
+                let zb = b.pos[2];
+                let zc = c.pos[2];
+                if (za < z_min && zb < z_min && zc < z_min) || (za > z_max && zb > z_max && zc > z_max) {
+                    continue;
+                }
+                if za < z_min || za > z_max || zb < z_min || zb > z_max || zc < z_min || zc > z_max {
+                    let f0 = fog_factors.and_then(|fs| fs.get(i0).copied()).unwrap_or(0.0);
+                    let f1 = fog_factors.and_then(|fs| fs.get(i1).copied()).unwrap_or(0.0);
+                    let f2 = fog_factors.and_then(|fs| fs.get(i2).copied()).unwrap_or(0.0);
+                    let mut poly = [(*a, f0); 6];
+                    let n = clip_world_z_slab([(*a, f0), (*b, f1), (*c, f2)], z_min, z_max, &mut poly);
+                    if n < 3 {
+                        continue;
+                    }
+                    let mut proj = [clip_buf[i0]; 6];
+                    for k in 0..n {
+                        let (pv, pf) = poly[k];
+                        let mut cv = self.to_clip(pv);
+                        cv.fog = pf;
+                        cv.aa = aa;
+                        proj[k] = cv;
+                    }
+                    for k in 1..n - 1 {
+                        emit_clipped_tri(&mut self.mesh.vertices, proj[0], proj[k], proj[k + 1]);
+                    }
+                    continue;
                 }
             }
+
+            emit_clipped_tri(&mut self.mesh.vertices, clip_buf[i0], clip_buf[i1], clip_buf[i2]);
         }
         self.clip_scratch = clip_buf;
 
@@ -1663,11 +1862,106 @@ impl Framebuffer {
 
     #[inline]
     fn to_clip(&self, v: Vertex) -> ClipVert {
-        ClipVert { clip: self.mul_mvp(v.pos), uv: v.uv, fog: 0.0, color: v.color, aa: [0.0; 4] }
+        ClipVert { clip: self.mul_mvp(v.pos), uv: v.uv, uv1: v.uv1, fog: 0.0, color: v.color, aa: [0.0; 4] }
     }
 }
 
 /// Clips a triangle against the near plane `clip.w >= 1.0` (prevents behind-camera inversion).
+#[inline]
+fn emit_clipped_tri(out: &mut Vec<MeshVertex>, c0: ClipVert, c1: ClipVert, c2: ClipVert) {
+    if (c0.clip[0] < -c0.clip[3] && c1.clip[0] < -c1.clip[3] && c2.clip[0] < -c2.clip[3])
+        || (c0.clip[0] > c0.clip[3] && c1.clip[0] > c1.clip[3] && c2.clip[0] > c2.clip[3])
+        || (c0.clip[1] < -c0.clip[3] && c1.clip[1] < -c1.clip[3] && c2.clip[1] < -c2.clip[3])
+        || (c0.clip[1] > c0.clip[3] && c1.clip[1] > c1.clip[3] && c2.clip[1] > c2.clip[3])
+        || (c0.clip[2] < 0.0 && c1.clip[2] < 0.0 && c2.clip[2] < 0.0)
+        || (c0.clip[2] > c0.clip[3] && c1.clip[2] > c1.clip[3] && c2.clip[2] > c2.clip[3])
+    {
+        return;
+    }
+    if c0.clip[3] >= 1.0 && c1.clip[3] >= 1.0 && c2.clip[3] >= 1.0 {
+        out.push(c0.mesh());
+        out.push(c1.mesh());
+        out.push(c2.mesh());
+    } else {
+        let mut clipped = [c0; 6];
+        let n = clip_near_plane(&[c0, c1, c2], &mut clipped);
+        for i in 1..n.saturating_sub(1) {
+            out.push(clipped[0].mesh());
+            out.push(clipped[i].mesh());
+            out.push(clipped[i + 1].mesh());
+        }
+    }
+}
+
+fn lerp_world_vert(a: (Vertex, f32), b: (Vertex, f32), t: f32) -> (Vertex, f32) {
+    let (va, fa) = a;
+    let (vb, fb) = b;
+    (
+        Vertex {
+            pos: [
+                va.pos[0] + (vb.pos[0] - va.pos[0]) * t,
+                va.pos[1] + (vb.pos[1] - va.pos[1]) * t,
+                va.pos[2] + (vb.pos[2] - va.pos[2]) * t,
+            ],
+            uv: [va.uv[0] + (vb.uv[0] - va.uv[0]) * t, va.uv[1] + (vb.uv[1] - va.uv[1]) * t],
+            uv1: [va.uv1[0] + (vb.uv1[0] - va.uv1[0]) * t, va.uv1[1] + (vb.uv1[1] - va.uv1[1]) * t],
+            color: [
+                va.color[0] + (vb.color[0] - va.color[0]) * t,
+                va.color[1] + (vb.color[1] - va.color[1]) * t,
+                va.color[2] + (vb.color[2] - va.color[2]) * t,
+                va.color[3] + (vb.color[3] - va.color[3]) * t,
+            ],
+        },
+        fa + (fb - fa) * t,
+    )
+}
+
+fn clip_world_z_plane(
+    input: &[(Vertex, f32)],
+    plane_z: f32,
+    keep_ge: bool,
+    out: &mut [(Vertex, f32); 6],
+) -> usize {
+    let n = input.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut count = 0usize;
+    for i in 0..n {
+        let cur = input[i];
+        let next = input[(i + 1) % n];
+        let cur_in = if keep_ge { cur.0.pos[2] >= plane_z } else { cur.0.pos[2] <= plane_z };
+        let next_in = if keep_ge { next.0.pos[2] >= plane_z } else { next.0.pos[2] <= plane_z };
+        if cur_in && count < out.len() {
+            out[count] = cur;
+            count += 1;
+        }
+        if cur_in != next_in && count < out.len() {
+            let dz = next.0.pos[2] - cur.0.pos[2];
+            let t = if dz.abs() > 1e-6 { ((plane_z - cur.0.pos[2]) / dz).clamp(0.0, 1.0) } else { 0.0 };
+            let mut v = lerp_world_vert(cur, next, t);
+            v.0.pos[2] = plane_z;
+            out[count] = v;
+            count += 1;
+        }
+    }
+    count
+}
+
+fn clip_world_z_slab(
+    tri: [(Vertex, f32); 3],
+    z_min: f32,
+    z_max: f32,
+    out: &mut [(Vertex, f32); 6],
+) -> usize {
+    let mut tmp = [tri[0]; 6];
+    let n1 = clip_world_z_plane(&tri, z_min, true, &mut tmp);
+    if n1 < 3 {
+        return 0;
+    }
+    clip_world_z_plane(&tmp[..n1], z_max, false, out)
+}
+
 fn clip_near_plane(input: &[ClipVert; 3], out: &mut [ClipVert; 6]) -> usize {
     const NEAR_W: f32 = 1.0;
     let mut count = 0usize;
@@ -1722,7 +2016,7 @@ fn mat4_mul(a: [[f32; 4]; 4], b: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
 
 /// Cached shaped text lines for the play-mode top HUD so unchanged strings skip GPUI text shaping.
 #[derive(Debug, Default)]
-pub(crate) struct HudTextCache {
+pub struct HudTextCache {
     pub(crate) entries: Vec<(u64, ShapedLine)>,
 }
 
@@ -1819,8 +2113,35 @@ impl RendererCache {
     }
 }
 
+/// Decoded texture table shared across offline software-rasterization frames/threads.
+pub type RasterTexMap = std::collections::HashMap<u64, Arc<(usize, usize, Vec<[u8; 4]>)>>;
+
+/// Pre-loads all textures referenced by `mesh` into `tex_map` so worker threads can rasterize in parallel.
+pub fn populate_raster_tex_map(mesh: &gpui::MeshData, tex_map: &mut RasterTexMap) {
+    for d in &mesh.draws {
+        for tex in [d.texture.as_ref(), d.texture1.as_ref()].into_iter().flatten() {
+            let key = tex.id();
+            tex_map.entry(key).or_insert_with(|| {
+                let mips = tex.load();
+                if let Some(m) = mips.first()
+                    && m.width > 0
+                    && m.height > 0
+                {
+                    let px: Vec<[u8; 4]> =
+                        m.rgba.as_chunks::<4>().0.iter().map(|c| [c[0], c[1], c[2], c[3]]).collect();
+                    let expected = (m.width as usize).saturating_mul(m.height as usize);
+                    if px.len() >= expected {
+                        return Arc::new((m.width as usize, m.height as usize, px));
+                    }
+                }
+                Arc::new((1, 1, vec![[0, 0, 0, 0]]))
+            });
+        }
+    }
+}
+
 /// Software-rasterizes a finished [`MeshData`] into a tightly packed RGBA8 buffer (`width * height * 4`)
-/// for offline gameplay video/GIF clip export.
+/// for offline gameplay video export.
 pub fn rasterize_mesh_rgba(
     mesh: &gpui::MeshData,
     width: u32,
@@ -1829,8 +2150,95 @@ pub fn rasterize_mesh_rgba(
     zbuf: &mut [f32],
     tex_cache: &mut Vec<(u64, usize, usize, Vec<[u8; 4]>)>,
 ) {
+    let mut map: RasterTexMap = std::collections::HashMap::with_capacity(tex_cache.len() + 16);
+    for (k, tw, th, px) in tex_cache.iter() {
+        map.insert(*k, Arc::new((*tw, *th, px.clone())));
+    }
+    let before = map.len();
+    populate_raster_tex_map(mesh, &mut map);
+    if map.len() > before {
+        for (k, v) in &map {
+            if !tex_cache.iter().any(|(ck, _, _, _)| ck == k) {
+                tex_cache.push((*k, v.0, v.1, v.2.clone()));
+            }
+        }
+    }
+    rasterize_mesh_rgba_with_map(mesh, width, height, buf, zbuf, &map);
+}
+
+#[inline]
+fn wrap_uv(v: f32, wrap: gpui::MeshWrap) -> f32 {
+    match wrap {
+        gpui::MeshWrap::Clamp => v.clamp(0.0, 1.0),
+        gpui::MeshWrap::Repeat => v.rem_euclid(1.0),
+        gpui::MeshWrap::Mirror => {
+            let p = v.rem_euclid(2.0);
+            if p <= 1.0 { p } else { 2.0 - p }
+        }
+    }
+}
+
+#[inline]
+fn sample_tex(pixels: &[[u8; 4]], tw: usize, th: usize, u: f32, v: f32, wrap: [gpui::MeshWrap; 2], linear: bool) -> [f32; 4] {
+    let uu = wrap_uv(u, wrap[0]);
+    let vv = wrap_uv(v, wrap[1]);
+    if !linear || (tw <= 1 && th <= 1) {
+        let tx = ((uu * tw as f32).floor() as isize).clamp(0, tw as isize - 1) as usize;
+        let ty = ((vv * th as f32).floor() as isize).clamp(0, th as isize - 1) as usize;
+        let c = pixels[ty * tw + tx];
+        return [f32::from(c[0]), f32::from(c[1]), f32::from(c[2]), f32::from(c[3]) / 255.0];
+    }
+    let fx = uu * tw as f32 - 0.5;
+    let fy = vv * th as f32 - 0.5;
+    let x0 = fx.floor() as isize;
+    let y0 = fy.floor() as isize;
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    let idx = |coord: isize, size: usize, w: gpui::MeshWrap| -> usize {
+        let s = size as isize;
+        match w {
+            gpui::MeshWrap::Clamp => coord.clamp(0, s - 1) as usize,
+            gpui::MeshWrap::Repeat => coord.rem_euclid(s) as usize,
+            gpui::MeshWrap::Mirror => {
+                let p = coord.rem_euclid(s * 2);
+                (if p < s { p } else { s * 2 - 1 - p }) as usize
+            }
+        }
+    };
+    let ix0 = idx(x0, tw, wrap[0]);
+    let ix1 = idx(x0 + 1, tw, wrap[0]);
+    let iy0 = idx(y0, th, wrap[1]);
+    let iy1 = idx(y0 + 1, th, wrap[1]);
+    let c00 = pixels[iy0 * tw + ix0];
+    let c10 = pixels[iy0 * tw + ix1];
+    let c01 = pixels[iy1 * tw + ix0];
+    let c11 = pixels[iy1 * tw + ix1];
+    let w00 = (1.0 - tx) * (1.0 - ty);
+    let w10 = tx * (1.0 - ty);
+    let w01 = (1.0 - tx) * ty;
+    let w11 = tx * ty;
+    [
+        f32::from(c00[0]) * w00 + f32::from(c10[0]) * w10 + f32::from(c01[0]) * w01 + f32::from(c11[0]) * w11,
+        f32::from(c00[1]) * w00 + f32::from(c10[1]) * w10 + f32::from(c01[1]) * w01 + f32::from(c11[1]) * w11,
+        f32::from(c00[2]) * w00 + f32::from(c10[2]) * w10 + f32::from(c01[2]) * w01 + f32::from(c11[2]) * w11,
+        (f32::from(c00[3]) * w00 + f32::from(c10[3]) * w10 + f32::from(c01[3]) * w01 + f32::from(c11[3]) * w11) / 255.0,
+    ]
+}
+
+/// Thread-safe, GPU-parity software rasterizer using a pre-populated [`RasterTexMap`].
+#[expect(clippy::too_many_lines, reason = "hot-path triangle rasterizer matching mesh.wgsl shading and blend modes")]
+pub fn rasterize_mesh_rgba_with_map(
+    mesh: &gpui::MeshData,
+    width: u32,
+    height: u32,
+    buf: &mut [u8],
+    zbuf: &mut [f32],
+    tex_map: &RasterTexMap,
+) {
     let w = width as usize;
     let h = height as usize;
+    let wf = width as f32;
+    let hf = height as f32;
     buf.fill(0);
     for px in buf.as_chunks_mut::<4>().0 {
         px[3] = 255;
@@ -1838,57 +2246,123 @@ pub fn rasterize_mesh_rgba(
     zbuf.fill(0.0);
 
     for d in &mesh.draws {
-        let tex_info = d.texture.as_ref().map(|tex| {
-            let key = tex.id();
-            if let Some(i) = tex_cache.iter().position(|(k, _, _, _)| *k == key) {
-                i
-            } else {
-                let mips = tex.load();
-                let m = &mips[0];
-                let px: Vec<[u8; 4]> =
-                    m.rgba.as_chunks::<4>().0.iter().map(|c| [c[0], c[1], c[2], c[3]]).collect();
-                tex_cache.push((key, tex.width as usize, tex.height as usize, px));
-                tex_cache.len() - 1
-            }
-        });
+        let tex_ref = d.texture.as_ref().and_then(|tex| tex_map.get(&tex.id()));
+        let tex1_ref = d.texture1.as_ref().and_then(|tex| tex_map.get(&tex.id()));
         let additive = d.blend.is_additive();
         let multiply = d.blend.is_multiply();
+        let subtract = d.blend.is_subtract();
         let depth_test = d.blend.uses_depth();
         let depth_write = d.blend.writes_depth();
-        let rep_u = matches!(d.wrap[0], gpui::MeshWrap::Repeat);
-        let rep_v = matches!(d.wrap[1], gpui::MeshWrap::Repeat);
+        let linear = matches!(
+            d.shade,
+            gpui::MeshShade::TexturedLinear | gpui::MeshShade::TexturedDualMultiply | gpui::MeshShade::FieldLine
+        );
         let end = (d.first + d.count) as usize;
         let mut vi = d.first as usize;
 
         if d.shade == gpui::MeshShade::FieldLine
-            && let Some(index) = tex_info
+            && let Some(tex) = tex_ref
         {
-            let (_, tw, th, pixels) = &tex_cache[index];
+            let (tw, th, pixels) = &**tex;
             for quad in mesh.vertices[vi..end].as_chunks::<6>().0 {
                 let [top, dy, fl, fr] = quad[0].aa;
                 let [nl, nr, far, near] = quad[0].extra;
-                for y in 0..h {
-                    let t = ((y as f32 + 0.5) / height as f32 - top) / dy;
-                    if !(0.0..=1.0).contains(&t) {
+                if dy.abs() < 1e-7 {
+                    continue;
+                }
+                let y_far = top * hf;
+                let dy_px = dy * hf;
+                let y_lo = (y_far.min(y_far + dy_px).floor().max(0.0) as usize).min(h);
+                let y_hi = (y_far.max(y_far + dy_px).ceil().max(0.0) as usize).min(h);
+                for y in y_lo..y_hi {
+                    let t = ((y as f32 + 0.5 - y_far) / dy_px).clamp(0.0, 1.0);
+                    let xl = (fl + (nl - fl) * t) * wf;
+                    let xr = (fr + (nr - fr) * t) * wf;
+                    let left = xl.min(xr);
+                    let right = xl.max(xr);
+                    let w_px = (right - left).max(0.0);
+                    let iw = far + (near - far) * t;
+                    let v = if iw > 1e-7 { (near * t / iw).clamp(0.0, 1.0) } else { t };
+                    let (x0, x1, radius, scale) = if w_px >= 1.5 {
+                        (left.floor().max(0.0) as usize, (right.ceil().max(0.0) as usize).min(w), 0.0_f32, 1.0_f32)
+                    } else {
+                        let xc = f32::midpoint(left, right);
+                        let r = (0.5 * w_px).max(0.65);
+                        let sc = (w_px / (2.0 * r)).clamp(0.22, 1.0);
+                        (((xc - r).floor().max(0.0)) as usize, ((xc + r).ceil().max(0.0) as usize).min(w), r, sc)
+                    };
+                    let xc = f32::midpoint(left, right);
+                    for x in x0..x1 {
+                        let px_f = x as f32;
+                        let (cov, u) = if w_px >= 1.5 {
+                            (
+                                ((px_f + 1.0).min(right) - px_f.max(left)).clamp(0.0, 1.0),
+                                ((px_f + 0.5 - left) / w_px).clamp(0.0, 1.0),
+                            )
+                        } else {
+                            (
+                                (((px_f + 1.0).min(xc + radius) - px_f.max(xc - radius)).clamp(0.0, 1.0)) * scale,
+                                0.5,
+                            )
+                        };
+                        if cov <= 0.002 {
+                            continue;
+                        }
+                        let s = sample_tex(pixels, *tw, *th, u, v, [gpui::MeshWrap::Clamp; 2], true);
+                        let alpha = (s[3] * cov).clamp(0.0, 1.0);
+                        if alpha <= 0.002 {
+                            continue;
+                        }
+                        let i = (y * w + x) * 4;
+                        let inv = 1.0 - alpha;
+                        buf[i] = (f32::from(buf[i]) * inv + s[0] * alpha) as u8;
+                        buf[i + 1] = (f32::from(buf[i + 1]) * inv + s[1] * alpha) as u8;
+                        buf[i + 2] = (f32::from(buf[i + 2]) * inv + s[2] * alpha) as u8;
+                    }
+                }
+            }
+            continue;
+        }
+
+        if d.shade == gpui::MeshShade::HLine {
+            for quad in mesh.vertices[vi..end].as_chunks::<6>().0 {
+                let sy = quad[0].aa[0] * hf;
+                let x_left = quad[0].aa[1] * wf;
+                let x_right = quad[0].aa[2] * wf;
+                let c_edge = quad[0].color;
+                let c_mid = quad[0].extra;
+                let span = (x_right - x_left).max(1.0);
+                let center = f32::midpoint(x_left, x_right);
+                let y0 = ((sy - 1.5).floor().max(0.0) as usize).min(h);
+                let y1 = ((sy + 1.5).ceil().max(0.0) as usize).min(h);
+                let x0 = (x_left.floor().max(0.0) as usize).min(w);
+                let x1 = (x_right.ceil().max(0.0) as usize).min(w);
+                for y in y0..y1 {
+                    let wy = (1.0 - (y as f32 + 0.5 - sy).abs()).max(0.0);
+                    if wy <= 0.004 {
                         continue;
                     }
-                    let v = near * t / (far * (1.0 - t) + near * t);
-                    let row = ((v * *th as f32) as usize).min(th - 1);
-                    let l = (fl + (nl - fl) * t) * width as f32;
-                    let r = (fr + (nr - fr) * t) * width as f32;
-                    let center = f32::midpoint(l, r);
-                    let span = (r - l).abs();
-                    let radius = (span * 0.5).max(0.65);
-                    let weight = (span / (2.0 * radius)).clamp(0.22, 1.0);
-                    for x in ((center - radius).max(0.0) as usize)..w.min((center + radius).ceil().max(0.0) as usize) {
+                    for x in x0..x1 {
                         let px_f = x as f32;
-                        let coverage = (px_f + 1.0).min(center + radius) - px_f.max(center - radius);
-                        let u = if span < 1.5 { 0.5 } else { (px_f + 0.5 - l) / span };
-                        let color = pixels[row * tw + ((u * *tw as f32) as usize).min(tw - 1)];
-                        let alpha = (coverage * weight * f32::from(color[3]) / 255.0).clamp(0.0, 1.0);
+                        let cov = ((px_f + 1.0).min(x_right) - px_f.max(x_left)).clamp(0.0, 1.0) * wy;
+                        if cov <= 0.004 {
+                            continue;
+                        }
+                        let t = (1.0 - (px_f + 0.5 - center).abs() * 2.0 / span).clamp(0.0, 1.0);
+                        let sr = (c_edge[0] + (c_mid[0] - c_edge[0]) * t).clamp(0.0, 1.0) * 255.0;
+                        let sg = (c_edge[1] + (c_mid[1] - c_edge[1]) * t).clamp(0.0, 1.0) * 255.0;
+                        let sb = (c_edge[2] + (c_mid[2] - c_edge[2]) * t).clamp(0.0, 1.0) * 255.0;
+                        let alpha = ((c_edge[3] + (c_mid[3] - c_edge[3]) * t) * cov).clamp(0.0, 1.0);
                         let i = (y * w + x) * 4;
-                        for c in 0..3 {
-                            buf[i + c] = (f32::from(buf[i + c]) * (1.0 - alpha) + f32::from(color[c]) * alpha) as u8;
+                        if additive {
+                            buf[i] = (f32::from(buf[i]) + sr * alpha).min(255.0) as u8;
+                            buf[i + 1] = (f32::from(buf[i + 1]) + sg * alpha).min(255.0) as u8;
+                            buf[i + 2] = (f32::from(buf[i + 2]) + sb * alpha).min(255.0) as u8;
+                        } else {
+                            let inv = 1.0 - alpha;
+                            buf[i] = (f32::from(buf[i]) * inv + sr * alpha) as u8;
+                            buf[i + 1] = (f32::from(buf[i + 1]) * inv + sg * alpha) as u8;
+                            buf[i + 2] = (f32::from(buf[i + 2]) * inv + sb * alpha) as u8;
                         }
                     }
                 }
@@ -1896,116 +2370,197 @@ pub fn rasterize_mesh_rgba(
             continue;
         }
 
+        let is_dual_multiply = d.shade == gpui::MeshShade::TexturedDualMultiply;
+        let is_textured = matches!(
+            d.shade,
+            gpui::MeshShade::Textured | gpui::MeshShade::TexturedLinear | gpui::MeshShade::TexturedDualMultiply
+        );
         while vi + 2 < end {
-            type TriCorner = ([f32; 2], [f32; 2], [f32; 4], f32, f32);
-            let tri = [vi, vi + 1, vi + 2];
+            let v0 = &mesh.vertices[vi];
+            let v1 = &mesh.vertices[vi + 1];
+            let v2 = &mesh.vertices[vi + 2];
             vi += 3;
-            let mut corners: Option<[TriCorner; 3]> = None;
-            for slot in 0..3_usize {
-                let v = &mesh.vertices[tri[slot]];
-                let ww = v.pos[3];
-                if ww <= 0.0 {
-                    corners = None;
-                    break;
-                }
-                let inv_w = 1.0 / ww;
-                let sx = (v.pos[0] * inv_w * 0.5 + 0.5) * width as f32;
-                let sy = (1.0 - (v.pos[1] * inv_w * 0.5 + 0.5)) * height as f32;
-                let rz = (0.5 - 0.499 * (v.pos[2] * inv_w)).clamp(0.001, 0.999);
-                let corner = ([sx, sy], [v.uv[0], v.uv[1]], v.color, inv_w, rz);
-                if let Some(c) = &mut corners {
-                    c[slot] = corner;
-                } else {
-                    corners = Some([corner, corner, corner]);
-                }
-            }
-            let Some(c) = corners else { continue };
-            let min_x = c.iter().map(|p| p.0[0]).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
-            let max_x = c.iter().map(|p| p.0[0]).fold(f32::MIN, f32::max).ceil().min(width as f32).max(0.0) as usize;
-            let min_y = c.iter().map(|p| p.0[1]).fold(f32::MAX, f32::min).floor().max(0.0) as usize;
-            let max_y = c.iter().map(|p| p.0[1]).fold(f32::MIN, f32::max).ceil().min(height as f32).max(0.0) as usize;
-            let edge = |a: [f32; 2], b: [f32; 2], p: [f32; 2]| {
-                (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
-            };
-            let denom = edge(c[0].0, c[1].0, c[2].0);
-            if denom.abs() < 1e-9 {
+            if v0.pos[3] <= 0.0 || v1.pos[3] <= 0.0 || v2.pos[3] <= 0.0 {
                 continue;
             }
+            let iw0 = 1.0 / v0.pos[3];
+            let iw1 = 1.0 / v1.pos[3];
+            let iw2 = 1.0 / v2.pos[3];
+            let x0 = (v0.pos[0] * iw0 * 0.5 + 0.5) * wf;
+            let y0 = (1.0 - (v0.pos[1] * iw0 * 0.5 + 0.5)) * hf;
+            let x1 = (v1.pos[0] * iw1 * 0.5 + 0.5) * wf;
+            let y1 = (1.0 - (v1.pos[1] * iw1 * 0.5 + 0.5)) * hf;
+            let x2 = (v2.pos[0] * iw2 * 0.5 + 0.5) * wf;
+            let y2 = (1.0 - (v2.pos[1] * iw2 * 0.5 + 0.5)) * hf;
+
+            let denom = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+            if denom.abs() < 1e-6 {
+                continue;
+            }
+            let inv_denom = 1.0 / denom;
+            let min_x = x0.min(x1).min(x2).floor().max(0.0) as usize;
+            let max_x = (x0.max(x1).max(x2).ceil().max(0.0) as usize).min(w);
+            let min_y = y0.min(y1).min(y2).floor().max(0.0) as usize;
+            let max_y = (y0.max(y1).max(y2).ceil().max(0.0) as usize).min(h);
+            if min_x >= max_x || min_y >= max_y {
+                continue;
+            }
+
+            let rz0 = (0.5 - 0.499 * (v0.pos[2] * iw0)).clamp(0.001, 0.999);
+            let rz1 = (0.5 - 0.499 * (v1.pos[2] * iw1)).clamp(0.001, 0.999);
+            let rz2 = (0.5 - 0.499 * (v2.pos[2] * iw2)).clamp(0.001, 0.999);
+
+            let flat_aa = v0.aa;
+            let has_tex_clamp = is_textured && !is_dual_multiply && v0.extra[0] > 0.5;
+            let alpha_cutoff = if !has_tex_clamp && flat_aa[3] > 0.0 { flat_aa[3] } else { 0.5 / 255.0 };
+            let fog_enabled = !has_tex_clamp && (v0.uv[2] > 0.0 || v1.uv[2] > 0.0 || v2.uv[2] > 0.0);
+
+            // Incremental barycentric edge weights:
+            // l0 = edge(v1, v2, p) * inv_denom, l1 = edge(v2, v0, p) * inv_denom, l2 = 1 - l0 - l1.
+            let dl0_dx = -(y2 - y1) * inv_denom;
+            let dl0_dy = (x2 - x1) * inv_denom;
+            let dl1_dx = -(y0 - y2) * inv_denom;
+            let dl1_dy = (x0 - x2) * inv_denom;
+
+            let start_px = min_x as f32 + 0.5;
+            let start_py = min_y as f32 + 0.5;
+            let mut row_l0 = ((x2 - x1) * (start_py - y1) - (y2 - y1) * (start_px - x1)) * inv_denom;
+            let mut row_l1 = ((x0 - x2) * (start_py - y2) - (y0 - y2) * (start_px - x2)) * inv_denom;
+
+            let tex_clamp_uv = if has_tex_clamp
+                && let Some(tex) = tex_ref
+            {
+                let inv_tw = 1.0 / tex.0 as f32;
+                let inv_th = 1.0 / tex.1 as f32;
+                let half_u = 0.5_f32.min(f32::midpoint(flat_aa[2] - flat_aa[0], 1.0));
+                let half_v = 0.5_f32.min(f32::midpoint(flat_aa[3] - flat_aa[1], 1.0));
+                Some((
+                    (flat_aa[0] + half_u) * inv_tw,
+                    (flat_aa[1] + half_v) * inv_th,
+                    (flat_aa[2] + 1.0 - half_u) * inv_tw,
+                    (flat_aa[3] + 1.0 - half_v) * inv_th,
+                ))
+            } else {
+                None
+            };
+
             for py in min_y..max_y {
+                let mut l0 = row_l0;
+                let mut l1 = row_l1;
+                let row_z_off = py * w;
+                let mut hit_row = false;
                 for pxx in min_x..max_x {
-                    let center = [pxx as f32 + 0.5, py as f32 + 0.5];
-                    let d0 = edge(c[0].0, c[1].0, center);
-                    let d1 = edge(c[1].0, c[2].0, center);
-                    let d2 = edge(c[2].0, c[0].0, center);
-                    let inside = (d0 >= 0.0 && d1 >= 0.0 && d2 >= 0.0) || (d0 <= 0.0 && d1 <= 0.0 && d2 <= 0.0);
-                    if !inside {
-                        continue;
-                    }
-                    let l0 = edge(c[1].0, c[2].0, center) / denom;
-                    let l1 = edge(c[2].0, c[0].0, center) / denom;
                     let l2 = 1.0 - l0 - l1;
-                    let w_sum = l0 * c[0].3 + l1 * c[1].3 + l2 * c[2].3;
-                    let (b0, b1, b2) = if w_sum > 1e-8 {
-                        (l0 * c[0].3 / w_sum, l1 * c[1].3 / w_sum, l2 * c[2].3 / w_sum)
-                    } else {
-                        (l0, l1, l2)
-                    };
-                    let rz = l0 * c[0].4 + l1 * c[1].4 + l2 * c[2].4;
-                    let z_idx = py * w + pxx;
-                    if depth_test && rz <= zbuf[z_idx] {
-                        continue;
-                    }
-                    let vr = (b0 * c[0].2[0] + b1 * c[1].2[0] + b2 * c[2].2[0]).clamp(0.0, 2.5);
-                    let vg = (b0 * c[0].2[1] + b1 * c[1].2[1] + b2 * c[2].2[1]).clamp(0.0, 2.5);
-                    let vb = (b0 * c[0].2[2] + b1 * c[1].2[2] + b2 * c[2].2[2]).clamp(0.0, 2.5);
-                    let va = (b0 * c[0].2[3] + b1 * c[1].2[3] + b2 * c[2].2[3]).clamp(0.0, 2.0);
-                    let (sr, sg, sb, alpha) = if let Some(idx) = tex_info {
-                        let (_, tw, th, ref px) = tex_cache[idx];
-                        let mut u = b0 * c[0].1[0] + b1 * c[1].1[0] + b2 * c[2].1[0];
-                        let mut v = b0 * c[0].1[1] + b1 * c[1].1[1] + b2 * c[2].1[1];
-                        if rep_u {
-                            u = u.rem_euclid(1.0);
+                    if l0 >= -1e-6 && l1 >= -1e-6 && l2 >= -1e-6 {
+                        hit_row = true;
+                        let z_idx = row_z_off + pxx;
+                        let rz = l0 * rz0 + l1 * rz1 + l2 * rz2;
+                        if !depth_test || rz >= zbuf[z_idx] {
+                            let p0 = l0 * iw0;
+                            let p1 = l1 * iw1;
+                            let p2 = l2 * iw2;
+                            let w_sum = p0 + p1 + p2;
+                            let (b0, b1, b2) = if w_sum > 1e-8 {
+                                let inv_ws = 1.0 / w_sum;
+                                (p0 * inv_ws, p1 * inv_ws, p2 * inv_ws)
+                            } else {
+                                (l0, l1, l2)
+                            };
+                            let vr = (b0 * v0.color[0] + b1 * v1.color[0] + b2 * v2.color[0]).clamp(0.0, 2.5);
+                            let vg = (b0 * v0.color[1] + b1 * v1.color[1] + b2 * v2.color[1]).clamp(0.0, 2.5);
+                            let vb = (b0 * v0.color[2] + b1 * v1.color[2] + b2 * v2.color[2]).clamp(0.0, 2.5);
+                            let va = (b0 * v0.color[3] + b1 * v1.color[3] + b2 * v2.color[3]).clamp(0.0, 2.0);
+                            let (mut sr, mut sg, mut sb, alpha) = if is_dual_multiply
+                                && let (Some(tex0), Some(tex1)) = (tex_ref, tex1_ref)
+                            {
+                                let (tw0, th0, px0) = &**tex0;
+                                let (tw1, th1, px1) = &**tex1;
+                                let u0 = b0 * v0.uv[0] + b1 * v1.uv[0] + b2 * v2.uv[0];
+                                let v0_uv = b0 * v0.uv[1] + b1 * v1.uv[1] + b2 * v2.uv[1];
+                                let u1 = b0 * v0.extra[2] + b1 * v1.extra[2] + b2 * v2.extra[2];
+                                let v1_uv = b0 * v0.extra[3] + b1 * v1.extra[3] + b2 * v2.extra[3];
+                                let t0 = sample_tex(px0, *tw0, *th0, u0, v0_uv, d.wrap, true);
+                                let t1 = sample_tex(px1, *tw1, *th1, u1, v1_uv, d.wrap1, true);
+                                (
+                                    (t0[0] * (t1[0] / 255.0) * vr).min(255.0),
+                                    (t0[1] * (t1[1] / 255.0) * vg).min(255.0),
+                                    (t0[2] * (t1[2] / 255.0) * vb).min(255.0),
+                                    (t0[3] * t1[3] * va).min(1.0),
+                                )
+                            } else if is_textured
+                                && let Some(tex) = tex_ref
+                            {
+                                let (tw, th, pixels) = &**tex;
+                                let mut u = b0 * v0.uv[0] + b1 * v1.uv[0] + b2 * v2.uv[0];
+                                let mut v = b0 * v0.uv[1] + b1 * v1.uv[1] + b2 * v2.uv[1];
+                                if let Some((u_lo, v_lo, u_hi, v_hi)) = tex_clamp_uv {
+                                    u = u.clamp(u_lo, u_hi);
+                                    v = v.clamp(v_lo, v_hi);
+                                }
+                                let t = sample_tex(pixels, *tw, *th, u, v, d.wrap, linear);
+                                (
+                                    (t[0] * vr).min(255.0),
+                                    (t[1] * vg).min(255.0),
+                                    (t[2] * vb).min(255.0),
+                                    (t[3] * va).min(1.0),
+                                )
+                            } else {
+                                (
+                                    (vr * 255.0).min(255.0),
+                                    (vg * 255.0).min(255.0),
+                                    (vb * 255.0).min(255.0),
+                                    va.min(1.0),
+                                )
+                            };
+                            if alpha > alpha_cutoff {
+                                if fog_enabled {
+                                    let fog = (b0 * v0.uv[2] + b1 * v1.uv[2] + b2 * v2.uv[2]).clamp(0.0, 1.0);
+                                    if fog > 0.0 {
+                                        let inv_f = 1.0 - fog;
+                                        sr = sr * inv_f + flat_aa[0] * 255.0 * fog;
+                                        sg = sg * inv_f + flat_aa[1] * 255.0 * fog;
+                                        sb = sb * inv_f + flat_aa[2] * 255.0 * fog;
+                                    }
+                                }
+                                if depth_write {
+                                    zbuf[z_idx] = rz;
+                                }
+                                let o = z_idx * 4;
+                                if d.cover {
+                                    buf[o] = 0;
+                                    buf[o + 1] = 0;
+                                    buf[o + 2] = 0;
+                                } else if multiply {
+                                    let mr = 1.0 - alpha + (sr / 255.0) * alpha;
+                                    let mg = 1.0 - alpha + (sg / 255.0) * alpha;
+                                    let mb = 1.0 - alpha + (sb / 255.0) * alpha;
+                                    buf[o] = (f32::from(buf[o]) * mr).clamp(0.0, 255.0) as u8;
+                                    buf[o + 1] = (f32::from(buf[o + 1]) * mg).clamp(0.0, 255.0) as u8;
+                                    buf[o + 2] = (f32::from(buf[o + 2]) * mb).clamp(0.0, 255.0) as u8;
+                                } else if additive {
+                                    buf[o] = (f32::from(buf[o]) + sr * alpha).min(255.0) as u8;
+                                    buf[o + 1] = (f32::from(buf[o + 1]) + sg * alpha).min(255.0) as u8;
+                                    buf[o + 2] = (f32::from(buf[o + 2]) + sb * alpha).min(255.0) as u8;
+                                } else if subtract {
+                                    buf[o] = (f32::from(buf[o]) - sr * alpha).max(0.0) as u8;
+                                    buf[o + 1] = (f32::from(buf[o + 1]) - sg * alpha).max(0.0) as u8;
+                                    buf[o + 2] = (f32::from(buf[o + 2]) - sb * alpha).max(0.0) as u8;
+                                } else {
+                                    let inv = 1.0 - alpha;
+                                    buf[o] = (f32::from(buf[o]) * inv + sr * alpha).clamp(0.0, 255.0) as u8;
+                                    buf[o + 1] = (f32::from(buf[o + 1]) * inv + sg * alpha).clamp(0.0, 255.0) as u8;
+                                    buf[o + 2] = (f32::from(buf[o + 2]) * inv + sb * alpha).clamp(0.0, 255.0) as u8;
+                                }
+                            }
                         }
-                        if rep_v {
-                            v = v.rem_euclid(1.0);
-                        }
-                        let tx = (u * tw as f32).floor().clamp(0.0, tw as f32 - 1.0) as usize;
-                        let ty = (v * th as f32).floor().clamp(0.0, th as f32 - 1.0) as usize;
-                        let [r, g, b, a] = px[ty * tw + tx];
-                        (
-                            (f32::from(r) * vr).min(255.0),
-                            (f32::from(g) * vg).min(255.0),
-                            (f32::from(b) * vb).min(255.0),
-                            ((f32::from(a) / 255.0) * va).min(1.0),
-                        )
-                    } else {
-                        ((vr * 255.0).min(255.0), (vg * 255.0).min(255.0), (vb * 255.0).min(255.0), va.min(1.0))
-                    };
-                    if alpha <= 0.003 {
-                        continue;
+                    } else if hit_row {
+                        break;
                     }
-                    if depth_write {
-                        zbuf[z_idx] = rz;
-                    }
-                    let o = (py * w + pxx) * 4;
-                    if multiply {
-                        let mr = 1.0 - alpha + (sr / 255.0) * alpha;
-                        let mg = 1.0 - alpha + (sg / 255.0) * alpha;
-                        let mb = 1.0 - alpha + (sb / 255.0) * alpha;
-                        buf[o] = (f32::from(buf[o]) * mr).clamp(0.0, 255.0).round() as u8;
-                        buf[o + 1] = (f32::from(buf[o + 1]) * mg).clamp(0.0, 255.0).round() as u8;
-                        buf[o + 2] = (f32::from(buf[o + 2]) * mb).clamp(0.0, 255.0).round() as u8;
-                    } else if additive {
-                        buf[o] = (f32::from(buf[o]) + sr * alpha).clamp(0.0, 255.0).round() as u8;
-                        buf[o + 1] = (f32::from(buf[o + 1]) + sg * alpha).clamp(0.0, 255.0).round() as u8;
-                        buf[o + 2] = (f32::from(buf[o + 2]) + sb * alpha).clamp(0.0, 255.0).round() as u8;
-                    } else {
-                        let inv = 1.0 - alpha;
-                        buf[o] = (f32::from(buf[o]) * inv + sr * alpha).clamp(0.0, 255.0).round() as u8;
-                        buf[o + 1] = (f32::from(buf[o + 1]) * inv + sg * alpha).clamp(0.0, 255.0).round() as u8;
-                        buf[o + 2] = (f32::from(buf[o + 2]) * inv + sb * alpha).clamp(0.0, 255.0).round() as u8;
-                    }
+                    l0 += dl0_dx;
+                    l1 += dl1_dx;
                 }
+                row_l0 += dl0_dy;
+                row_l1 += dl1_dy;
             }
         }
     }
@@ -2088,7 +2643,7 @@ pub fn draw_text_slots_rgba(
     let w = width as i32;
     let h = height as i32;
     for slot in slots {
-        if slot.text.is_empty() {
+        if slot.text.is_empty() || slot.rendered_by_rfo {
             continue;
         }
         let scale = ((slot.rect[3] / 10.0).round() as i32).clamp(1, 5);
@@ -2101,7 +2656,11 @@ pub fn draw_text_slots_rgba(
             crate::surfride::TextSlotAlign::Center => (slot.rect[0] + (slot.rect[2] - text_w as f32) * 0.5) as i32,
             crate::surfride::TextSlotAlign::Right => (slot.rect[0] + slot.rect[2] - text_w as f32) as i32,
         };
-        let start_y = (slot.rect[1] + (slot.rect[3] - ch as f32) * 0.5) as i32;
+        let start_y = match slot.valign {
+            crate::surfride::TextSlotVAlign::Top => slot.rect[1] as i32,
+            crate::surfride::TextSlotVAlign::Middle => (slot.rect[1] + (slot.rect[3] - ch as f32) * 0.5) as i32,
+            crate::surfride::TextSlotVAlign::Bottom => (slot.rect[1] + (slot.rect[3] - ch as f32).max(0.0)) as i32,
+        };
         let col = [
             (slot.color[0] * 255.0).clamp(0.0, 255.0) as u8,
             (slot.color[1] * 255.0).clamp(0.0, 255.0) as u8,
@@ -2236,5 +2795,154 @@ mod tests {
         assert!(fl_v.aa[2] > 0.0 && fl_v.aa[2] < 1.0, "x_fl should be normalized: {}", fl_v.aa[2]);
         let hl_v = small_mesh.vertices[6];
         assert!(hl_v.aa[0] > 0.0 && hl_v.aa[0] < 1.0, "sy should be normalized: {}", hl_v.aa[0]);
+    }
+
+    #[test]
+    fn world_z_slab_clips_straddling_triangles_and_rejects_outside_ones() {
+        let z_clip = Some((-6961.0_f32, 241.0_f32));
+        let mut fb = Framebuffer::new(1920, 1080);
+        fb.begin_frame();
+        fb.set_chunithm_playfield_mode(true);
+        let (eye, _) = fb.active_camera_eye_target();
+
+        // 1. Straddling near bound (stage000001 yellowring: Z = -6480..+1040) must clip and emit.
+        let yellowring_quad = [
+            Vertex::with_color([-512.0, 0.0, -6480.0], [0.0, 0.0], [1.0; 4]),
+            Vertex::with_color([512.0, 0.0, -6480.0], [1.0, 0.0], [1.0; 4]),
+            Vertex::with_color([512.0, 0.0, 1040.0], [1.0, 1.0], [1.0; 4]),
+            Vertex::with_color([-512.0, 0.0, 1040.0], [0.0, 1.0], [1.0; 4]),
+        ];
+        fb.draw_indexed_mesh_3d_ex(
+            &yellowring_quad,
+            &[0, 1, 2, 0, 2, 3],
+            None,
+            (WrapMode::Clamp, WrapMode::Clamp),
+            BlendMode::Alpha,
+            DepthMode::None,
+            false,
+            false,
+            eye,
+            z_clip,
+            None,
+            [0.0; 3],
+            0.0,
+        );
+        let mesh1 = fb.finish_frame();
+        assert!(mesh1.vertices.len() >= 6, "straddling deck must clip rather than drop, got {}", mesh1.vertices.len());
+
+        // 2. Straddling both near & far bounds (e.g. Z = -8608..+1040) must clip both ends.
+        fb.begin_frame();
+        fb.set_chunithm_playfield_mode(true);
+        let both_quad = [
+            Vertex::with_color([-512.0, 0.0, -8608.0], [0.0, 0.0], [1.0; 4]),
+            Vertex::with_color([512.0, 0.0, -8608.0], [1.0, 0.0], [1.0; 4]),
+            Vertex::with_color([512.0, 0.0, 1040.0], [1.0, 1.0], [1.0; 4]),
+            Vertex::with_color([-512.0, 0.0, 1040.0], [0.0, 1.0], [1.0; 4]),
+        ];
+        fb.draw_indexed_mesh_3d_ex(
+            &both_quad,
+            &[0, 1, 2, 0, 2, 3],
+            None,
+            (WrapMode::Clamp, WrapMode::Clamp),
+            BlendMode::Alpha,
+            DepthMode::None,
+            false,
+            false,
+            eye,
+            z_clip,
+            None,
+            [0.0; 3],
+            0.0,
+        );
+        let mesh2 = fb.finish_frame();
+        assert!(mesh2.vertices.len() >= 6, "double-straddling deck must clip, got {}", mesh2.vertices.len());
+
+        // 3. Inactive stacked planes fully outside [-6961, +241] must emit zero vertices.
+        fb.begin_frame();
+        fb.set_chunithm_playfield_mode(true);
+        let outside_quads = [
+            Vertex::with_color([-512.0, 0.0, -14960.0], [0.0, 0.0], [1.0; 4]),
+            Vertex::with_color([512.0, 0.0, -14960.0], [1.0, 0.0], [1.0; 4]),
+            Vertex::with_color([512.0, 0.0, -7760.0], [1.0, 1.0], [1.0; 4]),
+            Vertex::with_color([-512.0, 0.0, -7760.0], [0.0, 1.0], [1.0; 4]),
+            Vertex::with_color([-512.0, 0.0, 1040.0], [0.0, 0.0], [1.0; 4]),
+            Vertex::with_color([512.0, 0.0, 1040.0], [1.0, 0.0], [1.0; 4]),
+            Vertex::with_color([512.0, 0.0, 8240.0], [1.0, 1.0], [1.0; 4]),
+            Vertex::with_color([-512.0, 0.0, 8240.0], [0.0, 1.0], [1.0; 4]),
+        ];
+        fb.draw_indexed_mesh_3d_ex(
+            &outside_quads,
+            &[0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
+            None,
+            (WrapMode::Clamp, WrapMode::Clamp),
+            BlendMode::Alpha,
+            DepthMode::None,
+            false,
+            false,
+            eye,
+            z_clip,
+            None,
+            [0.0; 3],
+            0.0,
+        );
+        let mesh3 = fb.finish_frame();
+        assert_eq!(mesh3.vertices.len(), 0, "fully outside planes must be culled");
+    }
+
+    #[test]
+    fn dual_texture_multiply_additive_preserves_backdrop_where_mask_is_black() {
+        // Reproduces `ntt_airlad*.svo` `add_`: TEX0 is bright purple (`effEx`), TEX1 (`add`) is
+        // white on the left half and black on the right half, blended additively over a gray backdrop.
+        let tex0 = Arc::new(MeshTexture::new(
+            2,
+            1,
+            Box::new(|| vec![MeshMip { width: 2, height: 1, rgba: vec![200, 100, 255, 255, 200, 100, 255, 255] }]),
+        ));
+        let tex1 = Arc::new(MeshTexture::new(
+            2,
+            1,
+            Box::new(|| vec![MeshMip { width: 2, height: 1, rgba: vec![255, 255, 255, 255, 0, 0, 0, 255] }]),
+        ));
+        let mut fb = Framebuffer::new(16, 16);
+        fb.begin_frame();
+        // Gray backdrop (100, 100, 100).
+        fb.fill_2d_rect(0, 0, 16, 16, [100, 100, 100, 255], BlendMode::Alpha);
+        // Full-screen dual-textured additive quad in clip space via MeshData.
+        let mut mesh = (*fb.finish_frame()).clone();
+        let first = mesh.vertices.len() as u32;
+        let q = [
+            MeshVertex { pos: [-1.0, 1.0, 0.0, 1.0], uv: [0.0, 0.0, 0.0, 0.0], color: [1.0; 4], aa: [0.0; 4], extra: [0.0, 0.0, 0.0, 0.0] },
+            MeshVertex { pos: [1.0, 1.0, 0.0, 1.0], uv: [1.0, 0.0, 0.0, 0.0], color: [1.0; 4], aa: [0.0; 4], extra: [0.0, 0.0, 1.0, 0.0] },
+            MeshVertex { pos: [1.0, -1.0, 0.0, 1.0], uv: [1.0, 1.0, 0.0, 0.0], color: [1.0; 4], aa: [0.0; 4], extra: [0.0, 0.0, 1.0, 1.0] },
+            MeshVertex { pos: [-1.0, -1.0, 0.0, 1.0], uv: [0.0, 1.0, 0.0, 0.0], color: [1.0; 4], aa: [0.0; 4], extra: [0.0, 0.0, 0.0, 1.0] },
+        ];
+        mesh.vertices.extend_from_slice(&[q[0], q[1], q[2], q[0], q[2], q[3]]);
+        mesh.draws.push(MeshDraw {
+            first,
+            count: 6,
+            texture: Some(tex0),
+            texture1: Some(tex1),
+            blend: MeshBlend::Additive,
+            shade: MeshShade::TexturedDualMultiply,
+            cover: false,
+            wrap: [MeshWrap::Clamp; 2],
+            wrap1: [MeshWrap::Clamp; 2],
+            max_lod: 0,
+            max_lod1: 0,
+        });
+        let mut rgba = vec![0u8; 16 * 16 * 4];
+        let mut zbuf = vec![0.0_f32; 16 * 16];
+        let mut cache = Vec::new();
+        rasterize_mesh_rgba(&mesh, 16, 16, &mut rgba, &mut zbuf, &mut cache);
+        // Far left pixel (u1 ≈ 0 -> white mask): additive glow added onto 100 -> bright purple.
+        let left = (8 * 16 + 1) * 4;
+        assert!(rgba[left] > 240 && rgba[left + 2] > 240, "unmasked side must glow additively, got {:?}", &rgba[left..left + 4]);
+        // Far right pixel (u1 ≈ 1 -> black mask): additive 0 leaves backdrop 100 intact (never darkened!).
+        let right = (8 * 16 + 14) * 4;
+        assert!(
+            rgba[right].abs_diff(100) <= 2 && rgba[right + 1].abs_diff(100) <= 2 && rgba[right + 2].abs_diff(100) <= 2,
+            "black mask side must preserve backdrop (100,100,100), got {:?}",
+            &rgba[right..right + 4]
+        );
     }
 }

@@ -94,6 +94,14 @@ pub struct AfncSpriteSpec {
     pub is_fullscreen_bg: bool,
 }
 
+/// Explicit vertex from AcroArts modifier `102` (`M102`) on `t=204` 3D quad nodes.
+#[derive(Debug, Clone, Copy)]
+pub struct AfncQuadVertex {
+    pub pos: [f32; 3],
+    pub uv: [f32; 2],
+    pub color: [f32; 4],
+}
+
 /// 3D textured plane/sky backdrop (`t=204`) or horizontal cloud/sea sheet (`t=205`).
 #[derive(Debug, Clone, Copy)]
 pub struct AfncQuad3DSpec {
@@ -103,6 +111,8 @@ pub struct AfncQuad3DSpec {
     pub wrap: (WrapMode, WrapMode),
     /// `true` for horizontal XZ plane (`t=205`, e.g. AIR clouds/horizon), `false` for vertical XY (`t=204`, e.g. AIR sky).
     pub horizontal: bool,
+    /// Optional 4-vertex triangle-strip geometry from `M102` (`[v0, v1, v2, v3]` -> `(0,1,2), (2,1,3)`).
+    pub custom_verts: Option<[AfncQuadVertex; 4]>,
 }
 
 /// 3D `.svo` Model node data (`t=6001001`).
@@ -821,6 +831,7 @@ fn parse_node_recursive(
     let mut mod_uvc_uv: Option<usize> = None;
     let mut mod_wrap = (WrapMode::Clamp, WrapMode::Clamp);
     let mut mod_mat_color = [1.0_f32; 4];
+    let mut mod_quad_verts: Option<[AfncQuadVertex; 4]> = None;
     let mut mod_billboard = false;
 
     let mut mp = mod_p;
@@ -842,6 +853,34 @@ fn parse_node_recursive(
                     let raw_c = read_u32(afnc, ext_p);
                     if raw_c != 0 {
                         mod_mat_color = unpack_rgba_u32(raw_c);
+                    }
+                }
+            }
+            102 => {
+                if ext_p != 0 && ext_p + 8 <= afnc.len() {
+                    let vcnt = read_u32(afnc, ext_p) as usize;
+                    let vptr = read_u32(afnc, ext_p + 4) as usize;
+                    if vcnt == 4 && vptr != 0 && vptr + 4 * 0x18 <= afnc.len() {
+                        let mut verts = [AfncQuadVertex {
+                            pos: [0.0; 3],
+                            uv: [0.0; 2],
+                            color: [1.0; 4],
+                        }; 4];
+                        let mut valid = true;
+                        for (i, dst) in verts.iter_mut().enumerate() {
+                            let o = vptr + i * 0x18;
+                            let uv = [read_f32(afnc, o), read_f32(afnc, o + 4)];
+                            let color = unpack_rgba_u32(read_u32(afnc, o + 8));
+                            let pos = [read_f32(afnc, o + 0x0c), read_f32(afnc, o + 0x10), read_f32(afnc, o + 0x14)];
+                            if !uv.iter().all(|v| v.is_finite()) || !pos.iter().all(|v| v.is_finite()) {
+                                valid = false;
+                                break;
+                            }
+                            *dst = AfncQuadVertex { pos, uv, color };
+                        }
+                        if valid {
+                            mod_quad_verts = Some(verts);
+                        }
                     }
                 }
             }
@@ -898,6 +937,8 @@ fn parse_node_recursive(
             parse_track_list(afnc, trk_p, trk_cnt, resources, &mod_textures, split_t300, &mut tracks);
         }
     }
+    let init_color_base = (tracks.color_keys.len() == 1).then(|| tracks.color_keys[0].color);
+    let init_transform_channels = tracks.transform_channels.clone();
 
     let mut primary_mot_id = -1_i32;
     let mut alt_motions = Vec::new();
@@ -930,6 +971,20 @@ fn parse_node_recursive(
                     }
                 }
                 tk = nxt_t;
+            }
+            if !extra_channels.is_empty() && !init_transform_channels.is_empty() {
+                let mut combined = init_transform_channels.clone();
+                combined.extend(extra_channels);
+                extra_channels = combined;
+            }
+            if let Some(base) = init_color_base
+                && !extra_colors.is_empty()
+            {
+                for k in &mut extra_colors {
+                    for (dst, &b) in k.color.iter_mut().zip(&base) {
+                        *dst *= b;
+                    }
+                }
             }
             alt_motions.push(AfncAltMotion {
                 mot_id,
@@ -1058,6 +1113,7 @@ fn parse_node_recursive(
                 texture_idx: mod_tex,
                 wrap: mod_wrap,
                 horizontal: false,
+                custom_verts: mod_quad_verts,
             })
         }
         205 => {
@@ -1088,6 +1144,7 @@ fn parse_node_recursive(
                 texture_idx: mod_tex,
                 wrap: mod_wrap,
                 horizontal: true,
+                custom_verts: mod_quad_verts,
             })
         }
         6_001_001 | 6_001_010 => {
@@ -1420,7 +1477,9 @@ fn parse_t100(afnc: &[u8], pay_p: usize, out: &mut Vec<AfncTransformChannel>) {
                     0.0
                 }
             });
-            let has_end = delta_or_end[0].abs() + delta_or_end[1].abs() + delta_or_end[2].abs() > 1e-4;
+            // AcroArts authors unused `T100` endpoints as `[0, 0, 0]` or the `[-0.0001; 3]` sentinel
+            // (e.g. `CHU_EF_Slide_Keep_v10.afb` Node 4's static `rot_x = 90°` and base `scale = 1`).
+            let has_end = delta_or_end.iter().any(|v| v.abs() > 5e-4);
             out.push(AfncTransformChannel {
                 target_id,
                 mode,

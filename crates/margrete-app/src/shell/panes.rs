@@ -177,7 +177,7 @@ impl PaneKind {
 /// Fast FNV-1a content fingerprint of every chart field that affects UMIGURI compilation/rendering.
 ///
 /// Resolves `#JACKET` relative to the chart's folder, or accepts an absolute path directly.
-fn resolve_jacket_path(chart_path: Option<&Path>, jacket: &str) -> Option<PathBuf> {
+pub(super) fn resolve_jacket_path(chart_path: Option<&Path>, jacket: &str) -> Option<PathBuf> {
     let trimmed = jacket.trim();
     if trimmed.is_empty() {
         return None;

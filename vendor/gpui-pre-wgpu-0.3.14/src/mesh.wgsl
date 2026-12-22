@@ -22,6 +22,8 @@ struct MeshParams {
     viewport: vec4<f32>,
     // Texture base size xy, max mip level z.
     tex: vec4<f32>,
+    // Second texture base size xy, max mip level z (for SHADE_TEXTURED_DUAL_MULTIPLY).
+    tex1: vec4<f32>,
     // x: shade, y: cover flag, z: 3D depth-test flag.
     mode: vec4<u32>,
 }
@@ -29,12 +31,15 @@ struct MeshParams {
 @group(1) @binding(0) var<uniform> params: MeshParams;
 @group(2) @binding(0) var t_mesh: texture_2d<f32>;
 @group(2) @binding(1) var s_mesh: sampler;
+@group(3) @binding(0) var t_mesh1: texture_2d<f32>;
+@group(3) @binding(1) var s_mesh1: sampler;
 
 const SHADE_SOLID: u32 = 0u;
 const SHADE_TEXTURED: u32 = 1u;
 const SHADE_TEXTURED_LINEAR: u32 = 2u;
 const SHADE_FIELD_LINE: u32 = 3u;
 const SHADE_HLINE: u32 = 4u;
+const SHADE_TEXTURED_DUAL_MULTIPLY: u32 = 5u;
 
 struct MeshVarying {
     @builtin(position) position: vec4<f32>,
@@ -43,6 +48,7 @@ struct MeshVarying {
     @location(2) @interpolate(flat) aa: vec4<f32>,
     @location(3) @interpolate(flat) extra: vec4<f32>,
     @location(4) fog: f32,
+    @location(5) uv1: vec2<f32>,
 }
 
 @vertex
@@ -76,6 +82,7 @@ fn vs_mesh(v: MeshVertex) -> MeshVarying {
     out.aa = v.aa;
     out.extra = v.extra;
     out.fog = v.uv.z;
+    out.uv1 = v.extra.zw;
     return out;
 }
 
@@ -147,6 +154,7 @@ fn shade_hline(in: MeshVarying, local: vec2<f32>) -> vec4<f32> {
 @fragment
 fn fs_mesh(in: MeshVarying) -> @location(0) vec4<f32> {
     let size = params.tex.xy;
+    let size1 = params.tex1.xy;
     // Derivatives first, while control flow is still uniform.
     let du = dpdx(in.uv.x) * size.x;
     let dv = dpdy(in.uv.y) * size.y;
@@ -154,6 +162,13 @@ fn fs_mesh(in: MeshVarying) -> @location(0) vec4<f32> {
     var lod = 0.0;
     if rho > 1.0 {
         lod = clamp(log2(rho) - 0.25, 0.0, params.tex.z);
+    }
+    let du1 = dpdx(in.uv1.x) * size1.x;
+    let dv1 = dpdy(in.uv1.y) * size1.y;
+    let rho1 = max(abs(du1), abs(dv1));
+    var lod1 = 0.0;
+    if rho1 > 1.0 {
+        lod1 = clamp(log2(rho1) - 0.25, 0.0, params.tex1.z);
     }
     let local = in.position.xy - params.bounds.xy;
 
@@ -170,6 +185,12 @@ fn fs_mesh(in: MeshVarying) -> @location(0) vec4<f32> {
             let m = clamp(in.color, vec4<f32>(0.0), vec4<f32>(2.5, 2.5, 2.5, 2.0));
             color = min(texel * m, vec4<f32>(1.0));
         }
+        case SHADE_TEXTURED_DUAL_MULTIPLY: {
+            let texel0 = textureSampleLevel(t_mesh, s_mesh, in.uv, lod);
+            let texel1 = textureSampleLevel(t_mesh1, s_mesh1, in.uv1, lod1);
+            let m = clamp(in.color, vec4<f32>(0.0), vec4<f32>(2.5, 2.5, 2.5, 2.0));
+            color = min(texel0 * texel1 * m, vec4<f32>(1.0));
+        }
         case SHADE_FIELD_LINE: {
             color = shade_field_line(in, local);
         }
@@ -183,7 +204,8 @@ fn fs_mesh(in: MeshVarying) -> @location(0) vec4<f32> {
 
     let is_3d_mode = params.mode.x == SHADE_SOLID
         || params.mode.x == SHADE_TEXTURED
-        || params.mode.x == SHADE_TEXTURED_LINEAR;
+        || params.mode.x == SHADE_TEXTURED_LINEAR
+        || params.mode.x == SHADE_TEXTURED_DUAL_MULTIPLY;
     let cutoff = select(0.5 / 255.0, in.aa.a, is_3d_mode && in.extra.x <= 0.5 && in.aa.a > 0.0);
     if color.a <= cutoff {
         discard;

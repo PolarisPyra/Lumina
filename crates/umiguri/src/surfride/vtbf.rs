@@ -120,6 +120,14 @@ impl VtbfValue {
             _ => None,
         }
     }
+
+    #[must_use]
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Bytes(b) => Some(b.as_slice()),
+            _ => None,
+        }
+    }
 }
 
 /// One tagged field inside a VTBF chunk.
@@ -147,6 +155,11 @@ impl VtbfNode {
     #[must_use]
     pub fn str_field(&self, tag: u8) -> &str {
         self.field(tag).and_then(VtbfValue::as_str).unwrap_or("")
+    }
+
+    #[must_use]
+    pub fn bytes_field(&self, tag: u8) -> &[u8] {
+        self.field(tag).and_then(VtbfValue::as_bytes).unwrap_or(&[])
     }
 
     #[must_use]

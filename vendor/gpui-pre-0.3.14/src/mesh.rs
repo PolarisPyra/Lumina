@@ -93,6 +93,9 @@ pub enum MeshShade {
     Textured,
     /// Like [`MeshShade::Textured`] with bilinear filtering within the mip level.
     TexturedLinear,
+    /// Single-pass dual-texture multiply: `min(tex0(uv) * tex1(extra.zw) * clamp(color, 0..2.5 rgb, 0..2 a), 1)`,
+    /// bilinear within each mip level (matches Stevia `tsLayerBlendFunction = 2`).
+    TexturedDualMultiply,
     /// Anti-aliased trapezoid field line (vertical strip textured by its `v` coordinate).
     /// `aa = (y_far, dy, far_left_x, far_right_x)`, `extra = (near_left_x, near_right_x, iw_far, iw_near)`
     /// in normalized `[0, 1]` bounds coordinates; `uv.xy` holds a device-pixel quad expansion.
@@ -122,6 +125,8 @@ pub struct MeshDraw {
     pub count: u32,
     /// Texture, if the shade samples one.
     pub texture: Option<Arc<MeshTexture>>,
+    /// Optional second texture for [`MeshShade::TexturedDualMultiply`].
+    pub texture1: Option<Arc<MeshTexture>>,
     /// Blend mode.
     pub blend: MeshBlend,
     /// Shading mode.
@@ -130,8 +135,12 @@ pub struct MeshDraw {
     pub cover: bool,
     /// Wrap mode for `u` and `v`.
     pub wrap: [MeshWrap; 2],
+    /// Wrap mode for `texture1` `u` and `v`.
+    pub wrap1: [MeshWrap; 2],
     /// Highest mip level the shader may select.
     pub max_lod: u32,
+    /// Highest mip level the shader may select for `texture1`.
+    pub max_lod1: u32,
 }
 
 impl MeshDraw {
@@ -142,8 +151,15 @@ impl MeshDraw {
             && self.shade == next.shade
             && self.cover == next.cover
             && self.wrap == next.wrap
+            && self.wrap1 == next.wrap1
             && self.max_lod == next.max_lod
+            && self.max_lod1 == next.max_lod1
             && match (&self.texture, &next.texture) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+            && match (&self.texture1, &next.texture1) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 (None, None) => true,
                 _ => false,

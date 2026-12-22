@@ -133,13 +133,22 @@ pub struct CharaEntry {
     pub dds_image_id: i32,
 }
 
-/// One skill icon category mapped to `L_SkillData :: DIS_skill` crop index.
+/// One discovered CHUNITHM skill from `skill/skill*/Skill.xml` + `infoTxtFile`.
 #[derive(Debug, Clone)]
 pub struct SkillEntry {
     pub id: String,
+    pub num_id: u32,
     pub name: String,
-    /// Crop index inside `CHU_UI_SkillData_00.dds` (`None` hides the skill icon).
+    /// Crop index inside `CHU_UI_SkillData_00.dds` (`None` hides the skill icon & skips cut-in).
     pub crop_idx: Option<i32>,
+    /// `PAT_version` crop index (`0..=6`; `0` is blank transparent).
+    pub skill_version: i32,
+    /// Whether the skill displays the limit-counter frame (`DIS_PAT_skill_limit`).
+    pub use_limit: bool,
+    /// Limit count shown in `DIS_NUM_limit` (`0` with `use_limit == true` displays `DIS_infinity`).
+    pub use_num: u32,
+    /// Raw CHUNITHM skill description (level 1 line from `infoTxtFile`, preserving `$c[RRGGBBAA]...$c` & `$n`).
+    pub detail_text: String,
 }
 
 /// One playable chart difficulty inside a CHUNITHM [`MusicEntry`].
@@ -189,6 +198,8 @@ impl ChunithmCatalog {
         let mut nameplates: BTreeMap<u32, ImageEntry> = BTreeMap::new();
         let mut trophies: BTreeMap<u32, TrophyEntry> = BTreeMap::new();
         let mut characters: BTreeMap<u32, CharaEntry> = BTreeMap::new();
+        let mut skills_map: BTreeMap<u32, SkillEntry> = BTreeMap::new();
+        let mut skill_sort_order: Vec<u32> = Vec::new();
         let mut music: BTreeMap<u32, MusicEntry> = BTreeMap::new();
 
         for pack in &roots.packs {
@@ -197,11 +208,25 @@ impl ChunithmCatalog {
             scan_images(pack, "namePlate", "NamePlate.xml", &mut nameplates);
             scan_trophies(pack, &mut trophies);
             scan_characters(pack, &mut characters);
+            scan_skills(pack, &mut skills_map);
+            if let Some(order) = read_skill_sort_order(pack) {
+                skill_sort_order = order;
+            }
             scan_music(pack, &mut music);
         }
 
-        // Standard CHUNITHM skill emblem categories matching `CHU_UI_SkillData_00.dds` crop order.
-        let skills = default_skill_catalog();
+        let skills = if skills_map.is_empty() {
+            default_skill_catalog()
+        } else {
+            let mut ordered = Vec::with_capacity(skills_map.len());
+            for id in skill_sort_order {
+                if let Some(entry) = skills_map.remove(&id) {
+                    ordered.push(entry);
+                }
+            }
+            ordered.extend(skills_map.into_values());
+            ordered
+        };
 
         Self {
             stages: stages.into_values().collect(),
@@ -259,9 +284,31 @@ impl ChunithmCatalog {
 
     #[must_use]
     pub fn find_skill(&self, id: &str) -> Option<&SkillEntry> {
-        self.skills
-            .iter()
-            .find(|s| s.id.eq_ignore_ascii_case(id))
+        let trimmed = id.trim();
+        if let Some(exact) = self.skills.iter().find(|s| s.id.eq_ignore_ascii_case(trimmed)) {
+            return Some(exact);
+        }
+        if let Ok(num) = trimmed.parse::<u32>()
+            && let Some(by_num) = self.skills.iter().find(|s| s.num_id == num)
+        {
+            return Some(by_num);
+        }
+        // Map legacy saved category IDs (`"unlimited"`, `"hard"`, `"none"`, ...) to real skills.
+        let legacy_match: Option<&SkillEntry> = match trimmed.to_ascii_lowercase().as_str() {
+            "" | "none" => self.skills.iter().find(|s| s.num_id == 0 || s.crop_idx.is_none()),
+            "boost" => self.skills.iter().find(|s| s.num_id == 104_000).or_else(|| self.skills.iter().find(|s| s.crop_idx == Some(3))),
+            "combo" => self.skills.iter().find(|s| s.num_id == 104_001).or_else(|| self.skills.iter().find(|s| s.crop_idx == Some(4))),
+            "hard" => self.skills.iter().find(|s| s.num_id == 104_003).or_else(|| self.skills.iter().find(|s| s.crop_idx == Some(6))),
+            "brave" => self.skills.iter().find(|s| s.num_id == 104_005).or_else(|| self.skills.iter().find(|s| s.crop_idx == Some(16))),
+            "absolute" => self.skills.iter().find(|s| s.num_id == 104_006).or_else(|| self.skills.iter().find(|s| s.crop_idx == Some(9))),
+            "catastrophy" => self.skills.iter().find(|s| s.num_id == 104_007).or_else(|| self.skills.iter().find(|s| s.crop_idx == Some(10))),
+            "unlimited" => self.skills.iter().find(|s| s.num_id == 100_010).or_else(|| self.skills.iter().find(|s| s.crop_idx == Some(11))),
+            "unlimited_hard" => self.skills.iter().find(|s| s.num_id == 100_011).or_else(|| self.skills.iter().find(|s| s.crop_idx == Some(12))),
+            "campaign" => self.skills.iter().find(|s| s.num_id == 100_013).or_else(|| self.skills.iter().find(|s| s.crop_idx == Some(14))),
+            _ => None,
+        };
+        legacy_match
+            .or_else(|| self.skills.iter().find(|s| s.crop_idx.is_some()))
             .or_else(|| self.skills.first())
     }
 
@@ -718,7 +765,12 @@ pub fn collect_chart_prewarm_plan(chart: &CompiledChart) -> ChartPrewarmPlan {
             PlayNoteKind::AirCrush { .. } => {
                 plan.has_air = true;
                 plan.has_air_crush = true;
+                stems.insert(format!("ntt_airladtop_{iw:02}"));
                 stems.insert(format!("ntt_airlad_{iw:02}"));
+                for tk in &note.ticks {
+                    let tw = (tk.width.round() as u32).clamp(1, 16);
+                    stems.insert(format!("ntt_airlad_{tw:02}"));
+                }
             }
         }
     }
@@ -1051,6 +1103,17 @@ fn extract_nested_tag<'a>(xml: &'a str, outer: &str, inner: &str) -> Option<&'a 
     extract_tag(block, inner)
 }
 
+fn unescape_xml(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_owned();
+    }
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
 fn parse_trailing_u32(s: &str) -> u32 {
     let digits: String = s.chars().rev().take_while(char::is_ascii_digit).collect();
     let rev: String = digits.chars().rev().collect();
@@ -1085,10 +1148,7 @@ fn scan_stages(pack: &Path, out: &mut BTreeMap<u32, StageEntry>) {
         let num_id = extract_nested_tag(&xml, "name", "id")
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or_else(|| parse_trailing_u32(id));
-        let name = extract_nested_tag(&xml, "name", "str")
-            .filter(|s| !s.is_empty())
-            .unwrap_or(id)
-            .to_owned();
+        let name = unescape_xml(extract_nested_tag(&xml, "name", "str").filter(|s| !s.is_empty()).unwrap_or(id));
         let line_color = extract_nested_tag(&xml, "notesFieldLine", "str")
             .unwrap_or("White")
             .to_owned();
@@ -1122,10 +1182,7 @@ fn scan_images(pack: &Path, subdir: &str, xml_file: &str, out: &mut BTreeMap<u32
         let num_id = extract_nested_tag(&xml, "name", "id")
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or_else(|| parse_trailing_u32(id));
-        let name = extract_nested_tag(&xml, "name", "str")
-            .filter(|s| !s.is_empty())
-            .unwrap_or(id)
-            .to_owned();
+        let name = unescape_xml(extract_nested_tag(&xml, "name", "str").filter(|s| !s.is_empty()).unwrap_or(id));
         out.insert(num_id, ImageEntry { id: id.to_owned(), num_id, name, image_path });
     }
 }
@@ -1146,10 +1203,7 @@ fn scan_trophies(pack: &Path, out: &mut BTreeMap<u32, TrophyEntry>) {
         let num_id = extract_nested_tag(&xml, "name", "id")
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or_else(|| parse_trailing_u32(id));
-        let name = extract_nested_tag(&xml, "name", "str")
-            .filter(|s| !s.is_empty())
-            .unwrap_or(id)
-            .to_owned();
+        let name = unescape_xml(extract_nested_tag(&xml, "name", "str").filter(|s| !s.is_empty()).unwrap_or(id));
         let rare_type = extract_tag(&xml, "rareType")
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(0);
@@ -1173,16 +1227,14 @@ pub fn parse_music_xml_dir(item_dir: &Path) -> Option<MusicEntry> {
     let num_id = extract_nested_tag(&xml, "name", "id")
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or_else(|| parse_trailing_u32(id));
-    let title = extract_nested_tag(&xml, "name", "str")
-        .filter(|s| !s.is_empty())
-        .unwrap_or(id)
-        .to_owned();
-    let sort_name = extract_tag(&xml, "sortName").unwrap_or(&title).to_owned();
-    let artist = extract_nested_tag(&xml, "artistName", "str").unwrap_or("").to_owned();
-    let genre = extract_tag(&xml, "genreNames")
-        .and_then(|g| extract_nested_tag(g, "StringID", "str"))
-        .unwrap_or("")
-        .to_owned();
+    let title = unescape_xml(extract_nested_tag(&xml, "name", "str").filter(|s| !s.is_empty()).unwrap_or(id));
+    let sort_name = extract_tag(&xml, "sortName").map_or_else(|| title.clone(), unescape_xml);
+    let artist = unescape_xml(extract_nested_tag(&xml, "artistName", "str").unwrap_or(""));
+    let genre = unescape_xml(
+        extract_tag(&xml, "genreNames")
+            .and_then(|g| extract_nested_tag(g, "StringID", "str"))
+            .unwrap_or(""),
+    );
     let jacket_path = extract_nested_tag(&xml, "jaketFile", "path")
         .filter(|s| !s.is_empty())
         .map(|rel| item_dir.join(rel))
@@ -1193,10 +1245,11 @@ pub fn parse_music_xml_dir(item_dir: &Path) -> Option<MusicEntry> {
     let stage_num_id = extract_nested_tag(&xml, "stageName", "id")
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(1);
-    let we_tag = extract_nested_tag(&xml, "worldsEndTagName", "str")
-        .filter(|s| !s.is_empty() && *s != "Invalid")
-        .unwrap_or("")
-        .to_owned();
+    let we_tag = unescape_xml(
+        extract_nested_tag(&xml, "worldsEndTagName", "str")
+            .filter(|s| !s.is_empty() && *s != "Invalid")
+            .unwrap_or(""),
+    );
     let star_dif_type = extract_tag(&xml, "starDifType")
         .and_then(|s| s.parse::<u8>().ok())
         .unwrap_or(0);
@@ -1404,10 +1457,7 @@ fn scan_characters(pack: &Path, out: &mut BTreeMap<u32, CharaEntry>) {
         let num_id = extract_nested_tag(&xml, "name", "id")
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or_else(|| parse_trailing_u32(id));
-        let name = extract_nested_tag(&xml, "name", "str")
-            .filter(|s| !s.is_empty())
-            .unwrap_or(id)
-            .to_owned();
+        let name = unescape_xml(extract_nested_tag(&xml, "name", "str").filter(|s| !s.is_empty()).unwrap_or(id));
         let dds_image_id = extract_nested_tag(&xml, "defaultImages", "id")
             .and_then(|s| s.parse::<i32>().ok())
             .unwrap_or(-1);
@@ -1466,17 +1516,353 @@ fn load_uvc_anim(path: &Path) -> Option<UvcAnim> {
     UvcAnim::parse(&bytes)
 }
 
+fn scan_skills(pack: &Path, out: &mut BTreeMap<u32, SkillEntry>) {
+    let dir = pack.join("skill");
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let item_dir = entry.path();
+        if !item_dir.is_dir() {
+            continue;
+        }
+        let Some(xml) = read_xml_prefix(&item_dir.join("Skill.xml"), 4096) else { continue };
+        if extract_tag(&xml, "disableFlag") == Some("true") {
+            continue;
+        }
+        let Some(id) = extract_tag(&xml, "dataName").filter(|s| !s.is_empty()) else { continue };
+        let num_id = extract_nested_tag(&xml, "name", "id")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or_else(|| parse_trailing_u32(id));
+        let category_id = extract_nested_tag(&xml, "category", "id")
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(0);
+        // Keep `skill000000` ("スキルなし") and real selectable player skills (`category_id > 0`).
+        // Internal Linked VERSE / Course skills have `category_id == 0` and are not player skills.
+        if num_id != 0 && category_id <= 0 {
+            continue;
+        }
+        let name = unescape_xml(extract_nested_tag(&xml, "name", "str").filter(|s| !s.is_empty()).unwrap_or(id));
+        let skill_version = extract_tag(&xml, "skillVersion")
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(0)
+            .clamp(0, 6);
+        let use_limit = extract_tag(&xml, "useLimit") == Some("true");
+        let use_num = extract_tag(&xml, "useNum")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        let detail_text = extract_nested_tag(&xml, "infoTxtFile", "path")
+            .filter(|s| !s.is_empty())
+            .and_then(|rel| read_xml_prefix(&item_dir.join(rel), 4096))
+            .and_then(|txt| {
+                txt.lines()
+                    .map(|l| l.trim_start_matches('\u{feff}').trim())
+                    .find(|l| !l.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default();
+        let crop_idx = (num_id != 0 && category_id > 0).then_some(category_id);
+        out.insert(
+            num_id,
+            SkillEntry {
+                id: id.to_owned(),
+                num_id,
+                name,
+                crop_idx,
+                skill_version,
+                use_limit,
+                use_num,
+                detail_text,
+            },
+        );
+    }
+}
+
+fn read_skill_sort_order(pack: &Path) -> Option<Vec<u32>> {
+    let xml = std::fs::read_to_string(pack.join("skill/SkillSort.xml")).ok()?;
+    let block = extract_tag(&xml, "SortList")?;
+    let mut order = Vec::new();
+    let mut rest = block;
+    while let Some(open) = rest.find("<id>") {
+        let after = &rest[open + 4..];
+        let Some(close) = after.find("</id>") else { break };
+        if let Ok(id) = after[..close].trim().parse::<u32>() {
+            order.push(id);
+        }
+        rest = &after[close + 5..];
+    }
+    (!order.is_empty()).then_some(order)
+}
+
 fn default_skill_catalog() -> Vec<SkillEntry> {
+    let mk = |id: &str, num_id: u32, name: &str, crop_idx: Option<i32>, ver: i32, lim: bool, num: u32, detail: &str| {
+        SkillEntry {
+            id: id.into(),
+            num_id,
+            name: name.into(),
+            crop_idx,
+            skill_version: ver,
+            use_limit: lim,
+            use_num: num,
+            detail_text: detail.into(),
+        }
+    };
     vec![
-        SkillEntry { id: "none".into(), name: "None".into(), crop_idx: None },
-        SkillEntry { id: "boost".into(), name: "Boost".into(), crop_idx: Some(3) },
-        SkillEntry { id: "combo".into(), name: "Combo".into(), crop_idx: Some(4) },
-        SkillEntry { id: "hard".into(), name: "Hard".into(), crop_idx: Some(6) },
-        SkillEntry { id: "brave".into(), name: "Brave".into(), crop_idx: Some(16) },
-        SkillEntry { id: "absolute".into(), name: "Absolute".into(), crop_idx: Some(9) },
-        SkillEntry { id: "catastrophy".into(), name: "Catastrophy".into(), crop_idx: Some(10) },
-        SkillEntry { id: "unlimited".into(), name: "Unlimited".into(), crop_idx: Some(11) },
-        SkillEntry { id: "unlimited_hard".into(), name: "Unlimited (Hard)".into(), crop_idx: Some(12) },
-        SkillEntry { id: "campaign".into(), name: "Campaign".into(), crop_idx: Some(14) },
+        mk("none", 0, "None", None, 0, false, 0, ""),
+        mk("boost", 104_000, "Boost", Some(3), 5, false, 0, "Gauge Boost +175%"),
+        mk("combo", 104_001, "Combo", Some(4), 5, false, 0, "Bonus per 100 Combo"),
+        mk("hard", 104_003, "Hard", Some(6), 5, true, 10, "Gauge Boost +230%$n10 MISS forced end"),
+        mk("brave", 104_005, "Brave", Some(16), 5, true, 150, "J-CRITICAL Bonus$n150 JUSTICE or below forced end"),
+        mk("absolute", 104_006, "Absolute", Some(9), 5, true, 50, "J-CRITICAL Bonus$n50 JUSTICE or below forced end"),
+        mk("catastrophy", 104_007, "Catastrophy", Some(10), 5, true, 10, "Gauge Boost +400%$n10 JUSTICE or below forced end"),
+        mk("unlimited", 100_010, "Unlimited", Some(11), 0, false, 0, "Gauge Boost +100%"),
+        mk("unlimited_hard", 100_011, "Unlimited (Hard)", Some(12), 0, true, 10, "Gauge Boost +150%$n10 MISS forced end"),
+        mk("campaign", 100_013, "Campaign", Some(14), 0, false, 0, "Rank Bonus at End"),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scans_real_chunithm_skills_and_maps_legacy_ids() {
+        let root = Path::new("/home/polaris/Documents/Chunithm Mate Plus");
+        let Some(roots) = resolve_chunithm_roots(root) else {
+            return;
+        };
+        let cat = ChunithmCatalog::scan(&roots);
+        assert!(cat.skills.len() >= 10, "expected real skills from A000/skill, got {}", cat.skills.len());
+        assert_eq!(cat.skills[0].id, "skill000000");
+        assert_eq!(cat.skills[0].crop_idx, None);
+
+        let hard = cat.find_skill("skill104003").expect("skill104003 present");
+        assert_eq!(hard.name, "【HARD】オーバージャッジ");
+        assert_eq!(hard.crop_idx, Some(6));
+        assert_eq!(hard.skill_version, 5);
+        assert!(hard.use_limit);
+        assert_eq!(hard.use_num, 10);
+        assert!(hard.detail_text.contains("$c[0000FFFF]"));
+        assert!(hard.detail_text.contains("$n"));
+
+        assert_eq!(cat.find_skill("hard").map(|s| s.id.as_str()), Some("skill104003"));
+        assert_eq!(cat.find_skill("unlimited").map(|s| s.id.as_str()), Some("skill100010"));
+        assert_eq!(cat.find_skill("none").map(|s| s.id.as_str()), Some("skill000000"));
+        assert!(
+            !cat.skills.iter().any(|s| s.id == "skill200001"),
+            "internal Linked VERSE skills must be filtered out"
+        );
+    }
+
+    #[test]
+    fn all_chunithm_stages_render_notefield_deck_across_field_colors() {
+        let root = Path::new("/home/polaris/Documents/Chunithm Mate Plus");
+        let Some(roots) = resolve_chunithm_roots(root) else {
+            return;
+        };
+        let cat = ChunithmCatalog::scan(&roots);
+        assert!(cat.stages.len() >= 100, "expected >= 100 stages, got {}", cat.stages.len());
+
+        let mut fb = crate::raster::Framebuffer::new(1920, 1080);
+        let mut checked = 0usize;
+        let mut failures: Vec<String> = Vec::new();
+
+        for entry in &cat.stages {
+            let Some(nf_path) = &entry.notefield_afb else {
+                continue;
+            };
+            let Ok(bytes) = std::fs::read(nf_path) else {
+                failures.push(format!("{}: failed to read {}", entry.id, nf_path.display()));
+                continue;
+            };
+            let Some(scene) = AfncScene::parse(&bytes) else {
+                failures.push(format!("{}: failed to parse AFNC", entry.id));
+                continue;
+            };
+            checked += 1;
+
+            // Verify `stage000001` (`yellowring`) zeroes emissive via `tsIncandescenceScale = 0.0`.
+            if entry.id == "stage000001" {
+                let mut found_mainfild = false;
+                for res in &scene.resources {
+                    if let crate::acroarts::afnc::AfrcResource::Svo(svo) = res {
+                        for mat in &svo.materials {
+                            if mat.name == "mainfild" {
+                                found_mainfild = true;
+                                assert!(
+                                    mat.lighting.emissive.iter().all(|&c| c.abs() < 1e-4),
+                                    "stage000001 mainfild emissive must be zeroed by tsIncandescenceScale=0, got {:?}",
+                                    mat.lighting.emissive
+                                );
+                            }
+                        }
+                    }
+                }
+                assert!(found_mainfild, "stage000001 mainfild material not found");
+            }
+
+            for fc in 0..=5u8 {
+                fb.begin_frame();
+                fb.set_chunithm_playfield_mode(true);
+                crate::acroarts::paint_notefield_scene(&mut fb, &scene, 0.5, fc);
+                let mesh = fb.finish_frame();
+
+                // Check that non-additive emitted triangles actually cover sample points across
+                // the highway interior (left-of-center and right-of-center so meshes subdivided
+                // along X=0 still register, while rails-only or additive-only stages fail).
+                let point_in_tri = |px: f32, py: f32, a: [f32; 2], b: [f32; 2], c: [f32; 2]| -> bool {
+                    let cross = |o: [f32; 2], u: [f32; 2], v: [f32; 2]| {
+                        (u[0] - o[0]) * (v[1] - o[1]) - (u[1] - o[1]) * (v[0] - o[0])
+                    };
+                    let d1 = cross([px, py], a, b);
+                    let d2 = cross([px, py], b, c);
+                    let d3 = cross([px, py], c, a);
+                    let has_neg = d1 < -1e-6 || d2 < -1e-6 || d3 < -1e-6;
+                    let has_pos = d1 > 1e-6 || d2 > 1e-6 || d3 > 1e-6;
+                    !(has_neg && has_pos)
+                };
+                let sample_pts = [(-0.05_f32, 0.0_f32), (0.05_f32, 0.0_f32), (0.0_f32, -0.35_f32)];
+                let mut covered = [false; 3];
+                let mut bg = [1.0_f32, 0.85_f32, 0.20_f32];
+                let mut center_layers: Vec<(gpui::MeshBlend, [f32; 4], [f32; 4])> = Vec::new();
+                for draw in &mesh.draws {
+                    let start = draw.first as usize;
+                    let end = start + draw.count as usize;
+                    let mut draw_hit_center = false;
+                    for tri in mesh.vertices[start..end].as_chunks::<3>().0 {
+                        if tri.iter().all(|v| v.color[3] <= 0.01) {
+                            continue;
+                        }
+                        let mut p = [[0.0_f32; 2]; 3];
+                        let mut behind = false;
+                        for (i, v) in tri.iter().enumerate() {
+                            if v.pos[3] <= 1e-4 {
+                                behind = true;
+                                break;
+                            }
+                            p[i] = [v.pos[0] / v.pos[3], v.pos[1] / v.pos[3]];
+                        }
+                        if behind {
+                            continue;
+                        }
+                        let is_additive = matches!(draw.blend, gpui::MeshBlend::Additive | gpui::MeshBlend::AdditiveDepthTest);
+                        for (si, &(sx, sy)) in sample_pts.iter().enumerate() {
+                            if point_in_tri(sx, sy, p[0], p[1], p[2]) {
+                                if !is_additive {
+                                    covered[si] = true;
+                                }
+                                if si == 0 && !draw_hit_center {
+                                    draw_hit_center = true;
+                                    // Sample texture at center UV of this triangle.
+                                    let u = (tri[0].uv[0] + tri[1].uv[0] + tri[2].uv[0]) / 3.0;
+                                    let v = (tri[0].uv[1] + tri[1].uv[1] + tri[2].uv[1]) / 3.0;
+                                    let texel = draw
+                                        .texture
+                                        .as_ref()
+                                        .and_then(|t| t.load().into_iter().next())
+                                        .map_or([1.0_f32; 4], |mip| {
+                                            let w = mip.width.max(1) as usize;
+                                            let h = mip.height.max(1) as usize;
+                                            let ix = ((u.rem_euclid(1.0) * w as f32) as usize).min(w - 1);
+                                            let iy = ((v.rem_euclid(1.0) * h as f32) as usize).min(h - 1);
+                                            let off = (iy * w + ix) * 4;
+                                            [
+                                                f32::from(mip.rgba[off]) / 255.0,
+                                                f32::from(mip.rgba[off + 1]) / 255.0,
+                                                f32::from(mip.rgba[off + 2]) / 255.0,
+                                                f32::from(mip.rgba[off + 3]) / 255.0,
+                                            ]
+                                        });
+                                    let vc = [
+                                        (tri[0].color[0] + tri[1].color[0] + tri[2].color[0]) / 3.0,
+                                        (tri[0].color[1] + tri[1].color[1] + tri[2].color[1]) / 3.0,
+                                        (tri[0].color[2] + tri[1].color[2] + tri[2].color[2]) / 3.0,
+                                        (tri[0].color[3] + tri[1].color[3] + tri[2].color[3]) / 3.0,
+                                    ];
+                                    let src = [
+                                        (vc[0] * texel[0]).clamp(0.0, 1.0),
+                                        (vc[1] * texel[1]).clamp(0.0, 1.0),
+                                        (vc[2] * texel[2]).clamp(0.0, 1.0),
+                                        (vc[3] * texel[3]).clamp(0.0, 1.0),
+                                    ];
+                                    match draw.blend {
+                                        gpui::MeshBlend::Alpha | gpui::MeshBlend::AlphaDepthTest | gpui::MeshBlend::AlphaDepthWrite => {
+                                            for c in 0..3 {
+                                                bg[c] = src[c] * src[3] + bg[c] * (1.0 - src[3]);
+                                            }
+                                        }
+                                        gpui::MeshBlend::Multiply | gpui::MeshBlend::MultiplyDepthTest => {
+                                            for c in 0..3 {
+                                                bg[c] *= src[c];
+                                            }
+                                        }
+                                        gpui::MeshBlend::Additive | gpui::MeshBlend::AdditiveDepthTest => {
+                                            for c in 0..3 {
+                                                bg[c] = (bg[c] + src[c] * src[3]).min(1.0);
+                                            }
+                                        }
+                                        gpui::MeshBlend::Subtract | gpui::MeshBlend::SubtractDepthTest => {
+                                            for c in 0..3 {
+                                                bg[c] = (bg[c] - src[c] * src[3]).max(0.0);
+                                            }
+                                        }
+                                    }
+                                    center_layers.push((draw.blend, vc, texel));
+                                }
+                            }
+                        }
+                    }
+                }
+                let luma = 0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2];
+                if fc == 0 && luma > 0.35 {
+                    failures.push(format!(
+                        "{} (fc=0): highway not darkened at field_color -5 (bg_out={bg:?}, luma={luma:.3}, layers={center_layers:?})",
+                        entry.id
+                    ));
+                }
+                if fc == 5 && luma > 0.55 {
+                    failures.push(format!(
+                        "{} (fc=5): highway too bright / transparent over bright stage (bg_out={bg:?}, luma={luma:.3}, layers={center_layers:?})",
+                        entry.id
+                    ));
+                }
+                if !covered.iter().all(|&c| c) {
+                    failures.push(format!(
+                        "{} (fc={fc}): highway interior uncovered by non-additive deck ({covered:?}, verts={})",
+                        entry.id,
+                        mesh.vertices.len()
+                    ));
+                }
+
+                // `stage002101` (`monochro`) must remain dark black (init T300 * mot T300), never white.
+                if entry.id == "stage002101" {
+                    let has_white = mesh.vertices.iter().any(|v| v.color[0] > 0.5 && v.color[1] > 0.5 && v.color[2] > 0.5);
+                    if has_white {
+                        failures.push(format!("stage002101 (fc={fc}): unexpected white vertex (init T300 lost)"));
+                    }
+                }
+
+                // `stage000012` (`common` 6-plane stacked SVO) must only emit the active plane + rails.
+                if entry.id == "stage000012" && mesh.vertices.len() > 60 {
+                    failures.push(format!(
+                        "stage000012 (fc={fc}): inactive stacked planes leaked (verts={})",
+                        mesh.vertices.len()
+                    ));
+                }
+            }
+        }
+
+        assert!(checked >= 100, "expected >= 100 checked stages, got {checked}");
+        assert!(
+            failures.is_empty(),
+            "notefield deck audit failed ({} issues across {checked} stages):\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    #[test]
+    fn unescapes_xml_entities_in_catalog_strings() {
+        assert_eq!(unescape_xml("POPS &amp; ANIME"), "POPS & ANIME");
+        assert_eq!(unescape_xml("A &lt;B&gt; &quot;C&quot; &apos;D&apos;"), "A <B> \"C\" 'D'");
+        assert_eq!(unescape_xml("plain"), "plain");
+    }
 }
