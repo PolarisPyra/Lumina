@@ -124,6 +124,7 @@ pub enum SoundEvent {
     Tap,
     ExTap,
     Flick,
+    HoldStep,
     SlideStep,
     AirUp,
     AirDown,
@@ -134,6 +135,30 @@ pub enum SoundEvent {
     Miss,
     Damage,
     JudgeAlert,
+    Metronome,
+    SkillIn,
+    ResultFullCombo,
+    ResultPerfect,
+    SystemTransition,
+    ResultSuccess,
+    ResultFailed,
+    ResultBgmStart,
+    ResultBgmStop,
+    ResultScore,
+    ResultRankS,
+    ResultRankSPlus,
+    ResultRankSS,
+    ResultRankSSPlus,
+    ResultRankSSS,
+    ResultRankSSSPlus,
+    ResultDetail,
+    ResultRatingEffect,
+    ResultRatingEffectRainbow,
+    ResultWindow,
+    VoiceFullCombo,
+    VoiceAllJustice,
+    VoiceNewRecord,
+    VoiceRank(Rank),
 }
 
 /// Visual state of a ground lane glow beam (`U.ua[0..16]`).
@@ -175,6 +200,9 @@ pub struct PopupEvent {
     /// Came from an AIR-ACTION / AIR-ACTION end tick. CHUNITHM's `CHU_EF_Airhold_Action_End`
     /// carries its own judgment text, so the CHUNITHM skin draws no separate popup for these.
     pub air_action: bool,
+    /// Hit effect kind that spawned this popup (used for exact `chusanApp.exe` `0x1c6d750` Z-offset
+    /// and `NotesEffectTableRecord` text asset selection).
+    pub effect_kind: HitEffectKind,
     pub age: f64,
 }
 
@@ -193,6 +221,7 @@ pub enum HitEffectKind {
     /// AIR-HOLD / AIR-SLIDE reaching its end with no AIR-ACTION (`EndNoAction`).
     AirHoldEnd,
     AirHoldTick,
+    AirSlideTick,
     AirCrush,
     Damage,
 }
@@ -295,6 +324,15 @@ pub struct ScoreSummary {
     pub miss: usize,
     pub fast: usize,
     pub late: usize,
+    /// Per-tier Fast/Late breakdown for `L_Result_sco_notes` timing distribution.
+    pub fast_jc: usize,
+    pub fast_j: usize,
+    pub fast_a: usize,
+    pub late_jc: usize,
+    pub late_j: usize,
+    pub late_a: usize,
+    /// Per-note-category judgment counts `[Tap, Hold, Slide, Air, Flick] x [JC, J, Attack, Miss]`.
+    pub by_note_type: [[usize; 4]; 5],
     pub combo: usize,
     pub max_combo: usize,
     pub score: u32,
@@ -303,6 +341,19 @@ pub struct ScoreSummary {
 }
 
 impl ScoreSummary {
+    /// Returns accuracy percentage (`0.0..=101.0`) for note category `cat`
+    /// (`0`=Tap, `1`=Hold, `2`=Slide, `3`=Air, `4`=Flick), or `None` when 0 notes of that type exist.
+    #[must_use]
+    pub fn note_type_accuracy(self, cat: usize) -> Option<f32> {
+        let row = *self.by_note_type.get(cat)?;
+        let total = row[0] + row[1] + row[2] + row[3];
+        if total == 0 {
+            return None;
+        }
+        let weighted = row[0] as f64 * 101.0 + row[1] as f64 * 100.0 + row[2] as f64 * 50.0;
+        Some(((weighted / total as f64) * 100.0).floor() as f32 / 100.0)
+    }
+
     /// Recomputes `score` (`za`) and `forecast_score` (`Xa`) using UMIGURI's exact 1,010,000 formula.
     pub fn recompute(&mut self) {
         if self.total_notes == 0 {
@@ -378,6 +429,8 @@ pub struct GameEngine {
     pub air_hold_active: bool,
     /// Live world-Y height for the Air Position Line & 5-plane Air Grid (`k.Wl`).
     pub air_hand_y: Option<f64>,
+    /// Live raw CHUNITHM height units (`80.0` = standard `5.0`) for IR sensor height bars.
+    pub air_hand_height: Option<f32>,
     /// Smoothed opacity (`0..=1`) for the Air Position Line & Air Grid (`k.Wl`).
     pub air_line_alpha: f32,
     /// Monotonic animation clock (seconds) for pulsing effects even while paused.
@@ -394,6 +447,14 @@ pub struct GameEngine {
     pub last_gauge_stock_age: f64,
     pub clear_reached_age: Option<f64>,
     pub song_finish_age: Option<f64>,
+    /// Elapsed seconds in the Result screen phase (`PlayMusicResult@projGame`). Starts only once
+    /// the Phase 1 finish celebration has completed AND all notes (including decorative `ALD`s)
+    /// AND the BGM have finished (`chusanApp.exe` State 18 `0x00df4ce0`).
+    pub result_ready_age: Option<f64>,
+    /// End time of the loaded BGM in chart seconds (`bgm_offset + audio_len`), if any.
+    pub bgm_end_secs: Option<f64>,
+    /// Bitmask of already-emitted celebration/result sound events for the current ending sequence.
+    celebration_se_mask: u32,
     pub last_hit_age: f64,
     pub last_miss_age: f64,
     prev_gauge_blocks: u8,
@@ -401,10 +462,38 @@ pub struct GameEngine {
     guide_floor: usize,
     /// Monotonic lower bound of notes not yet permanently judged/completed.
     judge_floor: usize,
+    /// Next unfired index into `chart.metronome_times` (`se_count`).
+    next_metronome: usize,
+    /// Whether `SoundEvent::SkillIn` (`se_skill_in`) has already fired during the pre-chart intro.
+    skill_in_fired: bool,
     /// Reusable scratch buffer for autoplay event collection (zero per-frame allocs).
     autoplay_events: Vec<(usize, Option<usize>)>,
     /// Reusable scratch buffer for width-ordered ExTAP evaluation in manual mode.
     extap_scratch: Vec<(i32, usize)>,
+    /// Active CHUNITHM gauge parameters (`Gauge.xml`).
+    pub gauge_spec: crate::chunithm_db::GaugeDifficultySpec,
+    /// Per-block gauge point capacities (`ScoreGaugeNumTableRecord.bin`).
+    gauge_block_caps: [f64; 12],
+    /// Whether CHUNITHM skill/gauge point tracking is active (`SkinMode::ChunithmData`).
+    chunithm_gauge_active: bool,
+    /// Active CHUNITHM skill rules (`Skill.xml`).
+    skill_rules: Option<crate::chunithm_fs::SkillRules>,
+    /// Cached key `(skill_id, gauge_set_id, difficulty)` so rules only reload on change.
+    active_rule_key: (String, u32, usize),
+    /// Live accumulated CHUNITHM gauge points (base + skill bonus).
+    pub gauge_points: f64,
+    /// Net gauge points contributed by the equipped skill (shown on Result `L_Skill_num_gauge`).
+    pub skill_bonus_gauge_points: f64,
+    /// Live remaining limit counter for `deathPenalty` skills (`HARD`/`BRAVE`/`ABSOLUTE`/`CATASTROPHY`).
+    pub skill_remaining_limit: Option<u32>,
+    /// True when a `deathPenalty` skill's limit hit `0` and forced Track Fail.
+    pub track_failed: bool,
+    /// Age (seconds) since the last mid-song skill activation trigger (e.g. 100-combo boost).
+    pub skill_mid_cutin_age: Option<f64>,
+    /// Whether end-of-song (`scene == 3`) skill bonuses have been applied.
+    skill_end_applied: bool,
+    /// Active chart difficulty index (`0..=5`) used for `Gauge.xml` lookup.
+    pub chart_difficulty: usize,
 }
 
 #[inline]
@@ -488,6 +577,7 @@ impl GameEngine {
             current_time: 0.0,
             air_hold_active: false,
             air_hand_y: None,
+            air_hand_height: None,
             air_line_alpha: 0.0,
             anim_time: 0.0,
             active_ground_long_lanes: 0,
@@ -498,14 +588,128 @@ impl GameEngine {
             last_gauge_stock_age: 10.0,
             clear_reached_age: None,
             song_finish_age: None,
+            result_ready_age: None,
+            bgm_end_secs: None,
+            celebration_se_mask: 0,
             last_hit_age: 10.0,
             last_miss_age: 10.0,
             prev_gauge_blocks: 0,
             guide_floor: 0,
             judge_floor: 0,
+            next_metronome: 0,
+            skill_in_fired: false,
             autoplay_events: Vec::with_capacity(32),
             extap_scratch: Vec::with_capacity(16),
+            gauge_spec: crate::chunithm_db::GaugeDifficultySpec::default(),
+            gauge_block_caps: [
+                12_000.0, 12_000.0, 18_000.0, 18_000.0, 18_000.0, 18_000.0,
+                18_000.0, 18_000.0, 24_000.0, 24_000.0, 30_000.0, 30_000.0,
+            ],
+            chunithm_gauge_active: false,
+            skill_rules: None,
+            active_rule_key: (String::new(), 0, usize::MAX),
+            gauge_points: 0.0,
+            skill_bonus_gauge_points: 0.0,
+            skill_remaining_limit: None,
+            track_failed: false,
+            skill_mid_cutin_age: None,
+            skill_end_applied: false,
+            chart_difficulty: 3,
         }
+    }
+
+    /// Configures active CHUNITHM skill rules and gauge table parameters explicitly (for tests or runtime).
+    pub fn configure_chunithm_rules(
+        &mut self,
+        skill_rules: Option<crate::chunithm_fs::SkillRules>,
+        gauge_spec: crate::chunithm_db::GaugeDifficultySpec,
+        block_caps: [f64; 12],
+    ) {
+        self.chunithm_gauge_active = true;
+        self.gauge_spec = gauge_spec;
+        self.gauge_block_caps = block_caps;
+        self.skill_remaining_limit = skill_rules
+            .as_ref()
+            .and_then(|r| r.death_penalty.map(|dp| dp.max_count));
+        self.skill_rules = skill_rules;
+        self.gauge_points = 0.0;
+        self.skill_bonus_gauge_points = 0.0;
+        self.track_failed = false;
+        self.skill_mid_cutin_age = None;
+        self.skill_end_applied = false;
+    }
+
+    /// Synchronizes active skill & gauge definitions from the loaded CHUNITHM pack when settings change.
+    fn sync_chunithm_rules_if_needed(&mut self, settings: &UmiguriSettings) {
+        if settings.skin_mode != crate::settings::SkinMode::ChunithmData || settings.chunithm_data_dir.is_empty() {
+            if self.chunithm_gauge_active && self.active_rule_key.2 != usize::MAX {
+                self.chunithm_gauge_active = false;
+                self.skill_rules = None;
+                self.skill_remaining_limit = None;
+                self.active_rule_key = (String::new(), 0, usize::MAX);
+            }
+            return;
+        }
+        let key = (settings.skill_id.clone(), settings.gauge_set_id, self.chart_difficulty);
+        if self.active_rule_key == key {
+            return;
+        }
+        let Some(pack) = crate::chunithm_fs::get_or_load_pack(&settings.chunithm_data_dir) else {
+            return;
+        };
+        let gauge_spec = pack.db.gauge_spec(settings.gauge_set_id, self.chart_difficulty);
+        let block_caps: [f64; 12] = std::array::from_fn(|i| pack.db.gauge_block_points(i));
+        let skill_rules = pack.catalog.find_skill(&settings.skill_id).map(|s| s.rules.clone());
+        self.active_rule_key = key;
+        self.chunithm_gauge_active = true;
+        self.gauge_spec = gauge_spec;
+        self.gauge_block_caps = block_caps;
+        if self.summary.judged == 0 {
+            self.skill_remaining_limit = skill_rules
+                .as_ref()
+                .and_then(|r| r.death_penalty.map(|dp| dp.max_count));
+        }
+        self.skill_rules = skill_rules;
+    }
+
+    /// Converts current `gauge_points` into `(filled_blocks, partial_fill)` capped at `gauge_spec.max_blocks`.
+    #[must_use]
+    pub fn chunithm_gauge_blocks(&self) -> (u8, f32) {
+        let max_b = self.gauge_spec.max_blocks.clamp(1, 12) as usize;
+        let mut rem = self.gauge_points.max(0.0);
+        for i in 0..max_b {
+            let cap = self.gauge_block_caps[i].max(1.0);
+            if rem < cap {
+                return (i as u8, (rem / cap).clamp(0.0, 1.0) as f32);
+            }
+            rem -= cap;
+        }
+        (max_b as u8, 1.0)
+    }
+
+    /// Returns whether the clear condition is currently satisfied (`!track_failed && blocks >= clear_blocks`).
+    #[must_use]
+    pub fn is_cleared(&self) -> bool {
+        if self.track_failed {
+            return false;
+        }
+        let (blocks, _) = if self.chunithm_gauge_active {
+            self.chunithm_gauge_blocks()
+        } else {
+            self.summary.clear_gauge()
+        };
+        let req = if self.chunithm_gauge_active {
+            self.gauge_spec.clear_blocks
+        } else {
+            3
+        };
+        blocks >= req
+    }
+
+    /// Sets the loaded BGM end time in chart seconds (`bgm_offset + audio_length`) so
+    /// `PlayFinish` waits for the music to end before transitioning to the Result screen.
+    pub fn set_bgm_end(&mut self, bgm_end_secs: Option<f64>) {
+        self.bgm_end_secs = bgm_end_secs;
     }
 
     /// Rounded rolling HUD score (`0..=1_010_000`).
@@ -515,13 +719,18 @@ impl GameEngine {
         self.display_score.round().clamp(0.0, 1_010_000.0) as u32
     }
 
-    /// Rolling HUD clear gauge `(filled_blocks, partial_fill)` (`0..=10`, `0.0..=1.0`).
+    /// Rolling HUD clear gauge `(filled_blocks, partial_fill)` (`0..=12`, `0.0..=1.0`).
     #[inline]
     #[must_use]
     pub fn display_gauge_parts(&self) -> (u8, f32) {
-        let clamped = self.display_gauge.clamp(0.0, 10.0);
-        if clamped >= 10.0 {
-            (10, 1.0)
+        let max_b = if self.chunithm_gauge_active {
+            f64::from(self.gauge_spec.max_blocks.clamp(1, 12))
+        } else {
+            10.0
+        };
+        let clamped = self.display_gauge.clamp(0.0, max_b);
+        if clamped >= max_b {
+            (max_b as u8, 1.0)
         } else {
             let blocks = clamped.floor() as u8;
             let partial = (clamped - f64::from(blocks)).clamp(0.0, 1.0) as f32;
@@ -541,6 +750,8 @@ impl GameEngine {
         self.current_time = time_secs;
         self.guide_floor = 0;
         self.judge_floor = 0;
+        self.next_metronome = chart.metronome_times.partition_point(|&t| t < time_secs - 0.005);
+        self.skill_in_fired = time_secs >= -0.05;
 
         // Mark notes strictly before `time_secs` as already judged (JC) so score/combo/gauge and
         // active long-note sustain continuity match playing up to `time_secs`.
@@ -588,13 +799,61 @@ impl GameEngine {
         self.summary.max_combo = prior;
         self.summary.recompute();
         self.display_score = f64::from(self.summary.score);
-        let (gb, gp) = self.summary.clear_gauge();
-        self.display_gauge = (f64::from(gb) + f64::from(gp)).min(10.0);
+        self.track_failed = false;
+        self.skill_mid_cutin_age = None;
+        self.skill_end_applied = false;
+        self.skill_bonus_gauge_points = 0.0;
+        self.skill_remaining_limit = self
+            .skill_rules
+            .as_ref()
+            .and_then(|r| r.death_penalty.map(|dp| dp.max_count));
+        if self.chunithm_gauge_active && chart.total_notes > 0 {
+            let per_note_base = 120_000.0 / chart.total_notes as f64;
+            let boost_mul = self
+                .skill_rules
+                .as_ref()
+                .map_or(1.0, |r| {
+                    let rate: f64 = r
+                        .gauge_assists
+                        .iter()
+                        .filter(|g| g.scene == 0 && g.combo_num == 0 && g.rate_add_percent > 0.0)
+                        .map(|g| g.rate_add_percent / 100.0)
+                        .sum();
+                    if rate > 0.0 { rate } else { 1.0 }
+                });
+            let base_pts = prior as f64 * per_note_base;
+            self.gauge_points = base_pts * boost_mul;
+            self.skill_bonus_gauge_points = self.gauge_points - base_pts;
+        } else {
+            self.gauge_points = 0.0;
+        }
+        let (gb, gp) = if self.chunithm_gauge_active {
+            self.chunithm_gauge_blocks()
+        } else {
+            self.summary.clear_gauge()
+        };
+        let max_b = if self.chunithm_gauge_active {
+            f64::from(self.gauge_spec.max_blocks.clamp(1, 12))
+        } else {
+            10.0
+        };
+        let req_b = if self.chunithm_gauge_active {
+            self.gauge_spec.clear_blocks
+        } else {
+            3
+        };
+        self.display_gauge = (f64::from(gb) + f64::from(gp)).min(max_b);
         self.prev_gauge_blocks = gb;
         self.last_gauge_stock_idx = None;
         self.last_gauge_stock_age = 10.0;
-        self.clear_reached_age = (gb >= 3).then_some(10.0);
-        self.song_finish_age = (self.summary.total_notes > 0 && self.summary.judged >= self.summary.total_notes).then_some(10.0);
+        self.clear_reached_age = (gb >= req_b).then_some(10.0);
+        let all_judged = self.summary.total_notes > 0 && self.summary.judged >= self.summary.total_notes;
+        self.song_finish_age = all_judged.then_some(10.0);
+        let ready_for_result = all_judged
+            && time_secs >= chart.last_note_end_time
+            && self.bgm_end_secs.is_none_or(|b| time_secs >= b);
+        self.result_ready_age = ready_for_result.then_some(10.0);
+        self.celebration_se_mask = if all_judged { u32::MAX } else { 0 };
         self.last_hit_age = 10.0;
         self.last_miss_age = 10.0;
 
@@ -604,18 +863,21 @@ impl GameEngine {
         let lo = self.judge_floor.min(hi);
 
         self.air_hold_active = self.any_air_hold_active(chart);
-        let mut sum = 0.0_f64;
+        let mut sum_y = 0.0_f64;
+        let mut sum_h = 0.0_f64;
         let mut count = 0usize;
         for (note, st) in chart.notes[lo..hi].iter().zip(&self.states[lo..hi]) {
             if matches!(note.kind, PlayNoteKind::AirHold { .. } | PlayNoteKind::AirSlide { .. })
                 && st.long_state == 1
                 && let Some((_, _, h)) = CompiledChart::sample_long_at(&note.path, time_secs)
             {
-                sum += air_height_to_y(h.round() as i32);
+                sum_y += air_height_to_y(h.round() as i32);
+                sum_h += h;
                 count += 1;
             }
         }
-        self.air_hand_y = (count > 0).then(|| sum / count as f64);
+        self.air_hand_y = (count > 0).then(|| sum_y / count as f64);
+        self.air_hand_height = (count > 0).then(|| (sum_h / count as f64) as f32);
         self.air_line_alpha = if self.air_hold_active { 1.0 } else { 0.0 };
         self.active_ground_long_lanes = self.compute_active_ground_long_lanes(chart, time_secs);
     }
@@ -685,31 +947,66 @@ impl GameEngine {
 
         if !playing {
             self.air_hold_active = self.any_air_hold_active(chart);
-            self.air_hand_y = self.sample_air_hand_y(chart, time_secs, input, settings);
+            let (hand_y, hand_h) = self.sample_air_hand(chart, time_secs, input, settings);
+            self.air_hand_y = hand_y;
+            self.air_hand_height = hand_h;
             self.air_line_alpha = if self.air_hold_active { 1.0 } else { 0.0 };
             self.active_ground_long_lanes = self.compute_active_ground_long_lanes(chart, time_secs);
             return Vec::new();
         }
 
         let mut sounds = Vec::new();
+        self.sync_chunithm_rules_if_needed(settings);
         let windows = JudgeWindows::standard(chart.easy_tap);
 
+        if let Some(age) = &mut self.skill_mid_cutin_age {
+            *age += dt;
+            if *age > 1.8 {
+                self.skill_mid_cutin_age = None;
+            }
+        }
+
+        // 0a. Pre-chart skill cut-in SE (`PlayMusicInfoObject` State 2 `0xd1cd13`, `se_skill_in`).
+        if !self.skill_in_fired
+            && let Some(skill_t) = crate::chunithm_skin::pre_chart_skill_se_time(settings)
+            && time_secs >= skill_t
+        {
+            self.skill_in_fired = true;
+            if time_secs < skill_t + 0.25 {
+                sounds.push(SoundEvent::SkillIn);
+            }
+        }
+
+        // 0b. Track-start metronome (`Fumen::createClick` `0x122a6b0`, `se_count`).
+        while self.next_metronome < chart.metronome_times.len()
+            && chart.metronome_times[self.next_metronome] <= time_secs
+        {
+            self.next_metronome += 1;
+            if settings.vol_guide > 0 {
+                sounds.push(SoundEvent::Metronome);
+            }
+        }
+
         // 1. Guide SEs (`Ti()`): fire at exact chart note time `note.time <= time_secs`.
-        if settings.vol_guide > 0 {
+        if !self.track_failed && settings.vol_guide > 0 {
             self.emit_guide_sounds(chart, time_secs, &mut sounds);
         }
 
-        // 2. Auto-play (`Fi()`) or manual gameplay (`Ci()`).
+        // 2. Auto-play (`Fi()`) or manual gameplay (`Ci()`), halted immediately on forced Track Fail.
         let judge_time = time_secs + settings.judge_offset_secs();
         let air_offset = settings.air_judge_offset_secs();
-        if settings.auto_play {
-            self.step_autoplay(chart, judge_time, air_offset, settings, &mut sounds);
-        } else {
-            self.step_manual(chart, judge_time, air_offset, dt, input, &windows, settings, &mut sounds);
+        if !self.track_failed {
+            if settings.auto_play {
+                self.step_autoplay(chart, judge_time, air_offset, settings, &mut sounds);
+            } else {
+                self.step_manual(chart, judge_time, air_offset, dt, input, &windows, settings, &mut sounds);
+            }
         }
 
         self.air_hold_active = self.any_air_hold_active(chart);
-        self.air_hand_y = self.sample_air_hand_y(chart, time_secs, input, settings);
+        let (hand_y, hand_h) = self.sample_air_hand(chart, time_secs, input, settings);
+        self.air_hand_y = hand_y;
+        self.air_hand_height = hand_h;
         let target_alpha = if self.air_hold_active { 1.0_f32 } else { 0.0_f32 };
         let rate = if self.air_hold_active { 10.0_f32 } else { 7.0_f32 };
         let delta = (dt as f32 * rate).min(1.0);
@@ -727,8 +1024,22 @@ impl GameEngine {
         } else {
             self.display_score += (target_score - self.display_score) * lerp_t;
         }
-        let (gb, gp) = self.summary.clear_gauge();
-        let target_gauge = (f64::from(gb) + f64::from(gp)).min(10.0);
+        let (gb, gp) = if self.chunithm_gauge_active {
+            self.chunithm_gauge_blocks()
+        } else {
+            self.summary.clear_gauge()
+        };
+        let max_b = if self.chunithm_gauge_active {
+            f64::from(self.gauge_spec.max_blocks.clamp(1, 12))
+        } else {
+            10.0
+        };
+        let req_b = if self.chunithm_gauge_active {
+            self.gauge_spec.clear_blocks
+        } else {
+            3
+        };
+        let target_gauge = (f64::from(gb) + f64::from(gp)).min(max_b);
         if (target_gauge - self.display_gauge).abs() < 0.002 {
             self.display_gauge = target_gauge;
         } else {
@@ -744,52 +1055,165 @@ impl GameEngine {
         if let Some(age) = &mut self.song_finish_age {
             *age += dt;
         }
+        if let Some(age) = &mut self.result_ready_age {
+            *age += dt;
+        }
         let cur_blocks = (self.display_gauge.floor() as u8).min(12);
         if cur_blocks > self.prev_gauge_blocks {
             self.last_gauge_stock_idx = Some(cur_blocks.saturating_sub(1));
             self.last_gauge_stock_age = 0.0;
-            if cur_blocks >= 3 && self.clear_reached_age.is_none() {
+            if cur_blocks >= req_b && self.clear_reached_age.is_none() {
                 self.clear_reached_age = Some(0.0);
             }
         }
         self.prev_gauge_blocks = cur_blocks;
-        if self.summary.total_notes > 0 && self.summary.judged >= self.summary.total_notes {
+        let finished_naturally = self.summary.total_notes > 0 && self.summary.judged >= self.summary.total_notes;
+        if finished_naturally && !self.skill_end_applied {
+            self.skill_end_applied = true;
+            self.apply_skill_end_bonuses();
+        }
+        if self.track_failed || finished_naturally {
+            let phase1_dur = if self.track_failed {
+                1.17
+            } else {
+                f64::from(crate::surfride::hud::result_phase1_duration(
+                    self.summary.is_all_justice(),
+                    self.summary.is_full_combo(),
+                ))
+            };
+            // Phase 1 (`PlayFinish::startAward`, `chusanApp.exe:0xd20eb0..0xd21100`):
+            // FULL COMBO plays SystemVoice `0001` (`SoundCue1=0x03`), ALL JUSTICE / AJC plays
+            // SystemVoice `0002` (`SoundCue1=0x04`); `SoundCue0` is unset (`0xffffffff`).
             if self.song_finish_age.is_none() {
                 self.song_finish_age = Some(0.0);
+                if !self.track_failed && (self.celebration_se_mask & (1 << 0)) == 0 {
+                    self.celebration_se_mask |= 1 << 0;
+                    if self.summary.is_all_justice() {
+                        sounds.push(SoundEvent::VoiceAllJustice);
+                    } else if self.summary.is_full_combo() {
+                        sounds.push(SoundEvent::VoiceFullCombo);
+                    }
+                }
+            }
+            let wipe_start = (phase1_dur - 0.16).max(0.0);
+            if self.song_finish_age.is_some_and(|a| a >= wipe_start)
+                && (self.celebration_se_mask & (1 << 1)) == 0
+            {
+                self.celebration_se_mask |= 1 << 1;
+                sounds.push(SoundEvent::SystemTransition);
+            }
+            let finish_done = self.song_finish_age.is_some_and(|a| a >= phase1_dur);
+            let tails_done = self.track_failed || time_secs >= chart.last_note_end_time;
+            let bgm_done = self.track_failed || self.bgm_end_secs.is_none_or(|b| time_secs >= b);
+            if finish_done && tails_done && bgm_done {
+                if self.result_ready_age.is_none() {
+                    self.result_ready_age = Some(0.0);
+                }
+                if let Some(res_age) = self.result_ready_age {
+                    let res_frame = res_age * 60.0;
+                    let cleared = self.is_cleared();
+                    // Phase 2 Enter (`PlayMusicResultSuccess`, `0xd0520d..0xd0523e`).
+                    if (self.celebration_se_mask & (1 << 2)) == 0 {
+                        self.celebration_se_mask |= 1 << 2;
+                        sounds.push(if cleared { SoundEvent::ResultSuccess } else { SoundEvent::ResultFailed });
+                    }
+                    // Result BGM (`PlayMusicResult`, `0xd17ca7 -> 0xd17ce1`): starts `CHU_BGM_RESULT`
+                    // as soon as `PlayMusicResultSuccess` (`A_success_00_in` 121f / `A_failed_in` 100f) finishes.
+                    let bgm_start_frame = if cleared { 121.0 } else { 100.0 };
+                    if res_frame >= bgm_start_frame && (self.celebration_se_mask & (1 << 3)) == 0 {
+                        self.celebration_se_mask |= 1 << 3;
+                        sounds.push(SoundEvent::ResultBgmStart);
+                    }
+                    // Step 0 (`PlayMusicResultScore`, `0xd0edc3..0xd0ee18`): Score reveal + NEW RECORD voice.
+                    if res_frame >= 170.0 && (self.celebration_se_mask & (1 << 4)) == 0 {
+                        self.celebration_se_mask |= 1 << 4;
+                        sounds.push(SoundEvent::ResultScore);
+                        if self.summary.score > 0 {
+                            sounds.push(SoundEvent::VoiceNewRecord);
+                        }
+                    }
+                    // Step 1 (`0xd0efd0 -> 0xd0f5b5`): Rank SE ONLY for S..SSS+ (D..AAA play no Rank SE).
+                    if res_frame >= 215.0 && (self.celebration_se_mask & (1 << 5)) == 0 {
+                        self.celebration_se_mask |= 1 << 5;
+                        match Rank::from_score(self.summary.score) {
+                            Rank::SSSPlus => sounds.push(SoundEvent::ResultRankSSSPlus),
+                            Rank::SSS => sounds.push(SoundEvent::ResultRankSSS),
+                            Rank::SSPlus => sounds.push(SoundEvent::ResultRankSSPlus),
+                            Rank::SS => sounds.push(SoundEvent::ResultRankSS),
+                            Rank::SPlus => sounds.push(SoundEvent::ResultRankSPlus),
+                            Rank::S => sounds.push(SoundEvent::ResultRankS),
+                            _ => {}
+                        }
+                    }
+                    // Rank SystemVoice (`0xd0f602`): 1000 ms (`60` frames) after Rank reveal (`215 + 60 = 275`).
+                    if res_frame >= 275.0 && (self.celebration_se_mask & (1 << 6)) == 0 {
+                        self.celebration_se_mask |= 1 << 6;
+                        sounds.push(SoundEvent::VoiceRank(Rank::from_score(self.summary.score)));
+                    }
+                    // Step 2 (`0xd0fd80 -> 0xd1023b..0xd10283`): FC / AJ / AJC lamp stamps on
+                    // `L_Result_sco_award` (staggered +20f after `A_in_clear` when cleared).
+                    let award_stamp_frame = if cleared { 295.0 } else { 275.0 };
+                    if res_frame >= award_stamp_frame && (self.celebration_se_mask & (1 << 7)) == 0 {
+                        self.celebration_se_mask |= 1 << 7;
+                        if self.summary.is_all_justice() {
+                            sounds.push(SoundEvent::ResultPerfect);
+                        } else if self.summary.is_full_combo() {
+                            sounds.push(SoundEvent::ResultFullCombo);
+                        }
+                    }
+                    // Step 3 (`0xd0b150 -> 0xd0b325`): Judge breakdown reveal.
+                    if res_frame >= 315.0 && (self.celebration_se_mask & (1 << 8)) == 0 {
+                        self.celebration_se_mask |= 1 << 8;
+                        sounds.push(SoundEvent::ResultDetail);
+                    }
+                }
+            } else {
+                if (self.celebration_se_mask & (1 << 3)) != 0 {
+                    sounds.push(SoundEvent::ResultBgmStop);
+                }
+                self.result_ready_age = None;
+                self.celebration_se_mask &= !((1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8));
             }
         } else {
+            if (self.celebration_se_mask & (1 << 3)) != 0 {
+                sounds.push(SoundEvent::ResultBgmStop);
+            }
             self.song_finish_age = None;
+            self.result_ready_age = None;
+            self.celebration_se_mask = 0;
         }
 
         sounds
     }
 
-    fn sample_air_hand_y(
+    fn sample_air_hand(
         &self,
         chart: &CompiledChart,
         time_secs: f64,
         input: &InputState,
         settings: &UmiguriSettings,
-    ) -> Option<f64> {
+    ) -> (Option<f64>, Option<f32>) {
         let hi = self.active_upper(chart, time_secs);
         let lo = self.judge_floor.min(hi);
-        let mut sum = 0.0_f64;
+        let mut sum_y = 0.0_f64;
+        let mut sum_h = 0.0_f64;
         let mut count = 0usize;
         for (note, st) in chart.notes[lo..hi].iter().zip(&self.states[lo..hi]) {
             if matches!(note.kind, PlayNoteKind::AirHold { .. } | PlayNoteKind::AirSlide { .. })
                 && st.long_state == 1
                 && let Some((_, _, h)) = CompiledChart::sample_long_at(&note.path, time_secs)
             {
-                sum += air_height_to_y(h.round() as i32);
+                sum_y += air_height_to_y(h.round() as i32);
+                sum_h += h;
                 count += 1;
             }
         }
         if count > 0 {
-            Some(sum / count as f64)
+            (Some(sum_y / count as f64), Some((sum_h / count as f64) as f32))
         } else if !settings.auto_play && input.air_held() {
-            Some(AIR_BASE_Y)
+            (Some(AIR_BASE_Y), Some(80.0))
         } else {
-            None
+            (None, None)
         }
     }
 
@@ -924,7 +1348,7 @@ impl GameEngine {
                         PlayNoteKind::Hold | PlayNoteKind::Slide => {
                             self.states[idx].long_state = 1;
                             self.states[idx].ever_held = true;
-                            let fx = if note.ex_head { HitEffectKind::ExTap(Direction::Up) } else { HitEffectKind::Tap };
+                            let fx = if note.ex_head { HitEffectKind::ExTap(note.ex_dir) } else { HitEffectKind::Tap };
                             self.record_judge(
                                 note,
                                 Judgment::JusticeCritical,
@@ -984,7 +1408,9 @@ impl GameEngine {
                     ) || matches!(note.kind, PlayNoteKind::AirHold { .. } | PlayNoteKind::AirSlide { .. });
                     let fx = match tick.kind {
                         LongTickKind::SustainTick => {
-                            if is_air {
+                            if matches!(note.kind, PlayNoteKind::AirSlide { .. }) {
+                                HitEffectKind::AirSlideTick
+                            } else if is_air {
                                 HitEffectKind::AirHoldTick
                             } else {
                                 HitEffectKind::HoldSlideTick
@@ -1000,6 +1426,7 @@ impl GameEngine {
                         tick.width,
                         tick.height,
                         is_air,
+                        matches!(note.kind, PlayNoteKind::Slide),
                         Judgment::JusticeCritical,
                         TimingDetail::Exact,
                         fx,
@@ -1009,7 +1436,11 @@ impl GameEngine {
                     match tick.kind {
                         LongTickKind::SustainTick => {}
                         LongTickKind::SlideRelay | LongTickKind::GroundTail => {
-                            sounds.push(SoundEvent::SlideStep);
+                            sounds.push(if matches!(note.kind, PlayNoteKind::Hold) {
+                                SoundEvent::HoldStep
+                            } else {
+                                SoundEvent::SlideStep
+                            });
                             self.set_lane_glow(tick.lane.round() as i32, tick.width.round() as i32, LaneGlowKind::JusticeCritical);
                         }
                         LongTickKind::AirAction | LongTickKind::AirActionEnd => sounds.push(SoundEvent::AirAction),
@@ -1175,6 +1606,7 @@ impl GameEngine {
                                 tick.width,
                                 tick.height,
                                 true,
+                                false,
                                 Judgment::Miss,
                                 TimingDetail::Late,
                                 HitEffectKind::AirCrush,
@@ -1189,6 +1621,7 @@ impl GameEngine {
                                 tick.width,
                                 tick.height,
                                 true,
+                                false,
                                 j,
                                 detail,
                                 HitEffectKind::AirCrush,
@@ -1273,14 +1706,20 @@ impl GameEngine {
                                             st.drop_timer = 0.0;
                                             st.re_held = false;
                                         }
+                                        let sustain_fx = if matches!(note.kind, PlayNoteKind::AirSlide { .. }) {
+                                            HitEffectKind::AirSlideTick
+                                        } else {
+                                            HitEffectKind::AirHoldTick
+                                        };
                                         self.record_tick_judge(
                                             tick.lane + tick.width * 0.5,
                                             tick.width,
                                             tick.height,
                                             true,
+                                            false,
                                             j,
                                             TimingDetail::Exact,
-                                            HitEffectKind::AirHoldTick,
+                                            sustain_fx,
                                             settings,
                                             sounds,
                                         );
@@ -1299,6 +1738,7 @@ impl GameEngine {
                                             tick.width,
                                             tick.height,
                                             true,
+                                            false,
                                             Judgment::Miss,
                                             TimingDetail::Late,
                                             fx,
@@ -1318,6 +1758,7 @@ impl GameEngine {
                                             tick.width,
                                             tick.height,
                                             true,
+                                            false,
                                             j,
                                             detail,
                                             fx,
@@ -1353,7 +1794,7 @@ impl GameEngine {
             let delta = note.time - judge_time;
 
             if self.states[idx].judgment.is_none() {
-                let fx = if note.ex_head { HitEffectKind::ExTap(Direction::Up) } else { HitEffectKind::Tap };
+                let fx = if note.ex_head { HitEffectKind::ExTap(note.ex_dir) } else { HitEffectKind::Tap };
                 if delta < windows.tap.late_atk {
                     self.states[idx].judgment = Some(Judgment::Miss);
                     self.states[idx].long_state = 3;
@@ -1431,6 +1872,7 @@ impl GameEngine {
                             tick.width,
                             0,
                             false,
+                            is_slide,
                             j,
                             TimingDetail::Exact,
                             HitEffectKind::HoldSlideTick,
@@ -1438,7 +1880,7 @@ impl GameEngine {
                             sounds,
                         );
                         if matches!(tick.kind, LongTickKind::SlideRelay | LongTickKind::GroundTail) && j <= Judgment::Justice {
-                            sounds.push(SoundEvent::SlideStep);
+                            sounds.push(if is_slide { SoundEvent::SlideStep } else { SoundEvent::HoldStep });
                             self.set_lane_glow(tick.lane.round() as i32, tick.width.round() as i32, glow_for_judge(j));
                         }
                         if ti + 1 >= note.ticks.len() {
@@ -1686,7 +2128,17 @@ impl GameEngine {
     ) {
         let center = f64::from(note.lane) + f64::from(note.width) * 0.5;
         let chains_air_long = matches!(note.kind, PlayNoteKind::Air { chains_air_long: true, .. });
-        let hit = TickHit { lane_center: center, width: f64::from(note.width), height: note.height, is_air };
+        let note_cat = match note.kind {
+            PlayNoteKind::Tap | PlayNoteKind::ExTap(_) | PlayNoteKind::Damage => 0,
+            PlayNoteKind::Hold => 1,
+            PlayNoteKind::Slide => 2,
+            PlayNoteKind::Air { .. }
+            | PlayNoteKind::AirHold { .. }
+            | PlayNoteKind::AirSlide { .. }
+            | PlayNoteKind::AirCrush { .. } => 3,
+            PlayNoteKind::Flick(_) => 4,
+        };
+        let hit = TickHit { lane_center: center, width: f64::from(note.width), height: note.height, is_air, note_cat };
         self.record_hit(hit, j, detail, fx, chains_air_long, settings, sounds);
     }
 
@@ -1697,13 +2149,21 @@ impl GameEngine {
         width: f64,
         height: i32,
         is_air: bool,
+        is_slide: bool,
         j: Judgment,
         detail: TimingDetail,
         fx: HitEffectKind,
         settings: &UmiguriSettings,
         sounds: &mut Vec<SoundEvent>,
     ) {
-        let hit = TickHit { lane_center, width, height, is_air };
+        let note_cat = if is_air {
+            3
+        } else if is_slide {
+            2
+        } else {
+            1
+        };
+        let hit = TickHit { lane_center, width, height, is_air, note_cat };
         self.record_hit(hit, j, detail, fx, false, settings, sounds);
     }
 
@@ -1718,7 +2178,7 @@ impl GameEngine {
         settings: &UmiguriSettings,
         sounds: &mut Vec<SoundEvent>,
     ) {
-        let TickHit { lane_center, width, height, is_air } = hit;
+        let TickHit { lane_center, width, height, is_air, note_cat } = hit;
         self.summary.judged += 1;
         match j {
             Judgment::JusticeCritical => {
@@ -1747,11 +2207,38 @@ impl GameEngine {
         }
         self.summary.max_combo = self.summary.max_combo.max(self.summary.combo);
         match detail {
-            TimingDetail::Fast => self.summary.fast += 1,
-            TimingDetail::Late => self.summary.late += 1,
+            TimingDetail::Fast => {
+                self.summary.fast += 1;
+                match j {
+                    Judgment::JusticeCritical => self.summary.fast_jc += 1,
+                    Judgment::Justice => self.summary.fast_j += 1,
+                    Judgment::Attack => self.summary.fast_a += 1,
+                    Judgment::Miss => {}
+                }
+            }
+            TimingDetail::Late => {
+                self.summary.late += 1;
+                match j {
+                    Judgment::JusticeCritical => self.summary.late_jc += 1,
+                    Judgment::Justice => self.summary.late_j += 1,
+                    Judgment::Attack => self.summary.late_a += 1,
+                    Judgment::Miss => {}
+                }
+            }
             TimingDetail::Exact => {}
         }
+        let judge_col = match j {
+            Judgment::JusticeCritical => 0,
+            Judgment::Justice => 1,
+            Judgment::Attack => 2,
+            Judgment::Miss => 3,
+        };
+        self.summary.by_note_type[(note_cat as usize).min(4)][judge_col] += 1;
         self.summary.recompute();
+
+        if self.chunithm_gauge_active && self.summary.total_notes > 0 {
+            self.apply_chunithm_hit_gauge_and_skill(j, sounds);
+        }
 
         // `jTimingSeCond` alert SE (`line 8981`).
         let alert = match settings.judge_se_cond {
@@ -1782,7 +2269,7 @@ impl GameEngine {
             // sustain ticks and AIR-CRUSH use the ground popup pushed behind; only AIR-CRUSH keeps its
             // height; AIR-ACTIONs and AIR notes chaining into an air long use the air popup.
             let (popup_air, behind, popup_height) = match fx {
-                HitEffectKind::AirHoldTick => (false, true, 0),
+                HitEffectKind::AirHoldTick | HitEffectKind::AirSlideTick => (false, true, 0),
                 HitEffectKind::AirCrush => (false, true, height),
                 HitEffectKind::AirAction | HitEffectKind::AirActionEnd => (true, true, 0),
                 HitEffectKind::AirUp | HitEffectKind::AirDown => (true, chains_air_long, 0),
@@ -1798,10 +2285,12 @@ impl GameEngine {
                 show_fast_late,
                 behind,
                 air_action: matches!(fx, HitEffectKind::AirAction | HitEffectKind::AirActionEnd),
+                effect_kind: fx,
                 age: 0.0,
             });
-            // UMIGURI's popup buffer holds 5120 vertices (1280 quads).
-            if self.popups.len() > 1280 {
+            // Chusan `EffectManager@projView` (`0x19543e8`) caps the `Text` `EffList` pool at 24
+            // entries and evicts the oldest active popup (`EffList::slot9 @ 0xb44820`).
+            if self.popups.len() > 24 {
                 self.popups.remove(0);
             }
         }
@@ -1822,6 +2311,107 @@ impl GameEngine {
             }
         }
     }
+
+    /// Applies authentic CHUNITHM per-note gauge gain/loss plus equipped `Skill.xml`
+    /// `gaugeAssist` and `deathPenalty` rules (including Track Fail when remaining limit hits 0).
+    fn apply_chunithm_hit_gauge_and_skill(&mut self, j: Judgment, sounds: &mut Vec<SoundEvent>) {
+        // Retail CHUNITHM base gauge gain across an all-JC song is ~120,000 pts (~7 blocks without skill);
+        // MISS subtracts proportional gauge points (clamped >= 0).
+        let per_note = 120_000.0 / self.summary.total_notes.max(1) as f64;
+        let base_delta = match j {
+            Judgment::JusticeCritical => per_note,
+            Judgment::Justice => per_note * 0.9,
+            Judgment::Attack => per_note * 0.45,
+            Judgment::Miss => -per_note * 2.2,
+        };
+
+        let tier = j as u8;
+        let mut skill_delta = 0.0_f64;
+        let mut triggered_milestone = false;
+        let mut hit_death_penalty = false;
+
+        if let Some(rules) = &self.skill_rules {
+            for ga in &rules.gauge_assists {
+                if ga.scene != 0 {
+                    continue;
+                }
+                // Combo milestone trigger (e.g. `skill104001` Combo Extend: every 100 combo -> +3500).
+                if ga.combo_num > 0 {
+                    if self.summary.combo > 0 && (self.summary.combo as u32).is_multiple_of(ga.combo_num) {
+                        skill_delta += ga.value_add_gauge;
+                        triggered_milestone = true;
+                    }
+                    continue;
+                }
+                let tier_matches = match ga.judge_range {
+                    1 => ga.judge_tier == 0 || tier <= ga.judge_tier, // at-or-above (JC=1..Miss=4)
+                    3 => ga.judge_tier == 0 || tier >= ga.judge_tier, // at-or-below (e.g. Justice or worse)
+                    _ => true,
+                };
+                if !tier_matches {
+                    continue;
+                }
+                if ga.rate_add_percent > 0.0 && base_delta > 0.0 {
+                    // `rateAddGauge = 175.0%` means total gain is `1.75x`, so skill adds `+0.75x`.
+                    skill_delta += base_delta * ((ga.rate_add_percent / 100.0) - 1.0);
+                }
+                if ga.value_add_gauge.abs() > 0.0 {
+                    skill_delta += ga.value_add_gauge;
+                }
+            }
+
+            if let Some(dp) = rules.death_penalty
+                && tier >= dp.min_bad_tier
+                && let Some(rem) = &mut self.skill_remaining_limit
+            {
+                *rem = rem.saturating_sub(1);
+                if *rem == 0 {
+                    hit_death_penalty = true;
+                }
+            }
+        }
+
+        self.gauge_points = (self.gauge_points + base_delta + skill_delta).max(0.0);
+        self.skill_bonus_gauge_points += skill_delta;
+
+        if triggered_milestone {
+            self.skill_mid_cutin_age = Some(0.0);
+            sounds.push(SoundEvent::SkillIn);
+        }
+        if hit_death_penalty && !self.track_failed {
+            self.track_failed = true;
+            self.gauge_points = 0.0;
+            self.display_gauge = 0.0;
+            sounds.push(SoundEvent::ResultFailed);
+        }
+    }
+
+    /// Applies `scene == 3` end-of-song `Skill.xml` bonuses (e.g. Campaign rank S/SS/SSS bonus,
+    /// Limit Break 1,010,000 bonus).
+    fn apply_skill_end_bonuses(&mut self) {
+        if !self.chunithm_gauge_active || self.track_failed {
+            return;
+        }
+        let Some(rules) = &self.skill_rules else { return };
+        let mut end_bonus = 0.0_f64;
+        for ga in &rules.gauge_assists {
+            if ga.scene != 3 {
+                continue;
+            }
+            let cond_ok = match ga.score_condition {
+                Some((target, true)) => self.summary.score == target,
+                Some((target, false)) => self.summary.score >= target,
+                None => true,
+            };
+            if cond_ok {
+                end_bonus += ga.value_add_gauge;
+            }
+        }
+        if end_bonus.abs() > 0.0 {
+            self.gauge_points = (self.gauge_points + end_bonus).max(0.0);
+            self.skill_bonus_gauge_points += end_bonus;
+        }
+    }
 }
 
 /// Where a judged note or long-note tick sits on the field.
@@ -1831,6 +2421,7 @@ struct TickHit {
     width: f64,
     height: i32,
     is_air: bool,
+    note_cat: u8,
 }
 
 /// Burst direction for an autoplayed FLICK. Explicit directions win; otherwise UMIGURI's auto rule
@@ -2163,5 +2754,77 @@ mod tests {
         rising[31] = true;
         assert!(!any_rising_in_span(&rising, -16, 4));
         assert!(!any_rising_in_span(&rising, 28, 4));
+    }
+
+    #[test]
+    fn celebration_and_result_se_cues_fire_once_at_exact_thresholds_and_reset_on_seek() {
+        let tap = Note::new(NoteKind::Tap, LongAttr::None, Tick(480), 4, 4); // 0.5s at 120 BPM
+        let chart = Chart { notes: vec![tap], ..Chart::default() };
+        let compiled = CompiledChart::compile(&chart, false, true);
+        let mut engine = GameEngine::new(&compiled);
+        let settings = UmiguriSettings { auto_play: true, ..UmiguriSettings::default() };
+        let input = InputState::default();
+
+        let mut result_events: Vec<(f64, SoundEvent)> = Vec::new();
+        for step in 0..720 {
+            let t = f64::from(step) / 60.0;
+            for ev in engine.update(&compiled, t, 1.0 / 60.0, &input, &settings, true) {
+                match ev {
+                    SoundEvent::VoiceFullCombo
+                    | SoundEvent::VoiceAllJustice
+                    | SoundEvent::VoiceNewRecord
+                    | SoundEvent::VoiceRank(_)
+                    | SoundEvent::ResultFullCombo
+                    | SoundEvent::ResultPerfect
+                    | SoundEvent::SystemTransition
+                    | SoundEvent::ResultSuccess
+                    | SoundEvent::ResultFailed
+                    | SoundEvent::ResultBgmStart
+                    | SoundEvent::ResultBgmStop
+                    | SoundEvent::ResultScore
+                    | SoundEvent::ResultRankS
+                    | SoundEvent::ResultRankSPlus
+                    | SoundEvent::ResultRankSS
+                    | SoundEvent::ResultRankSSPlus
+                    | SoundEvent::ResultRankSSS
+                    | SoundEvent::ResultRankSSSPlus
+                    | SoundEvent::ResultDetail => result_events.push((t, ev)),
+                    _ => {}
+                }
+            }
+        }
+
+        let kinds: Vec<SoundEvent> = result_events.iter().map(|(_, e)| *e).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                SoundEvent::VoiceAllJustice,
+                SoundEvent::SystemTransition,
+                SoundEvent::ResultSuccess,
+                SoundEvent::ResultBgmStart,
+                SoundEvent::ResultScore,
+                SoundEvent::VoiceNewRecord,
+                SoundEvent::ResultRankSSSPlus,
+                SoundEvent::VoiceRank(Rank::SSSPlus),
+                SoundEvent::ResultPerfect,
+                SoundEvent::ResultDetail,
+            ],
+            "AJC autoplay must emit exact chusanApp.exe celebration voice, Result BGM, and Result cue sequence"
+        );
+        // Verify timestamps are strictly monotonic across Phase 1 -> Phase 2 -> Phase 3 steps.
+        for w in result_events.windows(2) {
+            assert!(w[1].0 >= w[0].0, "cue timestamps must be non-decreasing: {:?} vs {:?}", w[0], w[1]);
+        }
+
+        // Seeking back to 0.0 must reset `celebration_se_mask` so replaying triggers cues again.
+        engine.seek(&compiled, 0.0);
+        let mut saw_aj_voice_again = false;
+        for step in 0..120 {
+            let t = f64::from(step) / 60.0;
+            if engine.update(&compiled, t, 1.0 / 60.0, &input, &settings, true).contains(&SoundEvent::VoiceAllJustice) {
+                saw_aj_voice_again = true;
+            }
+        }
+        assert!(saw_aj_voice_again, "seeking back to start must re-arm celebration voice cues");
     }
 }

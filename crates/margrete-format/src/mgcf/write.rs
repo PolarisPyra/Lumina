@@ -156,6 +156,6 @@ fn ex_attr(attr: ExAttr) -> &'static str {
         ExAttr::HasNote => "AT",
         ExAttr::AxisY => "TY",
         ExAttr::AxisZ => "TZ",
-        ExAttr::None | ExAttr::ExJudge => NONE_CODE,
+        ExAttr::None | ExAttr::ExJudge | ExAttr::Trace => NONE_CODE,
     }
 }

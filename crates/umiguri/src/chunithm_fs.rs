@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::acroarts::afnc::{AfncNodeKind, AfncTransformChannel};
 use crate::acroarts::svo::SvoModel;
 use crate::acroarts::uvc::UvcAnim;
-use crate::acroarts::{AfncScene, NoteFieldStyle};
+use crate::acroarts::{AfncScene, NoteFieldStyle, StageEffectUseList};
 use crate::chart::{CompiledChart, PlayNoteKind};
 use crate::dds::Texture;
 use crate::raster::GpuTexture;
@@ -133,6 +133,78 @@ pub struct CharaEntry {
     pub dds_image_id: i32,
 }
 
+/// One discovered CHUNITHM Avatar Accessory from `avatarAccessory/avatarAccessory*/AvatarAccessory.xml`.
+#[derive(Debug, Clone)]
+pub struct AvatarAccessoryEntry {
+    pub id: String,
+    pub num_id: u32,
+    pub name: String,
+    /// Category `1..=7` (`1`=Wear, `2`=Head, `3`=Face, `4`=Skin, `5`=Item, `6`=Front, `7`=Back).
+    pub category: u8,
+    pub icon_path: Option<PathBuf>,
+    pub texture_path: PathBuf,
+    pub default_have: bool,
+}
+
+/// One discovered BGA Movie from `movie/movie*/Movie.xml`.
+#[derive(Debug, Clone)]
+pub struct MovieEntry {
+    pub id: String,
+    pub num_id: u32,
+    pub name: String,
+    pub usm_path: PathBuf,
+}
+
+/// Parsed `gaugeAssist` rule from `SkillSubstanceData` (`type == 0`).
+#[derive(Debug, Clone)]
+pub struct SkillGaugeAssistRule {
+    /// `0` = during gameplay (`scene == 0`), `3` = song end (`scene == 3`).
+    pub scene: u8,
+    /// Trigger every `combo_num` combo if `> 0`.
+    pub combo_num: u32,
+    /// `1` = at-or-above `judge_tier`, `3` = at-or-below `judge_tier`, `0` = any / scene trigger.
+    pub judge_range: u8,
+    /// Minimum/maximum judgment tier (`1`=JC, `2`=Justice, `3`=Attack, `4`=Miss, `0`=any).
+    pub judge_tier: u8,
+    /// Optional score precondition (`targetType == 12`): `(min_score, exact_match)`.
+    pub score_condition: Option<(u32, bool)>,
+    /// Flat gauge points added (can be negative, e.g. `-3000` penalty or `+22.5` per JC or `+3500` per 100 combo).
+    /// Stored in raw `Skill.xml` hundredths (`valueAddGauge`: `2250` -> `22.50`, `350000` or `3500` -> checked at parse).
+    pub value_add_gauge: f64,
+    /// Multiplicative gauge gain rate boost in percent (`rateAddGauge`: `17500` -> `175.0%` = `1.75x`, `0` = none).
+    pub rate_add_percent: f64,
+}
+
+/// Parsed `deathPenalty` rule from `SkillSubstanceData` (`type == 3`).
+#[derive(Debug, Clone, Copy)]
+pub struct SkillDeathPenaltyRule {
+    /// Minimum judgment tier that deducts 1 life (`4` = MISS/Guilty only, `2` = JUSTICE or below, `3` = ATTACK or below).
+    pub min_bad_tier: u8,
+    /// Maximum allowed bad hits before forced Track Fail (`countNum`).
+    pub max_count: u32,
+}
+
+/// Complete parsed gameplay mechanics for a CHUNITHM skill from `Skill.xml`.
+#[derive(Debug, Clone, Default)]
+pub struct SkillRules {
+    pub gauge_assists: Vec<SkillGaugeAssistRule>,
+    pub death_penalty: Option<SkillDeathPenaltyRule>,
+}
+
+/// Parsed `ColorFilter120FPS.afb` (`FilterColor2`) monitor color-compensation parameters.
+#[derive(Debug, Clone, Copy)]
+pub struct ColorFilter120Params {
+    pub gamma_scale: f32,
+    pub brightness: f32,
+    pub contrast: f32,
+}
+
+impl Default for ColorFilter120Params {
+    fn default() -> Self {
+        Self { gamma_scale: 0.90, brightness: 0.05, contrast: 1.06 }
+    }
+}
+
 /// One discovered CHUNITHM skill from `skill/skill*/Skill.xml` + `infoTxtFile`.
 #[derive(Debug, Clone)]
 pub struct SkillEntry {
@@ -149,6 +221,8 @@ pub struct SkillEntry {
     pub use_num: u32,
     /// Raw CHUNITHM skill description (level 1 line from `infoTxtFile`, preserving `$c[RRGGBBAA]...$c` & `$n`).
     pub detail_text: String,
+    /// Parsed `SkillSubstanceData` gameplay mechanics (`gaugeAssist`, `deathPenalty`).
+    pub rules: SkillRules,
 }
 
 /// One playable chart difficulty inside a CHUNITHM [`MusicEntry`].
@@ -183,10 +257,14 @@ pub struct ChunithmCatalog {
     pub stages: Vec<StageEntry>,
     pub frames: Vec<ImageEntry>,
     pub nameplates: Vec<ImageEntry>,
+    pub field_walls: Vec<ImageEntry>,
     pub trophies: Vec<TrophyEntry>,
     pub characters: Vec<CharaEntry>,
     pub skills: Vec<SkillEntry>,
     pub music: Vec<MusicEntry>,
+    /// Avatar accessories grouped by category `0..7` (`1`=Wear..`7`=Back).
+    pub avatar_accessories: [Vec<AvatarAccessoryEntry>; 7],
+    pub movies: Vec<MovieEntry>,
 }
 
 impl ChunithmCatalog {
@@ -196,16 +274,20 @@ impl ChunithmCatalog {
         let mut stages: BTreeMap<u32, StageEntry> = BTreeMap::new();
         let mut frames: BTreeMap<u32, ImageEntry> = BTreeMap::new();
         let mut nameplates: BTreeMap<u32, ImageEntry> = BTreeMap::new();
+        let mut field_walls: BTreeMap<u32, ImageEntry> = BTreeMap::new();
         let mut trophies: BTreeMap<u32, TrophyEntry> = BTreeMap::new();
         let mut characters: BTreeMap<u32, CharaEntry> = BTreeMap::new();
         let mut skills_map: BTreeMap<u32, SkillEntry> = BTreeMap::new();
         let mut skill_sort_order: Vec<u32> = Vec::new();
         let mut music: BTreeMap<u32, MusicEntry> = BTreeMap::new();
+        let mut avatar_maps: [BTreeMap<u32, AvatarAccessoryEntry>; 7] = std::array::from_fn(|_| BTreeMap::new());
+        let mut movies: BTreeMap<u32, MovieEntry> = BTreeMap::new();
 
         for pack in &roots.packs {
             scan_stages(pack, &mut stages);
             scan_images(pack, "frame", "Frame.xml", &mut frames);
             scan_images(pack, "namePlate", "NamePlate.xml", &mut nameplates);
+            scan_images(pack, "ddsFieldWall", "DDSFieldWall.xml", &mut field_walls);
             scan_trophies(pack, &mut trophies);
             scan_characters(pack, &mut characters);
             scan_skills(pack, &mut skills_map);
@@ -213,6 +295,8 @@ impl ChunithmCatalog {
                 skill_sort_order = order;
             }
             scan_music(pack, &mut music);
+            scan_avatar_accessories(pack, &mut avatar_maps);
+            scan_movies(pack, &mut movies);
         }
 
         let skills = if skills_map.is_empty() {
@@ -232,11 +316,65 @@ impl ChunithmCatalog {
             stages: stages.into_values().collect(),
             frames: frames.into_values().collect(),
             nameplates: nameplates.into_values().collect(),
+            field_walls: field_walls.into_values().collect(),
             trophies: trophies.into_values().collect(),
             characters: characters.into_values().collect(),
             skills,
             music: music.into_values().collect(),
+            avatar_accessories: avatar_maps.map(|m| m.into_values().collect()),
+            movies: movies.into_values().collect(),
         }
+    }
+
+    #[must_use]
+    pub fn find_field_wall(&self, id: &str) -> Option<&ImageEntry> {
+        let trimmed = id.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            return self.field_walls.first();
+        }
+        self.field_walls
+            .iter()
+            .find(|w| w.id.eq_ignore_ascii_case(trimmed))
+            .or_else(|| self.field_walls.first())
+    }
+
+    /// Finds an avatar accessory in slot `cat_idx` (`0..7` for categories `1..=7`).
+    #[must_use]
+    pub fn find_avatar_accessory(&self, cat_idx: usize, id: &str) -> Option<&AvatarAccessoryEntry> {
+        let list = self.avatar_accessories.get(cat_idx)?;
+        let trimmed = id.trim();
+        if !trimmed.is_empty() {
+            if let Some(exact) = list.iter().find(|a| a.id.eq_ignore_ascii_case(trimmed)) {
+                return Some(exact);
+            }
+            if let Ok(num) = trimmed.parse::<u32>()
+                && let Some(by_num) = list.iter().find(|a| a.num_id == num)
+            {
+                return Some(by_num);
+            }
+        }
+        let default_num = (cat_idx as u32 + 1) * 100_000 + 1_000_001;
+        list.iter().find(|a| a.num_id == default_num).or_else(|| list.first())
+    }
+
+    /// Resolves a BGA [`MovieEntry`] matching a song title (e.g. `"Melodiniq"` -> `MOVIE_Melodiniq`).
+    #[must_use]
+    pub fn find_movie_for_title(&self, title: &str) -> Option<&MovieEntry> {
+        let norm = |s: &str| -> String {
+            s.chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect()
+        };
+        let t_norm = norm(title);
+        if t_norm.len() < 3 {
+            return None;
+        }
+        self.movies.iter().find(|m| {
+            let m_stem = m.name.strip_prefix("MOVIE_").unwrap_or(&m.name);
+            let m_norm = norm(m_stem);
+            !m_norm.is_empty() && (t_norm == m_norm || t_norm.contains(&m_norm) || m_norm.contains(&t_norm))
+        })
     }
 
     #[must_use]
@@ -340,6 +478,21 @@ pub struct LoadedStage {
     pub notefield: NoteFieldStyle,
     pub notefield_scene: Option<AfncScene>,
     pub stage_vert_count: usize,
+    /// Precomputed static/dynamic splits for `motion_index` `None`, `Some(1)`, `Some(2)`.
+    pub stage_splits: [crate::acroarts::StageStaticSplit; 3],
+    /// Whether `notefield_scene` contains any time-varying animation (otherwise cached once).
+    pub notefield_animated: bool,
+}
+
+impl LoadedStage {
+    #[must_use]
+    pub fn stage_split(&self, motion_index: Option<usize>) -> &crate::acroarts::StageStaticSplit {
+        match motion_index {
+            None => &self.stage_splits[0],
+            Some(1) => &self.stage_splits[1],
+            Some(_) => &self.stage_splits[2],
+        }
+    }
 }
 
 /// Character portrait pair (`*_01.dds` bust + `*_02.dds` nameplate icon).
@@ -365,6 +518,10 @@ pub struct ChunithmPlayfieldTex {
     pub damage: Option<GpuTexture>,
     pub judge_line: Option<GpuTexture>,
     pub field_lines: HashMap<String, GpuTexture>,
+    /// Exact division-matched lane divider profiles (`chu_notesfield_line_{color}_{02,04,08,16}_v10.svo`).
+    pub field_lines_by_div: HashMap<(u8, String), GpuTexture>,
+    pub field_joint: Option<GpuTexture>,
+    pub field_joint_white: Option<GpuTexture>,
     pub hold_joint: Option<GpuTexture>,
     pub slide_joint: Option<GpuTexture>,
     pub slide_line: Option<GpuTexture>,
@@ -374,7 +531,10 @@ pub struct ChunithmPlayfieldTex {
     pub airhold_roof: Option<GpuTexture>,
     pub airhold_line_pink: Option<GpuTexture>,
     pub airhold_roof_pink: Option<GpuTexture>,
+    pub airhold_line_sky: Option<GpuTexture>,
+    pub airhold_roof_sky: Option<GpuTexture>,
     pub airlad_line: Option<GpuTexture>,
+    pub airtrain: Option<GpuTexture>,
     pub combo_digits: Option<GpuTexture>,
     pub combo_word: Option<GpuTexture>,
     pub chain_digits: Option<GpuTexture>,
@@ -386,31 +546,67 @@ pub struct ChunithmPlayfieldTex {
     pub score_word: Option<GpuTexture>,
     /// `chu_count_border.dds`: 7 rows (MY BEST, RANK S, SS, SSS, S+, SS+, SSS+).
     pub border_labels: Option<GpuTexture>,
+    /// Native AcroArts counter scenes (`chu_count_{combo,score,border,chain}.afb`) for 1:1
+    /// digit spacing, alignment, label placement, and T402 UV-crop playback.
+    pub combo_scene: Option<Arc<AfncScene>>,
+    pub score_scene: Option<Arc<AfncScene>>,
+    pub border_scene: Option<Arc<AfncScene>>,
+    pub chain_scene: Option<Arc<AfncScene>>,
+    /// Compact small-size counter scenes (`chu_count_{combo,score,border}_s.afb`,
+    /// resolved via `AcroartsTableRecord.bin` `CountComboS`/`CountScoreS`/`CountBorderS`).
+    pub combo_scene_s: Option<Arc<AfncScene>>,
+    pub score_scene_s: Option<Arc<AfncScene>>,
+    pub border_scene_s: Option<Arc<AfncScene>>,
+    /// Parsed `st_effect_use_list.afb` (`AcroartsTableRecord[57]` `FLT_ST_Use`) stage effect registry.
+    pub stage_effect_use_list: Option<Arc<StageEffectUseList>>,
+    /// Parsed `ColorFilter120FPS.afb` (`FilterColor2`) monitor compensation parameters.
+    pub color_filter_120fps: Option<ColorFilter120Params>,
     pub judge_text: Option<GpuTexture>,
     pub dummy_jacket: Option<GpuTexture>,
 }
 
 impl ChunithmPlayfieldTex {
-    /// Loads CHUNITHM playfield textures from `data_dir`.
+    /// Loads CHUNITHM playfield textures from `data_dir`, resolving `.afb` filenames via `db`
+    /// (`AcroartsTableRecord.bin`) when present.
     #[must_use]
-    pub fn load_from_data_dir(data_dir: &Path) -> Self {
+    pub fn load_from_data_dir(data_dir: &Path, db: Option<&crate::chunithm_db::ChunithmDatabase>) -> Self {
         let svo_dir = data_dir.join("svo");
         let dds_dir = data_dir.join("dds");
         let acro_dir = data_dir.join("acroarts");
         let sb_tex_dir = data_dir.join("surfboard/texture");
+        let resolve_afb = |key: &str, fallback: &str| -> PathBuf {
+            acro_dir.join(db.and_then(|d| d.acroarts_file(key)).unwrap_or(fallback))
+        };
 
         let mut field_lines = HashMap::new();
+        let mut field_lines_by_div = HashMap::new();
         for color in ["purple", "blue", "white", "green", "olive", "orange", "red", "skyblue", "yellow", "navy"] {
-            if let Some(tex) = load_svo_first_texture(&svo_dir.join(format!("chu_notesfield_line_{color}_04_v10.svo"))) {
-                field_lines.insert(color.to_owned(), tex.lane_profile().unwrap_or(tex));
+            for div in [2u8, 4, 8, 16] {
+                if let Some(tex) =
+                    load_svo_first_texture(&svo_dir.join(format!("chu_notesfield_line_{color}_{div:02}_v10.svo")))
+                {
+                    let profiled = tex.lane_profile().unwrap_or(tex);
+                    if div == 4 {
+                        field_lines.insert(color.to_owned(), profiled.clone());
+                    }
+                    field_lines_by_div.insert((div, color.to_owned()), profiled);
+                }
             }
         }
 
-        let combo_scene = load_afb_scene(&acro_dir.join("chu_count_combo.afb"));
-        let chain_scene = load_afb_scene(&acro_dir.join("chu_count_chain.afb"));
-        let judge_scene = load_afb_scene(&acro_dir.join("CHU_EF_Tap_text_v10.afb"));
-        let score_scene = load_afb_scene(&acro_dir.join("chu_count_score.afb"));
-        let border_scene = load_afb_scene(&acro_dir.join("chu_count_border.afb"));
+        let combo_scene = load_afb_scene(&resolve_afb("CountCombo", "chu_count_combo.afb"));
+        let chain_scene = load_afb_scene(&resolve_afb("CountChain", "chu_count_chain.afb"));
+        let judge_scene = load_afb_scene(&resolve_afb("EF_Tap_text", "CHU_EF_Tap_text_v10.afb"));
+        let score_scene = load_afb_scene(&resolve_afb("CountScore", "chu_count_score.afb"));
+        let border_scene = load_afb_scene(&resolve_afb("CountBorder", "chu_count_border.afb"));
+        let combo_scene_s = load_afb_scene(&resolve_afb("CountComboS", "chu_count_combo_s.afb"));
+        let score_scene_s = load_afb_scene(&resolve_afb("CountScoreS", "chu_count_score_s.afb"));
+        let border_scene_s = load_afb_scene(&resolve_afb("CountBorderS", "chu_count_border_s.afb"));
+        let stage_effect_use_list = std::fs::read(resolve_afb("FLT_ST_Use", "st_effect_use_list.afb"))
+            .ok()
+            .and_then(|raw| StageEffectUseList::parse(&raw))
+            .map(Arc::new);
+        let color_filter_120fps = parse_color_filter_120fps(&resolve_afb("ColorFilter", "ColorFilter120FPS.afb"));
 
         Self {
             tap: load_svo_first_texture(&svo_dir.join("ntt_tap_04.svo")),
@@ -426,6 +622,9 @@ impl ChunithmPlayfieldTex {
             damage: load_svo_first_texture(&svo_dir.join("ntt_dmg_04.svo")),
             judge_line: load_svo_first_texture(&svo_dir.join("chu_goalline_v10.svo")),
             field_lines,
+            field_lines_by_div,
+            field_joint: load_dds_texture(&dds_dir.join("chu_notes_fieldjoint_v10.dds")),
+            field_joint_white: load_dds_texture(&dds_dir.join("chu_notes_fieldjoint_v10_white_BC1.dds")),
             hold_joint: load_dds_texture(&dds_dir.join("chu_notes_holdjoint_v10.dds")),
             slide_joint: load_dds_texture(&dds_dir.join("chu_notes_slidejoint_v10.dds")),
             slide_line: load_dds_texture(&dds_dir.join("chu_notes_slide_line_v10.dds")),
@@ -435,7 +634,10 @@ impl ChunithmPlayfieldTex {
             airhold_roof: load_dds_texture(&dds_dir.join("ntt_ahroof.dds")),
             airhold_line_pink: load_dds_texture(&dds_dir.join("ntt_ahline_pink.dds")),
             airhold_roof_pink: load_dds_texture(&dds_dir.join("ntt_ahroof_pink.dds")),
+            airhold_line_sky: load_dds_texture(&dds_dir.join("ntt_ahline_sky.dds")),
+            airhold_roof_sky: load_dds_texture(&dds_dir.join("ntt_ahroof_sky.dds")),
             airlad_line: load_dds_texture(&dds_dir.join("ntt_airlad_line.dds")),
+            airtrain: load_dds_texture(&dds_dir.join("ntt_airtrain_04.dds")),
             combo_digits: combo_scene.as_ref().and_then(|s| s.dds_by_name("number").cloned()),
             combo_word: combo_scene.as_ref().and_then(|s| s.dds_by_name("text").cloned()),
             chain_digits: chain_scene.as_ref().and_then(|s| s.dds_by_name("number").cloned()),
@@ -444,9 +646,42 @@ impl ChunithmPlayfieldTex {
             score_comma: score_scene.as_ref().and_then(|s| s.dds_by_name("comma").cloned()),
             score_word: score_scene.as_ref().and_then(|s| s.dds_by_name("text_score").cloned()),
             border_labels: border_scene.as_ref().and_then(|s| s.dds_by_name("chu_count_border.").cloned()),
+            combo_scene: combo_scene.map(Arc::new),
+            score_scene: score_scene.map(Arc::new),
+            border_scene: border_scene.map(Arc::new),
+            chain_scene: chain_scene.map(Arc::new),
+            combo_scene_s: combo_scene_s.map(Arc::new),
+            score_scene_s: score_scene_s.map(Arc::new),
+            border_scene_s: border_scene_s.map(Arc::new),
+            stage_effect_use_list,
+            color_filter_120fps,
             judge_text: judge_scene.as_ref().and_then(|s| s.dds_by_name("textset").cloned()),
             dummy_jacket: load_dds_texture(&sb_tex_dir.join("CHU_UI_Jacket_dummy.dds")),
         }
+    }
+
+    /// Resolves a divider line texture by color name and division count (`2`, `4`, `8`, `16`),
+    /// falling back to `04` and then `white`/`purple`.
+    #[must_use]
+    pub fn field_line_for(&self, name: &str, divisions: usize) -> Option<&GpuTexture> {
+        let lower = name.trim().to_ascii_lowercase();
+        let key = match lower.as_str() {
+            "lime" | "olive" => "olive",
+            "cyan" | "aqua" | "skyblue" => "skyblue",
+            "violet" | "purple" => "purple",
+            "gold" | "yellow" => "yellow",
+            other => other,
+        };
+        let div = match divisions {
+            2 => 2u8,
+            8 => 8,
+            16 => 16,
+            _ => 4,
+        };
+        self.field_lines_by_div
+            .get(&(div, key.to_owned()))
+            .or_else(|| self.field_lines_by_div.get(&(div, "white".to_owned())))
+            .or_else(|| self.field_line_by_name(key))
     }
 
     /// Resolves a divider line texture by color name (case-insensitive), falling back to white/purple.
@@ -587,16 +822,16 @@ fn load_width_variants(dir: &Path, stem: &str) -> Vec<(u8, AfncScene)> {
         .collect()
 }
 
-/// The variant whose authored width is closest to `width` lanes (ties go to the wider one).
-fn nearest_width(variants: &[(u8, AfncScene)], width: f64) -> Option<&AfncScene> {
+/// Selects the smallest width variant `>= width` (falling back to the widest), matching
+/// `chusanApp.exe:0x00b4522f..0x00b452c8` (`1, 2, 3, 4, 6, 8, 16`), and returns `(bucket_w, scene)`
+/// so callers can apply the exact `width / bucket_w` horizontal scale (`0x00b45320`).
+fn ceil_width(variants: &[(u8, AfncScene)], width: f64) -> Option<(u8, &AfncScene)> {
+    let w_int = width.ceil().clamp(1.0, 16.0) as u8;
     variants
         .iter()
-        .min_by(|a, b| {
-            let da = (f64::from(a.0) - width).abs();
-            let db = (f64::from(b.0) - width).abs();
-            da.total_cmp(&db).then(b.0.cmp(&a.0))
-        })
-        .map(|(_, sc)| sc)
+        .find(|&&(bw, _)| bw >= w_int)
+        .or_else(|| variants.last())
+        .map(|(bw, sc)| (*bw, sc))
 }
 
 impl ChunithmVfxPack {
@@ -618,48 +853,85 @@ impl ChunithmVfxPack {
     }
 
     #[must_use]
-    pub fn air_up_bomb_for(&self, width: f64) -> Option<&AfncScene> {
-        nearest_width(&self.air_up_bomb, width)
+    pub fn air_up_bomb_for(&self, width: f64) -> Option<(u8, &AfncScene)> {
+        ceil_width(&self.air_up_bomb, width)
     }
 
     #[must_use]
-    pub fn air_down_bomb_for(&self, width: f64) -> Option<&AfncScene> {
-        nearest_width(&self.air_down_bomb, width)
+    pub fn air_down_bomb_for(&self, width: f64) -> Option<(u8, &AfncScene)> {
+        ceil_width(&self.air_down_bomb, width)
     }
 
     #[must_use]
-    pub fn air_hold_section_for(&self, width: f64) -> Option<&AfncScene> {
-        nearest_width(&self.air_hold_section, width)
+    pub fn air_hold_section_for(&self, width: f64) -> Option<(u8, &AfncScene)> {
+        ceil_width(&self.air_hold_section, width)
     }
 }
 
-/// Lazy cache of authentic CHUNITHM 3D `.svo` note/field meshes and `.uvc` UV animations.
+/// Cached `.svo` model paired with its authored base lane width from `ModelTableRecord.bin`.
+type SizedSvoSlot = OnceLock<Option<(Arc<SvoModel>, u32)>>;
+
+/// Lock-free indexed cache of authentic CHUNITHM 3D `.svo` note/field meshes and `.uvc` animations.
 #[derive(Debug)]
 pub struct ChunithmNoteModels {
     svo_dir: PathBuf,
+    db: Arc<crate::chunithm_db::ChunithmDatabase>,
     models: Mutex<HashMap<String, Option<Arc<SvoModel>>>>,
+    // Lock-free `[width 0..=16]` tables for hot per-note SVO lookups (zero String alloc / zero Mutex).
+    ground_caps: [[SizedSvoSlot; 17]; 9],
+    extap_noeff: [SizedSvoSlot; 17],
+    air_arrows: [[SizedSvoSlot; 17]; 8],
+    ah_sdw: [SizedSvoSlot; 17],
+    ah_act: [SizedSvoSlot; 17],
+    ah_linetop: OnceLock<Option<Arc<SvoModel>>>,
+    ah_linetop_pink: OnceLock<Option<Arc<SvoModel>>>,
+    ah_roof_pink: [SizedSvoSlot; 17],
+    air_lad: [SizedSvoSlot; 17],
+    air_lad_top: [SizedSvoSlot; 17],
+    air_lad_grd: SizedSvoSlot,
+    air_arch_bar: SizedSvoSlot,
+    goalline: OnceLock<Option<Arc<SvoModel>>>,
+    barlines: [OnceLock<Option<Arc<SvoModel>>>; 10],
     pub uvc_extap: Option<Arc<UvcAnim>>,
     pub uvc_damage: Option<Arc<UvcAnim>>,
     pub uvc_airup: Option<Arc<UvcAnim>>,
     pub uvc_ahact: Option<Arc<UvcAnim>>,
     pub uvc_ahsdw: Option<Arc<UvcAnim>>,
     pub uvc_airlad: Option<Arc<UvcAnim>>,
+    /// Official combo pop curve (`App/data/uvc/chu_mark_number_countup_v10.uvc`, 11f @ 60fps).
+    pub uvc_combo_countup: Option<Arc<UvcAnim>>,
 }
 
 impl ChunithmNoteModels {
     #[must_use]
-    pub fn load_from_data_dir(data_dir: &Path) -> Self {
+    pub fn load_from_data_dir(data_dir: &Path, db: Arc<crate::chunithm_db::ChunithmDatabase>) -> Self {
         let svo_dir = data_dir.join("svo");
         let uvc_dir = data_dir.join("uvc");
         Self {
             svo_dir,
+            db,
             models: Mutex::new(HashMap::new()),
+            ground_caps: std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new())),
+            extap_noeff: std::array::from_fn(|_| OnceLock::new()),
+            air_arrows: std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new())),
+            ah_sdw: std::array::from_fn(|_| OnceLock::new()),
+            ah_act: std::array::from_fn(|_| OnceLock::new()),
+            ah_linetop: OnceLock::new(),
+            ah_linetop_pink: OnceLock::new(),
+            ah_roof_pink: std::array::from_fn(|_| OnceLock::new()),
+            air_lad: std::array::from_fn(|_| OnceLock::new()),
+            air_lad_top: std::array::from_fn(|_| OnceLock::new()),
+            air_lad_grd: OnceLock::new(),
+            air_arch_bar: OnceLock::new(),
+            goalline: OnceLock::new(),
+            barlines: std::array::from_fn(|_| OnceLock::new()),
             uvc_extap: load_uvc_anim(&uvc_dir.join("ntt_extap_nml.uvc")).map(Arc::new),
             uvc_damage: load_uvc_anim(&uvc_dir.join("ntt_dmg.uvc")).map(Arc::new),
             uvc_airup: load_uvc_anim(&uvc_dir.join("ntt_airup.uvc")).map(Arc::new),
             uvc_ahact: load_uvc_anim(&uvc_dir.join("ntt_ahact.uvc")).map(Arc::new),
             uvc_ahsdw: load_uvc_anim(&uvc_dir.join("ntt_ahsdw.uvc")).map(Arc::new),
             uvc_airlad: load_uvc_anim(&uvc_dir.join("ntt_airlad.uvc")).map(Arc::new),
+            uvc_combo_countup: load_uvc_anim(&uvc_dir.join("chu_mark_number_countup_v10.uvc")).map(Arc::new),
         }
     }
 
@@ -667,9 +939,10 @@ impl ChunithmNoteModels {
     #[must_use]
     pub fn get(&self, stem: &str) -> Option<Arc<SvoModel>> {
         if let Ok(guard) = self.models.lock()
-            && let Some(cached) = guard.get(stem) {
-                return cached.clone();
-            }
+            && let Some(cached) = guard.get(stem)
+        {
+            return cached.clone();
+        }
         let path = self.svo_dir.join(format!("{stem}.svo"));
         let loaded = std::fs::read(&path)
             .ok()
@@ -679,6 +952,215 @@ impl ChunithmNoteModels {
             guard.insert(stem.to_owned(), loaded.clone());
         }
         loaded
+    }
+
+    /// Loads `<data_dir>/svo/{stem}.svo` paired with its authored base lane width from
+    /// `ModelTableRecord.bin` (`chusanApp.exe:0xb55490` / `0xb55500`).
+    fn get_sized(&self, stem: &str, requested_width: usize) -> Option<(Arc<SvoModel>, u32)> {
+        let model = self.get(stem)?;
+        let base_width = self.db.model_base_width(stem, requested_width);
+        Some((model, base_width))
+    }
+
+    /// Lock-free O(1) lookup for ground note cap `.svo` and its `ModelTableRecord` base width
+    /// (`sprite_id` 0..=8, `iw` 1..=16).
+    #[inline]
+    #[must_use]
+    pub fn ground_cap(&self, sprite_id: u8, iw: usize) -> Option<(&SvoModel, u32)> {
+        let kind = usize::from(sprite_id.min(8));
+        let w = iw.clamp(1, 16);
+        self.ground_caps[kind][w]
+            .get_or_init(|| {
+                let stem = match kind {
+                    0 => "ntt_holdend",
+                    1 => "ntt_slideend",
+                    2 => "ntt_ahtapend",
+                    3 => "ntt_hold",
+                    4 => "ntt_slide",
+                    5 => "ntt_tap",
+                    6 => "ntt_flick",
+                    7 => "ntt_extap",
+                    _ => "ntt_dmg",
+                };
+                self.get_sized(&format!("{stem}_{w:02}"), w).or_else(|| match kind {
+                    1 => self.get_sized(&format!("ntt_slide_{w:02}"), w),
+                    2 => self.get_sized(&format!("ntt_holdend_{w:02}"), w),
+                    _ => None,
+                })
+            })
+            .as_ref()
+            .map(|(m, bw)| (m.as_ref(), *bw))
+    }
+
+    /// Lock-free O(1) lookup for air arrow `.svo` and its `ModelTableRecord` base width
+    /// (`down`, `is_tilt`, `inverted`, `iw` 1..=16).
+    #[inline]
+    #[must_use]
+    pub fn air_arrow(&self, down: bool, is_tilt: bool, inverted: bool, iw: usize) -> Option<(&SvoModel, u32)> {
+        let kind = (usize::from(down) << 2) | (usize::from(is_tilt) << 1) | usize::from(inverted);
+        let w = iw.clamp(1, 16);
+        self.air_arrows[kind][w]
+            .get_or_init(|| {
+                let suffix = match (down, inverted) {
+                    (false, true) => "_pnk",
+                    (true, true) => "_grn",
+                    _ => "",
+                };
+                let prefix = match (down, is_tilt) {
+                    (false, false) => "ntt_airup",
+                    (false, true) => "ntt_airuptilt",
+                    (true, false) => "ntt_airdw",
+                    (true, true) => "ntt_airdwtilt",
+                };
+                self.get_sized(&format!("{prefix}_{w:02}{suffix}"), w)
+            })
+            .as_ref()
+            .map(|(m, bw)| (m.as_ref(), *bw))
+    }
+
+    /// Lock-free O(1) lookup for AirAction shadow/ladder `.svo` (`ntt_ahsdw_{01..16}`) and base width.
+    #[inline]
+    #[must_use]
+    pub fn air_action_shadow(&self, iw: usize) -> Option<(&SvoModel, u32)> {
+        let w = iw.clamp(1, 16);
+        self.ah_sdw[w]
+            .get_or_init(|| self.get_sized(&format!("ntt_ahsdw_{w:02}"), w))
+            .as_ref()
+            .map(|(m, bw)| (m.as_ref(), *bw))
+    }
+
+    /// Lock-free O(1) lookup for AirAction step `.svo` (`ntt_ahact_{01..16}`) and base width.
+    #[inline]
+    #[must_use]
+    pub fn air_action(&self, iw: usize) -> Option<(&SvoModel, u32)> {
+        let w = iw.clamp(1, 16);
+        self.ah_act[w]
+            .get_or_init(|| self.get_sized(&format!("ntt_ahact_{w:02}"), w))
+            .as_ref()
+            .map(|(m, bw)| (m.as_ref(), *bw))
+    }
+
+    /// Lock-free O(1) lookup for AirCrush bar `.svo` (`ntt_airladtop` / `ntt_airlad`) and base width.
+    #[inline]
+    #[must_use]
+    pub fn air_crush_bar(&self, is_head: bool, iw: usize) -> Option<(&SvoModel, u32)> {
+        let w = iw.clamp(1, 16);
+        if is_head {
+            self.air_lad_top[w]
+                .get_or_init(|| {
+                    self.get_sized(&format!("ntt_airladtop_{w:02}"), w)
+                        .or_else(|| self.get_sized(&format!("ntt_airlad_{w:02}"), w))
+                })
+                .as_ref()
+                .map(|(m, bw)| (m.as_ref(), *bw))
+        } else {
+            self.air_lad[w]
+                .get_or_init(|| self.get_sized(&format!("ntt_airlad_{w:02}"), w))
+                .as_ref()
+                .map(|(m, bw)| (m.as_ref(), *bw))
+        }
+    }
+
+    /// Lock-free O(1) lookup for no-effect ExTAP `.svo` (`ntt_extap_noeff_{01..16}`) and base width.
+    #[inline]
+    #[must_use]
+    pub fn extap_noeff(&self, iw: usize) -> Option<(&SvoModel, u32)> {
+        let w = iw.clamp(1, 16);
+        self.extap_noeff[w]
+            .get_or_init(|| self.get_sized(&format!("ntt_extap_noeff_{w:02}"), w))
+            .as_ref()
+            .map(|(m, bw)| (m.as_ref(), *bw))
+    }
+
+    /// Lock-free O(1) lookup for AirHold/AirSlide top cap `.svo` (`ntt_ahlinetop[_pink]`).
+    #[inline]
+    #[must_use]
+    pub fn air_hold_line_top(&self, inverted: bool) -> Option<&SvoModel> {
+        if inverted {
+            self.ah_linetop_pink
+                .get_or_init(|| self.get("ntt_ahlinetop_pink"))
+                .as_deref()
+        } else {
+            self.ah_linetop
+                .get_or_init(|| self.get("ntt_ahlinetop"))
+                .as_deref()
+        }
+    }
+
+    /// Lock-free O(1) lookup for inverted AirHold/AirSlide 3D roof `.svo` (`ntt_ahroof_{01..16}_pink`) and base width.
+    #[inline]
+    #[must_use]
+    pub fn air_hold_roof_pink(&self, iw: usize) -> Option<(&SvoModel, u32)> {
+        let w = iw.clamp(1, 16);
+        self.ah_roof_pink[w]
+            .get_or_init(|| self.get_sized(&format!("ntt_ahroof_{w:02}_pink"), w))
+            .as_ref()
+            .map(|(m, bw)| (m.as_ref(), *bw))
+    }
+
+    /// Lock-free O(1) lookup for ground-level AirLadder bar (`ntt_airladgrd_04.svo`) and base width.
+    #[inline]
+    #[must_use]
+    pub fn air_crush_ground_bar(&self) -> Option<(&SvoModel, u32)> {
+        self.air_lad_grd
+            .get_or_init(|| self.get_sized("ntt_airladgrd_04", 4))
+            .as_ref()
+            .map(|(m, bw)| (m.as_ref(), *bw))
+    }
+
+    /// Lock-free O(1) lookup for decorative AirArch bar (`ntt_airarch_bar.svo`) and base width.
+    #[inline]
+    #[must_use]
+    pub fn air_arch_bar(&self) -> Option<(&SvoModel, u32)> {
+        self.air_arch_bar
+            .get_or_init(|| self.get_sized("ntt_airarch_bar", 4))
+            .as_ref()
+            .map(|(m, bw)| (m.as_ref(), *bw))
+    }
+
+    /// Lock-free O(1) lookup for `chu_goalline_v10.svo`.
+    #[inline]
+    #[must_use]
+    pub fn goalline(&self) -> Option<&SvoModel> {
+        self.goalline
+            .get_or_init(|| self.get("chu_goalline_v10"))
+            .as_deref()
+    }
+
+    /// Lock-free O(1) lookup for `chu_barline_{color_key}_v10.svo`.
+    #[inline]
+    #[must_use]
+    pub fn barline(&self, color_key: &str) -> Option<&SvoModel> {
+        let idx = match color_key {
+            "purple" => 1,
+            "blue" => 2,
+            "green" => 3,
+            "olive" => 4,
+            "orange" => 5,
+            "red" => 6,
+            "skyblue" => 7,
+            "yellow" => 8,
+            "navy" => 9,
+            _ => 0,
+        };
+        let key = match idx {
+            1 => "purple",
+            2 => "blue",
+            3 => "green",
+            4 => "olive",
+            5 => "orange",
+            6 => "red",
+            7 => "skyblue",
+            8 => "yellow",
+            9 => "navy",
+            _ => "white",
+        };
+        self.barlines[idx]
+            .get_or_init(|| {
+                self.get(&format!("chu_barline_{key}_v10"))
+                    .or_else(|| self.get("chu_barline_white_v10"))
+            })
+            .as_deref()
     }
 }
 
@@ -697,6 +1179,7 @@ pub struct ChartPrewarmPlan {
 pub fn collect_chart_prewarm_plan(chart: &CompiledChart) -> ChartPrewarmPlan {
     let mut stems = HashSet::new();
     stems.insert("chu_goalline_v10".to_owned());
+    stems.insert("chu_barline_white_v10".to_owned());
     let mut plan = ChartPrewarmPlan::default();
     for note in &chart.notes {
         let iw = note.width.clamp(1, 16);
@@ -719,11 +1202,23 @@ pub fn collect_chart_prewarm_plan(chart: &CompiledChart) -> ChartPrewarmPlan {
             PlayNoteKind::Hold => {
                 stems.insert(format!("ntt_hold_{iw:02}"));
                 stems.insert(format!("ntt_holdend_{iw:02}"));
+                if let Some(tail) = note.path.last() {
+                    let tw = (tail.width.round() as u32).clamp(1, 16);
+                    stems.insert(format!("ntt_holdend_{tw:02}"));
+                }
             }
             PlayNoteKind::Slide => {
                 stems.insert(format!("ntt_slide_{iw:02}"));
+                stems.insert(format!("ntt_slideend_{iw:02}"));
                 stems.insert(format!("ntt_ahtapend_{iw:02}"));
                 stems.insert(format!("ntt_holdend_{iw:02}"));
+                if let Some(tail) = note.path.last() {
+                    let tw = (tail.width.round() as u32).clamp(1, 16);
+                    stems.insert(format!("ntt_slide_{tw:02}"));
+                    stems.insert(format!("ntt_slideend_{tw:02}"));
+                    stems.insert(format!("ntt_ahtapend_{tw:02}"));
+                    stems.insert(format!("ntt_holdend_{tw:02}"));
+                }
             }
             PlayNoteKind::Air { down, dir, inverted, .. } => {
                 plan.has_air = true;
@@ -783,6 +1278,7 @@ pub fn collect_chart_prewarm_plan(chart: &CompiledChart) -> ChartPrewarmPlan {
 pub struct ChunithmRuntimePack {
     pub roots: ChunithmRoots,
     pub catalog: Arc<ChunithmCatalog>,
+    pub db: Arc<crate::chunithm_db::ChunithmDatabase>,
     hud: OnceLock<Option<Arc<ChunithmSurfRideHud>>>,
     playfield: OnceLock<Arc<ChunithmPlayfieldTex>>,
     note_models: OnceLock<Arc<ChunithmNoteModels>>,
@@ -798,9 +1294,11 @@ impl ChunithmRuntimePack {
     pub fn open(dir: &Path) -> Option<Self> {
         let roots = resolve_chunithm_roots(dir)?;
         let catalog = Arc::new(ChunithmCatalog::scan(&roots));
+        let db = Arc::new(crate::chunithm_db::ChunithmDatabase::load(&roots));
         Some(Self {
             roots,
             catalog,
+            db,
             hud: OnceLock::new(),
             playfield: OnceLock::new(),
             note_models: OnceLock::new(),
@@ -823,7 +1321,7 @@ impl ChunithmRuntimePack {
     #[must_use]
     pub fn playfield_tex(&self) -> Arc<ChunithmPlayfieldTex> {
         Arc::clone(self.playfield.get_or_init(|| {
-            Arc::new(ChunithmPlayfieldTex::load_from_data_dir(&self.roots.data_dir))
+            Arc::new(ChunithmPlayfieldTex::load_from_data_dir(&self.roots.data_dir, Some(&self.db)))
         }))
     }
 
@@ -831,7 +1329,7 @@ impl ChunithmRuntimePack {
     #[must_use]
     pub fn note_models(&self) -> Arc<ChunithmNoteModels> {
         Arc::clone(self.note_models.get_or_init(|| {
-            Arc::new(ChunithmNoteModels::load_from_data_dir(&self.roots.data_dir))
+            Arc::new(ChunithmNoteModels::load_from_data_dir(&self.roots.data_dir, Arc::clone(&self.db)))
         }))
     }
 
@@ -935,22 +1433,39 @@ impl ChunithmRuntimePack {
         );
         let notefield_scene = nf_bytes.as_deref().and_then(AfncScene::parse);
         let loaded = stage_scene.map(|sc| {
+            // Pre-decode all stage and notefield textures upfront so switching to FEVER or
+            // FINISH stage motions mid-song never stalls the render thread on a lazy DDS decode.
+            sc.predecode_textures();
+            if let Some(nf) = &notefield_scene {
+                nf.predecode_textures();
+            }
             let stage_vert_count: usize = sc
                 .resources
                 .iter()
                 .map(|r| match r {
                     crate::acroarts::afnc::AfrcResource::Svo(svo) => {
-                        svo.batches.iter().map(|b| b.vertices.len()).sum()
+                        svo.batches.iter().map(|b| b.gpu_mesh.vertices.len()).sum()
                     }
                     _ => 0,
                 })
                 .sum();
+            let stage_splits = [
+                sc.compute_stage_split(None),
+                sc.compute_stage_split(Some(1)),
+                sc.compute_stage_split(Some(2)),
+            ];
+            let notefield_animated = notefield_scene.as_ref().is_some_and(|nf| {
+                let s = nf.compute_stage_split(None);
+                !s.can_split || s.has_dynamic_drawables
+            });
             Arc::new(LoadedStage {
                 id: key.clone(),
                 stage_scene: sc,
                 notefield,
                 notefield_scene,
                 stage_vert_count,
+                stage_splits,
+                notefield_animated,
             })
         });
         if let Ok(mut guard) = self.stages.lock() {
@@ -987,6 +1502,30 @@ impl ChunithmRuntimePack {
     pub fn load_nameplate_tex(&self, nameplate_id: &str) -> Option<GpuTexture> {
         let entry = self.catalog.find_nameplate(nameplate_id)?;
         self.load_dds_cached(&entry.image_path)
+    }
+
+    /// Loads an official CHUNITHM Field Wall DDS texture (`A000/ddsFieldWall/`).
+    #[must_use]
+    pub fn load_field_wall_tex(&self, field_wall_id: &str) -> Option<GpuTexture> {
+        let entry = self.catalog.find_field_wall(field_wall_id)?;
+        self.load_dds_cached(&entry.image_path)
+    }
+
+    /// Loads the 7 configured CHUNITHM Avatar accessory textures (`[Wear, Head, Face, Skin, Item, Front, Back]`).
+    /// Returns `(tex, is_default_empty)` for each slot where `is_default_empty` is true for default
+    /// transparent slots (`01300001` Face, `01500001` Item, `01600001` Front, `01700001` Back).
+    #[must_use]
+    pub fn load_avatar_accessories(&self, ids: [&str; 7]) -> [Option<(GpuTexture, bool)>; 7] {
+        std::array::from_fn(|cat_idx| {
+            let entry = self.catalog.find_avatar_accessory(cat_idx, ids[cat_idx])?;
+            let default_num = (cat_idx as u32 + 1) * 100_000 + 1_000_001;
+            let is_default_empty = matches!(cat_idx, 2 | 4 | 5 | 6) && entry.num_id == default_num;
+            if is_default_empty {
+                return Some((self.load_dds_cached(&entry.texture_path)?, true));
+            }
+            let tex = self.load_dds_cached(&entry.texture_path)?;
+            Some((tex, false))
+        })
     }
 
     /// Returns `(image_tex, text_label, rare_type)` for a trophy ID.
@@ -1516,6 +2055,186 @@ fn load_uvc_anim(path: &Path) -> Option<UvcAnim> {
     UvcAnim::parse(&bytes)
 }
 
+fn parse_color_filter_120fps(path: &Path) -> Option<ColorFilter120Params> {
+    let raw = std::fs::read(path).ok()?;
+    if raw.len() < 0x190 || &raw[..4] != b"FILS" {
+        return None;
+    }
+    let gamma_scale = f32::from_le_bytes([raw[0x184], raw[0x185], raw[0x186], raw[0x187]]);
+    let brightness = f32::from_le_bytes([raw[0x188], raw[0x189], raw[0x18a], raw[0x18b]]);
+    let contrast = f32::from_le_bytes([raw[0x18c], raw[0x18d], raw[0x18e], raw[0x18f]]);
+    if !gamma_scale.is_finite() || !brightness.is_finite() || !contrast.is_finite() {
+        return None;
+    }
+    Some(ColorFilter120Params {
+        gamma_scale: gamma_scale.clamp(0.5, 2.0),
+        brightness: brightness.clamp(-0.5, 0.5),
+        contrast: contrast.clamp(0.5, 2.0),
+    })
+}
+
+fn scan_avatar_accessories(pack: &Path, out: &mut [BTreeMap<u32, AvatarAccessoryEntry>; 7]) {
+    let dir = pack.join("avatarAccessory");
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let item_dir = entry.path();
+        if !item_dir.is_dir() {
+            continue;
+        }
+        let Some(xml) = read_xml_prefix(&item_dir.join("AvatarAccessory.xml"), 1536) else {
+            continue;
+        };
+        if extract_tag(&xml, "disableFlag") == Some("true") {
+            continue;
+        }
+        let Some(id) = extract_tag(&xml, "dataName").filter(|s| !s.is_empty()) else { continue };
+        let category = extract_tag(&xml, "category")
+            .and_then(|s| s.parse::<u8>().ok())
+            .unwrap_or(0);
+        if !(1..=7).contains(&category) {
+            continue;
+        }
+        let Some(tex_rel) = extract_nested_tag(&xml, "texture", "path").filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let texture_path = item_dir.join(tex_rel);
+        if !texture_path.is_file() {
+            continue;
+        }
+        let icon_path = extract_nested_tag(&xml, "image", "path")
+            .filter(|s| !s.is_empty())
+            .map(|r| item_dir.join(r))
+            .filter(|p| p.is_file());
+        let num_id = extract_nested_tag(&xml, "name", "id")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or_else(|| parse_trailing_u32(id));
+        let name = unescape_xml(extract_nested_tag(&xml, "name", "str").filter(|s| !s.is_empty()).unwrap_or(id));
+        let default_have = extract_tag(&xml, "defaultHave") == Some("true");
+        out[(category - 1) as usize].insert(
+            num_id,
+            AvatarAccessoryEntry {
+                id: id.to_owned(),
+                num_id,
+                name,
+                category,
+                icon_path,
+                texture_path,
+                default_have,
+            },
+        );
+    }
+}
+
+fn scan_movies(pack: &Path, out: &mut BTreeMap<u32, MovieEntry>) {
+    let dir = pack.join("movie");
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let item_dir = entry.path();
+        if !item_dir.is_dir() {
+            continue;
+        }
+        let Some(xml) = read_xml_prefix(&item_dir.join("Movie.xml"), 1024) else { continue };
+        let Some(id) = extract_tag(&xml, "dataName").filter(|s| !s.is_empty()) else { continue };
+        let Some(usm_rel) = extract_nested_tag(&xml, "usmFile", "path").filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let usm_path = item_dir.join(usm_rel);
+        if !usm_path.is_file() {
+            continue;
+        }
+        let num_id = extract_nested_tag(&xml, "name", "id")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or_else(|| parse_trailing_u32(id));
+        let name = unescape_xml(extract_nested_tag(&xml, "name", "str").filter(|s| !s.is_empty()).unwrap_or(id));
+        out.insert(num_id, MovieEntry { id: id.to_owned(), num_id, name, usm_path });
+    }
+}
+
+fn parse_judge_tier_str(s: &str) -> u8 {
+    match s.trim() {
+        "JusticeCritical" => 1,
+        "Justice" => 2,
+        "Attack" => 3,
+        "Guilty" | "Miss" => 4,
+        _ => 0,
+    }
+}
+
+fn parse_skill_rules(xml: &str) -> SkillRules {
+    let mut rules = SkillRules::default();
+    let Some(subs_block) = extract_tag(xml, "substances") else {
+        return rules;
+    };
+    let mut rest = subs_block;
+    while let Some(open) = rest.find("<SkillSubstanceData>") {
+        let after = &rest[open + "<SkillSubstanceData>".len()..];
+        let Some(close) = after.find("</SkillSubstanceData>") else { break };
+        let block = &after[..close];
+        rest = &after[close + "</SkillSubstanceData>".len()..];
+        let sub_type = extract_tag(block, "type").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        match sub_type {
+            0 => {
+                if let Some(ga) = extract_tag(block, "gaugeAssist") {
+                    let tim = extract_tag(ga, "timing").unwrap_or("");
+                    let scene = extract_tag(tim, "scene").and_then(|s| s.parse::<u8>().ok()).unwrap_or(0);
+                    let combo_num = extract_tag(tim, "comboNum").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                    let judge_range = extract_tag(tim, "notesJudgeResultRange")
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .unwrap_or(0);
+                    let judge_tier = extract_nested_tag(tim, "notesJudgeResultID", "str")
+                        .map_or(0, parse_judge_tier_str);
+                    let score_condition = extract_tag(ga, "preconditionB").and_then(|pb| {
+                        if extract_tag(pb, "use") != Some("true") {
+                            return None;
+                        }
+                        let target_type = extract_tag(pb, "targetType").and_then(|s| s.parse::<u32>().ok())?;
+                        if target_type != 12 {
+                            return None;
+                        }
+                        let target_num = extract_tag(pb, "targetNum").and_then(|s| s.parse::<u32>().ok())?;
+                        let expr = extract_tag(pb, "expressionType").and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+                        Some((target_num, expr == 2))
+                    });
+                    // In CHUNITHM `Skill.xml`, `rateAddGauge` is in 0.01% (`17500` -> `175.0%`),
+                    // and `valueAddGauge` is in 0.01 gauge points (`2250` -> `+22.50`, `350000` -> `+3500.0`).
+                    let raw_val = extract_tag(ga, "valueAddGauge")
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .unwrap_or(0.0);
+                    let raw_rate = extract_tag(ga, "rateAddGauge")
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .unwrap_or(0.0);
+                    if raw_val.abs() > 0.0 || raw_rate.abs() > 0.0 {
+                        rules.gauge_assists.push(SkillGaugeAssistRule {
+                            scene,
+                            combo_num,
+                            judge_range,
+                            judge_tier,
+                            score_condition,
+                            value_add_gauge: raw_val / 100.0,
+                            rate_add_percent: raw_rate / 100.0,
+                        });
+                    }
+                }
+            }
+            3 => {
+                if let Some(dp) = extract_tag(block, "deathPenalty") {
+                    let count_num = extract_tag(dp, "countNum").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                    let tier = extract_nested_tag(dp, "notesJudgeResultID", "str")
+                        .map_or(4, parse_judge_tier_str);
+                    if count_num > 0 && tier > 0 {
+                        rules.death_penalty = Some(SkillDeathPenaltyRule {
+                            min_bad_tier: tier,
+                            max_count: count_num,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    rules
+}
+
 fn scan_skills(pack: &Path, out: &mut BTreeMap<u32, SkillEntry>) {
     let dir = pack.join("skill");
     let Ok(rd) = std::fs::read_dir(dir) else { return };
@@ -1524,7 +2243,7 @@ fn scan_skills(pack: &Path, out: &mut BTreeMap<u32, SkillEntry>) {
         if !item_dir.is_dir() {
             continue;
         }
-        let Some(xml) = read_xml_prefix(&item_dir.join("Skill.xml"), 4096) else { continue };
+        let Ok(xml) = std::fs::read_to_string(item_dir.join("Skill.xml")) else { continue };
         if extract_tag(&xml, "disableFlag") == Some("true") {
             continue;
         }
@@ -1560,6 +2279,7 @@ fn scan_skills(pack: &Path, out: &mut BTreeMap<u32, SkillEntry>) {
             })
             .unwrap_or_default();
         let crop_idx = (num_id != 0 && category_id > 0).then_some(category_id);
+        let rules = parse_skill_rules(&xml);
         out.insert(
             num_id,
             SkillEntry {
@@ -1571,6 +2291,7 @@ fn scan_skills(pack: &Path, out: &mut BTreeMap<u32, SkillEntry>) {
                 use_limit,
                 use_num,
                 detail_text,
+                rules,
             },
         );
     }
@@ -1593,7 +2314,15 @@ fn read_skill_sort_order(pack: &Path) -> Option<Vec<u32>> {
 }
 
 fn default_skill_catalog() -> Vec<SkillEntry> {
-    let mk = |id: &str, num_id: u32, name: &str, crop_idx: Option<i32>, ver: i32, lim: bool, num: u32, detail: &str| {
+    let mk = |id: &str,
+              num_id: u32,
+              name: &str,
+              crop_idx: Option<i32>,
+              ver: i32,
+              lim: bool,
+              num: u32,
+              detail: &str,
+              rules: SkillRules| {
         SkillEntry {
             id: id.into(),
             num_id,
@@ -1603,19 +2332,115 @@ fn default_skill_catalog() -> Vec<SkillEntry> {
             use_limit: lim,
             use_num: num,
             detail_text: detail.into(),
+            rules,
         }
     };
+    let boost = |pct: f64, dp: Option<SkillDeathPenaltyRule>| SkillRules {
+        gauge_assists: vec![SkillGaugeAssistRule {
+            scene: 0,
+            combo_num: 0,
+            judge_range: 1,
+            judge_tier: 3,
+            score_condition: None,
+            value_add_gauge: 0.0,
+            rate_add_percent: pct,
+        }],
+        death_penalty: dp,
+    };
+    let jc_bonus = |pts: f64, dp: Option<SkillDeathPenaltyRule>| SkillRules {
+        gauge_assists: vec![SkillGaugeAssistRule {
+            scene: 0,
+            combo_num: 0,
+            judge_range: 1,
+            judge_tier: 1,
+            score_condition: None,
+            value_add_gauge: pts,
+            rate_add_percent: 0.0,
+        }],
+        death_penalty: dp,
+    };
     vec![
-        mk("none", 0, "None", None, 0, false, 0, ""),
-        mk("boost", 104_000, "Boost", Some(3), 5, false, 0, "Gauge Boost +175%"),
-        mk("combo", 104_001, "Combo", Some(4), 5, false, 0, "Bonus per 100 Combo"),
-        mk("hard", 104_003, "Hard", Some(6), 5, true, 10, "Gauge Boost +230%$n10 MISS forced end"),
-        mk("brave", 104_005, "Brave", Some(16), 5, true, 150, "J-CRITICAL Bonus$n150 JUSTICE or below forced end"),
-        mk("absolute", 104_006, "Absolute", Some(9), 5, true, 50, "J-CRITICAL Bonus$n50 JUSTICE or below forced end"),
-        mk("catastrophy", 104_007, "Catastrophy", Some(10), 5, true, 10, "Gauge Boost +400%$n10 JUSTICE or below forced end"),
-        mk("unlimited", 100_010, "Unlimited", Some(11), 0, false, 0, "Gauge Boost +100%"),
-        mk("unlimited_hard", 100_011, "Unlimited (Hard)", Some(12), 0, true, 10, "Gauge Boost +150%$n10 MISS forced end"),
-        mk("campaign", 100_013, "Campaign", Some(14), 0, false, 0, "Rank Bonus at End"),
+        mk("none", 0, "None", None, 0, false, 0, "", SkillRules::default()),
+        mk("boost", 104_000, "Boost", Some(3), 5, false, 0, "Gauge Boost +175%", boost(175.0, None)),
+        mk(
+            "combo",
+            104_001,
+            "Combo",
+            Some(4),
+            5,
+            false,
+            0,
+            "Bonus per 100 Combo",
+            SkillRules {
+                gauge_assists: vec![SkillGaugeAssistRule {
+                    scene: 0,
+                    combo_num: 100,
+                    judge_range: 0,
+                    judge_tier: 0,
+                    score_condition: None,
+                    value_add_gauge: 3500.0,
+                    rate_add_percent: 0.0,
+                }],
+                death_penalty: None,
+            },
+        ),
+        mk(
+            "hard",
+            104_003,
+            "Hard",
+            Some(6),
+            5,
+            true,
+            10,
+            "Gauge Boost +230%$n10 MISS forced end",
+            boost(230.0, Some(SkillDeathPenaltyRule { min_bad_tier: 4, max_count: 10 })),
+        ),
+        mk(
+            "brave",
+            104_005,
+            "Brave",
+            Some(16),
+            5,
+            true,
+            150,
+            "J-CRITICAL Bonus$n150 JUSTICE or below forced end",
+            jc_bonus(32.5, Some(SkillDeathPenaltyRule { min_bad_tier: 2, max_count: 150 })),
+        ),
+        mk(
+            "absolute",
+            104_006,
+            "Absolute",
+            Some(9),
+            5,
+            true,
+            50,
+            "J-CRITICAL Bonus$n50 JUSTICE or below forced end",
+            jc_bonus(52.5, Some(SkillDeathPenaltyRule { min_bad_tier: 2, max_count: 50 })),
+        ),
+        mk(
+            "catastrophy",
+            104_007,
+            "Catastrophy",
+            Some(10),
+            5,
+            true,
+            10,
+            "Gauge Boost +400%$n10 JUSTICE or below forced end",
+            boost(400.0, Some(SkillDeathPenaltyRule { min_bad_tier: 2, max_count: 10 })),
+        ),
+        mk("unlimited", 100_010, "Unlimited", Some(11), 0, false, 0, "Gauge Boost +100%", boost(100.0, None)),
+        mk(
+            "unlimited_hard",
+            100_011,
+            "Unlimited (Hard)",
+            Some(12),
+            0,
+            true,
+            10,
+            "Gauge Boost +150%$n10 MISS forced end",
+            boost(150.0, Some(SkillDeathPenaltyRule { min_bad_tier: 4, max_count: 10 })),
+        ),
+        mk("campaign", 100_013, "Campaign", Some(14), 0, false, 0, "Rank Bonus at End", SkillRules::default()),
     ]
 }
 
@@ -1723,89 +2548,186 @@ mod tests {
                 let mut covered = [false; 3];
                 let mut bg = [1.0_f32, 0.85_f32, 0.20_f32];
                 let mut center_layers: Vec<(gpui::MeshBlend, [f32; 4], [f32; 4])> = Vec::new();
-                for draw in &mesh.draws {
-                    let start = draw.first as usize;
-                    let end = start + draw.count as usize;
-                    let mut draw_hit_center = false;
-                    for tri in mesh.vertices[start..end].as_chunks::<3>().0 {
-                        if tri.iter().all(|v| v.color[3] <= 0.01) {
-                            continue;
-                        }
-                        let mut p = [[0.0_f32; 2]; 3];
-                        let mut behind = false;
-                        for (i, v) in tri.iter().enumerate() {
-                            if v.pos[3] <= 1e-4 {
-                                behind = true;
-                                break;
+                let mut apply_center = |blend: gpui::MeshBlend,
+                                        vc: [f32; 4],
+                                        tex: Option<&Arc<gpui::MeshTexture>>,
+                                        u: f32,
+                                        v: f32| {
+                    let texel = tex
+                        .and_then(|t| t.load().into_iter().next())
+                        .map_or([1.0_f32; 4], |mip| {
+                            let w = mip.width.max(1) as usize;
+                            let h = mip.height.max(1) as usize;
+                            let ix = ((u.rem_euclid(1.0) * w as f32) as usize).min(w - 1);
+                            let iy = ((v.rem_euclid(1.0) * h as f32) as usize).min(h - 1);
+                            let off = (iy * w + ix) * 4;
+                            [
+                                f32::from(mip.rgba[off]) / 255.0,
+                                f32::from(mip.rgba[off + 1]) / 255.0,
+                                f32::from(mip.rgba[off + 2]) / 255.0,
+                                f32::from(mip.rgba[off + 3]) / 255.0,
+                            ]
+                        });
+                    let src = [
+                        (vc[0] * texel[0]).clamp(0.0, 1.0),
+                        (vc[1] * texel[1]).clamp(0.0, 1.0),
+                        (vc[2] * texel[2]).clamp(0.0, 1.0),
+                        (vc[3] * texel[3]).clamp(0.0, 1.0),
+                    ];
+                    match blend {
+                        gpui::MeshBlend::Alpha | gpui::MeshBlend::AlphaDepthTest | gpui::MeshBlend::AlphaDepthWrite => {
+                            for c in 0..3 {
+                                bg[c] = src[c] * src[3] + bg[c] * (1.0 - src[3]);
                             }
-                            p[i] = [v.pos[0] / v.pos[3], v.pos[1] / v.pos[3]];
                         }
-                        if behind {
-                            continue;
+                        gpui::MeshBlend::Multiply | gpui::MeshBlend::MultiplyDepthTest => {
+                            for c in 0..3 {
+                                bg[c] *= src[c];
+                            }
                         }
-                        let is_additive = matches!(draw.blend, gpui::MeshBlend::Additive | gpui::MeshBlend::AdditiveDepthTest);
-                        for (si, &(sx, sy)) in sample_pts.iter().enumerate() {
-                            if point_in_tri(sx, sy, p[0], p[1], p[2]) {
-                                if !is_additive {
-                                    covered[si] = true;
+                        gpui::MeshBlend::Additive | gpui::MeshBlend::AdditiveDepthTest => {
+                            for c in 0..3 {
+                                bg[c] = (bg[c] + src[c] * src[3]).min(1.0);
+                            }
+                        }
+                        gpui::MeshBlend::Subtract | gpui::MeshBlend::SubtractDepthTest => {
+                            for c in 0..3 {
+                                bg[c] = (bg[c] - src[c] * src[3]).max(0.0);
+                            }
+                        }
+                    }
+                    center_layers.push((blend, vc, texel));
+                };
+                let mul_mat4 = |m: &[[f32; 4]; 4], p: [f32; 4]| -> [f32; 4] {
+                    [
+                        m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2] + m[0][3] * p[3],
+                        m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2] + m[1][3] * p[3],
+                        m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2] + m[2][3] * p[3],
+                        m[3][0] * p[0] + m[3][1] * p[1] + m[3][2] * p[2] + m[3][3] * p[3],
+                    ]
+                };
+                let mut total_emitted_verts = mesh.vertices.len();
+                let mut has_white_svo = false;
+                for &cmd in &mesh.commands {
+                    match cmd {
+                        gpui::MeshCommand::Tri(idx) => {
+                            let draw = &mesh.draws[idx as usize];
+                            let start = draw.first as usize;
+                            let end = start + draw.count as usize;
+                            let mut draw_hit_center = false;
+                            for tri in mesh.vertices[start..end].as_chunks::<3>().0 {
+                                if tri.iter().all(|v| v.color[3] <= 0.01) {
+                                    continue;
                                 }
-                                if si == 0 && !draw_hit_center {
-                                    draw_hit_center = true;
-                                    // Sample texture at center UV of this triangle.
-                                    let u = (tri[0].uv[0] + tri[1].uv[0] + tri[2].uv[0]) / 3.0;
-                                    let v = (tri[0].uv[1] + tri[1].uv[1] + tri[2].uv[1]) / 3.0;
-                                    let texel = draw
-                                        .texture
-                                        .as_ref()
-                                        .and_then(|t| t.load().into_iter().next())
-                                        .map_or([1.0_f32; 4], |mip| {
-                                            let w = mip.width.max(1) as usize;
-                                            let h = mip.height.max(1) as usize;
-                                            let ix = ((u.rem_euclid(1.0) * w as f32) as usize).min(w - 1);
-                                            let iy = ((v.rem_euclid(1.0) * h as f32) as usize).min(h - 1);
-                                            let off = (iy * w + ix) * 4;
-                                            [
-                                                f32::from(mip.rgba[off]) / 255.0,
-                                                f32::from(mip.rgba[off + 1]) / 255.0,
-                                                f32::from(mip.rgba[off + 2]) / 255.0,
-                                                f32::from(mip.rgba[off + 3]) / 255.0,
-                                            ]
-                                        });
-                                    let vc = [
-                                        (tri[0].color[0] + tri[1].color[0] + tri[2].color[0]) / 3.0,
-                                        (tri[0].color[1] + tri[1].color[1] + tri[2].color[1]) / 3.0,
-                                        (tri[0].color[2] + tri[1].color[2] + tri[2].color[2]) / 3.0,
-                                        (tri[0].color[3] + tri[1].color[3] + tri[2].color[3]) / 3.0,
-                                    ];
-                                    let src = [
-                                        (vc[0] * texel[0]).clamp(0.0, 1.0),
-                                        (vc[1] * texel[1]).clamp(0.0, 1.0),
-                                        (vc[2] * texel[2]).clamp(0.0, 1.0),
-                                        (vc[3] * texel[3]).clamp(0.0, 1.0),
-                                    ];
-                                    match draw.blend {
-                                        gpui::MeshBlend::Alpha | gpui::MeshBlend::AlphaDepthTest | gpui::MeshBlend::AlphaDepthWrite => {
-                                            for c in 0..3 {
-                                                bg[c] = src[c] * src[3] + bg[c] * (1.0 - src[3]);
-                                            }
+                                let mut p = [[0.0_f32; 2]; 3];
+                                let mut behind = false;
+                                for (i, v) in tri.iter().enumerate() {
+                                    if v.pos[3] <= 1e-4 {
+                                        behind = true;
+                                        break;
+                                    }
+                                    p[i] = [v.pos[0] / v.pos[3], v.pos[1] / v.pos[3]];
+                                }
+                                if behind {
+                                    continue;
+                                }
+                                let is_additive = matches!(draw.blend, gpui::MeshBlend::Additive | gpui::MeshBlend::AdditiveDepthTest);
+                                for (si, &(sx, sy)) in sample_pts.iter().enumerate() {
+                                    if point_in_tri(sx, sy, p[0], p[1], p[2]) {
+                                        if !is_additive {
+                                            covered[si] = true;
                                         }
-                                        gpui::MeshBlend::Multiply | gpui::MeshBlend::MultiplyDepthTest => {
-                                            for c in 0..3 {
-                                                bg[c] *= src[c];
-                                            }
-                                        }
-                                        gpui::MeshBlend::Additive | gpui::MeshBlend::AdditiveDepthTest => {
-                                            for c in 0..3 {
-                                                bg[c] = (bg[c] + src[c] * src[3]).min(1.0);
-                                            }
-                                        }
-                                        gpui::MeshBlend::Subtract | gpui::MeshBlend::SubtractDepthTest => {
-                                            for c in 0..3 {
-                                                bg[c] = (bg[c] - src[c] * src[3]).max(0.0);
-                                            }
+                                        if si == 0 && !draw_hit_center {
+                                            draw_hit_center = true;
+                                            let u = (tri[0].uv[0] + tri[1].uv[0] + tri[2].uv[0]) / 3.0;
+                                            let v = (tri[0].uv[1] + tri[1].uv[1] + tri[2].uv[1]) / 3.0;
+                                            let vc = [
+                                                (tri[0].color[0] + tri[1].color[0] + tri[2].color[0]) / 3.0,
+                                                (tri[0].color[1] + tri[1].color[1] + tri[2].color[1]) / 3.0,
+                                                (tri[0].color[2] + tri[1].color[2] + tri[2].color[2]) / 3.0,
+                                                (tri[0].color[3] + tri[1].color[3] + tri[2].color[3]) / 3.0,
+                                            ];
+                                            apply_center(draw.blend, vc, draw.texture.as_ref(), u, v);
                                         }
                                     }
-                                    center_layers.push((draw.blend, vc, texel));
+                                }
+                            }
+                        }
+                        gpui::MeshCommand::Svo(idx) => {
+                            let sd = &mesh.svo_draws[idx as usize];
+                            let cam = &mesh.svo_cameras[sd.camera_idx as usize];
+                            let is_additive = matches!(sd.blend, gpui::MeshBlend::Additive | gpui::MeshBlend::AdditiveDepthTest);
+                            let z_clip_enabled = sd.alpha_clip_fog[2] > 0.5;
+                            let z_clip_min = sd.alpha_clip_fog[1];
+                            let z_clip_max = sd.edge_alpha_sb[2];
+                            let mut draw_hit_center = false;
+                            for tri_idx in sd.mesh.indices.as_chunks::<3>().0 {
+                                let verts = [
+                                    sd.mesh.vertices[tri_idx[0] as usize],
+                                    sd.mesh.vertices[tri_idx[1] as usize],
+                                    sd.mesh.vertices[tri_idx[2] as usize],
+                                ];
+                                let wps: [[f32; 4]; 3] = std::array::from_fn(|i| {
+                                    let v = verts[i];
+                                    mul_mat4(&sd.model, [v.pos[0], v.pos[1], v.pos[2], 1.0])
+                                });
+                                if z_clip_enabled
+                                    && ((wps[0][2] < z_clip_min && wps[1][2] < z_clip_min && wps[2][2] < z_clip_min)
+                                        || (wps[0][2] > z_clip_max && wps[1][2] > z_clip_max && wps[2][2] > z_clip_max))
+                                {
+                                    continue;
+                                }
+                                total_emitted_verts += 3;
+                                let cols: [[f32; 4]; 3] = std::array::from_fn(|i| {
+                                    let c = verts[i].color;
+                                    [
+                                        (c[0] * sd.diffuse_color[0] + sd.emissive_rim[0]).clamp(0.0, 1.0),
+                                        (c[1] * sd.diffuse_color[1] + sd.emissive_rim[1]).clamp(0.0, 1.0),
+                                        (c[2] * sd.diffuse_color[2] + sd.emissive_rim[2]).clamp(0.0, 1.0),
+                                        (c[3] * sd.diffuse_color[3]).clamp(0.0, 1.0),
+                                    ]
+                                });
+                                if cols.iter().any(|c| c[0] > 0.5 && c[1] > 0.5 && c[2] > 0.5 && c[3] > 0.01) {
+                                    has_white_svo = true;
+                                }
+                                if cols.iter().all(|c| c[3] <= 0.01) {
+                                    continue;
+                                }
+                                let mut p = [[0.0_f32; 2]; 3];
+                                let mut behind = false;
+                                for (i, &wp) in wps.iter().enumerate() {
+                                    let cp = mul_mat4(&cam.view_proj, wp);
+                                    if cp[3] <= 1e-4 {
+                                        behind = true;
+                                        break;
+                                    }
+                                    p[i] = [cp[0] / cp[3], cp[1] / cp[3]];
+                                }
+                                if behind {
+                                    continue;
+                                }
+                                for (si, &(sx, sy)) in sample_pts.iter().enumerate() {
+                                    if point_in_tri(sx, sy, p[0], p[1], p[2]) {
+                                        if !is_additive {
+                                            covered[si] = true;
+                                        }
+                                        if si == 0 && !draw_hit_center {
+                                            draw_hit_center = true;
+                                            let u = ((verts[0].uv0[0] + verts[1].uv0[0] + verts[2].uv0[0]) / 3.0)
+                                                * sd.uv0_xform[0]
+                                                + sd.uv0_xform[2];
+                                            let v = ((verts[0].uv0[1] + verts[1].uv0[1] + verts[2].uv0[1]) / 3.0)
+                                                * sd.uv0_xform[1]
+                                                + sd.uv0_xform[3];
+                                            let vc = [
+                                                (cols[0][0] + cols[1][0] + cols[2][0]) / 3.0,
+                                                (cols[0][1] + cols[1][1] + cols[2][1]) / 3.0,
+                                                (cols[0][2] + cols[1][2] + cols[2][2]) / 3.0,
+                                                (cols[0][3] + cols[1][3] + cols[2][3]) / 3.0,
+                                            ];
+                                            apply_center(sd.blend, vc, sd.tex_base.texture.as_ref(), u, v);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1826,25 +2748,24 @@ mod tests {
                 }
                 if !covered.iter().all(|&c| c) {
                     failures.push(format!(
-                        "{} (fc={fc}): highway interior uncovered by non-additive deck ({covered:?}, verts={})",
+                        "{} (fc={fc}): highway interior uncovered by non-additive deck ({covered:?}, verts={total_emitted_verts})",
                         entry.id,
-                        mesh.vertices.len()
                     ));
                 }
 
                 // `stage002101` (`monochro`) must remain dark black (init T300 * mot T300), never white.
                 if entry.id == "stage002101" {
-                    let has_white = mesh.vertices.iter().any(|v| v.color[0] > 0.5 && v.color[1] > 0.5 && v.color[2] > 0.5);
+                    let has_white = has_white_svo
+                        || mesh.vertices.iter().any(|v| v.color[0] > 0.5 && v.color[1] > 0.5 && v.color[2] > 0.5);
                     if has_white {
                         failures.push(format!("stage002101 (fc={fc}): unexpected white vertex (init T300 lost)"));
                     }
                 }
 
                 // `stage000012` (`common` 6-plane stacked SVO) must only emit the active plane + rails.
-                if entry.id == "stage000012" && mesh.vertices.len() > 60 {
+                if entry.id == "stage000012" && total_emitted_verts > 60 {
                     failures.push(format!(
-                        "stage000012 (fc={fc}): inactive stacked planes leaked (verts={})",
-                        mesh.vertices.len()
+                        "stage000012 (fc={fc}): inactive stacked planes leaked (verts={total_emitted_verts})",
                     ));
                 }
             }

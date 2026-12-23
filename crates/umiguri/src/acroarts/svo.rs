@@ -11,18 +11,6 @@ use crate::acroarts::yabx::{YabxDb, YabxValue};
 use crate::dds::WrapMode;
 use crate::raster::{BlendMode, GpuTexture, StageLightingModel, StageMaterial};
 
-/// One decoded vertex of an `.svo` mesh.
-#[derive(Debug, Clone, Copy)]
-pub struct SvoVertex {
-    pub pos: [f32; 3],
-    pub normal: [f32; 3],
-    pub uv: [f32; 2],
-    pub uv1: [f32; 2],
-    pub color: [f32; 4],
-    pub blend_weights: [f32; 4],
-    pub blend_indices: [u8; 4],
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SvoLayerBlend {
     None,
@@ -51,24 +39,37 @@ pub struct SvoMaterial {
     pub texture1_chunk_name: String,
     pub wrap1: (WrapMode, WrapMode),
     pub layer_blend: SvoLayerBlend,
+    pub layer_blend_fn: u8,
+    pub layer_blend_src: u8,
+    pub layer_blend_dst: u8,
     pub env_texture: Option<GpuTexture>,
     pub env_wrap: (WrapMode, WrapMode),
     pub specular_texture: Option<GpuTexture>,
     pub specular_wrap: (WrapMode, WrapMode),
+    pub specular_map_type: u8,
     pub incandescence_texture: Option<GpuTexture>,
     pub incandescence_wrap: (WrapMode, WrapMode),
+    pub incandescence_scale: f32,
     pub normal_texture: Option<GpuTexture>,
-    pub normal_cpu: Option<Arc<crate::dds::Texture>>,
     pub normal_wrap: (WrapMode, WrapMode),
+    pub normal_compressed: bool,
+    pub normal_scale: f32,
+    pub use_fresnel: bool,
+    pub fresnel_scale: f32,
+    pub fresnel_bias: f32,
+    pub fresnel_power: f32,
+    pub rim_light_rate: f32,
+    pub use_edge_alpha: bool,
+    pub edge_alpha_power: f32,
+    pub edge_alpha_bias: f32,
+    pub edge_alpha_scale: f32,
 }
 
-/// One draw batch (triangle list expanded from a `stevia::Batch` triangle strip).
+/// One draw batch (static GPU-resident mesh expanded from a `stevia::Batch`).
 #[derive(Debug, Clone)]
 pub struct SvoBatch {
     pub material_index: usize,
-    pub vertices: Vec<SvoVertex>,
-    /// Triangle indices (`indices.len() % 3 == 0`).
-    pub indices: Vec<u32>,
+    pub gpu_mesh: Arc<gpui::SvoMesh>,
     /// True when the source VBO carried skeletal blend weights/indices (`_semantics == 1`).
     pub is_skinned: bool,
 }
@@ -103,18 +104,31 @@ pub struct SvoModel {
     pub bone_node_indices: Vec<Option<usize>>,
     /// Dominant vertex color / diffuse tint useful for `nf_*.afb` rail extraction.
     pub first_vertex_color: Option<[f32; 4]>,
+    /// Bitmask of default `SvoPass` passes present (`bit 0` Opaque, `bit 1` Alpha, `bit 2` Additive)
+    /// when `blend_hint == 0` and `node_color[3] >= 0.98`.
+    pub pass_mask: u8,
+    /// Rest-pose mean vertex position in model-local space, used for back-to-front translucent sort.
+    pub bounds_centroid: [f32; 3],
+    /// Rest-pose per-axis vertex coordinate variance around [`Self::bounds_centroid`] (`mean((p - c)^2)`).
+    /// By the parallel-axis identity, `mean(|M*p - eye|^2) = |M*c - eye|^2 + |col0|^2*vx + |col1|^2*vy + |col2|^2*vz`,
+    /// which orders nested sky domes and foreground cutouts accurately in O(1) time.
+    pub bounds_var_xyz: [f32; 3],
 }
 
 impl SvoModel {
     pub fn predecode_textures(&self) {
         for mat in &self.materials {
-            if let Some(tex) = &mat.texture {
-                tex.predecode();
-            }
-            if let Some(tex) = &mat.texture1 {
-                tex.predecode();
-            }
-            if let Some(tex) = &mat.env_texture {
+            for tex in [
+                mat.texture.as_ref(),
+                mat.texture1.as_ref(),
+                mat.env_texture.as_ref(),
+                mat.specular_texture.as_ref(),
+                mat.incandescence_texture.as_ref(),
+                mat.normal_texture.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
                 tex.predecode();
             }
         }
@@ -170,9 +184,11 @@ impl SvoModel {
 
             let name = state.str_field("_name").to_owned();
             let lighting_str = state.str_field("_lighting");
-            let model = match lighting_str {
+            let mut model = match lighting_str {
                 "lambert" => StageLightingModel::Lambert,
                 "phong" => StageLightingModel::Phong,
+                "halfLambert" | "halflambert" => StageLightingModel::HalfLambert,
+                "twoSide" | "twoside" | "twoSided" | "twosided" => StageLightingModel::TwoSided,
                 _ => StageLightingModel::Constant,
             };
 
@@ -202,11 +218,23 @@ impl SvoModel {
             let mut emissive_scale = 1.0_f32;
             let mut specular = [0.0_f32; 3];
             let mut specular_scale = 1.0_f32;
+            let mut specular_map_type: u8 = 0;
             let mut shininess = 24.0_f32;
             let mut use_vertex_color = true;
             let mut layer_blend_fn: u32 = 0;
             let mut layer_blend_src: u32 = 2;
             let mut layer_blend_dst: u32 = 3;
+            let mut normal_compressed = false;
+            let mut normal_scale = 1.0_f32;
+            let mut use_fresnel = false;
+            let mut fresnel_scale = 1.0_f32;
+            let mut fresnel_bias = 0.0_f32;
+            let mut fresnel_power = 2.0_f32;
+            let mut rim_light_rate = 1.0_f32;
+            let mut use_edge_alpha = false;
+            let mut edge_alpha_power = 1.0_f32;
+            let mut edge_alpha_bias = 0.0_f32;
+            let mut edge_alpha_scale = 1.0_f32;
             let alpha_fill = fill_type == 2;
             let mut is_translucent = blend == BlendMode::Additive || transparent_double_side || alpha_fill;
 
@@ -304,6 +332,85 @@ impl SvoModel {
                     "tsLayerBlendFactorDst" if vtype == 1 => {
                         layer_blend_dst = val_obj.get("_valueS32").and_then(YabxValue::as_u32).unwrap_or(3);
                     }
+                    "tsShaderType" | "seaShaderType" if vtype == 1 => {
+                        if let Some(st) = val_obj.get("_valueS32").and_then(YabxValue::as_u32) {
+                            match st {
+                                3 => model = StageLightingModel::HalfLambert,
+                                4 => model = StageLightingModel::TwoSided,
+                                _ => {}
+                            }
+                        }
+                    }
+                    "tsNormalMapType" if vtype == 1 => {
+                        normal_compressed = val_obj.get("_valueS32").and_then(YabxValue::as_u32).unwrap_or(0) == 1;
+                    }
+                    "seaSpecularMapType" if vtype == 1 => {
+                        specular_map_type = val_obj.get("_valueS32").and_then(YabxValue::as_u32).unwrap_or(0).min(3) as u8;
+                    }
+                    "tsNormalMapScale" if vtype == 0 => {
+                        if let Some(s) = val_obj.get("_valueF32").and_then(YabxValue::as_f32)
+                            && s.is_finite()
+                        {
+                            normal_scale = s.clamp(-4.0, 4.0);
+                        }
+                    }
+                    "seaUseFresnel" if vtype == 1 => {
+                        use_fresnel = val_obj.get("_valueS32").and_then(YabxValue::as_u32).unwrap_or(0) != 0;
+                    }
+                    "tsFresnelScale" if vtype == 0 => {
+                        if let Some(s) = val_obj.get("_valueF32").and_then(YabxValue::as_f32)
+                            && s.is_finite()
+                        {
+                            fresnel_scale = s;
+                        }
+                    }
+                    "tsFresnelBias" if vtype == 0 => {
+                        if let Some(s) = val_obj.get("_valueF32").and_then(YabxValue::as_f32)
+                            && s.is_finite()
+                        {
+                            fresnel_bias = s;
+                        }
+                    }
+                    "tsFresnelPower" if vtype == 0 => {
+                        if let Some(s) = val_obj.get("_valueF32").and_then(YabxValue::as_f32)
+                            && s.is_finite()
+                            && s > 0.0
+                        {
+                            fresnel_power = s;
+                        }
+                    }
+                    "seaRimLightRate" if vtype == 0 => {
+                        if let Some(s) = val_obj.get("_valueF32").and_then(YabxValue::as_f32)
+                            && s.is_finite()
+                        {
+                            rim_light_rate = s.clamp(0.0, 4.0);
+                        }
+                    }
+                    "seaEdgeAlpha" if vtype == 1 => {
+                        use_edge_alpha = val_obj.get("_valueS32").and_then(YabxValue::as_u32).unwrap_or(0) != 0;
+                    }
+                    "seaEdgeAlphaPower" if vtype == 0 => {
+                        if let Some(s) = val_obj.get("_valueF32").and_then(YabxValue::as_f32)
+                            && s.is_finite()
+                            && s > 0.0
+                        {
+                            edge_alpha_power = s;
+                        }
+                    }
+                    "seaEdgeAlphaBias" if vtype == 0 => {
+                        if let Some(s) = val_obj.get("_valueF32").and_then(YabxValue::as_f32)
+                            && s.is_finite()
+                        {
+                            edge_alpha_bias = s;
+                        }
+                    }
+                    "seaEdgeAlphaScale" if vtype == 0 => {
+                        if let Some(s) = val_obj.get("_valueF32").and_then(YabxValue::as_f32)
+                            && s.is_finite()
+                        {
+                            edge_alpha_scale = s;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -329,7 +436,6 @@ impl SvoModel {
             let mut incandescence_texture = None;
             let mut incandescence_wrap = (WrapMode::Repeat, WrapMode::Repeat);
             let mut normal_texture = None;
-            let mut normal_cpu = None;
             let mut normal_wrap = (WrapMode::Repeat, WrapMode::Repeat);
 
             let tex_refs = state.refs_field("_texture");
@@ -380,9 +486,6 @@ impl SvoModel {
                 } else if matches!(ttype, "normal" | "bump") && normal_texture.is_none() {
                     normal_texture = tgpu;
                     normal_wrap = twrap;
-                    if let Some(dds_bytes) = dds_map.get(tchunk.as_str()) {
-                        normal_cpu = Some(Arc::new(crate::dds::Texture::from_dds_2d(dds_bytes)));
-                    }
                 }
             }
             if texture.is_none()
@@ -439,15 +542,30 @@ impl SvoModel {
                 texture1_chunk_name,
                 wrap1,
                 layer_blend,
+                layer_blend_fn: layer_blend_fn.min(255) as u8,
+                layer_blend_src: layer_blend_src.min(255) as u8,
+                layer_blend_dst: layer_blend_dst.min(255) as u8,
                 env_texture,
                 env_wrap,
                 specular_texture,
                 specular_wrap,
+                specular_map_type,
                 incandescence_texture,
                 incandescence_wrap,
+                incandescence_scale: emissive_scale,
                 normal_texture,
-                normal_cpu,
                 normal_wrap,
+                normal_compressed,
+                normal_scale,
+                use_fresnel,
+                fresnel_scale,
+                fresnel_bias,
+                fresnel_power,
+                rim_light_rate,
+                use_edge_alpha,
+                edge_alpha_power,
+                edge_alpha_bias,
+                edge_alpha_scale,
             });
         }
 
@@ -471,15 +589,30 @@ impl SvoModel {
                 texture1_chunk_name: String::new(),
                 wrap1: (WrapMode::Repeat, WrapMode::Repeat),
                 layer_blend: SvoLayerBlend::None,
+                layer_blend_fn: 0,
+                layer_blend_src: 2,
+                layer_blend_dst: 3,
                 env_texture: None,
                 env_wrap: (WrapMode::Repeat, WrapMode::Repeat),
                 specular_texture: None,
                 specular_wrap: (WrapMode::Repeat, WrapMode::Repeat),
+                specular_map_type: 0,
                 incandescence_texture: None,
                 incandescence_wrap: (WrapMode::Repeat, WrapMode::Repeat),
+                incandescence_scale: 1.0,
                 normal_texture: None,
-                normal_cpu: None,
                 normal_wrap: (WrapMode::Repeat, WrapMode::Repeat),
+                normal_compressed: false,
+                normal_scale: 1.0,
+                use_fresnel: false,
+                fresnel_scale: 1.0,
+                fresnel_bias: 0.0,
+                fresnel_power: 2.0,
+                rim_light_rate: 1.0,
+                use_edge_alpha: false,
+                edge_alpha_power: 1.0,
+                edge_alpha_bias: 0.0,
+                edge_alpha_scale: 1.0,
             });
         }
 
@@ -511,6 +644,7 @@ impl SvoModel {
 
             let mut pos_off: Option<usize> = None;
             let mut norm_attr: Option<(usize, u32)> = None;
+            let mut tan_attr: Option<(usize, u32)> = None;
             let mut uv_off: Option<usize> = None;
             let mut uv1_off: Option<usize> = None;
             let mut col_attr: Option<(usize, u32)> = None;
@@ -536,6 +670,7 @@ impl SvoModel {
                         (3, 0) => norm_attr = Some((cur_off, etype)),
                         (5, 0) => uv_off = Some(cur_off),
                         (5, 1) => uv1_off = Some(cur_off),
+                        (6, 0) => tan_attr = Some((cur_off, etype)),
                         (10, 0) => col_attr = Some((cur_off, etype)),
                         _ => {}
                     }
@@ -548,15 +683,23 @@ impl SvoModel {
             let idx_start = batch_obj.u32_field("_indexStart") as usize;
             let idx_num = batch_obj.u32_field("_indexNumber") as usize;
             let prim_type = batch_obj.u32_field("_primitiveType");
-            if (idx_start + idx_num) * 2 > ib_raw.len() || idx_num < 3 {
+            let ib_index_num = ib_obj.u32_field("_indexNumber") as usize;
+            let is_u32_idx = ib_obj.u32_field("_indexType") == 1
+                || (ib_index_num > 0 && ib_raw.len() == ib_index_num * 4);
+            let idx_stride = if is_u32_idx { 4 } else { 2 };
+            if (idx_start + idx_num) * idx_stride > ib_raw.len() || idx_num < 3 {
                 continue;
             }
 
             // Decode triangle indices (prim_type == 4 is TRIANGLE_STRIP, otherwise TRIANGLE_LIST).
             let mut tri_indices: Vec<u32> = Vec::with_capacity(idx_num * 3);
             let read_idx = |k: usize| -> u32 {
-                let o = (idx_start + k) * 2;
-                u32::from(u16::from_le_bytes([ib_raw[o], ib_raw[o + 1]]))
+                let o = (idx_start + k) * idx_stride;
+                if is_u32_idx {
+                    u32::from_le_bytes([ib_raw[o], ib_raw[o + 1], ib_raw[o + 2], ib_raw[o + 3]])
+                } else {
+                    u32::from(u16::from_le_bytes([ib_raw[o], ib_raw[o + 1]]))
+                }
             };
 
             if prim_type == 4 {
@@ -596,7 +739,7 @@ impl SvoModel {
 
             // Compact only referenced vertices so multi-batch shared VBOs don't duplicate 32k vertices.
             let mut remap: HashMap<u32, u32> = HashMap::new();
-            let mut vertices: Vec<SvoVertex> = Vec::new();
+            let mut vertices: Vec<gpui::SvoVertexGpu> = Vec::new();
             for idx in &mut tri_indices {
                 let old = *idx;
                 let new_idx = *remap.entry(old).or_insert_with(|| {
@@ -625,7 +768,37 @@ impl SvoModel {
                     } else {
                         [0.0, 1.0, 0.0]
                     };
-                    let uv = if let Some(uo) = uv_off {
+                    let tangent = if let Some((to, etype)) = tan_attr {
+                        if etype == 3 && base + to + 16 <= vb_raw.len() {
+                            let tw = read_f32(vb_raw, base + to + 12);
+                            [
+                                read_f32(vb_raw, base + to),
+                                read_f32(vb_raw, base + to + 4),
+                                read_f32(vb_raw, base + to + 8),
+                                if tw.abs() > 0.5 { tw.signum() } else { 1.0 },
+                            ]
+                        } else if etype == 2 && base + to + 12 <= vb_raw.len() {
+                            [
+                                read_f32(vb_raw, base + to),
+                                read_f32(vb_raw, base + to + 4),
+                                read_f32(vb_raw, base + to + 8),
+                                1.0,
+                            ]
+                        } else if base + to + 4 <= vb_raw.len() {
+                            let tw = if vb_raw[base + to + 3] >= 128 { 1.0 } else { -1.0 };
+                            [
+                                (f32::from(vb_raw[base + to]) / 255.0) * 2.0 - 1.0,
+                                (f32::from(vb_raw[base + to + 1]) / 255.0) * 2.0 - 1.0,
+                                (f32::from(vb_raw[base + to + 2]) / 255.0) * 2.0 - 1.0,
+                                tw,
+                            ]
+                        } else {
+                            [0.0; 4]
+                        }
+                    } else {
+                        [0.0; 4]
+                    };
+                    let uv0 = if let Some(uo) = uv_off {
                         if base + uo + 8 <= vb_raw.len() {
                             [read_f32(vb_raw, base + uo), read_f32(vb_raw, base + uo + 4)]
                         } else {
@@ -638,10 +811,10 @@ impl SvoModel {
                         if base + uo + 8 <= vb_raw.len() {
                             [read_f32(vb_raw, base + uo), read_f32(vb_raw, base + uo + 4)]
                         } else {
-                            uv
+                            uv0
                         }
                     } else {
-                        uv
+                        uv0
                     };
                     let color = if let Some((co, etype)) = col_attr {
                         if etype == 3 && base + co + 16 <= vb_raw.len() {
@@ -690,10 +863,11 @@ impl SvoModel {
                             blend_indices[3] = vb_raw[base + s1 + 3];
                         }
                     let id = vertices.len() as u32;
-                    vertices.push(SvoVertex {
+                    vertices.push(gpui::SvoVertexGpu {
                         pos,
                         normal,
-                        uv,
+                        tangent,
+                        uv0,
                         uv1,
                         color,
                         blend_weights,
@@ -707,8 +881,7 @@ impl SvoModel {
             let batch_idx = batches.len();
             batches.push(SvoBatch {
                 material_index: mat_idx,
-                vertices,
-                indices: tri_indices,
+                gpu_mesh: Arc::new(gpui::SvoMesh::new(vertices, tri_indices, is_skinned)),
                 is_skinned,
             });
             shape_to_batch.insert(shape.id, batch_idx);
@@ -784,6 +957,27 @@ impl SvoModel {
             });
         }
 
+        let mut pass_mask = 0u8;
+        for node in &nodes {
+            for &bi in &node.batches {
+                if let Some(batch) = batches.get(bi)
+                    && let Some(mat) = materials.get(batch.material_index)
+                {
+                    let is_trans = !mat.alpha_test
+                        && (mat.is_translucent || mat.blend != BlendMode::Alpha);
+                    if !is_trans {
+                        pass_mask |= 1 << 0;
+                    } else if matches!(mat.blend, BlendMode::Additive | BlendMode::Subtract) {
+                        pass_mask |= 1 << 2;
+                    } else {
+                        pass_mask |= 1 << 1;
+                    }
+                }
+            }
+        }
+
+        let (bounds_centroid, bounds_var_xyz) = compute_rest_bounds(&nodes, &batches);
+
         Some(Self {
             name: db.root_name,
             nodes,
@@ -791,8 +985,137 @@ impl SvoModel {
             batches,
             bone_node_indices,
             first_vertex_color,
+            pass_mask,
+            bounds_centroid,
+            bounds_var_xyz,
         })
     }
+}
+
+fn compute_rest_bounds(nodes: &[SvoNode], batches: &[SvoBatch]) -> ([f32; 3], [f32; 3]) {
+    fn resolve(
+        idx: usize,
+        nodes: &[SvoNode],
+        local: &[[[f32; 4]; 4]],
+        world: &mut [[[f32; 4]; 4]],
+        resolved: &mut [bool],
+        depth: usize,
+    ) {
+        if resolved[idx] || depth > 64 {
+            return;
+        }
+        resolved[idx] = true;
+        if let Some(p) = nodes[idx].parent
+            && p < nodes.len()
+        {
+            resolve(p, nodes, local, world, resolved, depth + 1);
+            let a = world[p];
+            let b = local[idx];
+            let mut out = [[0.0_f32; 4]; 4];
+            for r in 0..4 {
+                for c in 0..4 {
+                    out[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c] + a[r][3] * b[3][c];
+                }
+            }
+            world[idx] = out;
+        } else {
+            world[idx] = local[idx];
+        }
+    }
+
+    let n = nodes.len();
+    let mut local_mats = vec![
+        [
+            [1.0_f32, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        n
+    ];
+    for (i, node) in nodes.iter().enumerate() {
+        let [tx, ty, tz] = node.translation;
+        let [sx, sy, sz] = node.scale;
+        let rot = if let Some([qx, qy, qz, qw]) = node.quaternion {
+            let xx = qx * qx;
+            let yy = qy * qy;
+            let zz = qz * qz;
+            let xy = qx * qy;
+            let xz = qx * qz;
+            let yz = qy * qz;
+            let wx = qw * qx;
+            let wy = qw * qy;
+            let wz = qw * qz;
+            [
+                [1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy)],
+                [2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx)],
+                [2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy)],
+            ]
+        } else {
+            let (sxr, cxr) = node.rotation[0].sin_cos();
+            let (syr, cyr) = node.rotation[1].sin_cos();
+            let (szr, czr) = node.rotation[2].sin_cos();
+            [
+                [cyr * czr, sxr * syr * czr - cxr * szr, cxr * syr * czr + sxr * szr],
+                [cyr * szr, sxr * syr * szr + cxr * czr, cxr * syr * szr - sxr * czr],
+                [-syr, sxr * cyr, cxr * cyr],
+            ]
+        };
+        local_mats[i] = [
+            [rot[0][0] * sx, rot[0][1] * sy, rot[0][2] * sz, tx],
+            [rot[1][0] * sx, rot[1][1] * sy, rot[1][2] * sz, ty],
+            [rot[2][0] * sx, rot[2][1] * sy, rot[2][2] * sz, tz],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+    }
+
+    let mut world_mats = local_mats.clone();
+    let mut resolved = vec![false; n];
+    for i in 0..n {
+        resolve(i, nodes, &local_mats, &mut world_mats, &mut resolved, 0);
+    }
+
+    let mut sum = [0.0_f64; 3];
+    let mut sum2 = [0.0_f64; 3];
+    let mut count = 0_u64;
+    for (ni, node) in nodes.iter().enumerate() {
+        let m = world_mats[ni];
+        for &bi in &node.batches {
+            let Some(batch) = batches.get(bi) else { continue };
+            for v in &batch.gpu_mesh.vertices {
+                let p = if batch.is_skinned {
+                    v.pos
+                } else {
+                    [
+                        m[0][0] * v.pos[0] + m[0][1] * v.pos[1] + m[0][2] * v.pos[2] + m[0][3],
+                        m[1][0] * v.pos[0] + m[1][1] * v.pos[1] + m[1][2] * v.pos[2] + m[1][3],
+                        m[2][0] * v.pos[0] + m[2][1] * v.pos[1] + m[2][2] * v.pos[2] + m[2][3],
+                    ]
+                };
+                if p.iter().all(|x| x.is_finite()) {
+                    for k in 0..3 {
+                        let d = f64::from(p[k]);
+                        sum[k] += d;
+                        sum2[k] += d * d;
+                    }
+                    count += 1;
+                }
+            }
+        }
+    }
+    if count == 0 {
+        return ([0.0; 3], [0.0; 3]);
+    }
+    let inv = 1.0 / (count as f64);
+    let mut centroid = [0.0_f32; 3];
+    let mut var_xyz = [0.0_f32; 3];
+    for k in 0..3 {
+        let mean = sum[k] * inv;
+        let var = (sum2[k] * inv - mean * mean).max(0.0);
+        centroid[k] = mean as f32;
+        var_xyz[k] = var as f32;
+    }
+    (centroid, var_xyz)
 }
 
 fn decode_mat3x4_bytes(val: &YabxValue) -> Option<[[f32; 4]; 4]> {

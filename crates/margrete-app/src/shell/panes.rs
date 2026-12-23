@@ -320,8 +320,10 @@ impl UmiguriPane {
         if held && !settings_changed && self.compiled_version.is_some() {
             return;
         }
+        let prev_bgm_end = self.engine.bgm_end_secs;
         self.compiled = umiguri::CompiledChart::compile(chart, mirror, fixed_judgment);
         self.engine = umiguri::GameEngine::new(&self.compiled);
+        self.engine.set_bgm_end(prev_bgm_end);
         self.engine.seek(&self.compiled, time_secs);
         self.cache.last_frame_key = 0;
         self.compiled_version = Some(chart_version);
@@ -1462,6 +1464,9 @@ impl Shell {
 
     /// Resets and seeks the embedded UMIGURI engine to `time_secs`.
     pub(super) fn sync_umiguri_seek(&mut self, time_secs: f64) {
+        if let Some(engine) = &mut self.engine {
+            engine.stop_result_bgm();
+        }
         let version = self.chart_version();
         let mut pane = self.panes.umiguri.borrow_mut();
         pane.ensure_compiled(
@@ -1479,6 +1484,14 @@ impl Shell {
     /// Advances the embedded UMIGURI gameplay engine by one playback frame.
     pub(super) fn step_umiguri(&mut self, time_secs: f64, dt: f64) -> Vec<umiguri::SoundEvent> {
         let version = self.chart_version();
+        let diff_idx = match self.chart.meta.difficulty {
+            margrete_model::Difficulty::Basic => 0,
+            margrete_model::Difficulty::Advanced => 1,
+            margrete_model::Difficulty::Expert => 2,
+            margrete_model::Difficulty::Master => 3,
+            margrete_model::Difficulty::Ultima => 4,
+            margrete_model::Difficulty::WorldsEnd => 5,
+        };
         let mut pane = self.panes.umiguri.borrow_mut();
         pane.ensure_compiled(
             &self.chart,
@@ -1490,7 +1503,47 @@ impl Shell {
         );
         pane.input.step_frame();
         let pane_ref = &mut *pane;
-        pane_ref.engine.update(&pane_ref.compiled, time_secs, dt, &pane_ref.input, &self.settings.umiguri, true)
+        pane_ref.engine.chart_difficulty = diff_idx;
+        let was_result_ready = pane_ref.engine.result_ready_age.is_some();
+        let events =
+            pane_ref.engine.update(&pane_ref.compiled, time_secs, dt, &pane_ref.input, &self.settings.umiguri, true);
+        if !was_result_ready
+            && pane_ref.engine.result_ready_age.is_some()
+            && self.settings.umiguri.skin_mode == umiguri::SkinMode::ChunithmData
+        {
+            let title = if self.chart.meta.title.is_empty() { "Untitled" } else { self.chart.meta.title.as_str() };
+            let level = &self.chart.meta.play_level;
+            let key = umiguri::profile::ChunithmProfile::chart_key(title, diff_idx, level);
+            let pack = umiguri::chunithm_fs::get_or_load_pack(&self.settings.umiguri.chunithm_data_dir);
+            let cc = pack
+                .as_deref()
+                .and_then(|p| {
+                    p.catalog
+                        .music
+                        .iter()
+                        .find(|m| m.title.eq_ignore_ascii_case(title))
+                        .and_then(|m| m.fumens.iter().find(|f| f.difficulty == self.chart.meta.difficulty))
+                        .map(|f| f.chart_constant)
+                })
+                .unwrap_or_else(|| umiguri::profile::ChunithmProfile::estimate_chart_constant(level));
+            let s = pane_ref.engine.summary;
+            let cleared = pane_ref.engine.is_cleared();
+            let fallback_rating = f32::from(self.settings.umiguri.player_rating_x100) / 100.0;
+            if let Ok(mut prof) = umiguri::profile::global_profile().lock() {
+                let _ = prof.record_play(
+                    pack.as_deref().map(|p| p.db.as_ref()),
+                    &key,
+                    cc,
+                    s.score,
+                    cleared,
+                    s.is_full_combo(),
+                    s.is_all_justice(),
+                    s.is_all_justice() && s.justice == 0,
+                    fallback_rating,
+                );
+            }
+        }
+        events
     }
 
     /// Routes a key-down event to the embedded UMIGURI pane when it is open, focused, and in manual play mode.
@@ -1511,7 +1564,7 @@ impl Shell {
             pane.input.clear();
             return true;
         }
-        if keystroke.key == "space" {
+        if keystroke.key == "space" || self.paused_playback.is_some() {
             return false;
         }
         let key_str = keystroke.key_char.as_deref().unwrap_or(keystroke.key.as_str());
@@ -1533,6 +1586,7 @@ impl Shell {
     fn render_umiguri_parts(&self, cx: &mut Context<Self>) -> (Div, Div) {
         let time_secs = self.playback_seconds();
         let playing = self.playing();
+        let paused_frozen = !playing && self.paused_playback.is_some();
         let version = self.chart_version();
         let reload = if self.any_drag_active() {
             Reload::Hold
@@ -1554,7 +1608,7 @@ impl Shell {
             // Always throttled: an unthrottled check stats the jacket on disk every frame.
             pane.sync_jacket(self.path.as_deref(), &self.chart.meta.jacket, true);
             pane.cache.freeze_size = self.panes.dragging_layout();
-            if !playing {
+            if !playing && !paused_frozen {
                 pane.sync_paused_time(time_secs);
             }
         }
@@ -1686,6 +1740,7 @@ impl Shell {
                     .selected(u.mirror)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.settings.umiguri.mirror = !this.settings.umiguri.mirror;
+                        this.discard_paused_playback();
                         let secs = this.playback_seconds();
                         this.sync_umiguri_seek(secs);
                         cx.notify();
@@ -1699,6 +1754,7 @@ impl Shell {
                     .icon(IconName::RotateCw)
                     .tooltip(i18n::ui("Restart from the cursor", "カーソル位置からやり直す"))
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.discard_paused_playback();
                         let secs = this.playback_seconds();
                         this.sync_umiguri_seek(secs);
                         cx.notify();
@@ -1728,7 +1784,7 @@ impl Shell {
             let pane = self.panes.umiguri.borrow();
             let s = pane.engine.summary;
             if self.settings.umiguri.skin_mode == umiguri::SkinMode::ChunithmData {
-                return (s.total_notes > 0 && s.judged >= s.total_notes && pane.engine.song_finish_age.is_some_and(|a| a >= 2.5)).then(|| {
+                return pane.engine.result_ready_age.is_some().then(|| {
                     div()
                         .absolute()
                         .bottom(px(16.0))

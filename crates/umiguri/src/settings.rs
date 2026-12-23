@@ -563,6 +563,21 @@ impl SkinMode {
     }
 }
 
+/// Playable CHUNITHM Tap SE instrument labels (`Options_Tap_Inst`, A..=J) matching
+/// `PlayOptionJudgeSeTapTableRecord.bin` and `chu.acf` `SelectorTable`.
+pub const TAP_SE_LABELS: [&str; 10] = [
+    "A (Default)",
+    "B (Clap)",
+    "C (Pop)",
+    "D (Woodblock)",
+    "E (Bell)",
+    "F (Kick)",
+    "G (Slap)",
+    "H (Taiko)",
+    "I (maimai)",
+    "J (Ongeki)",
+];
+
 /// Complete UMIGURI in-game settings persisted by the chart editor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UmiguriSettings {
@@ -594,6 +609,10 @@ pub struct UmiguriSettings {
     pub vol_air: u8,
     /// Flick SE volume (`volFlick`, `0..=10`).
     pub vol_flick: u8,
+    /// Skill activation SE volume (`PlayOptionSkillSoundTableRecord`, `0..=10`).
+    pub vol_skill: u8,
+    /// CHUNITHM Tap SE instrument selector (`PlayOptionJudgeSeTapTableRecord`, `0..=9` = A..=J).
+    pub tap_se_kind: u8,
     /// Judgment alert SE condition (`jTimingSeCond`).
     pub judge_se_cond: JudgeSeCond,
     /// Judgment popup position (`judgeAnsPos`).
@@ -640,6 +659,10 @@ pub struct UmiguriSettings {
     pub player_level: u16,
     /// Player rating in hundredths (`989` = `9.89`, `1650` = `16.50`).
     pub player_rating_x100: u16,
+    /// Player Over Power value in hundredths (`1234567` = `12345.67`).
+    pub player_overpower_x100: u32,
+    /// Player Over Power percentage in hundredths (`8550` = `85.50%`, `0..=10000`).
+    pub player_overpower_pct_x100: u16,
     /// Enable authentic AcroArts gameplay hit/hold VFX (`CHU_EF_*.afb`).
     pub acro_vfx_enabled: bool,
     /// Show the CHUNITHM Penguin Avatar layer (`L_Playing_Avatar`) in the gameplay HUD.
@@ -650,6 +673,27 @@ pub struct UmiguriSettings {
     pub skip_entry_anim: bool,
     /// Target playback frame rate (`60 FPS` legacy cabinet or `120 FPS` NEW+ cabinet).
     pub chunithm_fps: ChunithmFps,
+    /// Official CHUNITHM Field Wall skin ID (`ddsFieldWall0001..0003`, empty = default wall).
+    pub field_wall_id: String,
+    /// ExTAP Effect OFF option: uses `ntt_extap_noeff_{01..16}.svo` and suppresses ExTAP bursts.
+    pub extap_effect_off: bool,
+    /// Compact on-field counter option: uses `chu_count_{combo,score,border}_s.afb`.
+    pub small_field_counter: bool,
+    /// Enable BGA movie playback (`A000/movie/*.enc`) behind the highway when available.
+    pub bga_movie_enabled: bool,
+    /// CHUNITHM Gauge set ID (`31` = 2-block clear, `32` = standard 3-block, `34` = 4-block/12-max).
+    pub gauge_set_id: u32,
+    /// 7-slot CHUNITHM Penguin Avatar accessory IDs (`""` = official default `01{cat}00001`).
+    /// Order: `[Wear, Head, Face, Skin, Item, Front, Back]` (categories 1..=7).
+    pub avatar_wear_id: String,
+    pub avatar_head_id: String,
+    pub avatar_face_id: String,
+    pub avatar_skin_id: String,
+    pub avatar_item_id: String,
+    pub avatar_front_id: String,
+    pub avatar_back_id: String,
+    /// Active result screen page (`0` = Score & Rank, `1` = Note-Type Detail, `2` = Map/Bonus `Result_02`).
+    pub result_page: u8,
 }
 
 impl Default for UmiguriSettings {
@@ -669,6 +713,8 @@ impl Default for UmiguriSettings {
             vol_slide: 5,
             vol_air: 5,
             vol_flick: 5,
+            vol_skill: 5,
+            tap_se_kind: 0,
             judge_se_cond: JudgeSeCond::Off,
             judge_pos: JudgePos::Bottom,
             judge_jc_details: JudgeDetail::Standard,
@@ -692,16 +738,56 @@ impl Default for UmiguriSettings {
             player_name: "Polaris".to_owned(),
             player_level: 71,
             player_rating_x100: 989,
+            player_overpower_x100: 0,
+            player_overpower_pct_x100: 0,
             acro_vfx_enabled: true,
             show_avatar: true,
             show_result_overlay: true,
             skip_entry_anim: false,
             chunithm_fps: ChunithmFps::Fps120,
+            field_wall_id: "ddsFieldWall0001".to_owned(),
+            extap_effect_off: false,
+            small_field_counter: false,
+            bga_movie_enabled: true,
+            gauge_set_id: 32,
+            avatar_wear_id: String::new(),
+            avatar_head_id: String::new(),
+            avatar_face_id: String::new(),
+            avatar_skin_id: String::new(),
+            avatar_item_id: String::new(),
+            avatar_front_id: String::new(),
+            avatar_back_id: String::new(),
+            result_page: 0,
         }
     }
 }
 
 impl UmiguriSettings {
+    /// Human-readable label for the selected CHUNITHM Tap SE instrument (`A (Default)`..`J (Ongeki)`).
+    #[must_use]
+    pub const fn tap_se_label(&self) -> &'static str {
+        let idx = if (self.tap_se_kind as usize) < TAP_SE_LABELS.len() {
+            self.tap_se_kind as usize
+        } else {
+            0
+        };
+        TAP_SE_LABELS[idx]
+    }
+
+    /// Returns the 7 configured avatar accessory IDs ordered by category `1..=7`
+    /// (`[Wear, Head, Face, Skin, Item, Front, Back]`).
+    #[must_use]
+    pub fn avatar_accessory_ids(&self) -> [&str; 7] {
+        [
+            self.avatar_wear_id.as_str(),
+            self.avatar_head_id.as_str(),
+            self.avatar_face_id.as_str(),
+            self.avatar_skin_id.as_str(),
+            self.avatar_item_id.as_str(),
+            self.avatar_front_id.as_str(),
+            self.avatar_back_id.as_str(),
+        ]
+    }
     /// Effective scroll speed `T1` (`1.00..=20.00`).
     #[must_use]
     pub fn scroll_speed_f64(&self) -> f64 {
@@ -854,6 +940,8 @@ impl UmiguriSettings {
         let _ = writeln!(out, "VolSlide={}", self.vol_slide);
         let _ = writeln!(out, "VolAir={}", self.vol_air);
         let _ = writeln!(out, "VolFlick={}", self.vol_flick);
+        let _ = writeln!(out, "VolSkill={}", self.vol_skill);
+        let _ = writeln!(out, "TapSeKind={}", self.tap_se_kind);
         let _ = writeln!(out, "JudgeSeCond={}", self.judge_se_cond as i32);
         let _ = writeln!(out, "JudgePos={}", self.judge_pos as i32);
         let _ = writeln!(out, "JudgeJcDetails={}", self.judge_jc_details as i32);
@@ -877,11 +965,26 @@ impl UmiguriSettings {
         let _ = writeln!(out, "PlayerName={}", self.player_name);
         let _ = writeln!(out, "PlayerLevel={}", self.player_level);
         let _ = writeln!(out, "PlayerRatingX100={}", self.player_rating_x100);
+        let _ = writeln!(out, "PlayerOverPowerX100={}", self.player_overpower_x100);
+        let _ = writeln!(out, "PlayerOverPowerPctX100={}", self.player_overpower_pct_x100);
         let _ = writeln!(out, "AcroVfxEnabled={}", i32::from(self.acro_vfx_enabled));
         let _ = writeln!(out, "ShowAvatar={}", i32::from(self.show_avatar));
         let _ = writeln!(out, "ShowResultOverlay={}", i32::from(self.show_result_overlay));
         let _ = writeln!(out, "SkipEntryAnim={}", i32::from(self.skip_entry_anim));
         let _ = writeln!(out, "ChunithmFps={}", self.chunithm_fps.as_u32());
+        let _ = writeln!(out, "FieldWallId={}", self.field_wall_id);
+        let _ = writeln!(out, "ExTapEffectOff={}", i32::from(self.extap_effect_off));
+        let _ = writeln!(out, "SmallFieldCounter={}", i32::from(self.small_field_counter));
+        let _ = writeln!(out, "BgaMovieEnabled={}", i32::from(self.bga_movie_enabled));
+        let _ = writeln!(out, "GaugeSetId={}", self.gauge_set_id);
+        let _ = writeln!(out, "AvatarWearId={}", self.avatar_wear_id);
+        let _ = writeln!(out, "AvatarHeadId={}", self.avatar_head_id);
+        let _ = writeln!(out, "AvatarFaceId={}", self.avatar_face_id);
+        let _ = writeln!(out, "AvatarSkinId={}", self.avatar_skin_id);
+        let _ = writeln!(out, "AvatarItemId={}", self.avatar_item_id);
+        let _ = writeln!(out, "AvatarFrontId={}", self.avatar_front_id);
+        let _ = writeln!(out, "AvatarBackId={}", self.avatar_back_id);
+        let _ = writeln!(out, "ResultPage={}", self.result_page);
         out
     }
 
@@ -926,6 +1029,8 @@ impl UmiguriSettings {
             vol_slide: vol("VolSlide", defaults.vol_slide),
             vol_air: vol("VolAir", defaults.vol_air),
             vol_flick: vol("VolFlick", defaults.vol_flick),
+            vol_skill: vol("VolSkill", defaults.vol_skill),
+            tap_se_kind: int("TapSeKind", i32::from(defaults.tap_se_kind)).clamp(0, 9) as u8,
             judge_se_cond: JudgeSeCond::from_code(int("JudgeSeCond", defaults.judge_se_cond as i32)),
             judge_pos: JudgePos::from_code(int("JudgePos", defaults.judge_pos as i32)),
             judge_jc_details: JudgeDetail::from_code(int("JudgeJcDetails", defaults.judge_jc_details as i32)),
@@ -953,11 +1058,30 @@ impl UmiguriSettings {
             player_name: str_or("PlayerName", &defaults.player_name),
             player_level: int("PlayerLevel", i32::from(defaults.player_level)).clamp(1, 999) as u16,
             player_rating_x100: int("PlayerRatingX100", i32::from(defaults.player_rating_x100)).clamp(0, 2500) as u16,
+            player_overpower_x100: get("PlayerOverPowerX100")
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(defaults.player_overpower_x100)
+                .min(99_999_999),
+            player_overpower_pct_x100: int("PlayerOverPowerPctX100", i32::from(defaults.player_overpower_pct_x100))
+                .clamp(0, 10_000) as u16,
             acro_vfx_enabled: flag("AcroVfxEnabled", defaults.acro_vfx_enabled),
             show_avatar: flag("ShowAvatar", defaults.show_avatar),
             show_result_overlay: flag("ShowResultOverlay", defaults.show_result_overlay),
             skip_entry_anim: flag("SkipEntryAnim", defaults.skip_entry_anim),
             chunithm_fps: ChunithmFps::from_code(int("ChunithmFps", defaults.chunithm_fps as i32)),
+            field_wall_id: str_or("FieldWallId", &defaults.field_wall_id),
+            extap_effect_off: flag("ExTapEffectOff", defaults.extap_effect_off),
+            small_field_counter: flag("SmallFieldCounter", defaults.small_field_counter),
+            bga_movie_enabled: flag("BgaMovieEnabled", defaults.bga_movie_enabled),
+            gauge_set_id: int("GaugeSetId", defaults.gauge_set_id as i32).max(0) as u32,
+            avatar_wear_id: get("AvatarWearId").map_or("", str::trim).to_owned(),
+            avatar_head_id: get("AvatarHeadId").map_or("", str::trim).to_owned(),
+            avatar_face_id: get("AvatarFaceId").map_or("", str::trim).to_owned(),
+            avatar_skin_id: get("AvatarSkinId").map_or("", str::trim).to_owned(),
+            avatar_item_id: get("AvatarItemId").map_or("", str::trim).to_owned(),
+            avatar_front_id: get("AvatarFrontId").map_or("", str::trim).to_owned(),
+            avatar_back_id: get("AvatarBackId").map_or("", str::trim).to_owned(),
+            result_page: int("ResultPage", i32::from(defaults.result_page)).clamp(0, 2) as u8,
         }
     }
 }
@@ -1008,6 +1132,8 @@ mod tests {
             vol_slide: 6,
             vol_air: 4,
             vol_flick: 3,
+            vol_skill: 7,
+            tap_se_kind: 8,
             judge_se_cond: JudgeSeCond::BelowAttack,
             judge_pos: JudgePos::Top,
             judge_jc_details: JudgeDetail::AllDetails,
@@ -1031,11 +1157,26 @@ mod tests {
             player_name: "Alice".to_owned(),
             player_level: 99,
             player_rating_x100: 1650,
+            player_overpower_x100: 123_456,
+            player_overpower_pct_x100: 8750,
             acro_vfx_enabled: false,
             show_avatar: false,
             show_result_overlay: false,
             skip_entry_anim: true,
             chunithm_fps: ChunithmFps::Fps60,
+            field_wall_id: "ddsFieldWall0002".to_owned(),
+            extap_effect_off: true,
+            small_field_counter: true,
+            bga_movie_enabled: false,
+            gauge_set_id: 34,
+            avatar_wear_id: "avatarAccessory02100001".to_owned(),
+            avatar_head_id: "avatarAccessory02200001".to_owned(),
+            avatar_face_id: "avatarAccessory02300001".to_owned(),
+            avatar_skin_id: "avatarAccessory02400001".to_owned(),
+            avatar_item_id: "avatarAccessory02500001".to_owned(),
+            avatar_front_id: "avatarAccessory02600001".to_owned(),
+            avatar_back_id: "avatarAccessory02700001".to_owned(),
+            result_page: 2,
         };
         let ini = orig.to_ini_section();
         let parsed = UmiguriSettings::parse_from(|key| {

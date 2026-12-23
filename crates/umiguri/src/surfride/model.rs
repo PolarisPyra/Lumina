@@ -26,6 +26,28 @@ pub struct SrdFont {
     pub size_px: u16,
 }
 
+impl SrdFont {
+    /// Extracts the nominal point/pixel size of this SurfRide font definition.
+    ///
+    /// CHUNITHM `.srd` `FONT` chunks store `size_px = 0` and encode the font size in the
+    /// asset name (e.g. `RFO_SEGAKAKUGOTHIC_DB_24pt.rfz` -> `24.0`).
+    #[must_use]
+    pub fn point_size(&self) -> Option<f32> {
+        if let Some(pt_pos) = self.name.rfind("pt") {
+            let prefix = &self.name[..pt_pos];
+            let digits_start = prefix
+                .rfind(|c: char| !c.is_ascii_digit())
+                .map_or(0, |i| i + 1);
+            if let Ok(v) = prefix[digits_start..].parse::<f32>()
+                && v > 0.0
+            {
+                return Some(v);
+            }
+        }
+        (self.size_px > 0).then_some(f32::from(self.size_px))
+    }
+}
+
 /// One 3D camera (`CAM `) attached to a SurfRide scene (`SCN `).
 #[derive(Debug, Clone, Copy)]
 pub struct SrdCamera {
@@ -89,6 +111,7 @@ pub struct SrdFontParam {
     pub outline_color: [f32; 4],
     pub italic: bool,
     pub bold: bool,
+    pub no_wrap_put_mode: u8,
     pub scroll_speed: f32,
     pub scroll_wait: f32,
 }
@@ -108,8 +131,9 @@ impl Default for SrdFontParam {
             outline_color: [0.0, 0.0, 0.0, 1.0],
             italic: false,
             bold: false,
+            no_wrap_put_mode: 0,
             scroll_speed: 40.0,
-            scroll_wait: 2.0,
+            scroll_wait: 1.0,
         }
     }
 }
@@ -194,6 +218,8 @@ impl SrdLayer {
 pub struct SrdCast {
     pub name: String,
     pub node_flags: u32,
+    /// Optional parent `CSLI` slice cell index (`NODE` tag 50; `-1` when unattached).
+    pub attach_slice_idx: i32,
     pub first_child: i32,
     pub next_sibling: i32,
     pub transform: SrdTransform,
@@ -214,23 +240,54 @@ impl SrdCast {
         self.node_flags == 0 || (self.node_flags & 0x100) != 0
     }
 
-    /// Returns whether this cast inherits its parent's material color (`NODE` flag `0x100`).
+    /// Returns whether this cast inherits its parent's material color (`NODE` flag `0x200`).
+    /// Verified in `chusanApp.exe` (`SrLayer::CombineMatrix:0xacf664`).
     /// Synthetic casts with `node_flags == 0` default to inheriting.
     #[must_use]
     pub const fn inherits_material_color(&self) -> bool {
-        (self.node_flags & 0x700) == 0 || (self.node_flags & 0x100) != 0
+        self.node_flags == 0 || (self.node_flags & 0x200) != 0
     }
 
-    /// Returns whether this cast inherits its parent's illumination color (`NODE` flag `0x200`).
+    /// Returns whether this cast inherits its parent's illumination color (`NODE` flag `0x80000`).
+    /// Verified in `chusanApp.exe` (`SrLayer::CombineMatrix:0xacf697`).
     #[must_use]
     pub const fn inherits_illum_color(&self) -> bool {
-        (self.node_flags & 0x700) == 0 || (self.node_flags & 0x200) != 0
+        self.node_flags == 0 || (self.node_flags & 0x80000) != 0
     }
 
     /// Returns whether this cast inherits its parent's visibility (`NODE` flag `0x400`).
+    /// Verified in `chusanApp.exe` (`SrLayer::CombineMatrix:0xacf707`).
     #[must_use]
     pub const fn inherits_display(&self) -> bool {
-        (self.node_flags & 0x700) == 0 || (self.node_flags & 0x400) != 0
+        self.node_flags == 0 || (self.node_flags & 0x400) != 0
+    }
+
+    /// Returns whether this cast inherits its parent's primary crop index (`NODE` flag `0x100000`).
+    /// Verified in `chusanApp.exe` (`SrLayer::CombineMatrix:0xacf6c9`).
+    #[must_use]
+    pub const fn inherits_crop0(&self) -> bool {
+        (self.node_flags & 0x100000) != 0
+    }
+
+    /// Returns whether this cast inherits its parent's secondary crop index (`NODE` flag `0x200000`).
+    /// Verified in `chusanApp.exe` (`SrLayer::CombineMatrix:0xacf6e1`).
+    #[must_use]
+    pub const fn inherits_crop1(&self) -> bool {
+        (self.node_flags & 0x200000) != 0
+    }
+
+    /// Parent rotation/scale override mode (`NODE` flags bits 16..=18, `0x70000`).
+    /// Verified in `chusanApp.exe` (`SrLayer::CombineMatrix:0xacf459..0xacf643`).
+    #[must_use]
+    pub const fn rot_inherit_mode(&self) -> u8 {
+        ((self.node_flags >> 16) & 0x7) as u8
+    }
+
+    /// Whether a 2D parent-inverse cast preserves parent column scale lengths (`NODE` flag `0x1000000`).
+    /// Verified in `chusanApp.exe` (`SrLayer::CombineMatrix:0xacf4e6..0xacf5d8`).
+    #[must_use]
+    pub const fn preserve_parent_scale(&self) -> bool {
+        (self.node_flags & 0x01000000) != 0
     }
 }
 
@@ -422,10 +479,15 @@ impl SrdNumberData {
 }
 
 /// `TEXT` cast payload (standalone or attached to a `CIMG`).
+///
+/// Verified in `chusanApp.exe` (`SrTextCast`: `0xad7080..0xad7344`):
+/// - `flags` (tag `120`): bits `0x0c` encode horizontal alignment (`0` Left, `4` Center, `8` Right),
+///   bits `0x30` encode vertical alignment (`0` Top, `0x10` Middle, `0x20` Bottom).
+/// - `font_index` (tag `121`): index into `SrdProject::fonts`.
 #[derive(Debug, Clone)]
 pub struct SrdTextData {
-    pub font_id: u32,
-    pub align: i16,
+    pub flags: u32,
+    pub font_index: i16,
     pub default_text: String,
     pub scale: [f32; 2],
 }
@@ -773,8 +835,9 @@ fn parse_font_param(val: &str) -> SrdFontParam {
             }
             "italic" => out.italic = v != "0" && !v.eq_ignore_ascii_case("false"),
             "bold" => out.bold = v != "0" && !v.eq_ignore_ascii_case("false"),
+            "noWrapPutMode" => out.no_wrap_put_mode = v.parse().unwrap_or(0),
             "scrollSpeed" => out.scroll_speed = v.parse().unwrap_or(40.0),
-            "scrollWait" => out.scroll_wait = v.parse().unwrap_or(2.0),
+            "scrollWait" => out.scroll_wait = v.parse().unwrap_or(1.0),
             _ => {}
         }
     }
@@ -914,6 +977,7 @@ fn parse_casts(cast_node: &VtbfNode) -> Vec<SrdCast> {
     for (idx, nrec) in node_recs.iter().enumerate() {
         let name = rec_field(nrec, 3).and_then(VtbfValue::as_str).unwrap_or("").to_owned();
         let node_flags = rec_field(nrec, 48).and_then(VtbfValue::as_u32).unwrap_or(0);
+        let attach_slice_idx = rec_field(nrec, 50).and_then(VtbfValue::as_i32).unwrap_or(-1);
         let first_child = rec_field(nrec, 60).and_then(VtbfValue::as_i32).unwrap_or(-1);
         let next_sibling = rec_field(nrec, 61).and_then(VtbfValue::as_i32).unwrap_or(-1);
 
@@ -955,6 +1019,7 @@ fn parse_casts(cast_node: &VtbfNode) -> Vec<SrdCast> {
         casts.push(SrdCast {
             name,
             node_flags,
+            attach_slice_idx,
             first_child,
             next_sibling,
             transform,
@@ -1003,8 +1068,8 @@ fn collect_vertex_colors(node: &VtbfNode) -> [[f32; 4]; 4] {
 
 fn parse_text_node(node: &VtbfNode) -> SrdTextData {
     SrdTextData {
-        font_id: node.u32_field(120),
-        align: node.i32_field(121) as i16,
+        flags: node.u32_field(120),
+        font_index: node.i32_field(121) as i16,
         default_text: node.str_field(122).to_owned(),
         scale: node.field(54).and_then(VtbfValue::as_vec2).unwrap_or([1.0, 1.0]),
     }

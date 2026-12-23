@@ -126,6 +126,14 @@ pub struct Events {
     pub scroll_speeds: Vec<ScrollSpeedChange>,
     /// Note-speed changes (`smod`).
     pub note_speeds: Vec<NoteSpeedChange>,
+    /// Raw CHUNITHM `.c2s` `MET` events `(tick, numerator, denominator)` preserving `MET ... 0`
+    /// barline suppression and exact fixed-grid measure resets (`chusanApp.exe:0x0122992c`).
+    pub c2s_met_events: Vec<(Tick, i32, i32)>,
+    /// CHUNITHM `.c2s` `CLK_DEF` duration scaled into model ticks (`1920` = 1 bar = 4 beats in 4/4,
+    /// `chusanApp.exe:0x0122a6b0`). `None` for non-`.c2s` charts.
+    pub c2s_clk_def_ticks: Option<i32>,
+    /// Explicit CHUNITHM `.c2s` `CLK <bar> <tick>` metronome click positions.
+    pub c2s_clk_ticks: Vec<Tick>,
 }
 
 impl Clone for Events {
@@ -138,6 +146,9 @@ impl Clone for Events {
             bpm_changes: self.bpm_changes.clone(),
             scroll_speeds: self.scroll_speeds.clone(),
             note_speeds: self.note_speeds.clone(),
+            c2s_met_events: self.c2s_met_events.clone(),
+            c2s_clk_def_ticks: self.c2s_clk_def_ticks,
+            c2s_clk_ticks: self.c2s_clk_ticks.clone(),
         }
     }
 
@@ -149,6 +160,9 @@ impl Clone for Events {
         self.bpm_changes.clone_from(&source.bpm_changes);
         self.scroll_speeds.clone_from(&source.scroll_speeds);
         self.note_speeds.clone_from(&source.note_speeds);
+        self.c2s_met_events.clone_from(&source.c2s_met_events);
+        self.c2s_clk_def_ticks = source.c2s_clk_def_ticks;
+        self.c2s_clk_ticks.clone_from(&source.c2s_clk_ticks);
     }
 }
 

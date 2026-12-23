@@ -123,39 +123,99 @@ pub struct AfncModelSpec {
     pub uvc_uv_idx: Option<usize>,
 }
 
-/// Deterministic particle emitter data (`t=6001008` or `t=100`).
+/// One animated scale keyframe of a `6001008` particle emitter (`+08/+0c`, stride `0x20`).
+#[derive(Debug, Clone, Copy)]
+pub struct AfncParticleScaleKey {
+    pub scale: [f32; 2],
+    pub duration_frames: f32,
+}
+
+/// One velocity/accel/radial physics vector of a `6001008` particle emitter (`+10/+14`, stride `0x34`).
+#[derive(Debug, Clone, Copy)]
+pub struct AfncParticlePhys {
+    /// `0` = linear velocity, `1` = acceleration (`0.5*a*t^2`), `2` = radial velocity.
+    pub kind: u8,
+    pub start_frame: f32,
+    pub end_frame: f32,
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
+
+/// One force timeline keyframe of a `6001008` particle emitter (`+18/+1c`, stride `0x28`).
+#[derive(Debug, Clone, Copy)]
+pub struct AfncParticleForceKey {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+    pub duration_frames: f32,
+}
+
+/// Flipbook UV animation settings of a `6001008` particle emitter (`+bc..+d0`).
+#[derive(Debug, Clone, Copy)]
+pub struct AfncParticleFlipbook {
+    pub u_div: u32,
+    pub v_div: u32,
+    pub random_start: bool,
+    pub frame_count: u32,
+    pub frames_per_cell: f32,
+    pub looping: bool,
+}
+
+/// Deterministic particle emitter data (`t=6001008` `SglBasicParticle` or `t=209`).
 #[derive(Debug, Clone)]
 pub struct AfncParticleSpec {
     pub texture_idx: Option<usize>,
     pub wrap: (WrapMode, WrapMode),
-    pub emit_mode: u32,
-    pub spawn_range: f32,
-    pub emit_rate_param: f32,
-    pub life_frames: f32,
-    pub size: f32,
-    pub size_var: f32,
-    pub velocity: [f32; 3],
-    pub color_keys: Vec<AfncColorKey>,
-    pub scale_range: [f32; 2],
     pub is_2d_emitter: bool,
-    /// Second color of each color key; every particle picks a fixed blend between
-    /// the key's two colors (`+04` and `+08` of a key record).
-    pub color_keys_alt: Vec<[f32; 4]>,
-    /// Per-frame velocity range, the sum of the `+10` and `+18` blocks (each a min vec4
-    /// followed by a max vec4; stage drift lives in one, VFX spray in the other).
-    pub vel_min: [f32; 3],
-    pub vel_max: [f32; 3],
-    /// Spawn box extents (`+34/+38/+3c`) for box emission (`emit_mode == 2`).
-    pub spawn_box: [f32; 3],
-    /// Frames the emitter keeps emitting (`+5c`); 0 emits a single burst.
-    pub emit_duration: f32,
+    /// Emit shape (`+30`): `2|11|12` = box, `3` = XZ disc, else sphere.
+    pub emit_shape: u32,
+    /// Shape extents (`+34/+38/+3c`): box full extents, or radius in `[0]`.
+    pub emit_extents: [f32; 3],
+    /// Coordinate space (`+44`): `0` = local, `1` = emit-world, `2` = world.
+    pub space_mode: u32,
+    /// Maximum simultaneous particle pool (`+54`).
+    pub max_particles: u32,
+    /// Initial prewarm time added to animation frame (`+5c`).
+    pub prewarm_frames: f32,
     /// Frames between emissions (`+60`).
     pub emit_interval: f32,
-    /// Particles per emission (`+68`).
-    pub emit_count: u32,
-    /// Speed multiplier curve (`+20 count, +24 ptr`; `(value, frame)` records), e.g. the tap
-    /// bomb's burst slowing from x1.5 to x0.5 over its first 10 frames. Empty = constant 1.
-    pub speed_keys: Vec<(f32, f32)>,
+    /// Random per-particle time-rate multiplier (`+64`).
+    pub time_rate_rand: f32,
+    /// Max particles per emission (`max(+68, +6c)`).
+    pub emit_count_hi: u32,
+    /// Cull ratio `(hi - lo) / hi` used by `lerp(1, r, cull_var) < 0.5` in `ParticleSystem.h`.
+    pub emit_cull_var: f32,
+    /// Emit stop mode (`+70`): `0` = continuous, `1` = total count limit, `2` = time limit.
+    pub emit_stop_mode: u32,
+    /// Emit stop threshold (`+74`): count (`mode == 1`) or frames (`mode == 2`).
+    pub emit_stop_param: f32,
+    /// Particle lifetime in 60 Hz frames (`+7c`).
+    pub life_frames: f32,
+    /// Independent width range (`+80/+84`).
+    pub width_range: [f32; 2],
+    /// Independent height range (`+88/+8c`); `None` locks height to sampled width (square).
+    pub height_range: Option<[f32; 2]>,
+    /// Initial quad rotation range in radians (`+90/+94 * TAU / 65536`).
+    pub rot_range: [f32; 2],
+    /// Quad angular velocity range in radians/frame (`+98/+9c * TAU / 65536`).
+    pub rot_vel_range: [f32; 2],
+    /// Billboard mode (`+a0`): `0` = non-billboard local XY, `1` = screen, `2` = Y-axis.
+    pub billboard_mode: u32,
+    /// Optional flipbook UV sprite-sheet config (`+bc..+d0`).
+    pub flipbook: Option<AfncParticleFlipbook>,
+    /// Camera distance fade near/far (`+dc`, `+e0`).
+    pub min_dist: f32,
+    pub max_dist: f32,
+    /// Color timeline keyframes (`+00/+04`, stride `0x1c`).
+    pub color_keys: Vec<AfncColorKey>,
+    pub color_keys_alt: Vec<[f32; 4]>,
+    /// Scale timeline keyframes (`+08/+0c`, stride `0x20`).
+    pub scale_keys: Vec<AfncParticleScaleKey>,
+    /// Velocity/accel/radial physics blocks (`+10/+14`, stride `0x34`).
+    pub phys_vecs: Vec<AfncParticlePhys>,
+    /// Force timeline keyframes (`+18/+1c`, stride `0x28`).
+    pub force_keys: Vec<AfncParticleForceKey>,
+    /// Speed/decel timeline (`+20/+24`, stride `0x08`: `(speed_mult, duration_frames)`).
+    pub decel_keys: Vec<(f32, f32)>,
 }
 
 /// Stage camera data (`t=6000001`).
@@ -177,6 +237,7 @@ pub enum AfncLightKind {
     Rim { power: f32, intensity: f32 },
     ShadowParallel,
     ReflectionMap { intensity: f32 },
+    SphereEnvMap { intensity: f32 },
 }
 
 /// 3D animated ribbon/trail (`t=103`, `SglLocusBelt`).
@@ -193,12 +254,88 @@ pub struct AfncLocusBeltSpec {
     pub additive: bool,
 }
 
-/// Stage post-process filter parameters (`SglFilterBloom` `6001203`/`6001213`, `SglFilterColor2` `6001205`).
-#[derive(Debug, Clone, Copy)]
+/// One `SglFilterColor2` (`6001205`) keyframe (stride `0x1c` = 28 bytes, `chusanApp.exe @ 0x13181a0`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AfncColorGradeKey {
+    pub frame: f32,
+    pub tint: [f32; 4],
+    pub saturation: f32,
+    pub brightness: f32,
+    pub contrast: f32,
+    pub gamma: f32,
+    pub power: f32,
+}
+
+/// Stage post-process filter parameters (`SglFilterBloom` `6001203`/`6001213`, `SglFilterColor2` `6001205`,
+/// `SglFilterDof` `6001208`, `SglFilterMlaa` `6001211`).
+#[derive(Debug, Clone)]
 pub enum AfncFilterSpec {
     Bloom { intensity: f32 },
-    ColorGrade { tint: [f32; 4], contrast: f32, brightness: f32, saturation: f32 },
+    ColorGrade { looping: bool, keys: Vec<AfncColorGradeKey> },
+    Dof,
+    Mlaa,
     Other,
+}
+
+/// Parsed `st_effect_use_list.afb` (`AcroartsTableRecord[57]` `FLT_ST_Use`) stage-effect registry.
+///
+/// CHUNITHM preloads this 16-node scene at startup to register the 15 supported AcroArts stage
+/// light, wind, and post-process filter classes (`6001100`..`6001213`) and their engine defaults.
+#[derive(Debug, Clone)]
+pub struct StageEffectUseList {
+    pub scene: AfncScene,
+    /// All non-root AcroArts node type IDs declared in `st_effect_use_list.afb`.
+    pub registered_node_types: HashSet<u32>,
+    /// Default lights declared in the manifest (`Ambient`, `Parallel`, `Point`, `Fog`, `Hemisphere`,
+    /// `ReflectionMap`, `Rim`, `SphereEnvMap`, `ShadowParallel`).
+    pub default_lights: Vec<AfncLightKind>,
+    /// Default post-process filters declared in the manifest (`Bloom`, `ColorGrade`, `Dof`, `Mlaa`).
+    pub default_filters: Vec<AfncFilterSpec>,
+    /// Default ambient color extracted from the manifest's `LightAmbient` (`6001100`) node.
+    pub default_ambient: [f32; 3],
+}
+
+impl StageEffectUseList {
+    /// Parses `st_effect_use_list.afb` bytes into a typed [`StageEffectUseList`].
+    #[must_use]
+    pub fn parse(raw: &[u8]) -> Option<Self> {
+        let scene = AfncScene::parse(raw)?;
+        let mut registered_node_types = HashSet::new();
+        let mut default_lights = Vec::new();
+        let mut default_filters = Vec::new();
+        let mut default_ambient = [0.65_f32; 3];
+
+        for node in &scene.nodes {
+            if matches!(node.kind, AfncNodeKind::Root) {
+                continue;
+            }
+            registered_node_types.insert(node.node_type);
+            match &node.kind {
+                AfncNodeKind::Light(light) => {
+                    if matches!(light, AfncLightKind::Ambient) {
+                        default_ambient = [node.color[0], node.color[1], node.color[2]];
+                    }
+                    default_lights.push(*light);
+                }
+                AfncNodeKind::Filter(filter) => default_filters.push(filter.clone()),
+                _ => {}
+            }
+        }
+
+        Some(Self {
+            scene,
+            registered_node_types,
+            default_lights,
+            default_filters,
+            default_ambient,
+        })
+    }
+
+    /// Returns whether `node_type` is registered in `st_effect_use_list.afb`.
+    #[must_use]
+    pub fn supports_node_type(&self, node_type: u32) -> bool {
+        self.registered_node_types.contains(&node_type)
+    }
 }
 
 /// 3D oriented or billboard sprite quad (`t=100`, used by `CHU_EF_Tap_reaction`, `KeyBeam`, `Tap_text`, `Slide_Keep`).
@@ -253,6 +390,7 @@ pub struct AfncAltMotion {
     pub mot_id: i32,
     pub transform_channels: Vec<AfncTransformChannel>,
     pub color_keys: Vec<AfncColorKey>,
+    pub uv_crop: Option<[f32; 4]>,
 }
 
 #[derive(Debug, Clone)]
@@ -282,6 +420,35 @@ pub struct AfncNode {
     pub children: Vec<usize>,
 }
 
+/// Static vs. dynamic node partition of an [`AfncScene`] for a given `motion_index`.
+#[derive(Debug, Clone)]
+pub struct StageStaticSplit {
+    /// True when camera, lights, post-grade filters, and 2D backdrops are all time-invariant,
+    /// so static stage geometry can be baked once into a GPU-cached vertex buffer.
+    pub can_split: bool,
+    /// Per-node flag (`true` = depends on `time_sec` or descends from a dynamic node).
+    pub is_dynamic: Vec<bool>,
+    /// True if any drawable node is dynamic (when `false` and `can_split`, dynamic pass is a no-op).
+    pub has_dynamic_drawables: bool,
+    /// True if any dynamic node is a 3D model with opaque batches (`DepthMode::TestWrite`),
+    /// meaning translucent models must wait until after dynamic opaque models.
+    pub has_dynamic_opaque_model: bool,
+    /// True if any dynamic node draws 3D translucent geometry (translucent `.svo` model or 3D quad),
+    /// meaning static translucent models & 3D sprites must be depth-sorted alongside dynamic ones
+    /// rather than baked underneath them.
+    pub has_dynamic_3d_translucent: bool,
+}
+
+impl StageStaticSplit {
+    /// Whether static translucent 3D models and 3D sprites must be deferred to the dynamic pass
+    /// so they test against dynamic opaque depth and sort back-to-front with dynamic translucent meshes.
+    #[inline]
+    #[must_use]
+    pub const fn defer_static_translucent(&self) -> bool {
+        self.has_dynamic_opaque_model || self.has_dynamic_3d_translucent
+    }
+}
+
 /// Parsed AcroArts `.afb` scene (stage, notefield, or VFX).
 #[derive(Debug, Clone)]
 pub struct AfncScene {
@@ -296,6 +463,8 @@ pub struct AfncScene {
     pub camera_far: f32,
     /// Total duration of the scene in seconds (useful for one-shot VFX).
     pub duration_sec: f32,
+    /// True if any node carries a follow constraint (`T105`/`follow`).
+    pub has_any_follow: bool,
 }
 
 impl AfncScene {
@@ -315,6 +484,18 @@ impl AfncScene {
         let mut nodes = Vec::new();
         let mut visited = HashSet::new();
         let root_idx = parse_node_recursive(afnc, root_ptr, &mut resources, &raw_dds, &mut nodes, &mut visited)?;
+
+        // Pre-sort `T106` keyframes by `(channel, frame)` so runtime evaluation is zero-allocation.
+        for node in &mut nodes {
+            if node.transform_keys.len() > 1 {
+                node.transform_keys.sort_by(|a, b| {
+                    a.channel
+                        .cmp(&b.channel)
+                        .then_with(|| a.frame.max(0.0).total_cmp(&b.frame.max(0.0)))
+                });
+            }
+        }
+        let has_any_follow = nodes.iter().any(|n| n.follow.is_some());
 
         // Resolve camera parameters from `6000001` + `dur == 1000` (eye) + `dur == 999 || 1001` (target).
         let mut camera_eye = [0.0_f32, 57.0, 44.0];
@@ -392,7 +573,158 @@ impl AfncScene {
             camera_near,
             camera_far,
             duration_sec: if max_dur_frames > 0.0 { max_dur_frames / 60.0 } else { 1.0 },
+            has_any_follow,
         })
+    }
+
+    /// Classifies every node as static vs. dynamic for `motion_index` so static stage geometry
+    /// can be cached once on the GPU while animated nodes run at the full target frame rate.
+    #[must_use]
+    pub fn compute_stage_split(&self, motion_index: Option<usize>) -> StageStaticSplit {
+        fn node_self_dynamic(node: &AfncNode, motion_index: Option<usize>) -> bool {
+            let active_t100 = match motion_index.and_then(|m| m.checked_sub(1)).and_then(|idx| node.alt_motions.get(idx)) {
+                Some(alt) if !alt.transform_channels.is_empty() => &alt.transform_channels,
+                _ => &node.transform_channels,
+            };
+            if active_t100.iter().any(|ch| ch.mode != 0 || ch.has_end) {
+                return true;
+            }
+            if !node.transform_keys.is_empty() {
+                return true;
+            }
+            let active_colors = match motion_index.and_then(|m| m.checked_sub(1)).and_then(|idx| node.alt_motions.get(idx)) {
+                Some(alt) if !alt.color_keys.is_empty() => &alt.color_keys,
+                _ => &node.color_keys,
+            };
+            if active_colors.len() > 1 || node.color_keys_secondary.len() > 1 {
+                return true;
+            }
+            if node.follow.is_some() {
+                return true;
+            }
+            if node.uv_scroll[0].abs() > 1e-6
+                || node.uv_scroll[1].abs() > 1e-6
+                || node.uv1_scroll[0].abs() > 1e-6
+                || node.uv1_scroll[1].abs() > 1e-6
+            {
+                return true;
+            }
+            match &node.kind {
+                AfncNodeKind::Particle(_)
+                | AfncNodeKind::LocusBelt(_)
+                | AfncNodeKind::Wind { .. }
+                | AfncNodeKind::TimeRate(_) => true,
+                AfncNodeKind::Model(spec) => spec.uvc_anim_idx.is_some() || spec.uvc_uv_idx.is_some(),
+                AfncNodeKind::Sprite(spec) => spec.flipbook.is_some(),
+                AfncNodeKind::Sprite3D(spec) => spec.flipbook.is_some(),
+                _ => false,
+            }
+        }
+
+        fn mark_tree(
+            scene: &AfncScene,
+            idx: usize,
+            parent_dyn: bool,
+            motion_index: Option<usize>,
+            out: &mut [bool],
+            visited: &mut [bool],
+        ) {
+            if idx >= scene.nodes.len() || visited[idx] {
+                return;
+            }
+            visited[idx] = true;
+            let node = &scene.nodes[idx];
+            let dyn_here = parent_dyn || node_self_dynamic(node, motion_index);
+            out[idx] = dyn_here;
+            for &child in &node.children {
+                mark_tree(scene, child, dyn_here, motion_index, out, visited);
+            }
+        }
+
+        let n = self.nodes.len();
+        let mut is_dynamic = vec![false; n];
+        if n == 0 {
+            return StageStaticSplit {
+                can_split: false,
+                is_dynamic,
+                has_dynamic_drawables: false,
+                has_dynamic_opaque_model: false,
+                has_dynamic_3d_translucent: false,
+            };
+        }
+
+        let mut visited = vec![false; n];
+        mark_tree(self, self.root_idx, false, motion_index, &mut is_dynamic, &mut visited);
+
+        let mut can_split = true;
+        let mut has_dynamic_drawables = false;
+        let mut has_dynamic_opaque_model = false;
+        let mut has_dynamic_3d_translucent = false;
+
+        for (i, node) in self.nodes.iter().enumerate() {
+            if !is_dynamic[i] {
+                continue;
+            }
+            let is_cam_anchor = node.node_type == 3 && matches!(node.duration_or_tag, 999..=1001);
+            if is_cam_anchor {
+                can_split = false;
+                break;
+            }
+            match &node.kind {
+                AfncNodeKind::Camera(_) | AfncNodeKind::Light(_) | AfncNodeKind::Filter(_) => {
+                    can_split = false;
+                    break;
+                }
+                AfncNodeKind::Sprite(spec) => {
+                    let is_bg = node.node_type == 6_001_020
+                        || (!matches!(node.blend_hint, 4..=6)
+                            && (spec.is_fullscreen_bg || (spec.width >= 1200.0 && spec.flipbook.is_none())));
+                    if is_bg {
+                        can_split = false;
+                        break;
+                    }
+                    has_dynamic_drawables = true;
+                }
+                AfncNodeKind::Model(spec) => {
+                    has_dynamic_drawables = true;
+                    if let Some(svo) = self.svo(spec.svo_idx) {
+                        if (svo.pass_mask & 1) != 0 {
+                            has_dynamic_opaque_model = true;
+                        }
+                        let active_colors = match motion_index
+                            .and_then(|m| m.checked_sub(1))
+                            .and_then(|idx| node.alt_motions.get(idx))
+                        {
+                            Some(alt) if !alt.color_keys.is_empty() => &alt.color_keys,
+                            _ => &node.color_keys,
+                        };
+                        let has_alpha_override = node.color[3] < 0.98
+                            || active_colors.iter().any(|k| k.color[3] < 0.98);
+                        if (svo.pass_mask & 0b110) != 0 || node.blend_hint != 0 || has_alpha_override {
+                            has_dynamic_3d_translucent = true;
+                        }
+                    }
+                }
+                AfncNodeKind::Quad3D(_) => {
+                    has_dynamic_drawables = true;
+                    has_dynamic_3d_translucent = true;
+                }
+                AfncNodeKind::Sprite3D(_)
+                | AfncNodeKind::LocusBelt(_)
+                | AfncNodeKind::Particle(_) => {
+                    has_dynamic_drawables = true;
+                }
+                _ => {}
+            }
+        }
+
+        StageStaticSplit {
+            can_split,
+            is_dynamic,
+            has_dynamic_drawables,
+            has_dynamic_opaque_model,
+            has_dynamic_3d_translucent,
+        }
     }
 
     /// Returns a parsed `.svo` model by `AFRC` resource index.
@@ -649,37 +981,14 @@ fn parse_track_list(
                 }
             }
             300 => {
-                let keys = parse_t300(afnc, pay_p);
+                let (keys, mask) = parse_t300(afnc, pay_p);
                 if !keys.is_empty() {
-                    if out.color_keys.is_empty() {
-                        out.color = keys[0].color;
-                        out.color_keys = keys;
-                    } else if split_t300 && out.color_keys_secondary.is_empty() {
-                        out.color_secondary = keys[0].color;
-                        out.color_keys_secondary = keys;
-                    } else if out.color_keys.len() == 1 {
-                        let base = out.color_keys[0].color;
-                        out.color_keys = keys
-                            .into_iter()
-                            .map(|mut k| {
-                                for (dst, &b) in k.color.iter_mut().zip(&base) {
-                                    *dst *= b;
-                                }
-                                k
-                            })
-                            .collect();
-                        out.color = out.color_keys[0].color;
-                    } else if keys.len() == 1 {
-                        let tint = keys[0].color;
-                        for k in &mut out.color_keys {
-                            for (dst, &t) in k.color.iter_mut().zip(&tint) {
-                                *dst *= t;
-                            }
-                        }
-                        out.color = out.color_keys[0].color;
+                    if split_t300 && !out.color_keys.is_empty() && out.color_keys_secondary.is_empty() {
+                        merge_color_track(&mut out.color_keys_secondary, keys, mask);
+                        out.color_secondary = out.color_keys_secondary[0].color;
                     } else {
-                        out.color = keys[0].color;
-                        out.color_keys = keys;
+                        merge_color_track(&mut out.color_keys, keys, mask);
+                        out.color = out.color_keys[0].color;
                     }
                 }
             }
@@ -937,7 +1246,7 @@ fn parse_node_recursive(
             parse_track_list(afnc, trk_p, trk_cnt, resources, &mod_textures, split_t300, &mut tracks);
         }
     }
-    let init_color_base = (tracks.color_keys.len() == 1).then(|| tracks.color_keys[0].color);
+    let init_color_keys = tracks.color_keys.clone();
     let init_transform_channels = tracks.transform_channels.clone();
 
     let mut primary_mot_id = -1_i32;
@@ -954,8 +1263,10 @@ fn parse_node_recursive(
             parse_track_list(afnc, trk_p, 64, resources, &mod_textures, split_t300, &mut tracks);
             first_mot = false;
         } else {
-            let mut extra_channels = Vec::new();
-            let mut extra_colors = Vec::new();
+            let mut extra_channels = init_transform_channels.clone();
+            let mut extra_colors = init_color_keys.clone();
+            let mut has_extra_color = false;
+            let mut extra_uv_crop = None;
             let mut tk = trk_p;
             let mut kseen = HashSet::new();
             while tk != 0 && tk + 0x28 <= afnc.len() && kseen.insert(tk) {
@@ -965,31 +1276,26 @@ fn parse_node_recursive(
                 if tt == 100 {
                     parse_t100(afnc, pay_p, &mut extra_channels);
                 } else if tt == 300 {
-                    let keys = parse_t300(afnc, pay_p);
+                    let (keys, mask) = parse_t300(afnc, pay_p);
                     if !keys.is_empty() {
-                        extra_colors = keys;
+                        merge_color_track(&mut extra_colors, keys, mask);
+                        has_extra_color = true;
                     }
+                } else if tt == 402
+                    && let Some(rect) = parse_t402(afnc, pay_p)
+                {
+                    extra_uv_crop = Some(rect);
                 }
                 tk = nxt_t;
             }
-            if !extra_channels.is_empty() && !init_transform_channels.is_empty() {
-                let mut combined = init_transform_channels.clone();
-                combined.extend(extra_channels);
-                extra_channels = combined;
-            }
-            if let Some(base) = init_color_base
-                && !extra_colors.is_empty()
-            {
-                for k in &mut extra_colors {
-                    for (dst, &b) in k.color.iter_mut().zip(&base) {
-                        *dst *= b;
-                    }
-                }
+            if !has_extra_color {
+                extra_colors.clear();
             }
             alt_motions.push(AfncAltMotion {
                 mot_id,
                 transform_channels: extra_channels,
                 color_keys: extra_colors,
+                uv_crop: extra_uv_crop,
             });
         }
         tp = nxt_m;
@@ -1367,6 +1673,15 @@ fn parse_node_recursive(
             };
             AfncNodeKind::Light(AfncLightKind::ReflectionMap { intensity })
         }
+        6_001_112 => {
+            let intensity = if data_p != 0 && data_p + 0x1c <= afnc.len() {
+                let v = read_f32(afnc, data_p + 0x18);
+                if v.is_finite() && v > 0.0 && v <= 2.0 { v } else { 0.35 }
+            } else {
+                0.35
+            };
+            AfncNodeKind::Light(AfncLightKind::SphereEnvMap { intensity })
+        }
         6_001_114 => AfncNodeKind::Light(AfncLightKind::ShadowParallel),
         6_001_203 | 6_001_213 => {
             let mut intensity = 0.0_f32;
@@ -1385,25 +1700,48 @@ fn parse_node_recursive(
         6_001_205 => {
             let mut spec = AfncFilterSpec::Other;
             if data_p != 0 && data_p + 0x18 <= afnc.len() && read_u32(afnc, data_p + 0x04) != 0 {
+                let looping = read_u32(afnc, data_p + 0x0c) != 0;
+                let kf_cnt = (read_u32(afnc, data_p + 0x10) as usize).min(256);
                 let kf_ptr = read_u32(afnc, data_p + 0x14) as usize;
-                if kf_ptr != 0 && kf_ptr + 0x18 <= afnc.len() {
-                    let tint = unpack_rgba_u32(read_u32(afnc, kf_ptr + 4));
-                    let contrast = read_f32(afnc, kf_ptr + 8);
-                    let brightness = read_f32(afnc, kf_ptr + 12);
-                    let saturation = read_f32(afnc, kf_ptr + 16);
-                    if contrast.is_finite() && brightness.is_finite() && saturation.is_finite() {
-                        spec = AfncFilterSpec::ColorGrade {
-                            tint,
-                            contrast: contrast.clamp(0.5, 1.8),
-                            brightness: brightness.clamp(-0.5, 0.5),
-                            saturation: saturation.clamp(0.0, 2.0),
-                        };
+                if kf_cnt > 0 && kf_ptr != 0 && kf_ptr + kf_cnt * 0x1c <= afnc.len() {
+                    let mut keys = Vec::with_capacity(kf_cnt);
+                    for i in 0..kf_cnt {
+                        let o = kf_ptr + i * 0x1c;
+                        let frame = read_f32(afnc, o);
+                        let tint = unpack_rgba_u32(read_u32(afnc, o + 0x04));
+                        let saturation = read_f32(afnc, o + 0x08);
+                        let brightness = read_f32(afnc, o + 0x0c);
+                        let contrast = read_f32(afnc, o + 0x10);
+                        let gamma = read_f32(afnc, o + 0x14);
+                        let power = read_f32(afnc, o + 0x18);
+                        if frame.is_finite()
+                            && saturation.is_finite()
+                            && brightness.is_finite()
+                            && contrast.is_finite()
+                            && gamma.is_finite()
+                            && power.is_finite()
+                        {
+                            keys.push(AfncColorGradeKey {
+                                frame: frame.max(0.0),
+                                tint,
+                                saturation: saturation.clamp(0.0, 2.0),
+                                brightness: brightness.clamp(-0.5, 0.5),
+                                contrast: contrast.clamp(0.0, 8.0),
+                                gamma: gamma.clamp(0.05, 8.0),
+                                power: power.clamp(0.05, 8.0),
+                            });
+                        }
+                    }
+                    if !keys.is_empty() {
+                        spec = AfncFilterSpec::ColorGrade { looping, keys };
                     }
                 }
             }
             AfncNodeKind::Filter(spec)
         }
-        6_001_208 | 6_001_211 | 6_001_212 => AfncNodeKind::Filter(AfncFilterSpec::Other),
+        6_001_208 => AfncNodeKind::Filter(AfncFilterSpec::Dof),
+        6_001_211 => AfncNodeKind::Filter(AfncFilterSpec::Mlaa),
+        6_001_212 => AfncNodeKind::Filter(AfncFilterSpec::Other),
         _ => AfncNodeKind::Group,
     };
 
@@ -1612,15 +1950,142 @@ fn parse_t402(afnc: &[u8], pay_p: usize) -> Option<[f32; 4]> {
         && (rect[2] - rect[0]).abs() > 1e-4 && (rect[3] - rect[1]).abs() > 1e-4).then_some(rect)
 }
 
-fn parse_t300(afnc: &[u8], pay_p: usize) -> Vec<AfncColorKey> {
+#[inline]
+fn apply_masked_color(base: [f32; 4], src: [f32; 4], mask: u32) -> [f32; 4] {
+    [
+        if (mask & 1) != 0 { src[0] } else { base[0] },
+        if (mask & 2) != 0 { src[1] } else { base[1] },
+        if (mask & 4) != 0 { src[2] } else { base[2] },
+        if (mask & 8) != 0 { src[3] } else { base[3] },
+    ]
+}
+
+fn keys_constant_on_mask(keys: &[AfncColorKey], mask: u32) -> bool {
+    let Some(first) = keys.first() else {
+        return true;
+    };
+    keys.iter().skip(1).all(|k| {
+        (0..4).all(|c| (mask & (1 << c)) == 0 || (k.color[c] - first.color[c]).abs() <= 1e-5)
+    })
+}
+
+fn sample_color_keys_at_frame(keys: &[AfncColorKey], frame: f32) -> [f32; 4] {
+    if keys.is_empty() {
+        return [1.0; 4];
+    }
+    if keys.len() == 1 {
+        return keys[0].color;
+    }
+    let mut rem = frame.max(0.0);
+    for i in 1..keys.len() {
+        let seg = keys[i].frames.max(0.0);
+        if rem <= seg || i + 1 == keys.len() {
+            let a = keys[i - 1].color;
+            let b = keys[i].color;
+            let t = if seg > 1e-4 { (rem / seg).clamp(0.0, 1.0) } else { 1.0 };
+            return [
+                a[0] + (b[0] - a[0]) * t,
+                a[1] + (b[1] - a[1]) * t,
+                a[2] + (b[2] - a[2]) * t,
+                a[3] + (b[3] - a[3]) * t,
+            ];
+        }
+        rem -= seg;
+    }
+    keys.last().map_or([1.0; 4], |k| k.color)
+}
+
+/// Applies an AcroArts `T300` (`ActionColor`) keyframe track onto `dst` using its 4-bit RGBA
+/// channel write mask (`pay_p + 0x28`: `0x7` = RGB, `0x8` = A, `0xf` = RGBA).
+///
+/// Later `T300` tracks overwrite only the channels selected by `mask` rather than multiplying
+/// previous tracks (e.g. `stage000057` `cloudC` carries duplicate `mask=0xf` tracks with
+/// `rgba=(160,160,160,255)` that must stay `160/255`, not `(160/255)^2`).
+fn merge_color_track(dst: &mut Vec<AfncColorKey>, src: Vec<AfncColorKey>, mask: u32) {
+    if src.is_empty() {
+        return;
+    }
+    if dst.is_empty() {
+        *dst = src
+            .into_iter()
+            .map(|mut k| {
+                k.color = apply_masked_color([1.0; 4], k.color, mask);
+                k
+            })
+            .collect();
+        return;
+    }
+    if (mask & 0xf) == 0xf && (src.len() > 1 || dst.len() == 1 || keys_constant_on_mask(dst, 0xf)) {
+        *dst = src;
+        return;
+    }
+    if src.len() == 1 || keys_constant_on_mask(&src, mask) {
+        let c = src[0].color;
+        for k in dst.iter_mut() {
+            k.color = apply_masked_color(k.color, c, mask);
+        }
+        return;
+    }
+    if dst.len() == 1 || keys_constant_on_mask(dst, 0xf) {
+        let base = dst[0].color;
+        *dst = src
+            .into_iter()
+            .map(|mut k| {
+                k.color = apply_masked_color(base, k.color, mask);
+                k
+            })
+            .collect();
+        return;
+    }
+    if (mask & 0xf) == 0xf {
+        *dst = src;
+        return;
+    }
+    // Both tracks are animated on disjoint/overlapping channel subsets: merge on the union of timestamps.
+    let mut times = Vec::with_capacity(dst.len() + src.len());
+    let mut t = 0.0_f32;
+    times.push(0.0);
+    for k in dst.iter().skip(1) {
+        t += k.frames.max(0.0);
+        times.push(t);
+    }
+    t = 0.0;
+    for k in src.iter().skip(1) {
+        t += k.frames.max(0.0);
+        times.push(t);
+    }
+    times.sort_by(f32::total_cmp);
+    times.dedup_by(|a, b| (*a - *b).abs() <= 1e-3);
+    let mut merged = Vec::with_capacity(times.len());
+    let mut prev_t = 0.0_f32;
+    for ts in times {
+        let base = sample_color_keys_at_frame(dst, ts);
+        let over = sample_color_keys_at_frame(&src, ts);
+        merged.push(AfncColorKey {
+            color: apply_masked_color(base, over, mask),
+            frames: (ts - prev_t).max(0.0),
+        });
+        prev_t = ts;
+    }
+    *dst = merged;
+}
+
+fn parse_t300(afnc: &[u8], pay_p: usize) -> (Vec<AfncColorKey>, u32) {
     if pay_p == 0 || pay_p + 0x14 > afnc.len() {
-        return Vec::new();
+        return (Vec::new(), 0xf);
     }
     let cnt = (read_u32(afnc, pay_p + 0x0c) as usize).clamp(1, 32);
     let ptr = read_u32(afnc, pay_p + 0x10) as usize;
     if ptr == 0 || ptr + 4 > afnc.len() {
-        return Vec::new();
+        return (Vec::new(), 0xf);
     }
+    // 4-bit RGBA write mask at `pay_p + 0x28` (`0x7` = RGB, `0x8` = A, `0xf` = RGBA).
+    let raw_mask = if pay_p + 0x2c <= afnc.len() {
+        read_u32(afnc, pay_p + 0x28) & 0xf
+    } else {
+        0xf
+    };
+    let mask = if raw_mask == 0 { 0xf } else { raw_mask };
     let mut keys = Vec::with_capacity(cnt);
     for i in 0..cnt {
         let o = ptr + i * 0x28;
@@ -1636,7 +2101,7 @@ fn parse_t300(afnc: &[u8], pay_p: usize) -> Vec<AfncColorKey> {
         };
         keys.push(AfncColorKey { color, frames });
     }
-    keys
+    (keys, mask)
 }
 
 fn parse_t403(afnc: &[u8], pay_p: usize) -> Option<(u32, [f32; 2], [f32; 2])> {
@@ -1689,28 +2154,46 @@ fn parse_particle_spec(
     let mut spec = AfncParticleSpec {
         texture_idx,
         wrap,
-        emit_mode: 0,
-        spawn_range: 40.0,
-        emit_rate_param: 60.0,
-        life_frames: 180.0,
-        size: 4.0,
-        size_var: 1.5,
-        velocity: [0.0, 0.05, 0.0],
-        color_keys: vec![AfncColorKey { color: fallback_color, frames: 60.0 }],
-        scale_range: [1.0, 1.0],
         is_2d_emitter,
-        color_keys_alt: Vec::new(),
-        vel_min: [0.0; 3],
-        speed_keys: Vec::new(),
-        vel_max: [0.0; 3],
-        spawn_box: [0.0; 3],
-        emit_duration: 0.0,
+        emit_shape: 0,
+        emit_extents: [40.0, 40.0, 40.0],
+        space_mode: 0,
+        max_particles: 500,
+        prewarm_frames: 0.0,
         emit_interval: 1.0,
-        emit_count: 1,
+        time_rate_rand: 0.0,
+        emit_count_hi: 1,
+        emit_cull_var: 0.0,
+        emit_stop_mode: 0,
+        emit_stop_param: 0.0,
+        life_frames: 180.0,
+        width_range: [4.0, 4.0],
+        height_range: None,
+        rot_range: [0.0, 0.0],
+        rot_vel_range: [0.0, 0.0],
+        billboard_mode: 1,
+        flipbook: None,
+        min_dist: 0.0,
+        max_dist: 1_000_000.0,
+        color_keys: vec![AfncColorKey { color: fallback_color, frames: 0.0 }],
+        color_keys_alt: vec![fallback_color],
+        scale_keys: Vec::new(),
+        phys_vecs: Vec::new(),
+        force_keys: Vec::new(),
+        decel_keys: Vec::new(),
     };
     if data_p == 0 || data_p + 0x90 > afnc.len() {
         return spec;
     }
+
+    let finite_or = |o: usize, fallback: f32| -> f32 {
+        if o + 4 <= afnc.len() {
+            let f = read_f32(afnc, o);
+            if f.is_finite() { f } else { fallback }
+        } else {
+            fallback
+        }
+    };
 
     // Color keyframe array (`+00 count, +04 ptr`, stride `0x1c`).
     let c_cnt = read_u32(afnc, data_p) as usize;
@@ -1720,109 +2203,191 @@ fn parse_particle_spec(
         let mut alt = Vec::with_capacity(c_cnt);
         for i in 0..c_cnt {
             let o = c_ptr + i * 0x1c;
-            // Key record: `+00` random-color flag, `+04` color, `+08` second color,
-            // `+0c` interpolation, `+10` frames since the previous key.
             let col = unpack_rgba_u32(read_u32(afnc, o + 4));
-            let random_pick = read_u32(afnc, o) != 0;
+            let random_pick = read_u32(afnc, o) == 1;
             alt.push(if random_pick { unpack_rgba_u32(read_u32(afnc, o + 8)) } else { col });
-            let fr = read_f32(afnc, o + 0x10);
-            keys.push(AfncColorKey {
-                color: col,
-                frames: if fr.is_finite() && fr >= 0.0 { fr } else { 30.0 },
-            });
+            let fr = finite_or(o + 0x10, 0.0).max(0.0);
+            keys.push(AfncColorKey { color: col, frames: fr });
         }
         spec.color_keys = keys;
         spec.color_keys_alt = alt;
     }
 
-    // Scale keyframes (`+08 count, +0c ptr`).
+    // Scale keyframes (`+08 count, +0c ptr`, stride `0x20`: `+04 scale_x, +08 scale_y, +14 dur`).
     let s_cnt = read_u32(afnc, data_p + 8) as usize;
     let s_ptr = read_u32(afnc, data_p + 0x0c) as usize;
-    if s_cnt > 0 && s_ptr != 0 && s_ptr + 8 <= afnc.len() {
-        let s0 = read_f32(afnc, s_ptr);
-        let s1 = read_f32(afnc, s_ptr + 4);
-        // First scale record: `+00` frame, `+04` min scale, `+08` max scale.
-        let s2 = read_f32(afnc, s_ptr + 8);
-        if s0 == 0.0 && s1.is_finite() && s1 > 0.0 && s1 < 50.0 {
-            spec.scale_range = [s1, if s2.is_finite() && s2 > 0.0 && s2 < 50.0 { s2 } else { s1 }];
-        } else if s0.is_finite() && s0 > 0.0 && s0 < 50.0 {
-            spec.scale_range = [s0, if s1.is_finite() && s1 > 0.0 && s1 < 50.0 { s1 } else { s0 }];
+    if s_cnt > 0 && s_cnt <= 16 && s_ptr != 0 && s_ptr + s_cnt * 0x20 <= afnc.len() {
+        let mut scale_keys = Vec::with_capacity(s_cnt);
+        for i in 0..s_cnt {
+            let o = s_ptr + i * 0x20;
+            let sx = finite_or(o + 4, 1.0).clamp(0.0, 200.0);
+            let sy = finite_or(o + 8, 1.0).clamp(0.0, 200.0);
+            let dur = finite_or(o + 0x14, 0.0).max(0.0);
+            scale_keys.push(AfncParticleScaleKey {
+                scale: [sx, sy],
+                duration_frames: dur,
+            });
         }
+        spec.scale_keys = scale_keys;
     }
 
-    // Velocity (`+18 count, +1c ptr`).
-    let v_cnt = read_u32(afnc, data_p + 0x18) as usize;
-    let v_ptr = read_u32(afnc, data_p + 0x1c) as usize;
-    if v_cnt > 0 && v_ptr != 0 && v_ptr + 0x18 <= afnc.len() {
-        let vx = read_f32(afnc, v_ptr);
-        let vy = read_f32(afnc, v_ptr + 0x10);
-        if vx.is_finite() && vy.is_finite() && vx.abs() < 100.0 && vy.abs() < 100.0 {
-            spec.velocity = [0.0, vy.max(vx), 0.0];
-        }
-        let rd = |o: usize| {
-            let f = read_f32(afnc, v_ptr + o);
-            if f.is_finite() && f.abs() < 100.0 { f } else { 0.0 }
-        };
-        spec.vel_min = [rd(0), rd(4), rd(8)];
-        spec.vel_max = [rd(0x10), rd(0x14), rd(0x18)];
-    }
-    let a_cnt = read_u32(afnc, data_p + 0x10) as usize;
-    let a_ptr = read_u32(afnc, data_p + 0x14) as usize;
-    if a_cnt > 0 && a_ptr != 0 && a_ptr + 0x1c <= afnc.len() {
-        for c in 0..3 {
-            let lo = read_f32(afnc, a_ptr + c * 4);
-            let hi = read_f32(afnc, a_ptr + 0x10 + c * 4);
-            if lo.is_finite() && hi.is_finite() && lo.abs() < 100.0 && hi.abs() < 100.0 {
-                spec.vel_min[c] += lo;
-                spec.vel_max[c] += hi;
-            }
-        }
-    }
-    let k_cnt = read_u32(afnc, data_p + 0x20) as usize;
-    let k_ptr = read_u32(afnc, data_p + 0x24) as usize;
-    if (1..=16).contains(&k_cnt) && k_ptr != 0 && k_ptr + k_cnt * 8 <= afnc.len() {
-        let keys: Vec<(f32, f32)> = (0..k_cnt)
-            .map(|i| (read_f32(afnc, k_ptr + i * 8 + 4), read_f32(afnc, k_ptr + i * 8)))
-            .collect();
-        let sane = keys.iter().all(|(f, v)| f.is_finite() && *f >= 0.0 && *f < 10000.0 && v.is_finite() && v.abs() < 100.0)
-            && keys.windows(2).all(|w| w[1].0 > w[0].0);
-        if sane {
-            spec.speed_keys = keys;
-        }
-    }
-    let fin = |o: usize, lo: f32, hi: f32| {
-        let f = read_f32(afnc, data_p + o);
-        if f.is_finite() && f >= lo && f <= hi { f } else { 0.0 }
-    };
-    spec.spawn_box = [fin(0x34, 0.0, 5000.0), fin(0x38, 0.0, 5000.0), fin(0x3c, 0.0, 5000.0)];
-    let int_or_float = |o: usize| {
-        let u = read_u32(afnc, data_p + o);
-        if u < 0x0100_0000 { u as f32 } else { fin(o, 0.0, 1.0e6) }
-    };
-    spec.emit_duration = int_or_float(0x5c);
-    spec.emit_interval = int_or_float(0x60).max(1.0);
-    spec.emit_count = read_u32(afnc, data_p + 0x68).clamp(1, 256);
-
-    spec.emit_mode = read_u32(afnc, data_p + 0x30);
-    let range = read_f32(afnc, data_p + 0x34);
-    if range.is_finite() && range > 0.1 && range < 5000.0 {
-        spec.spawn_range = range;
-    }
-    let rate = read_f32(afnc, data_p + 0x40);
-    if rate.is_finite() && rate > 0.0 && rate < 10000.0 {
-        spec.emit_rate_param = rate;
-    }
-    let life = read_f32(afnc, data_p + 0x7c);
-    if life.is_finite() && (4.0..6000.0).contains(&life) {
+    // Life (`+7c`) needed early for unbounded physics end frames (`end < 0 => life`).
+    let life = finite_or(data_p + 0x7c, 180.0);
+    if (1.0..60_000.0).contains(&life) {
         spec.life_frames = life;
     }
-    let sz = read_f32(afnc, data_p + 0x80);
-    let sz_v = read_f32(afnc, data_p + 0x84);
-    if sz.is_finite() && sz > 0.05 && sz < 500.0 {
-        spec.size = sz;
+
+    // Physics vectors (`+10 count, +14 ptr`, stride `0x34`: `vecA +00, vecB +10, type +20, start +24, end +28`).
+    let p_cnt = read_u32(afnc, data_p + 0x10) as usize;
+    let p_ptr = read_u32(afnc, data_p + 0x14) as usize;
+    if p_cnt > 0 && p_cnt <= 16 && p_ptr != 0 && p_ptr + p_cnt * 0x34 <= afnc.len() {
+        for i in 0..p_cnt {
+            let o = p_ptr + i * 0x34;
+            let ty = read_u32(afnc, o + 0x20);
+            if ty >= 3 {
+                continue;
+            }
+            let a = [
+                finite_or(o, 0.0).clamp(-1000.0, 1000.0),
+                finite_or(o + 4, 0.0).clamp(-1000.0, 1000.0),
+                finite_or(o + 8, 0.0).clamp(-1000.0, 1000.0),
+            ];
+            let b = [
+                finite_or(o + 0x10, 0.0).clamp(-1000.0, 1000.0),
+                finite_or(o + 0x14, 0.0).clamp(-1000.0, 1000.0),
+                finite_or(o + 0x18, 0.0).clamp(-1000.0, 1000.0),
+            ];
+            let start = finite_or(o + 0x24, 0.0).max(0.0);
+            let raw_end = finite_or(o + 0x28, -1.0);
+            let end = if raw_end < 0.0 { spec.life_frames } else { raw_end.max(start) };
+            spec.phys_vecs.push(AfncParticlePhys {
+                kind: ty as u8,
+                start_frame: start,
+                end_frame: end,
+                min: [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])],
+                max: [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])],
+            });
+        }
     }
-    if sz_v.is_finite() && (0.0..500.0).contains(&sz_v) {
-        spec.size_var = sz_v;
+
+    // Force timeline (`+18 count, +1c ptr`, stride `0x28`: `vecA +00, vecB +10, dur +20`).
+    let f_cnt = read_u32(afnc, data_p + 0x18) as usize;
+    let f_ptr = read_u32(afnc, data_p + 0x1c) as usize;
+    if f_cnt > 0 && f_cnt <= 16 && f_ptr != 0 && f_ptr + f_cnt * 0x28 <= afnc.len() {
+        for i in 0..f_cnt {
+            let o = f_ptr + i * 0x28;
+            let a = [
+                finite_or(o, 0.0).clamp(-1000.0, 1000.0),
+                finite_or(o + 4, 0.0).clamp(-1000.0, 1000.0),
+                finite_or(o + 8, 0.0).clamp(-1000.0, 1000.0),
+            ];
+            let b = [
+                finite_or(o + 0x10, 0.0).clamp(-1000.0, 1000.0),
+                finite_or(o + 0x14, 0.0).clamp(-1000.0, 1000.0),
+                finite_or(o + 0x18, 0.0).clamp(-1000.0, 1000.0),
+            ];
+            let dur = finite_or(o + 0x20, 0.0).max(0.0);
+            spec.force_keys.push(AfncParticleForceKey {
+                min: [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])],
+                max: [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])],
+                duration_frames: dur,
+            });
+        }
+    }
+
+    // Decel / speed multiplier timeline (`+20 count, +24 ptr`, stride `0x08`: `speed +00, dur +04`).
+    let d_cnt = read_u32(afnc, data_p + 0x20) as usize;
+    let d_ptr = read_u32(afnc, data_p + 0x24) as usize;
+    if d_cnt > 0 && d_cnt <= 16 && d_ptr != 0 && d_ptr + d_cnt * 8 <= afnc.len() {
+        for i in 0..d_cnt {
+            let o = d_ptr + i * 8;
+            let spd = finite_or(o, 1.0).clamp(-100.0, 100.0);
+            let dur = finite_or(o + 4, 0.0).max(0.0);
+            spec.decel_keys.push((spd, dur));
+        }
+    }
+
+    spec.emit_shape = read_u32(afnc, data_p + 0x30);
+    spec.emit_extents = [
+        finite_or(data_p + 0x34, 0.0).clamp(0.0, 50_000.0),
+        finite_or(data_p + 0x38, 0.0).clamp(0.0, 50_000.0),
+        finite_or(data_p + 0x3c, 0.0).clamp(0.0, 50_000.0),
+    ];
+    spec.space_mode = read_u32(afnc, data_p + 0x44);
+    spec.max_particles = read_u32(afnc, data_p + 0x54).clamp(1, 4096);
+    spec.prewarm_frames = (read_u32(afnc, data_p + 0x5c).min(1_000_000)) as f32;
+    spec.emit_interval = finite_or(data_p + 0x60, 1.0).max(1e-3);
+    spec.time_rate_rand = finite_or(data_p + 0x64, 0.0).clamp(-0.9, 10.0);
+
+    // Emit count range (`+68`, `+6c`): `hi = max(a, b)`, `lo = b < 0 ? hi : min(a, b)`.
+    let cnt_a = read_i32(afnc, data_p + 0x68);
+    let cnt_b = read_i32(afnc, data_p + 0x6c);
+    let hi = cnt_a.max(cnt_b).clamp(1, 512);
+    let lo = if cnt_b < 0 { hi } else { cnt_a.min(cnt_b).clamp(0, hi) };
+    spec.emit_count_hi = hi as u32;
+    spec.emit_cull_var = (hi - lo) as f32 / hi as f32;
+
+    spec.emit_stop_mode = read_u32(afnc, data_p + 0x70);
+    spec.emit_stop_param = finite_or(data_p + 0x74, 0.0).max(0.0);
+
+    // Independent width (`+80/+84`) and height (`+88/+8c`, negative => square locked to width).
+    let wa = finite_or(data_p + 0x80, 4.0).clamp(0.0, 10_000.0);
+    let wb_raw = finite_or(data_p + 0x84, -1.0);
+    let wb = if wb_raw < 0.0 { wa } else { wb_raw.clamp(0.0, 10_000.0) };
+    spec.width_range = [wa.min(wb), wa.max(wb)];
+
+    let ha = finite_or(data_p + 0x88, -1.0);
+    let hb_raw = finite_or(data_p + 0x8c, -1.0);
+    let hb = if hb_raw < 0.0 { ha } else { hb_raw };
+    if ha.max(hb) >= 0.0 {
+        let ha_c = ha.clamp(0.0, 10_000.0);
+        let hb_c = hb.clamp(0.0, 10_000.0);
+        spec.height_range = Some([ha_c.min(hb_c), ha_c.max(hb_c)]);
+    } else {
+        spec.height_range = None;
+    }
+
+    // Rotation & angular velocity (`+90..+9c`, i32 * TAU / 65536), billboard (`+a0`), flipbook (`+bc..+d0`), distance fade (`+dc/+e0`).
+    if data_p + 0xa4 <= afnc.len() {
+        const ANG_TO_RAD: f32 = std::f32::consts::TAU / 65536.0;
+        let ra = read_i32(afnc, data_p + 0x90) as f32 * ANG_TO_RAD;
+        let rb = read_i32(afnc, data_p + 0x94) as f32 * ANG_TO_RAD;
+        spec.rot_range = [ra.min(rb), ra.max(rb)];
+        let rva = read_i32(afnc, data_p + 0x98) as f32 * ANG_TO_RAD;
+        let rvb = read_i32(afnc, data_p + 0x9c) as f32 * ANG_TO_RAD;
+        spec.rot_vel_range = [rva.min(rvb), rva.max(rvb)];
+        spec.billboard_mode = read_u32(afnc, data_p + 0xa0);
+    }
+
+    if data_p + 0xd4 <= afnc.len() {
+        let u_div = read_i32(afnc, data_p + 0xbc).clamp(1, 32) as u32;
+        let raw_v = read_i32(afnc, data_p + 0xc0);
+        let v_div = if raw_v > 0 { raw_v.clamp(1, 32) as u32 } else { u_div };
+        let random_start = read_i32(afnc, data_p + 0xc4) > 0;
+        let raw_fc = read_i32(afnc, data_p + 0xc8);
+        let frame_count = if raw_fc > 0 { raw_fc.clamp(1, 256) as u32 } else { (u_div * v_div).max(1) };
+        let raw_fpc = finite_or(data_p + 0xcc, -1.0);
+        let frames_per_cell = if raw_fpc < 0.0 {
+            (spec.life_frames / frame_count as f32).max(1e-3)
+        } else {
+            raw_fpc.max(1e-3)
+        };
+        let looping = read_u32(afnc, data_p + 0xd0) != 0;
+        if u_div > 1 || v_div > 1 || frame_count > 1 {
+            spec.flipbook = Some(AfncParticleFlipbook {
+                u_div,
+                v_div,
+                random_start,
+                frame_count,
+                frames_per_cell,
+                looping,
+            });
+        }
+    }
+
+    if data_p + 0xe4 <= afnc.len() {
+        spec.min_dist = finite_or(data_p + 0xdc, 0.0).max(0.0);
+        spec.max_dist = finite_or(data_p + 0xe0, 1_000_000.0).max(0.0);
     }
 
     spec
@@ -1875,5 +2440,66 @@ pub(crate) const fn particle_blend(is_dxt1: bool, force_additive: bool) -> Blend
         BlendMode::Additive
     } else {
         BlendMode::Alpha
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AfncColorKey, StageStaticSplit, merge_color_track};
+
+    #[test]
+    fn merge_color_track_overwrites_masked_channels_without_squaring() {
+        // Duplicate full-RGBA tracks (e.g. `stage000057` `cloudC` `rgba=(160,160,160,255)`):
+        // the second track must overwrite, never multiply into `(160/255)^2`.
+        let gray = 160.0 / 255.0;
+        let mut keys = Vec::new();
+        merge_color_track(
+            &mut keys,
+            vec![AfncColorKey { color: [gray, gray, gray, 1.0], frames: 0.0 }],
+            0xf,
+        );
+        merge_color_track(
+            &mut keys,
+            vec![AfncColorKey { color: [gray, gray, gray, 1.0], frames: 0.0 }],
+            0xf,
+        );
+        assert_eq!(keys.len(), 1);
+        assert!((keys[0].color[0] - gray).abs() < 1e-5);
+        assert!((keys[0].color[3] - 1.0).abs() < 1e-5);
+
+        // Partial RGB (`0x7`) followed by animated alpha (`0x8`) must preserve RGB and keep alpha curve.
+        let mut mixed = Vec::new();
+        merge_color_track(
+            &mut mixed,
+            vec![AfncColorKey { color: [0.2, 0.4, 0.8, 0.0], frames: 0.0 }],
+            0x7,
+        );
+        assert!((mixed[0].color[3] - 1.0).abs() < 1e-5, "unmasked alpha starts at 1.0");
+        merge_color_track(
+            &mut mixed,
+            vec![
+                AfncColorKey { color: [0.0, 0.0, 0.0, 0.25], frames: 0.0 },
+                AfncColorKey { color: [0.0, 0.0, 0.0, 0.75], frames: 30.0 },
+            ],
+            0x8,
+        );
+        assert_eq!(mixed.len(), 2);
+        assert!((mixed[0].color[0] - 0.2).abs() < 1e-5);
+        assert!((mixed[0].color[2] - 0.8).abs() < 1e-5);
+        assert!((mixed[0].color[3] - 0.25).abs() < 1e-5);
+        assert!((mixed[1].color[0] - 0.2).abs() < 1e-5);
+        assert!((mixed[1].color[3] - 0.75).abs() < 1e-5);
+    }
+
+    #[test]
+    fn stage_static_split_defers_static_translucent_when_dynamic_3d_translucent_exists() {
+        let split = StageStaticSplit {
+            can_split: true,
+            is_dynamic: vec![false, true],
+            has_dynamic_drawables: true,
+            has_dynamic_opaque_model: false,
+            has_dynamic_3d_translucent: true,
+        };
+        assert!(split.defer_static_translucent());
     }
 }

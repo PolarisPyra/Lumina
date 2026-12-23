@@ -6,16 +6,14 @@
 
 #![expect(clippy::cast_precision_loss, reason = "viewport and lane indices are small")]
 
-use std::f32::consts::PI;
-
 use gpui::{
     App, Bounds, ContentMask, Font, FontWeight, Hsla, Pixels, SharedString, TextAlign, TextRun, Window, font, point,
     px, size,
 };
 
 use crate::acroarts::{
-    paint_air_float_scene, paint_notefield_scene, paint_svo_model_at, paint_vfx_instance_on_lane,
-    paint_vfx_instance_seeded, paint_vfx_instance_tagged,
+    paint_air_float_scene, paint_counter_scene, paint_notefield_scene, paint_svo_model_at,
+    paint_vfx_instance_on_lane, paint_vfx_instance_seeded, paint_vfx_instance_tagged,
 };
 use crate::camera::{
     FIELD_HALF_WIDTH, chu_air_crush_bar_y, chu_air_height_to_y, lane_center_x, lane_left_x,
@@ -44,9 +42,6 @@ const TAP_BOMB_LANE_STRETCH: f32 = 4.0;
 
 /// Tap spark spray scale for a note `width` lanes wide: the bomb's 8-unit spawn box spans two
 /// lanes at the standard 16x VFX scale, and the cabinet fills the note's width with sparks.
-/// World depth of the CHUNITHM judgment text (see [`paint_chunithm_judge_popup`]).
-const CHUNITHM_JUDGE_TEXT_Z: f32 = -1500.0;
-
 fn tap_bomb_scale(width: f64) -> [f32; 3] {
     let x = 16.0 * (width as f32 * 0.5).clamp(0.5, 8.0);
     [x, 16.0 * TAP_BOMB_LANE_STRETCH, 16.0]
@@ -77,6 +72,31 @@ pub fn pre_chart_intro_secs(settings: &UmiguriSettings) -> f64 {
     f64::from(hud.pre_chart_intro_timeline(has_skill).total_dur)
 }
 
+/// Returns the exact chart time (negative seconds) when `PlayMusicInfoObject` State 2
+/// (`chusanApp.exe:0x00d1cd13`) fires `se_skill_in` (`0x129`) alongside
+/// `L_Playing_skill_character::A_skill_window_in`, or `None` when no skill cut-in plays.
+#[must_use]
+pub(crate) fn pre_chart_skill_se_time(settings: &UmiguriSettings) -> Option<f64> {
+    if settings.skip_entry_anim
+        || settings.skin_mode != crate::settings::SkinMode::ChunithmData
+        || settings.chunithm_data_dir.is_empty()
+    {
+        return None;
+    }
+    let pack = crate::chunithm_fs::get_or_load_pack(&settings.chunithm_data_dir)?;
+    let hud = pack.hud()?;
+    let has_skill = pack
+        .catalog
+        .find_skill(&settings.skill_id)
+        .and_then(|s| s.crop_idx)
+        .is_some();
+    if !has_skill {
+        return None;
+    }
+    let intro = hud.pre_chart_intro_timeline(true);
+    (intro.skill_dur > 0.0).then(|| f64::from(intro.skill_start - intro.total_dur))
+}
+
 pub(crate) fn paint_chunithm_field_static(
     fb: &mut Framebuffer,
     stage: &LoadedStage,
@@ -90,6 +110,10 @@ pub(crate) fn paint_chunithm_field_static(
             paint_fever_rail_pulse(fb, &stage.notefield, anim_time);
         }
     }
+}
+
+pub(crate) fn paint_fever_rail_pulse_public(fb: &mut Framebuffer, nf: &crate::acroarts::NoteFieldStyle, anim_time: f32) {
+    paint_fever_rail_pulse(fb, nf, anim_time);
 }
 
 fn paint_fever_rail_pulse(fb: &mut Framebuffer, nf: &crate::acroarts::NoteFieldStyle, anim_time: f32) {
@@ -151,7 +175,7 @@ fn resolve_line_color_key<'a>(stage_line_color: &'a str, settings: &UmiguriSetti
     }
 }
 
-/// Draws CHUNITHM stage-colored lane divider lines (`chu_notesfield_line_*_04_v10.svo`),
+/// Draws CHUNITHM stage-colored lane divider lines (`chu_notesfield_line_*_{02,04,08,16}_v10.svo`),
 /// extending from the top HUD bar (`Z = -6960`) past the judge line to the bottom edge (`Z = +240`).
 pub(crate) fn paint_chunithm_field_lines(
     fb: &mut Framebuffer,
@@ -165,7 +189,7 @@ pub(crate) fn paint_chunithm_field_lines(
         return true;
     }
     let color_key = resolve_line_color_key(stage_line_color, settings);
-    let Some(tex) = playfield.field_line_by_name(color_key) else {
+    let Some(tex) = playfield.field_line_for(color_key, divs) else {
         return false;
     };
     let hw = settings.field_lines.half_width() as f32;
@@ -182,6 +206,14 @@ pub(crate) fn paint_chunithm_field_lines(
     true
 }
 
+/// Returns the world-Z clip slab `(z_far, z_near)` for CHUNITHM 3D SVO notes & barlines,
+/// keeping geometry strictly inside the deck (`[-wall_pg * CHU_FIELD_Z_SPAN, +240.0]`).
+#[inline]
+fn chu_note_z_clip(wall_pg: f64) -> (f32, f32) {
+    let z_far = ((-wall_pg * CHU_FIELD_Z_SPAN) as f32).max(CHU_FIELD_Z_FAR);
+    (z_far, CHU_FIELD_Z_NEAR)
+}
+
 /// Draws one CHUNITHM measure barline using `chu_barline_{color}_v10.svo`.
 pub(crate) fn paint_chunithm_bar_line(
     fb: &mut Framebuffer,
@@ -189,14 +221,24 @@ pub(crate) fn paint_chunithm_bar_line(
     stage_line_color: &str,
     settings: &UmiguriSettings,
     z: f32,
+    wall_pg: f64,
     anim_time: f32,
 ) -> bool {
     let color_key = resolve_line_color_key(stage_line_color, settings);
-    let stem = format!("chu_barline_{color_key}_v10");
-    let Some(svo) = models.get(&stem).or_else(|| models.get("chu_barline_white_v10")) else {
+    let Some(svo) = models.barline(color_key) else {
         return false;
     };
-    paint_svo_model_at(fb, &svo, None, [0.0, 0.3, z], [0.0; 3], [16.0, 16.0, 16.0], [1.0; 4], anim_time);
+    paint_svo_model_at(
+        fb,
+        svo,
+        None,
+        [0.0, 0.3, z],
+        [0.0; 3],
+        [16.0, 16.0, 16.0],
+        [1.0; 4],
+        anim_time,
+        Some(chu_note_z_clip(wall_pg)),
+    );
     true
 }
 
@@ -205,25 +247,77 @@ pub(crate) fn paint_chunithm_judge_line(
     models: &ChunithmNoteModels,
     anim_time: f32,
 ) -> bool {
-    let Some(svo) = models.get("chu_goalline_v10") else {
+    let Some(svo) = models.goalline() else {
         return false;
     };
-    paint_svo_model_at(fb, &svo, None, [0.0, 0.5, 0.0], [0.0; 3], [16.0, 16.0, 16.0], [1.0; 4], anim_time);
+    paint_svo_model_at(fb, svo, None, [0.0, 0.5, 0.0], [0.0; 3], [16.0, 16.0, 16.0], [1.0; 4], anim_time, None);
     true
 }
 
-/// Draws CHUNITHM's on-field COMBO word + digit strip (`chu_count_combo.afb`).
-/// Always uses the standard white COMBO textures (never red CHAIN during autoplay).
+/// Builds the exact `chusanApp.exe` (`0xd852c0`) tag-to-motion table for `chu_count_combo.afb`
+/// / `chu_count_chain.afb` (up to 5 digits, `tag=100`, `101..=105`, `201..=205`, `301..=305`).
+pub(crate) fn combo_counter_tag_motions(value: u32) -> [(i32, usize); 16] {
+    let clamped = value.min(99_999);
+    let digits = if clamped == 0 {
+        1usize
+    } else {
+        (clamped.ilog10() as usize + 1).min(5)
+    };
+    let mut table = [(0_i32, 0_usize); 16];
+    table[0] = (100, digits);
+    let mut rem = clamped;
+    for i in 0..5 {
+        let tag_idx = i as i32;
+        let active = i < digits;
+        let digit = (rem % 10) as usize;
+        rem /= 10;
+        table[1 + i] = (101 + tag_idx, if active { digit } else { 10 });
+        table[6 + i] = (201 + tag_idx, usize::from(active));
+        table[11 + i] = (301 + tag_idx, digits);
+    }
+    table
+}
+
+/// Builds the exact `chusanApp.exe` (`0xd85420` / `0xd850d0`) tag-to-motion table for
+/// `chu_count_score.afb` and `chu_count_border.afb` (up to 7 digits + 2 commas + optional `tag=900`).
+pub(crate) fn score_counter_tag_motions(value: u32, border_row: Option<usize>) -> [(i32, usize); 20] {
+    let clamped = value.min(9_999_999);
+    let digits = if clamped == 0 {
+        1usize
+    } else {
+        (clamped.ilog10() as usize + 1).min(7)
+    };
+    let mut table = [(0_i32, 0_usize); 20];
+    table[0] = (100, digits);
+    let mut rem = clamped;
+    for i in 0..7 {
+        let tag_idx = i as i32;
+        let active = i < digits;
+        let digit = (rem % 10) as usize;
+        rem /= 10;
+        table[1 + i] = (101 + tag_idx, if active { digit } else { 10 });
+        table[8 + i] = (201 + tag_idx, usize::from(active));
+    }
+    let c1 = usize::from(digits >= 4);
+    let c2 = usize::from(digits >= 7);
+    table[15] = (108, c1);
+    table[16] = (208, c1);
+    table[17] = (109, c2);
+    table[18] = (209, c2);
+    table[19] = (900, border_row.unwrap_or(0).min(6));
+    table
+}
+
+/// Draws CHUNITHM's on-field COMBO / SCORE / BORDER counter using the native `chu_count_*.afb`
+/// AcroArts scenes (`chusanApp.exe` `AcroCounterCombo` / `AcroCounterScore` / `AcroCounterBorder`).
 pub(crate) fn paint_chunithm_combo(
     fb: &mut Framebuffer,
     playfield: &ChunithmPlayfieldTex,
+    models: Option<&ChunithmNoteModels>,
     engine: &GameEngine,
     settings: &UmiguriSettings,
 ) -> bool {
-    let Some(digits_tex) = &playfield.combo_digits else { return false };
-    let word_tex = playfield.combo_word.as_ref();
-
-    let (value, show_label, tint) = match settings.field_info {
+    let (value, tint) = match settings.field_info {
         FieldInfo::Off => return true,
         FieldInfo::Combo => {
             if engine.summary.combo < 5 {
@@ -240,13 +334,25 @@ pub(crate) fn paint_chunithm_combo(
             } else {
                 [1.0, 1.0, 1.0, 0.94]
             };
-            (s.combo.min(99_999) as u32, true, combo_tint)
+            (s.combo.min(99_999) as u32, combo_tint)
         }
         FieldInfo::ScorePlus => {
-            return paint_chunithm_score_counter(fb, playfield, engine.display_score_u32(), CounterLabel::Score);
+            return paint_chunithm_score_counter(
+                fb,
+                playfield,
+                engine.display_score_u32(),
+                CounterLabel::Score,
+                settings.small_field_counter,
+            );
         }
         FieldInfo::ScoreMinus => {
-            return paint_chunithm_score_counter(fb, playfield, engine.summary.forecast_score, CounterLabel::Score);
+            return paint_chunithm_score_counter(
+                fb,
+                playfield,
+                engine.summary.forecast_score,
+                CounterLabel::Score,
+                settings.small_field_counter,
+            );
         }
         FieldInfo::BorderS
         | FieldInfo::BorderSPlus
@@ -264,158 +370,119 @@ pub(crate) fn paint_chunithm_combo(
                 _ => (1_009_000, 6),
             };
             let value = engine.summary.forecast_score.abs_diff(target);
-            return paint_chunithm_score_counter(fb, playfield, value, CounterLabel::Border(row));
+            return paint_chunithm_score_counter(
+                fb,
+                playfield,
+                value,
+                CounterLabel::Border(row),
+                settings.small_field_counter,
+            );
         }
     };
 
-    let s = value.to_string();
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-    let digit_scale = match len {
-        1..=4 => 1.0_f32,
-        5 => 0.88,
-        6 => 0.74,
-        _ => 0.64,
-    };
-
-    let pop_t = (engine.summary.combo_pop_age as f32).clamp(0.0, 0.2);
-    let pop = if pop_t < 0.1 {
-        -((PI * 10.0 * pop_t).cos() - 1.0) * 0.5
-    } else if pop_t < 0.2 {
-        1.0 - (-((PI * (10.0 * pop_t - 1.0)).cos() - 1.0) * 0.5)
+    // Official combo pop curve from `App/data/uvc/chu_mark_number_countup_v10.uvc`
+    // (`chu_mark_number_v10`, `_frameNumber = 11` -> 10 frames @ 60fps = 0.1667s;
+    // peak at frame 5: `Tz = -4.0` cabinet units, `Sx = 1.1`, `Sz = 1.15`).
+    let pop_age = engine.summary.combo_pop_age.max(0.0) as f32;
+    let (pop_sx, pop_sz, pop_tz_cab) = if let Some(uvc) = models.and_then(|m| m.uvc_combo_countup.as_deref()) {
+        if pop_age < (uvc.frame_count - 1.0).max(1.0) / 60.0 {
+            if let Some(sample) = uvc.sample_node_trs_clamped("chu_mark_number_v10", pop_age) {
+                let sc = sample.scale.unwrap_or([1.0, 1.0, 1.0]);
+                let tr = sample.translation.unwrap_or([0.0, 0.0, 0.0]);
+                (sc[0], sc[2], tr[2])
+            } else {
+                (1.0, 1.0, 0.0)
+            }
+        } else {
+            (1.0, 1.0, 0.0)
+        }
+    } else if pop_age < 10.0 / 60.0 {
+        const TZ: [f32; 11] = [0.0, -0.416, -1.408, -2.592, -3.584, -4.0, -3.584, -2.592, -1.408, -0.416, 0.0];
+        const SX: [f32; 11] = [1.0, 1.0104, 1.0352, 1.0648, 1.0896, 1.1, 1.0896, 1.0648, 1.0352, 1.0104, 1.0];
+        const SZ: [f32; 11] = [1.0, 1.0156, 1.0528, 1.0972, 1.1344, 1.15, 1.1344, 1.0972, 1.0528, 1.0156, 1.0];
+        let f = (pop_age * 60.0).clamp(0.0, 10.0);
+        let i0 = (f.floor() as usize).min(9);
+        let u = f - i0 as f32;
+        (
+            SX[i0] + (SX[i0 + 1] - SX[i0]) * u,
+            SZ[i0] + (SZ[i0 + 1] - SZ[i0]) * u,
+            TZ[i0] + (TZ[i0 + 1] - TZ[i0]) * u,
+        )
     } else {
-        0.0
+        (1.0, 1.0, 0.0)
     };
 
-    let clamp = (WrapMode::Clamp, WrapMode::Clamp);
-
-    // Draw "COMBO" banner (`512x64` full quad) centered on the CHUNITHM playfield (`Z ≈ -1528`).
-    if show_label
-        && let Some(wtex) = word_tex {
-            let hw = 285.0_f32;
-            let z_near = -1395.0_f32;
-            let z_far = z_near - 255.0;
-            let q = [
-                Vertex::new([-hw, 0.4, z_far], [0.0, 0.0]),
-                Vertex::new([hw, 0.4, z_far], [1.0, 0.0]),
-                Vertex::new([hw, 0.4, z_near], [1.0, 1.0]),
-                Vertex::new([-hw, 0.4, z_near], [0.0, 1.0]),
-            ];
-            fb.draw_quad_textured(q, wtex, clamp, BlendMode::Alpha, tint);
-        }
-
-    // `chu_count_number_combo_v110.dds` is `2048x128`: 10 uniform cells (`u = d * 0.1 .. (d+1) * 0.1`).
-    let step_x = 195.0 * digit_scale * (1.0 + 0.08 * pop);
-    let hw = 142.0 * digit_scale * (1.0 + 0.10 * pop);
-    let hz = 410.0 * digit_scale * (1.0 + 0.15 * pop);
-    let z_near = -935.0 - 24.0 * pop;
-    let z_far = z_near - hz;
-    let half_span = (len.saturating_sub(1) as f32) * 0.5;
-
-    for (idx, &b) in bytes.iter().enumerate() {
-        let d = usize::from(b.saturating_sub(b'0')).min(9);
-        let cx = (idx as f32 - half_span) * step_x;
-        let u0 = d as f32 * 0.1 + 0.004;
-        let u1 = (d + 1) as f32 * 0.1 - 0.004;
-        let q = [
-            Vertex::new([cx - hw, 0.4, z_far], [u0, 0.0]),
-            Vertex::new([cx + hw, 0.4, z_far], [u1, 0.0]),
-            Vertex::new([cx + hw, 0.4, z_near], [u1, 1.0]),
-            Vertex::new([cx - hw, 0.4, z_near], [u0, 1.0]),
-        ];
-        fb.draw_quad_textured(q, digits_tex, clamp, BlendMode::Alpha, tint);
-    }
-
+    let scene = if settings.small_field_counter {
+        playfield.combo_scene_s.as_deref().or(playfield.combo_scene.as_deref())
+    } else {
+        playfield.combo_scene.as_deref()
+    };
+    let Some(scene) = scene else {
+        return false;
+    };
+    let tag_motions = combo_counter_tag_motions(value);
+    paint_counter_scene(fb, scene, &tag_motions, Some((pop_sx, pop_sz, pop_tz_cab)), tint, 0.0);
     true
 }
 
 /// Label drawn above the SCORE / BORDER counter digits.
 #[derive(Clone, Copy)]
 enum CounterLabel {
-    /// `chu_count_text_score_v110.dds`.
+    /// `chu_count_score.afb` ("SCORE").
     Score,
-    /// Row of `chu_count_border.dds`.
+    /// `chu_count_border.afb` row (`tag=900` motion `0..=6`).
     Border(usize),
 }
 
-/// Pixel rows of the seven labels in the `512x256` `chu_count_border.dds`, and their shared columns.
-const BORDER_LABEL_ROWS: [(f32, f32); 7] =
-    [(2.0, 33.0), (38.0, 69.0), (74.0, 104.0), (109.0, 139.0), (145.0, 175.0), (181.0, 212.0), (217.0, 247.0)];
-const BORDER_LABEL_COLS: (f32, f32) = (51.0, 461.0);
-
-/// Draws the on-field SCORE / BORDER counter (`chu_count_score.afb` / `chu_count_border.afb`):
-/// the label, then the white digits grouped by commas, lying on the deck where COMBO sits.
+/// Draws the on-field SCORE / BORDER counter via the native `chu_count_score[_s].afb` /
+/// `chu_count_border[_s].afb` AcroArts scenes.
 fn paint_chunithm_score_counter(
     fb: &mut Framebuffer,
     playfield: &ChunithmPlayfieldTex,
     value: u32,
     label: CounterLabel,
+    small: bool,
 ) -> bool {
-    let Some(digits_tex) = playfield.score_digits.as_ref() else { return false };
-    let clamp = (WrapMode::Clamp, WrapMode::Clamp);
-    let white = [1.0_f32; 4];
-    let floor_quad = |x0: f32, x1: f32, z_far: f32, z_near: f32, u: (f32, f32), v: (f32, f32)| {
-        [
-            Vertex::new([x0, 0.4, z_far], [u.0, v.0]),
-            Vertex::new([x1, 0.4, z_far], [u.1, v.0]),
-            Vertex::new([x1, 0.4, z_near], [u.1, v.1]),
-            Vertex::new([x0, 0.4, z_near], [u.0, v.1]),
-        ]
+    let (scene, border_row) = match label {
+        CounterLabel::Score => (
+            if small {
+                playfield.score_scene_s.as_deref().or(playfield.score_scene.as_deref())
+            } else {
+                playfield.score_scene.as_deref()
+            },
+            None,
+        ),
+        CounterLabel::Border(row) => (
+            if small {
+                playfield.border_scene_s.as_deref().or(playfield.border_scene.as_deref())
+            } else {
+                playfield.border_scene.as_deref()
+            },
+            Some(row),
+        ),
     };
-
-    match label {
-        CounterLabel::Score => {
-            if let Some(tex) = playfield.score_word.as_ref() {
-                let (hw, z_near) = (190.0_f32, -1440.0_f32);
-                let q = floor_quad(-hw, hw, z_near - 175.0, z_near, (0.0, 1.0), (0.0, 1.0));
-                fb.draw_quad_textured(q, tex, clamp, BlendMode::Alpha, white);
-            }
-        }
-        CounterLabel::Border(row) => {
-            if let Some(tex) = playfield.border_labels.as_ref() {
-                let (r0, r1) = BORDER_LABEL_ROWS[row.min(6)];
-                let (c0, c1) = BORDER_LABEL_COLS;
-                let (hw, z_near) = (300.0_f32, -1440.0_f32);
-                let u = (c0 / 512.0, c1 / 512.0);
-                let v = (r0 / 256.0, r1 / 256.0);
-                let q = floor_quad(-hw, hw, z_near - 175.0, z_near, u, v);
-                fb.draw_quad_textured(q, tex, clamp, BlendMode::Alpha, white);
-            }
-        }
-    }
-
-    // Digits grouped in threes with `chu_count_number_comma_v110.dds` between groups.
-    let text = value.min(9_999_999).to_string();
-    let len = text.len();
-    let (digit_step, digit_hw, comma_step, comma_hw) = (118.0_f32, 80.0_f32, 44.0_f32, 28.0_f32);
-    let mut glyphs: Vec<Option<usize>> = Vec::with_capacity(len + 2);
-    for (idx, b) in text.bytes().enumerate() {
-        if idx > 0 && (len - idx).is_multiple_of(3) {
-            glyphs.push(None);
-        }
-        glyphs.push(Some(usize::from(b - b'0').min(9)));
-    }
-    let total: f32 = glyphs.iter().map(|g| if g.is_some() { digit_step } else { comma_step }).sum();
-    let (z_near, z_far) = (-935.0_f32, -935.0 - 300.0);
-    let mut pen_x = -total * 0.5;
-    for g in glyphs {
-        if let Some(d) = g {
-            let cx = pen_x + digit_step * 0.5;
-            let u = (d as f32 * 0.1 + 0.004, (d + 1) as f32 * 0.1 - 0.004);
-            let q = floor_quad(cx - digit_hw, cx + digit_hw, z_far, z_near, u, (0.0, 1.0));
-            fb.draw_quad_textured(q, digits_tex, clamp, BlendMode::Alpha, white);
-            pen_x += digit_step;
-        } else {
-            if let Some(comma) = playfield.score_comma.as_ref() {
-                let cx = pen_x + comma_step * 0.5;
-                // The scene's comma sprite is 2x4 against 9x13 digits: a short glyph on the baseline.
-                let q = floor_quad(cx - comma_hw, cx + comma_hw, z_near - 100.0, z_near + 10.0, (0.0, 1.0), (0.0, 1.0));
-                fb.draw_quad_textured(q, comma, clamp, BlendMode::Alpha, white);
-            }
-            pen_x += comma_step;
-        }
-    }
+    let Some(scene) = scene else {
+        return false;
+    };
+    let tag_motions = score_counter_tag_motions(value, border_row);
+    paint_counter_scene(fb, scene, &tag_motions, None, [1.0; 4], 0.0);
     true
+}
+
+/// Computes the horizontal world-space scale (`sx`) for a CHUNITHM note `.svo` mesh, matching
+/// `chusanApp.exe:0xb55490` / `0xb55500`: `scale.x = note_width / ModelTableRecord.base_width`
+/// multiplied by Lumina's `16.0` cabinet-to-world factor.
+///
+/// Retail CHUNITHM `.svo` note meshes are authored in bucketed widths (`05==06`, `07==08`,
+/// `09..16==16`, and `ntt_slideend` in `{1..6, 8, 10, 12, 14, 16}`), so scaling by `base_width`
+/// keeps every 1..16-lane note strictly inside its lane boundaries.
+#[inline]
+pub(crate) fn chu_note_scale_x(width: f64, base_width: u32) -> f32 {
+    if base_width > 0 {
+        16.0 * (width as f32 / base_width as f32)
+    } else {
+        16.0
+    }
 }
 
 /// Draws an authentic CHUNITHM 3D `.svo` ground note cap (`ntt_*_{01..16}.svo`) with `.uvc`
@@ -428,36 +495,39 @@ pub(crate) fn draw_chunithm_tap_cap(
     lane: f64,
     width: f64,
     pg: f64,
+    wall_pg: f64,
     sprite_id: u8,
+    extap_effect_off: bool,
     anim_time: f32,
 ) -> bool {
     let cx = lane_center_x(lane, width) as f32;
     let z = (-pg * CHU_FIELD_Z_SPAN) as f32;
-    let iw = (width.round() as u32).clamp(1, 16);
-    let sx = 16.0 * (width as f32 / iw as f32);
+    let iw = (width.round() as usize).clamp(1, 16);
 
-    let (stem, uvc) = match sprite_id {
-        0 => ("ntt_holdend", None),
-        1 => ("ntt_slideend", None),
-        2 => ("ntt_ahtapend", None),
-        3 => ("ntt_hold", None),
-        4 => ("ntt_slide", None),
-        5 => ("ntt_tap", None),
-        6 => ("ntt_flick", None),
-        7 => ("ntt_extap", models.uvc_extap.as_deref()),
-        _ => ("ntt_dmg", models.uvc_damage.as_deref()),
+    let uvc = match sprite_id {
+        7 if !extap_effect_off => models.uvc_extap.as_deref(),
+        8.. => models.uvc_damage.as_deref(),
+        _ => None,
     };
 
-    let svo_name = format!("{stem}_{iw:02}");
-    let svo = models.get(&svo_name).or_else(|| {
-        match sprite_id {
-            1 => models.get(&format!("ntt_slide_{iw:02}")),
-            2 => models.get(&format!("ntt_holdend_{iw:02}")),
-            _ => None,
-        }
-    });
-    if let Some(svo) = svo {
-        paint_svo_model_at(fb, &svo, uvc, [cx, 0.8, z], [0.0; 3], [sx, 16.0, 16.0], [1.0; 4], anim_time);
+    let svo_opt = if sprite_id == 7 && extap_effect_off {
+        models.extap_noeff(iw).or_else(|| models.ground_cap(sprite_id, iw))
+    } else {
+        models.ground_cap(sprite_id, iw)
+    };
+    if let Some((svo, base_width)) = svo_opt {
+        let sx = chu_note_scale_x(width, base_width);
+        paint_svo_model_at(
+            fb,
+            svo,
+            uvc,
+            [cx, 0.8, z],
+            [0.0; 3],
+            [sx, 16.0, 16.0],
+            [1.0; 4],
+            anim_time,
+            Some(chu_note_z_clip(wall_pg)),
+        );
         return true;
     }
 
@@ -509,12 +579,13 @@ pub(crate) fn draw_chunithm_air_arrow(
     width: f64,
     height: i32,
     pg: f64,
+    wall_pg: f64,
     down: bool,
     dir: Direction,
     inverted: bool,
     anim_time: f32,
 ) -> bool {
-    let iw = (width.round() as u32).clamp(1, 16);
+    let iw = (width.round() as usize).clamp(1, 16);
     let is_tilt = matches!(
         dir,
         Direction::Left
@@ -524,18 +595,7 @@ pub(crate) fn draw_chunithm_air_arrow(
             | Direction::DownLeft
             | Direction::DownRight
     );
-    let suffix = match (down, inverted) {
-        (false, true) => "_pnk",
-        (true, true) => "_grn",
-        _ => "",
-    };
-    let stem = match (down, is_tilt) {
-        (false, false) => format!("ntt_airup_{iw:02}{suffix}"),
-        (false, true) => format!("ntt_airuptilt_{iw:02}{suffix}"),
-        (true, false) => format!("ntt_airdw_{iw:02}{suffix}"),
-        (true, true) => format!("ntt_airdwtilt_{iw:02}{suffix}"),
-    };
-    let Some(svo) = models.get(&stem) else {
+    let Some((svo, base_width)) = models.air_arrow(down, is_tilt, inverted, iw) else {
         return false;
     };
 
@@ -543,24 +603,26 @@ pub(crate) fn draw_chunithm_air_arrow(
     let z = (-pg * CHU_FIELD_Z_SPAN) as f32;
     // `ntt_airuptilt` leans toward `+X` (right); mirror X for left-leaning arrows.
     let mirror_x = matches!(dir, Direction::Left | Direction::UpLeft | Direction::DownRight);
-    let sx = 16.0 * (width as f32 / iw as f32) * if mirror_x { -1.0 } else { 1.0 };
+    let sx = chu_note_scale_x(width, base_width) * if mirror_x { -1.0 } else { 1.0 };
     let air_y = chu_air_height_to_y(if height > 0 { height } else { 80 }) as f32;
     let sy = (air_y / 15.57).clamp(8.0, 48.0);
     paint_svo_model_at(
         fb,
-        &svo,
+        svo,
         models.uvc_airup.as_deref(),
         [cx, 0.0, z],
         [0.0; 3],
         [sx, sy, 16.0],
         [1.0; 4],
         anim_time,
+        Some(chu_note_z_clip(wall_pg)),
     );
     true
 }
 
 /// Draws an authentic CHUNITHM 3D `.svo` AirAction ground shadow & vertical purple ladder
 /// (`ntt_ahsdw_{01..16}.svo` + `ntt_ahsdw.uvc`).
+#[expect(clippy::too_many_arguments, reason = "3D air action shadow placement parameters")]
 pub(crate) fn draw_chunithm_air_action_shadow(
     fb: &mut Framebuffer,
     models: &ChunithmNoteModels,
@@ -568,31 +630,34 @@ pub(crate) fn draw_chunithm_air_action_shadow(
     width: f64,
     height: i32,
     pg: f64,
+    wall_pg: f64,
     anim_time: f32,
 ) -> bool {
-    let iw = (width.round() as u32).clamp(1, 16);
-    let Some(svo) = models.get(&format!("ntt_ahsdw_{iw:02}")) else {
+    let iw = (width.round() as usize).clamp(1, 16);
+    let Some((svo, base_width)) = models.air_action_shadow(iw) else {
         return false;
     };
     let cx = lane_center_x(lane, width) as f32;
     let y = chu_air_height_to_y(height) as f32;
     let z = (-pg * CHU_FIELD_Z_SPAN) as f32;
-    let sx = 16.0 * (width as f32 / iw as f32);
+    let sx = chu_note_scale_x(width, base_width);
     let sy = (y / 15.45).max(0.01);
     paint_svo_model_at(
         fb,
-        &svo,
+        svo,
         models.uvc_ahsdw.as_deref(),
         [cx, y, z],
         [0.0; 3],
         [sx, sy, 16.0],
         [1.0; 4],
         anim_time,
+        Some(chu_note_z_clip(wall_pg)),
     );
     true
 }
 
 /// Draws an authentic CHUNITHM 3D `.svo` AirAction step (`ntt_ahact_{01..16}.svo`).
+#[expect(clippy::too_many_arguments, reason = "3D air action step placement parameters")]
 pub(crate) fn draw_chunithm_air_action(
     fb: &mut Framebuffer,
     models: &ChunithmNoteModels,
@@ -600,31 +665,33 @@ pub(crate) fn draw_chunithm_air_action(
     width: f64,
     height: i32,
     pg: f64,
+    wall_pg: f64,
     anim_time: f32,
 ) -> bool {
-    let iw = (width.round() as u32).clamp(1, 16);
-    let Some(svo) = models.get(&format!("ntt_ahact_{iw:02}")) else {
+    let iw = (width.round() as usize).clamp(1, 16);
+    let Some((svo, base_width)) = models.air_action(iw) else {
         return false;
     };
     let cx = lane_center_x(lane, width) as f32;
     let y = chu_air_height_to_y(height) as f32;
     let z = (-pg * CHU_FIELD_Z_SPAN) as f32;
-    let sx = 16.0 * (width as f32 / iw as f32);
+    let sx = chu_note_scale_x(width, base_width);
     paint_svo_model_at(
         fb,
-        &svo,
+        svo,
         models.uvc_ahact.as_deref(),
         [cx, y, z],
         [0.0; 3],
         [sx, 16.0, 16.0],
         [1.0; 4],
         anim_time,
+        Some(chu_note_z_clip(wall_pg)),
     );
     true
 }
 
 /// Draws an authentic CHUNITHM 3D `.svo` AirCrush ladder step (`ntt_airladtop_{01..16}.svo` for head,
-/// `ntt_airlad_{01..16}.svo` for interval bars).
+/// `ntt_airlad_{01..16}.svo` for interval bars, and `ntt_airladgrd_04.svo` for ground-level `height <= 0`).
 #[expect(clippy::too_many_arguments, reason = "3D air crush bar placement parameters")]
 pub(crate) fn draw_chunithm_air_crush_bar(
     fb: &mut Framebuffer,
@@ -633,35 +700,73 @@ pub(crate) fn draw_chunithm_air_crush_bar(
     width: f64,
     height: i32,
     pg: f64,
+    wall_pg: f64,
     is_head: bool,
     anim_time: f32,
 ) -> bool {
-    let iw = (width.round() as u32).clamp(1, 16);
-    let svo = if is_head {
-        models
-            .get(&format!("ntt_airladtop_{iw:02}"))
-            .or_else(|| models.get(&format!("ntt_airlad_{iw:02}")))
-    } else {
-        models.get(&format!("ntt_airlad_{iw:02}"))
-    };
-    let Some(svo) = svo else {
+    let iw = (width.round() as usize).clamp(1, 16);
+    let cx = lane_center_x(lane, width) as f32;
+    let z = (-pg * CHU_FIELD_Z_SPAN) as f32;
+    if height <= 0
+        && let Some((grd_svo, base_width)) = models.air_crush_ground_bar()
+    {
+        let sx = chu_note_scale_x(width, base_width);
+        paint_svo_model_at(
+            fb,
+            grd_svo,
+            models.uvc_airlad.as_deref(),
+            [cx, 1.0, z],
+            [0.0; 3],
+            [sx, 16.0, 16.0],
+            [1.0; 4],
+            anim_time,
+            Some(chu_note_z_clip(wall_pg)),
+        );
+        return true;
+    }
+    let Some((svo, base_width)) = models.air_crush_bar(is_head, iw) else {
         return false;
     };
-    let cx = lane_center_x(lane, width) as f32;
     let y = chu_air_crush_bar_y(height) as f32;
-    let z = (-pg * CHU_FIELD_Z_SPAN) as f32;
-    let sx = 16.0 * (width as f32 / iw as f32);
+    let sx = chu_note_scale_x(width, base_width);
     paint_svo_model_at(
         fb,
-        &svo,
+        svo,
         models.uvc_airlad.as_deref(),
         [cx, y, z],
         [0.0; 3],
         [sx, 16.0, 16.0],
         [1.0; 4],
         anim_time,
+        Some(chu_note_z_clip(wall_pg)),
     );
     true
+}
+
+/// Draws the CHUNITHM 3D AirHold/AirSlide line-top cap (`ntt_ahlinetop[_pink].svo`) at `(cx, y_top, z_top)`.
+pub(crate) fn draw_chunithm_air_hold_line_top(
+    fb: &mut Framebuffer,
+    models: &ChunithmNoteModels,
+    cx: f32,
+    y_top: f32,
+    z_top: f32,
+    wall_pg: f64,
+    inverted: bool,
+    anim_time: f32,
+) {
+    if let Some(svo) = models.air_hold_line_top(inverted) {
+        paint_svo_model_at(
+            fb,
+            svo,
+            None,
+            [cx, y_top, z_top],
+            [0.0; 3],
+            [16.0, 16.0, 16.0],
+            [1.0; 4],
+            anim_time,
+            Some(chu_note_z_clip(wall_pg)),
+        );
+    }
 }
 
 /// Maps a judgment to CHUNITHM AcroArts container tag (`110` JC, `120` Justice, `130` Attack, `140` Miss).
@@ -713,6 +818,51 @@ pub(crate) fn paint_chunithm_extap_bg(
     }
 }
 
+/// Renders retail CHUNITHM manual-touch lane keybeams (`KeyBeamManager::update` @ `chusanApp.exe:0x00b5a4d0..0x00b5a647`):
+/// `CHU_EF_Tap_KeyBeam_v10.afb` `node[5]` (`tag = 140`, white touch beam) per held lane, suppressed
+/// on lanes covered by an active ground HOLD/SLIDE sustain (`0x00b5a610..0x00b5a632`).
+pub(crate) fn paint_chunithm_touch_keybeams(
+    fb: &mut Framebuffer,
+    vfx: &ChunithmVfxPack,
+    engine: &GameEngine,
+    input: &crate::input::InputState,
+) {
+    let Some(sc) = &vfx.tap_keybeam else {
+        return;
+    };
+    for lane in 0..16 {
+        if (engine.active_ground_long_lanes & (1u16 << lane)) != 0 {
+            continue;
+        }
+        let glow = engine.lane_glows[lane];
+        let ramp = if glow.kind == crate::engine::LaneGlowKind::Touch {
+            (glow.age as f32 / 0.05).clamp(0.0, 1.0)
+        } else if input.lane_held(lane) {
+            1.0
+        } else {
+            continue;
+        };
+        if ramp <= 0.002 {
+            continue;
+        }
+        let cx = lane_center_x(lane as f64, 1.0) as f32;
+        // `CHU_EF_Tap_KeyBeam_v10.afb` `tag=140` has a 3-frame (`0.05s`) fade-in `0 -> 0.588`.
+        // Pass `elapsed = 0.0499` (just below the 3-frame wrap boundary) with `looping = true`
+        // and modulate alpha via `tint` so it ramps smoothly and stays solid while held.
+        paint_vfx_instance_tagged(
+            fb,
+            sc,
+            [cx, 1.5, 0.0],
+            [16.0, 16.0, 16.0],
+            0.0499,
+            [1.0, 1.0, 1.0, ramp],
+            true,
+            Some(140),
+            None,
+        );
+    }
+}
+
 pub(crate) fn paint_chunithm_flash_vfx(
     fb: &mut Framebuffer,
     vfx: &ChunithmVfxPack,
@@ -757,6 +907,12 @@ pub(crate) fn paint_chunithm_flash_vfx(
                 paint_vfx_instance_tagged(fb, sc, [cx, 1.5, 0.0], keybeam_scale, age_sec, [1.0; 4], false, Some(tag), None);
                 drew = true;
             }
+            // `NotesEffectTableRecord[1]` (`Chara`) spawns `EF_Tap_reaction` (`24`) alongside
+            // `EF_Chara_Notes` (`22`).
+            if let Some(sc) = &vfx.tap_reaction {
+                paint_vfx_instance_tagged(fb, sc, [cx, 3.0, 0.0], s16, age_sec, [1.0; 4], false, Some(tag), None);
+                drew = true;
+            }
             if let Some(sc) = &vfx.extap_note {
                 // `exnt_nml` is authored for a 4-lane note (its bubble columns are 15 units wide)
                 // and only has a JUSTICE CRITICAL group. Wider notes repeat it every ~4 lanes, as on
@@ -774,17 +930,20 @@ pub(crate) fn paint_chunithm_flash_vfx(
             drew
         }
         HitEffectKind::FlickLeft | HitEffectKind::FlickRight => {
+            // `chusanApp.exe:0x00b45339` / `0x00b454e0` / `0x00b47698`: `FlickRight` (`0x0f`)
+            // mirrors the flick reaction and bomb horizontally (`scale.x *= -1.0`).
+            let flick_scale = if kind == HitEffectKind::FlickRight { [-16.0_f32, 16.0, 16.0] } else { s16 };
             let mut drew = false;
             if let Some(sc) = &vfx.tap_keybeam {
                 paint_vfx_instance_tagged(fb, sc, [cx, 1.5, 0.0], keybeam_scale, age_sec, [1.0; 4], false, Some(tag), None);
                 drew = true;
             }
             if let Some(sc) = &vfx.flick_reaction {
-                paint_vfx_instance_tagged(fb, sc, [cx, 3.0, 0.0], s16, age_sec, [1.0; 4], false, Some(tag), None);
+                paint_vfx_instance_tagged(fb, sc, [cx, 3.0, 0.0], flick_scale, age_sec, [1.0; 4], false, Some(tag), None);
                 drew = true;
             }
             if let Some(sc) = &vfx.flick_bomb {
-                paint_vfx_instance_tagged(fb, sc, [cx, 5.0, 0.0], s16, age_sec, [1.0; 4], false, Some(tag), None);
+                paint_vfx_instance_tagged(fb, sc, [cx, 5.0, 0.0], flick_scale, age_sec, [1.0; 4], false, Some(tag), None);
                 drew = true;
             }
             drew
@@ -798,100 +957,116 @@ pub(crate) fn paint_chunithm_flash_vfx(
             true
         }
         HitEffectKind::AirUp => {
-            if let Some(sc) = vfx.air_up_bomb_for(width) {
-                paint_vfx_instance_tagged(fb, sc, [cx, 120.0, 0.0], s16, age_sec, [1.0; 4], false, Some(tag), None);
+            // `chusanApp.exe:0x00b45202..0x00b45324`: pick smallest bucket `bw >= width` and scale
+            // horizontally by `width / bw`.
+            if let Some((bw, sc)) = vfx.air_up_bomb_for(width) {
+                let sx = 16.0 * (width.clamp(1.0, 16.0) as f32 / f32::from(bw));
+                paint_vfx_instance_tagged(fb, sc, [cx, 120.0, 0.0], [sx, 16.0, 16.0], age_sec, [1.0; 4], false, Some(tag), None);
                 true
             } else {
                 false
             }
         }
         HitEffectKind::AirDown => {
-            if let Some(sc) = vfx.air_down_bomb_for(width) {
-                paint_vfx_instance_tagged(fb, sc, [cx, 120.0, 0.0], s16, age_sec, [1.0; 4], false, Some(tag), None);
+            if let Some((bw, sc)) = vfx.air_down_bomb_for(width) {
+                let sx = 16.0 * (width.clamp(1.0, 16.0) as f32 / f32::from(bw));
+                paint_vfx_instance_tagged(fb, sc, [cx, 120.0, 0.0], [sx, 16.0, 16.0], age_sec, [1.0; 4], false, Some(tag), None);
                 true
             } else {
                 false
             }
         }
         HitEffectKind::AirAction => {
-            // A mid-hold AIR-ACTION is the game's AIR-BOUNCE: its own text, rising beam, green
-            // burst and sonic wave, all anchored on the action's AIR height.
+            // Exact `chusanApp.exe` (`AirHoldNote:0xc5ef9f..0xc5f01c`, `AirSlideNote:0xc63279..0xc6334c`,
+            // `NotesEffectTableRecord[12]`):
+            // 1. `EF_Tap_Bomb` (`23`) at `(cx, y_action, 0)` with uniform `16x` scale.
+            // 2. `EffectManager::0xb44b80` (`EF_AirHold_Section_*`, tag `100`) at `(cx, y_action, 0)`
+            //    with X scale `16 * (width / bw)` (`0x1954210`).
+            // 3. `EffectManager::0xb44cb0` (`EF_AirBounce_KeyBeam`, tag `400`) at
+            //    `(cx, -15.574 * 16, 0)` with uniform `16x` scale (`0xc1792f1b = -15.574`).
             let y = chu_air_height_to_y(if height > 0 { height } else { 80 }) as f32;
             let mut drew = false;
-            if let Some(sc) = &vfx.air_sonicwave {
-                const AUTHORED_Y: f32 = 31.148 * 16.0;
-                paint_vfx_instance_tagged(fb, sc, [cx, y - AUTHORED_Y, 0.0], s16, age_sec, [1.0; 4], false, None, None);
-                drew = true;
-            }
-            if let Some(sc) = &vfx.air_bounce_keybeam {
-                // A flat beam that starts 30 units under the deck and rises 12 units a frame, so it
-                // crosses the AIR line about 5 frames in. Nothing in the scene stops it, so it ends
-                // there; otherwise it sweeps up through the camera. It is 8 units (two lanes at 16x)
-                // wide; fit it to the action's width.
-                const RISE_FRAMES: f32 = 5.0;
-                let frames = age_sec * 60.0;
-                if frames < RISE_FRAMES {
-                    let lanes = width.clamp(1.0, 16.0) as f32;
-                    let sx = lanes * crate::camera::FIELD_LANE_WIDTH as f32 / 8.0;
-                    let fade = 1.0 - frames / RISE_FRAMES;
-                    paint_vfx_instance_tagged(fb, sc, [cx, 0.0, 0.0], [sx, 16.0, 16.0], age_sec, [1.0, 1.0, 1.0, fade], false, None, None);
-                }
-                drew = true;
-            }
-            if let Some(sc) = &vfx.air_bounce_fin {
+            if let Some(sc) = &vfx.tap_bomb {
                 paint_vfx_instance_tagged(fb, sc, [cx, y, 0.0], s16, age_sec, [1.0; 4], false, Some(tag), None);
                 drew = true;
             }
-            if let Some(sc) = &vfx.air_bounce_text {
-                paint_vfx_instance_tagged(fb, sc, [cx, y, 0.0], s16, age_sec, [1.0; 4], false, Some(tag), None);
+            if let Some((bw, sc)) = vfx.air_hold_section_for(width) {
+                let sx = 16.0 * (width.clamp(1.0, 16.0) as f32 / f32::from(bw));
+                paint_vfx_instance_tagged(fb, sc, [cx, y, 0.0], [sx, 16.0, 16.0], age_sec, [1.0; 4], false, Some(100), None);
+                drew = true;
+            }
+            if let Some(sc) = &vfx.air_bounce_keybeam
+                && age_sec <= sc.duration_sec.max(0.05)
+            {
+                paint_vfx_instance_tagged(
+                    fb,
+                    sc,
+                    [cx, -15.574 * 16.0, 0.0],
+                    s16,
+                    age_sec,
+                    [1.0; 4],
+                    false,
+                    Some(400),
+                    None,
+                );
                 drew = true;
             }
             drew
         }
         HitEffectKind::AirActionEnd => {
-            let y_end = chu_air_height_to_y(if height > 0 { height } else { 80 }) as f32;
-            if let Some(sc) = &vfx.air_hold_goalline {
-                paint_vfx_instance_tagged(fb, sc, [cx, y_end, 0.0], s16, age_sec, [1.0; 4], false, Some(1000), None);
-            }
-            if let Some(sc) = &vfx.air_hold_success {
-                paint_vfx_instance_tagged(fb, sc, [cx, y_end, 0.0], s16, age_sec, [1.0; 4], false, Some(1000), None);
-            }
-            if let Some(sc) = &vfx.air_action_end {
-                // The scene lifts its splash/glow group by `27.149` units (`434` world units at
-                // the standard `16x` VFX scale), i.e. it is authored for an AIR end at the default
-                // AIR height; shift it so the anchor lands on this action's actual height.
-                const AUTHORED_Y: f32 = 27.149 * 16.0;
-                let y = if height > 0 { chu_air_height_to_y(height) as f32 - AUTHORED_Y } else { 0.0 };
+            // Exact `chusanApp.exe` (`NotesEffectTableRecord[13]` + `0xb44b80` + `0xb44cb0`):
+            // `EF_AirBounce_BombFin` (`45`), `EF_AirHold_Section_*` (tag `100`), and
+            // `EF_AirBounce_KeyBeam` (tag `400` at `Y = -15.574 * 16`).
+            let y = chu_air_height_to_y(if height > 0 { height } else { 80 }) as f32;
+            let mut drew = false;
+            if let Some(sc) = &vfx.air_bounce_fin {
                 paint_vfx_instance_tagged(fb, sc, [cx, y, 0.0], s16, age_sec, [1.0; 4], false, Some(tag), None);
-                true
-            } else {
-                false
+                drew = true;
             }
+            if let Some((bw, sc)) = vfx.air_hold_section_for(width) {
+                let sx = 16.0 * (width.clamp(1.0, 16.0) as f32 / f32::from(bw));
+                paint_vfx_instance_tagged(fb, sc, [cx, y, 0.0], [sx, 16.0, 16.0], age_sec, [1.0; 4], false, Some(100), None);
+                drew = true;
+            }
+            if let Some(sc) = &vfx.air_bounce_keybeam
+                && age_sec <= sc.duration_sec.max(0.05)
+            {
+                paint_vfx_instance_tagged(
+                    fb,
+                    sc,
+                    [cx, -15.574 * 16.0, 0.0],
+                    s16,
+                    age_sec,
+                    [1.0; 4],
+                    false,
+                    Some(400),
+                    None,
+                );
+                drew = true;
+            }
+            drew
         }
-        HitEffectKind::AirHoldEnd => {
-            const AUTHORED_Y: f32 = 27.149 * 16.0;
-            // Same layout as the AIR-ACTION end scene: lifted `27.149` units for the default AIR height.
-            let Some(sc) = &vfx.air_hold_end else { return false };
-            let y = if height > 0 { chu_air_height_to_y(height) as f32 - AUTHORED_Y } else { 0.0 };
-            paint_vfx_instance_tagged(fb, sc, [cx, y, 0.0], s16, age_sec, [1.0; 4], false, Some(tag), None);
+        HitEffectKind::AirHoldEnd | HitEffectKind::AirSlideTick => {
+            // `chusanApp.exe`: `EndNoAction` spawns no end bomb, and `AirSlideNote:0xc6312c`
+            // (`NotesEffectTableRecord[11]`) has bomb ID `0` (only `EF_Tap_text` popup).
             true
         }
         HitEffectKind::AirHoldTick => {
-            // The full-width `CHU_EF_Airhold_Keep_v10.afb` bar is drawn once per frame by
-            // `paint_chunithm_air_hold_bar`; each held section adds the width-matched section flash
-            // at the AIR sensor height used by the AIR bombs.
-            if let Some(sc) = vfx.air_hold_section_for(width) {
-                paint_vfx_instance_tagged(fb, sc, [cx, 120.0, 0.0], s16, age_sec, [1.0; 4], false, None, None);
+            // Exact `chusanApp.exe` (`AirHoldNote:0xc5eebb`, `NotesEffectTableRecord[10]`):
+            // `EF_Tap_Bomb` (`23`) at `(cx, y_hold, 0)` with uniform `16x` scale.
+            let y = chu_air_height_to_y(if height > 0 { height } else { 80 }) as f32;
+            if let Some(sc) = &vfx.tap_bomb {
+                paint_vfx_instance_tagged(fb, sc, [cx, y, 0.0], s16, age_sec, [1.0; 4], false, Some(tag), None);
             }
             true
         }
         HitEffectKind::AirCrush => {
-            // `AirLadderNote_v17` (`0xc58de0`) spawns `CHU_EF_AirLad_Bombfin_v10.afb` (id `0x12`,
-            // offset `(0, 0, 0)` at `0x1c6d750`) directly at the step's `(cx, bar_y, 0)`.
+            // Exact `chusanApp.exe` (`AirLadderNote:0xc4e95f`, `NotesEffectTableRecord[18]` = `60`,
+            // `EffectManager::0xb451c0`): `CHU_EF_AirLad_Bombfin_v10.afb` at the step's
+            // `(cx, bar_y, 0)` with uniform `[16, 16, 16]` scale (no horizontal width stretch).
             let Some(sc) = &vfx.air_crush_fin else { return false };
             let y = chu_air_crush_bar_y(if height > 0 { height } else { 80 }) as f32;
-            let sx = 16.0 * (width as f32 * 0.5).clamp(0.5, 8.0);
-            paint_vfx_instance_tagged(fb, sc, [cx, y, 0.0], [sx, 16.0, 16.0], age_sec, [1.0; 4], false, Some(tag), None);
+            paint_vfx_instance_tagged(fb, sc, [cx, y, 0.0], s16, age_sec, [1.0; 4], false, Some(tag), None);
             true
         }
         HitEffectKind::Damage => {
@@ -904,18 +1079,19 @@ pub(crate) fn paint_chunithm_flash_vfx(
 }
 
 /// Renders CHUNITHM's full-width AirHold active judge-line bar (`CHU_EF_Airhold_Keep_v10.afb`)
-/// once centered at `X = 0` while any AirHold/AirSlide is active.
+/// at the exact `KeyBeamManager::update` (`chusanApp.exe:0x00b59c36..0x00b59d64`) transform:
+/// `(0.0, 15.574 * 16.0, 0.0)`, scale `[16, 16, 16]`, `tag = 1000`, `loop = true`.
 pub(crate) fn paint_chunithm_air_hold_bar(fb: &mut Framebuffer, vfx: &ChunithmVfxPack, anim_time: f32) {
     if let Some(sc) = &vfx.air_hold_keep {
         paint_vfx_instance_tagged(
             fb,
             sc,
-            [0.0, 2.0, 0.0],
+            [0.0, 15.574 * 16.0, 0.0],
             [16.0, 16.0, 16.0],
             anim_time,
-            [1.0, 1.0, 1.0, 0.72],
+            [1.0; 4],
             true,
-            None,
+            Some(1000),
             None,
         );
     }
@@ -925,30 +1101,58 @@ pub(crate) fn paint_chunithm_air_line(
     fb: &mut Framebuffer,
     vfx: &ChunithmVfxPack,
     visibility: f32,
+    active: bool,
+    air_hand_height: Option<f32>,
+    anim_time: f32,
 ) {
     if visibility <= 0.001 {
         return;
     }
     let Some(sc) = &vfx.air_float else { return };
-    paint_air_float_scene(fb, sc, visibility);
+    // Map standard `c2s` Air height (`80` = `5.0`) to `70 mm` (lowest red IR bar `tag 2000`),
+    // scaling proportionally across higher `AirSlide` heights (`55..=230 mm`).
+    let ir_height_mm = air_hand_height
+        .map(|h| (h * 0.875).round().clamp(55.0, 230.0) as i32)
+        .or_else(|| active.then_some(70));
+    paint_air_float_scene(fb, sc, visibility, active, ir_height_mm, anim_time);
 }
 
 /// Renders one CHUNITHM floating judgment popup using `CHU_EF_Tap_text_v10.afb` /
-/// `CHU_EF_Tap_textAirAction_v10.afb` at exact `16.0` scale.
+/// `CHU_EF_Tap_textAirAction_v10.afb` at exact `16.0` scale, driven dynamically by
+/// `NotesEffectTableRecord.bin` and `PlayOptionJudgePosTableRecord.bin`.
 pub(crate) fn paint_chunithm_judge_popup(
     fb: &mut Framebuffer,
     vfx: &ChunithmVfxPack,
+    db: Option<&crate::chunithm_db::ChunithmDatabase>,
     popup: &PopupEvent,
     settings: &UmiguriSettings,
 ) -> bool {
-    if popup.air_action && vfx.air_action_end.is_some() {
-        // The AIR-ACTION hit scene shows the judgment text itself (see `PopupEvent::air_action`).
-        return true;
-    }
     if !popup.show_judge {
         return false;
     }
-    let scene = if popup.is_air {
+    // Dynamically look up `NotesEffectTableRecord.bin` record ID for this note event (`26` = AirAction text).
+    let effect_rec_id: u32 = match popup.effect_kind {
+        HitEffectKind::Tap => 0,
+        HitEffectKind::ExTap(_) => 1,
+        HitEffectKind::HoldSlideTick => 4,
+        HitEffectKind::FlickLeft | HitEffectKind::FlickRight => 6,
+        HitEffectKind::AirUp => 7,
+        HitEffectKind::AirDown => 8,
+        HitEffectKind::AirHoldTick => 10,
+        HitEffectKind::AirSlideTick => 11,
+        HitEffectKind::AirAction => 12,
+        HitEffectKind::AirActionEnd => 13,
+        HitEffectKind::AirHoldEnd => 14,
+        HitEffectKind::Damage => 15,
+        HitEffectKind::AirCrush => 18,
+    };
+    let use_air_text = db
+        .and_then(|d| d.notes_effect_uses_air_text(effect_rec_id))
+        .unwrap_or(matches!(
+            popup.effect_kind,
+            HitEffectKind::AirUp | HitEffectKind::AirDown | HitEffectKind::AirAction | HitEffectKind::AirActionEnd
+        ));
+    let scene = if use_air_text {
         vfx.air_action_text.as_ref().or(vfx.tap_text.as_ref())
     } else {
         vfx.tap_text.as_ref()
@@ -972,12 +1176,25 @@ pub(crate) fn paint_chunithm_judge_popup(
     } else {
         0.0
     };
-    // The cabinet shows judgment text a third of the way down from the far end of the
-    // deck (measured from gameplay footage: ~0.27-0.30 of the deck's screen height), which
-    // lands on UMIGURI's `Sky` depth. The player's judge-position setting then pushes it
-    // further out but never closer than that.
-    let z = (settings.judge_pos.world_z() as f32).min(CHUNITHM_JUDGE_TEXT_Z)
-        - if popup.behind { 180.0 } else { 0.0 };    paint_vfx_instance_tagged(
+    let effect_z_off = match popup.effect_kind {
+        HitEffectKind::AirUp | HitEffectKind::AirDown => -30.0 * 16.0,
+        HitEffectKind::AirHoldTick
+        | HitEffectKind::AirSlideTick
+        | HitEffectKind::AirAction
+        | HitEffectKind::Damage => -40.0 * 16.0,
+        _ => 0.0,
+    };
+    let option_z_off = db.map_or_else(
+        || match settings.judge_pos {
+            crate::settings::JudgePos::Bottom => 0.0,
+            crate::settings::JudgePos::Middle => -40.0 * 16.0,
+            crate::settings::JudgePos::Top => -80.0 * 16.0,
+            crate::settings::JudgePos::Sky => -100.0 * 16.0,
+        },
+        |d| d.judge_pos_world_z(settings.judge_pos as usize),
+    );
+    let z = effect_z_off + option_z_off;
+    paint_vfx_instance_tagged(
         fb,
         scene,
         [x, y, z],
@@ -1019,72 +1236,23 @@ pub(crate) fn paint_chunithm_hud(
     let title = if meta.title.is_empty() { "Untitled" } else { meta.title.as_str() };
     let score = engine.display_score_u32();
 
-    let hud_key = {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        fb.width.hash(&mut h);
-        fb.height.hash(&mut h);
-        (meta.difficulty as u8).hash(&mut h);
-        meta.level.hash(&mut h);
-        meta.we_attribute.hash(&mut h);
-        track_number.max(1).hash(&mut h);
-        title.hash(&mut h);
-        meta.artist.hash(&mut h);
-        (settings.scroll_speed_f64() as f32).to_bits().hash(&mut h);
-        settings.is_sonic().hash(&mut h);
-        settings.mirror.hash(&mut h);
-        engine.summary.combo.hash(&mut h);
-        engine.summary.max_combo.hash(&mut h);
-        engine.summary.total_notes.hash(&mut h);
-        score.hash(&mut h);
-        engine.summary.justice_critical.hash(&mut h);
-        engine.summary.justice.hash(&mut h);
-        engine.summary.attack.hash(&mut h);
-        engine.summary.miss.hash(&mut h);
-        ((gauge_blocks * 1000.0).round() as u32).hash(&mut h);
-        settings.player_name.hash(&mut h);
-        settings.player_team.hash(&mut h);
-        settings.player_level.hash(&mut h);
-        settings.player_rating_x100.hash(&mut h);
-        active_trophy_id.hash(&mut h);
-        settings.frame_id.hash(&mut h);
-        settings.nameplate_id.hash(&mut h);
-        settings.character_id.hash(&mut h);
-        settings.skill_id.hash(&mut h);
-        settings.skip_entry_anim.hash(&mut h);
-        settings.show_avatar.hash(&mut h);
-        settings.show_result_overlay.hash(&mut h);
-        settings.chunithm_fps.as_u32().hash(&mut h);
-        engine.playing.hash(&mut h);
-        let hud_fps = settings.chunithm_fps.as_f64();
-        let anim_tick = (engine.anim_time * hud_fps).floor() as u64;
-        let trophy_has_shimmer = pack
-            .catalog
-            .find_trophy(active_trophy_id)
-            .is_some_and(|t| t.rare_type >= 3);
-        let has_live_anim = settings.show_avatar
-            || settings.player_rating_x100 >= 1325
-            || trophy_has_shimmer
-            || engine.last_gauge_stock_age < 0.5
-            || engine.clear_reached_age.is_some_and(|a| a < 1.25)
-            || engine.song_finish_age.is_some_and(|a| settings.show_result_overlay || a < 12.0)
-            || (engine.playing && engine.current_time < 0.0);
-        if has_live_anim {
-            anim_tick.hash(&mut h);
-        }
-        if engine.playing && engine.current_time < 0.0 {
-            ((engine.current_time * hud_fps).floor() as i64).hash(&mut h);
-        }
-        engine.song_finish_age.map(|a| (a * hud_fps).floor() as u64).hash(&mut h);
-        fb.jacket_key.hash(&mut h);
-        h.finish().max(1)
-    };
+    let hud_fps = settings.chunithm_fps.as_f64();
+    let anim_tick = (engine.anim_time * hud_fps).floor() as u64;
+    let trophy_has_shimmer = pack
+        .catalog
+        .find_trophy(active_trophy_id)
+        .is_some_and(|t| t.rare_type >= 3);
+    let in_intro = engine.playing && engine.current_time < 0.0;
+    let in_finish = engine.song_finish_age.is_some();
 
-    let slots = fb.render_and_composite_surfride_hud(hud_key, |fb| {
+    let render_pass = |fb: &mut Framebuffer, pass: crate::surfride::hud::HudRenderPass| -> Vec<SurfRideTextSlot> {
         let playfield = pack.playfield_tex();
         let frame_tex = pack.load_frame_tex(&settings.frame_id);
         let nameplate_tex = pack.load_nameplate_tex(&settings.nameplate_id);
         let chara = pack.load_character_tex(&settings.character_id);
+        let avatar_acc_owned = pack.load_avatar_accessories(settings.avatar_accessory_ids());
+        let avatar_accessories: [Option<(&GpuTexture, bool)>; 7] =
+            std::array::from_fn(|i| avatar_acc_owned[i].as_ref().map(|(t, empty)| (t, *empty)));
         let (trophy_tex, trophy_text, trophy_rare_type) = pack.load_trophy(active_trophy_id);
         let skill_entry = pack.catalog.find_skill(&settings.skill_id);
         let skill_crop_idx = skill_entry.and_then(|s| s.crop_idx);
@@ -1092,7 +1260,9 @@ pub(crate) fn paint_chunithm_hud(
         let skill_detail = skill_entry.map_or("", |s| s.detail_text.as_str());
         let skill_version = skill_entry.map_or(0, |s| s.skill_version);
         let skill_use_limit = skill_entry.is_some_and(|s| s.use_limit);
-        let skill_use_num = skill_entry.map_or(0, |s| s.use_num);
+        let skill_use_num = engine
+            .skill_remaining_limit
+            .unwrap_or_else(|| skill_entry.map_or(0, |s| s.use_num));
         let hud_difficulty = match meta.difficulty {
             margrete_model::Difficulty::Basic => 0,
             margrete_model::Difficulty::Advanced => 1,
@@ -1101,6 +1271,52 @@ pub(crate) fn paint_chunithm_hud(
             margrete_model::Difficulty::Ultima => 4,
             margrete_model::Difficulty::WorldsEnd => 5,
         };
+        let gauge_spec = pack.db.gauge_spec(settings.gauge_set_id, hud_difficulty);
+        let chart_key = crate::profile::ChunithmProfile::chart_key(title, hud_difficulty, &meta.level);
+        let chart_const = pack
+            .catalog
+            .music
+            .iter()
+            .find(|m| m.title.eq_ignore_ascii_case(title))
+            .and_then(|m| m.fumens.iter().find(|f| f.difficulty == meta.difficulty))
+            .map_or_else(
+                || crate::profile::ChunithmProfile::estimate_chart_constant(&meta.level),
+                |f| f.chart_constant,
+            );
+        let fallback_rating = f32::from(settings.player_rating_x100) / 100.0;
+        let result_delta = if engine.result_ready_age.is_some() {
+            crate::profile::global_profile().lock().ok().map(|prof| {
+                prof.preview_result(
+                    Some(pack.db.as_ref()),
+                    &chart_key,
+                    chart_const,
+                    score,
+                    engine.summary.is_full_combo(),
+                    engine.summary.is_all_justice(),
+                    engine.summary.is_all_justice() && engine.summary.justice == 0,
+                    fallback_rating,
+                )
+            })
+        } else {
+            None
+        };
+        let fast_late_detail = [
+            engine.summary.fast_a as u32,
+            engine.summary.fast_j as u32,
+            engine.summary.fast_jc as u32,
+            engine.summary.late_jc as u32,
+            engine.summary.late_j as u32,
+            engine.summary.late_a as u32,
+        ];
+        let note_type_accuracy: [Option<f32>; 5] = std::array::from_fn(|i| engine.summary.note_type_accuracy(i));
+        let note_type_counts: [[u32; 4]; 5] = std::array::from_fn(|i| {
+            [
+                engine.summary.by_note_type[i][0] as u32,
+                engine.summary.by_note_type[i][1] as u32,
+                engine.summary.by_note_type[i][2] as u32,
+                engine.summary.by_note_type[i][3] as u32,
+            ]
+        });
         let state = ChunithmHudState {
             difficulty: hud_difficulty,
             level_text: &meta.level,
@@ -1120,10 +1336,23 @@ pub(crate) fn paint_chunithm_hud(
             attack: engine.summary.attack as u32,
             miss: engine.summary.miss as u32,
             gauge_blocks,
+            gauge_clear_blocks: gauge_spec.clear_blocks,
+            gauge_max_blocks: gauge_spec.max_blocks,
+            track_failed: engine.track_failed,
+            skill_bonus_gauge_points: engine.skill_bonus_gauge_points as f32,
+            db: Some(pack.db.as_ref()),
+            result_delta,
+            result_page: settings.result_page,
+            fast_late_detail,
+            note_type_accuracy,
+            note_type_counts,
+            avatar_accessories,
             player_name: &settings.player_name,
             player_team: &settings.player_team,
             player_level: u32::from(settings.player_level),
-            player_rating: f32::from(settings.player_rating_x100) / 100.0,
+            player_rating: fallback_rating,
+            player_overpower: (f64::from(settings.player_overpower_x100) / 100.0) as f32,
+            player_overpower_pct: f32::from(settings.player_overpower_pct_x100) / 100.0,
             trophy_text: &trophy_text,
             trophy_rare_type,
             skill_crop_idx,
@@ -1153,13 +1382,173 @@ pub(crate) fn paint_chunithm_hud(
             last_gauge_stock_age: engine.last_gauge_stock_age as f32,
             clear_reached_age: engine.clear_reached_age.map(|a| a as f32),
             song_finish_age: engine.song_finish_age.map(|a| a as f32),
+            result_ready_age: engine.result_ready_age.map(|a| a as f32),
             last_hit_age: engine.last_hit_age as f32,
             last_miss_age: engine.last_miss_age as f32,
         };
 
         let viewport = [0.0, 0.0, fb.width as f32, fb.height as f32];
-        hud.render(fb, viewport, &state)
-    });
+        hud.render_pass(fb, viewport, &state, pass)
+    };
+
+    if in_intro || in_finish {
+        let hud_key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            fb.width.hash(&mut h);
+            fb.height.hash(&mut h);
+            (meta.difficulty as u8).hash(&mut h);
+            meta.level.hash(&mut h);
+            meta.we_attribute.hash(&mut h);
+            track_number.max(1).hash(&mut h);
+            title.hash(&mut h);
+            meta.artist.hash(&mut h);
+            (settings.scroll_speed_f64() as f32).to_bits().hash(&mut h);
+            settings.is_sonic().hash(&mut h);
+            settings.mirror.hash(&mut h);
+            engine.summary.combo.hash(&mut h);
+            engine.summary.max_combo.hash(&mut h);
+            engine.summary.total_notes.hash(&mut h);
+            score.hash(&mut h);
+            engine.summary.justice_critical.hash(&mut h);
+            engine.summary.justice.hash(&mut h);
+            engine.summary.attack.hash(&mut h);
+            engine.summary.miss.hash(&mut h);
+            ((gauge_blocks * 1000.0).round() as u32).hash(&mut h);
+            settings.player_name.hash(&mut h);
+            settings.player_team.hash(&mut h);
+            settings.player_level.hash(&mut h);
+            settings.player_rating_x100.hash(&mut h);
+            settings.player_overpower_x100.hash(&mut h);
+            settings.player_overpower_pct_x100.hash(&mut h);
+            active_trophy_id.hash(&mut h);
+            settings.frame_id.hash(&mut h);
+            settings.nameplate_id.hash(&mut h);
+            settings.character_id.hash(&mut h);
+            settings.skill_id.hash(&mut h);
+            settings.gauge_set_id.hash(&mut h);
+            settings.result_page.hash(&mut h);
+            engine.skill_remaining_limit.hash(&mut h);
+            engine.track_failed.hash(&mut h);
+            for acc_id in settings.avatar_accessory_ids() {
+                acc_id.hash(&mut h);
+            }
+            settings.skip_entry_anim.hash(&mut h);
+            settings.show_avatar.hash(&mut h);
+            settings.show_result_overlay.hash(&mut h);
+            settings.chunithm_fps.as_u32().hash(&mut h);
+            engine.playing.hash(&mut h);
+            anim_tick.hash(&mut h);
+            if in_intro {
+                ((engine.current_time * hud_fps).floor() as i64).hash(&mut h);
+            }
+            engine.song_finish_age.map(|a| (a * hud_fps).floor() as u64).hash(&mut h);
+            engine.result_ready_age.map(|a| (a * hud_fps).floor() as u64).hash(&mut h);
+            fb.jacket_key.hash(&mut h);
+            h.finish().max(1)
+        };
+        let slots = fb.render_and_composite_surfride_hud(hud_key, |fb| {
+            render_pass(fb, crate::surfride::hud::HudRenderPass::All)
+        });
+        return Some(slots);
+    }
+
+    // Normal gameplay: split event-driven top/character HUD (`cacheable = true` in GPU VRAM) from
+    // per-frame animated layers (`L_Playing_Avatar`, rating aura shimmer, trophy shimmer).
+    let static_key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        fb.width.hash(&mut h);
+        fb.height.hash(&mut h);
+        (meta.difficulty as u8).hash(&mut h);
+        meta.level.hash(&mut h);
+        meta.we_attribute.hash(&mut h);
+        track_number.max(1).hash(&mut h);
+        title.hash(&mut h);
+        meta.artist.hash(&mut h);
+        (settings.scroll_speed_f64() as f32).to_bits().hash(&mut h);
+        settings.is_sonic().hash(&mut h);
+        settings.mirror.hash(&mut h);
+        engine.summary.max_combo.hash(&mut h);
+        score.hash(&mut h);
+        engine.summary.justice_critical.hash(&mut h);
+        engine.summary.justice.hash(&mut h);
+        engine.summary.attack.hash(&mut h);
+        engine.summary.miss.hash(&mut h);
+        ((gauge_blocks * 1000.0).round() as u32).hash(&mut h);
+        settings.player_name.hash(&mut h);
+        settings.player_team.hash(&mut h);
+        settings.player_level.hash(&mut h);
+        settings.player_rating_x100.hash(&mut h);
+        settings.player_overpower_x100.hash(&mut h);
+        settings.player_overpower_pct_x100.hash(&mut h);
+        active_trophy_id.hash(&mut h);
+        settings.frame_id.hash(&mut h);
+        settings.nameplate_id.hash(&mut h);
+        settings.character_id.hash(&mut h);
+        settings.skill_id.hash(&mut h);
+        settings.gauge_set_id.hash(&mut h);
+        engine.skill_remaining_limit.hash(&mut h);
+        engine.track_failed.hash(&mut h);
+        if engine.last_gauge_stock_age < 0.5 {
+            engine.last_gauge_stock_idx.hash(&mut h);
+            ((engine.last_gauge_stock_age * 60.0).floor() as u32).hash(&mut h);
+        }
+        if let Some(a) = engine.clear_reached_age
+            && a < 1.25
+        {
+            ((a * 60.0).floor() as u32).hash(&mut h);
+        }
+        fb.jacket_key.hash(&mut h);
+        h.finish().max(1)
+    };
+
+    let has_live_layer =
+        settings.show_avatar || settings.player_rating_x100 >= 1325 || trophy_has_shimmer;
+    let live_key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        fb.width.hash(&mut h);
+        fb.height.hash(&mut h);
+        settings.show_avatar.hash(&mut h);
+        for acc_id in settings.avatar_accessory_ids() {
+            acc_id.hash(&mut h);
+        }
+        settings.player_rating_x100.hash(&mut h);
+        trophy_has_shimmer.hash(&mut h);
+        if has_live_layer {
+            anim_tick.hash(&mut h);
+            engine.playing.hash(&mut h);
+            engine.summary.combo.hash(&mut h);
+            engine.summary.total_notes.hash(&mut h);
+            engine.summary.miss.hash(&mut h);
+            if engine.summary.miss > 0 && engine.last_miss_age < 1.5 {
+                ((engine.last_miss_age * 60.0).floor() as u32).hash(&mut h);
+            }
+            if settings.player_rating_x100 >= 1325 {
+                settings.player_name.hash(&mut h);
+                settings.player_team.hash(&mut h);
+                settings.player_level.hash(&mut h);
+                active_trophy_id.hash(&mut h);
+                settings.nameplate_id.hash(&mut h);
+                settings.character_id.hash(&mut h);
+            }
+        }
+        h.finish().max(1)
+    };
+
+    let slots = fb.render_and_composite_surfride_hud_split(
+        static_key,
+        live_key,
+        |fb| render_pass(fb, crate::surfride::hud::HudRenderPass::StaticGameplay),
+        |fb| {
+            if has_live_layer {
+                render_pass(fb, crate::surfride::hud::HudRenderPass::LiveGameplay)
+            } else {
+                Vec::new()
+            }
+        },
+    );
     Some(slots)
 }
 
@@ -1306,9 +1695,11 @@ pub fn paint_surfride_text_slots(
 
         let marquee_speed = fp
             .filter(|p| p.scroll_speed > 0.5)
-            .map_or((w * 0.15).max(20.0), |p| (p.scroll_speed * scene_to_px_x).max(16.0));
+            .map_or(40.0, |p| p.scroll_speed)
+            * slot.cast_scale[0].max(0.05);
+        let use_marquee = use_marquee || fp.is_some_and(|p| p.no_wrap_put_mode == 4);
 
-        let clip = Bounds::new(point(px(x - 3.0), px(y - 3.0)), size(px(w + 6.0), px(h + 6.0)));
+        let clip = Bounds::new(point(px(x), px(y - 0.5 * h)), size(px(w), px(h * 2.0)));
         let is_rich = slot.cast_name == "TXT_skill_detail" || slot.text.contains("$n") || slot.text.contains("$c");
         window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
             if is_rich {

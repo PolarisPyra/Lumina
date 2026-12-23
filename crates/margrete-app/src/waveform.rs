@@ -13,7 +13,7 @@
     reason = "pixel coordinates and sample indices are far below the 2^24 limit of f32"
 )]
 
-use gpui::{App, Bounds, Hsla, PathBuilder, Pixels, Point, Window, fill, font, point, px};
+use gpui::{App, Bounds, ContentMask, Hsla, PathBuilder, Pixels, Point, Window, fill, font, point, px};
 use margrete_audio::Waveform;
 use margrete_model::{Chart, TICKS_PER_BAR, Tick};
 
@@ -60,23 +60,25 @@ pub struct Scene<'a> {
     pub tooltip: Option<&'a str>,
 }
 
-/// Key identifying the exact geometry inputs of a computed [`Trace`].
+/// Key identifying the scroll-independent geometry inputs of a computed [`Trace`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct TraceKey {
     chart_version: u64,
     wave_gen: u64,
     bgm_offset_bits: u64,
     zoom: i32,
-    scroll: i32,
     width_bits: u32,
     height_bits: u32,
     extended_field: bool,
 }
 
-/// Cached waveform outline across hover / cursor / playhead repaints.
+/// Cached overscanned waveform outline reused across hover, cursor, playhead, and smooth scroll
+/// repaints (`3x` pane height around `cached_bottom_tick`, translated by exact Y delta per frame).
 #[derive(Debug, Default)]
 pub struct TraceCache {
     key: TraceKey,
+    cached_bottom_tick: i32,
+    cached_span: i32,
     trace: Option<Trace>,
 }
 
@@ -124,23 +126,43 @@ pub fn paint(bounds: Bounds<Pixels>, scene: &Scene<'_>, cache: &mut TraceCache, 
             wave_gen: scene.wave_gen,
             bgm_offset_bits: scene.chart.meta.bgm_offset.to_bits(),
             zoom: scene.zoom,
-            scroll: scene.scroll,
             width_bits: width.to_bits(),
             height_bits: height.to_bits(),
             extended_field: scene.chart.meta.extended_field,
         };
-        if cache.trace.is_none() || cache.key != key {
-            cache.trace = Some(trace(scene.chart, wave, &layout, scene.zoom, width));
+        let covers_scroll = cache.trace.is_some()
+            && cache.key == key
+            && cache.cached_span == layout.span
+            && (layout.bottom_tick - cache.cached_bottom_tick).abs() <= cache.cached_span;
+        if !covers_scroll {
+            let overscan_layout = Layout {
+                height: layout.height.saturating_mul(3),
+                bottom_tick: layout.bottom_tick.saturating_sub(layout.span),
+                span: layout.span.saturating_mul(3),
+                ..layout
+            };
+            cache.trace = Some(trace(scene.chart, wave, &overscan_layout, scene.zoom, width));
             cache.key = key;
+            cache.cached_bottom_tick = layout.bottom_tick;
+            cache.cached_span = layout.span;
         }
         if let Some(cached) = &cache.trace {
-            match cached {
-                Trace::Envelope { outer, inner } => {
-                    painter.polygon(outer, colorref(ENVELOPE, 1.0));
-                    painter.polygon(inner, colorref(RMS, 1.0));
+            let dy = (f64::from(layout.bottom_tick - cache.cached_bottom_tick)
+                * f64::from(layout.height)
+                / f64::from(layout.span)
+                - f64::from(layout.height)) as f32;
+            let origin = painter.origin;
+            let cx_ref: &mut App = painter.cx;
+            painter.window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                let mut clipped = Painter { origin, width, window, cx: cx_ref };
+                match cached {
+                    Trace::Envelope { outer, inner } => {
+                        clipped.polygon(outer, dy, colorref(ENVELOPE, 1.0));
+                        clipped.polygon(inner, dy, colorref(RMS, 1.0));
+                    }
+                    Trace::Mean(points) => clipped.polyline(points, dy, colorref(ENVELOPE, 1.0)),
                 }
-                Trace::Mean(points) => painter.polyline(points, colorref(ENVELOPE, 1.0)),
-            }
+            });
         }
     }
     if layout.shows(scene.line_tick) {
@@ -408,31 +430,31 @@ impl Painter<'_> {
         line.paint(self.at(left + pad_x, top + 2.0), px(11.0), gpui::TextAlign::Left, None, self.window, self.cx).ok();
     }
 
-    fn trace(&self, builder: &mut PathBuilder, points: &[(f32, f32)]) {
+    fn trace(&self, builder: &mut PathBuilder, points: &[(f32, f32)], dy: f32) {
         for (i, &(x, y)) in points.iter().enumerate() {
-            let at = self.at(x, y);
+            let at = self.at(x, y + dy);
             if i == 0 { builder.move_to(at) } else { builder.line_to(at) }
         }
     }
 
-    fn polygon(&mut self, points: &[(f32, f32)], color: Hsla) {
+    fn polygon(&mut self, points: &[(f32, f32)], dy: f32, color: Hsla) {
         if points.len() < 3 {
             return;
         }
         let mut builder = PathBuilder::fill();
-        self.trace(&mut builder, points);
+        self.trace(&mut builder, points, dy);
         builder.close();
         if let Ok(path) = builder.build() {
             self.window.paint_path(path, color);
         }
     }
 
-    fn polyline(&mut self, points: &[(f32, f32)], color: Hsla) {
+    fn polyline(&mut self, points: &[(f32, f32)], dy: f32, color: Hsla) {
         if points.len() < 2 {
             return;
         }
         let mut builder = PathBuilder::stroke(px(1.0));
-        self.trace(&mut builder, points);
+        self.trace(&mut builder, points, dy);
         if let Ok(path) = builder.build() {
             self.window.paint_path(path, color);
         }

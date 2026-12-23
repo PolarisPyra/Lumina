@@ -244,3 +244,207 @@ fn verify_all_note_types_render() {
     assert_eq!(first_frame, fb.mesh().vertices, "cached static sky/field pass must match the cold pass");
     assert_eq!(first_draws, fb.mesh().draws.len());
 }
+
+#[test]
+fn benchmark_chunithm_data_pipeline() {
+    let data_dir = std::path::Path::new("/home/polaris/Documents/Chunithm Mate Plus");
+    let chart_path = data_dir.join("App/data/A000/music/music2869/2869_03.c2s");
+    if !data_dir.is_dir() || !chart_path.is_file() {
+        println!("Skipping CHUNITHM Data benchmark (game folder not found).");
+        return;
+    }
+
+    let c2s_text = std::fs::read_to_string(&chart_path).expect("read 2869_03.c2s");
+    let chart = margrete_format::c2s::parse(&c2s_text).expect("parse 2869_03.c2s");
+    let compiled = CompiledChart::compile(&chart, false, true);
+    let mut engine = GameEngine::new(&compiled);
+    let input = InputState::default();
+    let meta = ChartMeta {
+        title: "OUTRAGE".to_owned(),
+        artist: "USAO vs DJ Myosuke".to_owned(),
+        difficulty: margrete_model::Difficulty::Master,
+        level: "15".to_owned(),
+        ..ChartMeta::default()
+    };
+
+    // Benchmark both a light/standard stage and a heavy 3D stage at 1920x1080 and 960x540.
+    println!("\n=== CHUNITHM Data Rendering Pipeline Benchmark (2869_03.c2s, Bar 37-39 dense section) ===");
+    for (label, stage_id, w, h, fps) in [
+        ("CHU 1080p stage000012 (120fps)", "stage000012", 1920u32, 1080u32, umiguri::ChunithmFps::Fps120),
+        ("CHU 1080p stage000012 (60fps)", "stage000012", 1920u32, 1080u32, umiguri::ChunithmFps::Fps60),
+        ("CHU 540p  stage000012 (120fps)", "stage000012", 960u32, 540u32, umiguri::ChunithmFps::Fps120),
+        ("CHU 1080p stage000001 (120fps)", "stage000001", 1920u32, 1080u32, umiguri::ChunithmFps::Fps120),
+    ] {
+        let mut settings = UmiguriSettings {
+            skin_mode: umiguri::SkinMode::ChunithmData,
+            chunithm_data_dir: data_dir.to_string_lossy().into_owned(),
+            stage_id: stage_id.to_owned(),
+            chunithm_fps: fps,
+            skip_entry_anim: true,
+            show_avatar: true,
+            ..UmiguriSettings::default()
+        };
+        settings.scroll_speed = 1000; // 10.00 speed
+
+        let mut fb = Framebuffer::new(w, h);
+        // Prewarm pack & assets so we measure steady-state playback, not disk I/O.
+        if let Some(pack) = umiguri::chunithm_fs::get_or_load_pack(&settings.chunithm_data_dir) {
+            let plan = umiguri::chunithm_fs::collect_chart_prewarm_plan(&compiled);
+            pack.prewarm_plan(&plan);
+            let _ = pack.load_stage(&settings.stage_id);
+            let _ = pack.hud();
+        }
+
+        // Start around 50s (Bar 37-39 dense AirSlide + AirLadder + Tap section in 2869_03.c2s).
+        let start_t = chart.events.seconds_at(Tick(37 * 1920));
+        engine.seek(&compiled, start_t);
+        let _ = engine.update(&compiled, start_t, 1.0 / 120.0, &input, &settings, true);
+        let _ = umiguri::render::render_3d_scene_with_text(&mut fb, &compiled, &meta, &engine, &input, &settings);
+        let _ = fb.finish_layers();
+
+        let frames = 120usize;
+        let dt = 1.0 / fps.as_f64();
+        let mut t = start_t;
+        let mut times_us = Vec::with_capacity(frames);
+        let mut total_verts = 0usize;
+        let mut total_draws = 0usize;
+        let mut total_layers = 0usize;
+        let mut dyn_verts = 0usize;
+
+        for _ in 0..frames {
+            t += dt;
+            let _ = engine.update(&compiled, t, dt, &input, &settings, true);
+            let st_t = Instant::now();
+            let _slots = umiguri::render::render_3d_scene_with_text(&mut fb, &compiled, &meta, &engine, &input, &settings);
+            let layers = fb.finish_layers();
+            times_us.push(st_t.elapsed().as_secs_f64() * 1_000_000.0);
+            total_layers += layers.len();
+            for l in &layers {
+                total_verts += l.vertices.len();
+                total_draws += l.draws.len();
+                if !l.cacheable {
+                    dyn_verts += l.vertices.len();
+                }
+            }
+            fb.recycle_layers(layers);
+        }
+
+        times_us.sort_by(f64::total_cmp);
+        let avg_us = times_us.iter().sum::<f64>() / frames as f64;
+        let p95_us = times_us[(frames * 95 / 100).min(frames - 1)];
+        let p99_us = times_us[(frames * 99 / 100).min(frames - 1)];
+        let avg_fps = 1_000_000.0 / avg_us;
+        println!(
+            "[{label:<32}] avg: {avg_us:7.1} us ({avg_fps:7.1} FPS) | p95: {p95_us:7.1} us | p99: {p99_us:7.1} us | verts/f: {} (dyn: {}) | draws/f: {} | layers/f: {:.1}",
+            total_verts / frames,
+            dyn_verts / frames,
+            total_draws / frames,
+            total_layers as f64 / frames as f64,
+        );
+    }
+}
+
+#[test]
+fn verify_oob_clipping_and_extended_field_charts() {
+    let data_dir = std::path::Path::new("/home/polaris/Documents/Chunithm Mate Plus");
+    let chart_2869 = data_dir.join("App/data/A000/music/music2869/2869_03.c2s");
+    let chart_2999 = data_dir.join("App/data/A000/music/music2999/2999_04.c2s");
+    if !chart_2869.is_file() || !chart_2999.is_file() {
+        return;
+    }
+
+    // 1. Standard chart (`music2869` OUTRAGE): must NOT enable extended_field and every compiled
+    // note/segment lane must stay inside `[0, 16]`.
+    let c2869 = margrete_format::c2s::parse(&std::fs::read_to_string(&chart_2869).expect("read 2869"))
+        .expect("parse 2869");
+    assert!(!c2869.meta.extended_field, "2869_03.c2s is a standard 16-lane chart");
+    let compiled_2869 = CompiledChart::compile(&c2869, false, true);
+    for note in &compiled_2869.notes {
+        assert!(
+            note.lane >= 0 && note.lane + note.width <= 16,
+            "2869 note lane out of [0, 16]: lane={} width={}",
+            note.lane,
+            note.width
+        );
+        for p in &note.path {
+            assert!(
+                p.lane >= 0.0 && p.lane + p.width <= 16.0 + 1e-6,
+                "2869 path node out of [0, 16]: lane={} width={}",
+                p.lane,
+                p.width
+            );
+        }
+    }
+
+    // Render Bar 37..39 of 2869_03.c2s and verify no note vertices project past screen edges in NDC.
+    let mut settings = UmiguriSettings {
+        skin_mode: umiguri::SkinMode::ChunithmData,
+        chunithm_data_dir: data_dir.to_string_lossy().into_owned(),
+        stage_id: "stage000001".to_owned(),
+        skip_entry_anim: true,
+        show_avatar: false,
+        ..UmiguriSettings::default()
+    };
+    settings.scroll_speed = 1000;
+    let mut engine = GameEngine::new(&compiled_2869);
+    let input = InputState::default();
+    let meta = ChartMeta::default();
+    let mut fb = Framebuffer::new(1920, 1080);
+    let start_t = c2869.events.seconds_at(Tick(37 * 1920));
+    engine.seek(&compiled_2869, start_t);
+    for i in 0..60 {
+        let t = start_t + f64::from(i) / 60.0;
+        let _ = engine.update(&compiled_2869, t, 1.0 / 60.0, &input, &settings, true);
+        let _ = umiguri::render::render_3d_scene_with_text(&mut fb, &compiled_2869, &meta, &engine, &input, &settings);
+        let layers = fb.finish_layers();
+        assert!(!layers.is_empty());
+        fb.recycle_layers(layers);
+    }
+
+    // 2. Extended-field chart (`music2999` Melodqin): must preserve extended_field and OOB lanes.
+    let c2999 = margrete_format::c2s::parse(&std::fs::read_to_string(&chart_2999).expect("read 2999"))
+        .expect("parse 2999");
+    assert!(c2999.meta.extended_field, "2999_04.c2s (Melodqin) must set extended_field");
+    let compiled_2999 = CompiledChart::compile(&c2999, false, true);
+    let has_oob = compiled_2999
+        .notes
+        .iter()
+        .any(|n| n.lane < 0 || n.lane + n.width > 16);
+    assert!(has_oob, "2999_04.c2s must retain its OOB lanes outside [0, 16]");
+}
+
+#[test]
+fn verify_official_combo_countup_uvc_and_stage_split() {
+    let data_dir = std::path::Path::new("/home/polaris/Documents/Chunithm Mate Plus");
+    let uvc_path = data_dir.join("App/data/uvc/chu_mark_number_countup_v10.uvc");
+    if !uvc_path.is_file() {
+        return;
+    }
+
+    // Verify official `chu_mark_number_countup_v10.uvc` (`ct == 2` dense f32 keys, 11 frames @ 60fps).
+    let raw = std::fs::read(&uvc_path).expect("read chu_mark_number_countup_v10.uvc");
+    let anim = umiguri::acroarts::uvc::UvcAnim::parse(&raw).expect("parse combo countup uvc");
+    assert!((anim.frame_count - 11.0).abs() < 1e-4, "expected 11 frames, got {}", anim.frame_count);
+
+    let s0 = anim
+        .sample_node_trs_clamped("chu_mark_number_v10", 0.0)
+        .expect("sample frame 0");
+    let s5 = anim
+        .sample_node_trs_clamped("chu_mark_number_v10", 5.0 / 60.0)
+        .expect("sample frame 5");
+    let s10 = anim
+        .sample_node_trs_clamped("chu_mark_number_v10", 10.0 / 60.0)
+        .expect("sample frame 10");
+    assert!(s0.translation.unwrap()[2].abs() < 1e-4);
+    assert!((s0.scale.unwrap()[0] - 1.0).abs() < 1e-4);
+    assert!((s5.translation.unwrap()[2] - (-4.0)).abs() < 1e-3, "peak Tz must be -4.0 cabinet units");
+    assert!((s5.scale.unwrap()[0] - 1.1).abs() < 1e-3, "peak Sx must be 1.1");
+    assert!((s5.scale.unwrap()[2] - 1.15).abs() < 1e-3, "peak Sz must be 1.15");
+    assert!(s10.translation.unwrap()[2].abs() < 1e-4);
+    assert!((s10.scale.unwrap()[0] - 1.0).abs() < 1e-4);
+
+    // Verify `stage000012` separates static geometry into a GPU-cacheable layer.
+    let pack = umiguri::chunithm_fs::get_or_load_pack(&data_dir.to_string_lossy()).expect("load pack");
+    let st = pack.load_stage("stage000012").expect("load stage000012");
+    assert!(st.stage_split(None).can_split, "stage000012 should support static/dynamic split");
+}

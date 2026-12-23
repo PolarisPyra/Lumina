@@ -37,11 +37,16 @@ use crate::surfride::SurfRideTextSlot;
 /// Visible scroll progress range (`Pg ∈ [-0.0625, 0.84]`, `game_pretty.js` line 178806).
 const PG_MIN: f64 = -0.0625;
 const PG_AIR_MIN: f64 = -0.25;
-/// CHUNITHM past air clip (`z = +1664`, strictly in front of CHUNITHM eye at `z = +1744`,
-/// preventing mid-air truncation of high `ASC`/`ALD` segments like `chusanApp.exe:0x195a93c`).
-const CHU_PG_AIR_MIN: f64 = -0.26;
+/// CHUNITHM deck near edge (`CHU_FIELD_Z_NEAR = +240.0` in Lumina 16x playfield units, matching
+/// `deck_z_clip = (-6961.0, 241.0)` in `acroarts/player.rs`). Clamping ground notes to `CHU_PG_MIN`
+/// guarantees missed or negative-`SFL` ground notes never render past the bottom edge of the deck.
+/// For 3D Air ribbons (`JointAirSlide` `0x00c4076e` & `AirLadder` `0x00c42da2`), `chusanApp.exe`
+/// clips at `Z_cab = +50.0` (`+115.0` cab = `+1840.0` Lumina past `Z_judge = -65.0`), so elevated
+/// AirHold/AirSlide ribbons continue seamlessly past the green Air Judgment Line down to the
+/// ground judge line and camera near plane.
+const CHU_PG_MIN: f64 = -240.0 / 6400.0;
+const CHU_PG_AIR_MIN: f64 = -1840.0 / 6400.0;
 const PG_MAX: f64 = 0.84;
-const CHU_PG_MAX: f64 = 6960.0 / 6400.0;
 
 /// Ground note Z thickness (`R0 = 108.56`, half = `54.28`).
 const NOTE_HALF_Z: f32 = 54.28;
@@ -128,8 +133,8 @@ pub fn render_3d_scene_with_text(
         None
     };
     let air_clip_lo = if chu_pack.is_some() { CHU_PG_AIR_MIN } else { PG_AIR_MIN };
-    let wall_pg = if chu_pack.is_some() {
-        settings.field_wall_progress_with_max(CHU_PG_MAX)
+    let wall_pg = if let Some(pack) = chu_pack.as_deref() {
+        pack.db.field_wall_progress(settings.field_wall)
     } else {
         settings.field_wall_progress().min(PG_MAX)
     };
@@ -156,20 +161,6 @@ pub fn render_3d_scene_with_text(
         let stage = pack.load_stage(&settings.stage_id);
 
         if let Some(st) = &stage {
-            let stage_hz = if st.stage_vert_count >= 120_000 {
-                20.0_f64
-            } else if st.stage_vert_count >= 25_000 {
-                30.0_f64
-            } else {
-                60.0_f64
-            }
-            .min(settings.chunithm_fps.as_f64());
-            let stage_bucket = (engine.anim_time.max(0.0) * stage_hz).floor() as u64;
-            let mut sh = 0xcbf2_9ce4_8422_2325_u64;
-            for b in st.id.bytes() {
-                sh ^= u64::from(b);
-                sh = sh.wrapping_mul(0x0100_0000_01b3);
-            }
             let max_alt = st.stage_scene.nodes.iter().map(|n| n.alt_motions.len()).max().unwrap_or(0);
             let stage_motion = if engine.song_finish_age.is_some() && max_alt >= 2 {
                 Some(2)
@@ -178,14 +169,21 @@ pub fn render_3d_scene_with_text(
             } else {
                 None
             };
+            let split = st.stage_split(stage_motion);
             let fever = engine.display_gauge >= 3.0;
+            let st_time = engine.anim_time.max(0.0) as f32;
+
+            let mut sh = 0xcbf2_9ce4_8422_2325_u64;
+            for b in st.id.bytes() {
+                sh ^= u64::from(b);
+                sh = sh.wrapping_mul(0x0100_0000_01b3);
+            }
             for v in [
                 u64::from(fb.width),
                 u64::from(fb.height),
                 u64::from(settings.field_color),
-                stage_bucket,
                 stage_motion.map_or(0_u64, |m| (m as u64) + 1),
-                u64::from(fever),
+                u64::from(split.can_split),
                 0x5354_4147_455f_4348,
             ] {
                 sh ^= v;
@@ -193,18 +191,17 @@ pub fn render_3d_scene_with_text(
             }
             let stage_key = sh | 1;
             if !fb.has_static_base(stage_key) {
-                let st_time = (stage_bucket as f64 / stage_hz) as f32;
-                crate::acroarts::paint_stage_scene(fb, &st.stage_scene, st_time, stage_motion);
+                if split.can_split {
+                    crate::acroarts::paint_stage_scene_static(fb, &st.stage_scene, split, stage_motion);
+                }
                 fb.capture_static_sky();
                 fb.clear_transparent();
-                crate::chunithm_skin::paint_chunithm_field_static(fb, st, settings, st_time, fever);
+                if !st.notefield_animated {
+                    crate::chunithm_skin::paint_chunithm_field_static(fb, st, settings, 0.0, false);
+                }
                 fb.capture_static_field(stage_key);
             }
-            let phase1_dur = f64::from(crate::surfride::hud::result_phase1_duration(
-                engine.summary.is_all_justice(),
-                engine.summary.is_full_combo(),
-            ));
-            if engine.song_finish_age.is_some_and(|a| settings.show_result_overlay && a >= phase1_dur) {
+            if settings.show_result_overlay && engine.result_ready_age.is_some() {
                 fb.clear_transparent();
                 let jacket_clone = fb.custom_jacket.clone();
                 let track_num = fb.track_number;
@@ -219,11 +216,28 @@ pub fn render_3d_scene_with_text(
                 )
                 .unwrap_or_default();
             }
-            fb.blit_static_sky();
+            if split.can_split {
+                fb.blit_static_sky();
+                crate::acroarts::paint_stage_scene_dynamic(fb, &st.stage_scene, split, st_time, stage_motion);
+            } else {
+                crate::acroarts::paint_stage_scene(fb, &st.stage_scene, st_time, stage_motion);
+            }
+            // Optional BGA movie backdrop (`A000/movie/*.enc` rendered through `CHU_UI_Common_movie_00.srd`)
+            // composited over the stage and behind the note highway during playback.
+            if settings.bga_movie_enabled
+                && engine.playing
+                && engine.current_time >= 0.0
+                && let Some(movie) = pack.catalog.find_movie_for_title(&meta.title)
+                && let Some(frame_tex) = crate::bga_movie::sample_global_bga_frame(&movie.usm_path, engine.current_time)
+                && let Some(hud) = pack.hud()
+            {
+                let vp = [0.0, 0.0, fb.width as f32, fb.height as f32];
+                hud.render_bga_movie(fb, vp, &frame_tex, engine.current_time as f32);
+            }
             if let Some(vfx) = chu_vfx.as_deref() {
                 for f in &engine.flashes {
                     match f.kind {
-                        HitEffectKind::ExTap(dir) => {
+                        HitEffectKind::ExTap(dir) if !settings.extap_effect_off => {
                             let spawn_ms = ((engine.current_time - f.age) * 1000.0).round() as i64 as u32;
                             let seed = spawn_ms ^ (f.lane_center * 16.0) as i32 as u32;
                             crate::chunithm_skin::paint_chunithm_extap_bg(fb, vfx, dir, f.judgment, f.age as f32, seed);
@@ -233,13 +247,21 @@ pub fn render_3d_scene_with_text(
                     }
                 }
             }
-            fb.blit_static_field();
+            if st.notefield_animated {
+                crate::chunithm_skin::paint_chunithm_field_static(fb, st, settings, st_time, fever);
+            } else {
+                fb.blit_static_field();
+                if fever {
+                    crate::chunithm_skin::paint_fever_rail_pulse_public(fb, &st.notefield, st_time);
+                }
+            }
         }
         if let Some(pf) = chu_pf.as_deref() {
             crate::chunithm_skin::paint_chunithm_field_lines(fb, stage_line_color, pf, settings, wall_pg);
         }
         if settings.field_wall > 0 {
-            paint_field_wall(fb, wall_pg, z_span);
+            let wall_tex = pack.load_field_wall_tex(&settings.field_wall_id);
+            paint_field_wall(fb, wall_pg, z_span, true, wall_tex.as_ref());
         }
     } else {
         // Pure built-in UMIGURI sky + plates + 3D tile grid + static field cache.
@@ -252,7 +274,7 @@ pub fn render_3d_scene_with_text(
             paint_field_static(fb, settings, meta.difficulty);
             paint_field_lines(fb, settings, meta.difficulty, wall_pg);
             if settings.field_wall > 0 {
-                paint_field_wall(fb, wall_pg, z_span);
+                paint_field_wall(fb, wall_pg, z_span, false, None);
             }
             fb.capture_static_field(base_key);
         }
@@ -285,14 +307,20 @@ pub fn render_3d_scene_with_text(
     );
 
     if let Some(models) = chu_models.as_deref() {
+        // `LayerTableRecord.bin`: `KeyBeam` (prio 12) draws before `GoalLine` (prio 13).
+        if let Some(vfx) = chu_vfx.as_deref() {
+            crate::chunithm_skin::paint_chunithm_touch_keybeams(fb, vfx, engine, input);
+        } else {
+            paint_lane_glows(fb, engine, input, true);
+        }
         crate::chunithm_skin::paint_chunithm_judge_line(fb, models, engine.anim_time as f32);
     } else {
         paint_judgment_line(fb, assets);
+        paint_lane_glows(fb, engine, input, false);
     }
-    paint_lane_glows(fb, engine, input, chu_pack.is_some());
 
     if let Some(pf) = chu_pf.as_deref() {
-        crate::chunithm_skin::paint_chunithm_combo(fb, pf, engine, settings);
+        crate::chunithm_skin::paint_chunithm_combo(fb, pf, chu_models.as_deref(), engine, settings);
     } else {
         paint_field_combo(fb, assets, engine, settings);
     }
@@ -368,13 +396,14 @@ pub fn render_3d_scene_with_text(
         hi_div,
         wall_pg,
         z_span,
+        settings.extap_effect_off,
         engine.anim_time as f32,
     );
 
     // 8. ExTAP idle aura (`txExTapEffect.dds`) & DAMAGE thunder (`fxDamageThunder.dds`) for UMIGURI skin
     // (CHUNITHM 3D `.svo` models already include animated ExTap aura and Damage sparks via `.uvc`).
     if chu_models.is_none() {
-        paint_ground_idle_fx(fb, assets, chart, engine, &visible, visual_time, hi_div, wall_pg);
+        paint_ground_idle_fx(fb, assets, chart, engine, &visible, visual_time, hi_div, wall_pg, z_span);
     }
 
     // Sort visible notes back-to-front by head `Pg` descending for painter's-order 3D Air passes.
@@ -395,16 +424,18 @@ pub fn render_3d_scene_with_text(
     }
     air_order.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-    // 9a. Dedicated UMIGURI AirSlide ground shadows (`k.dc`) BEFORE all AirSlide/AirHold bodies,
-    // followed by AirAction ground shadows & bottom beams, AirSlide bodies, and ground posts.
-    // (`chusanApp.exe:0x00c3ffa0` builds only roof + center line for AirSlide; no ground strip.)
-    if chu_pack.is_none() {
-        for &(_, idx) in &air_order {
-            let note = &chart.notes[idx];
-            let st = &engine.states[idx];
-            if matches!(note.kind, PlayNoteKind::AirSlide { .. }) && st.long_state < 5 {
-                paint_air_slide_shadows(fb, chart, note, visual_time, hi_div, wall_pg, z_span);
-            }
+    // 9a. AirNotesShadow (Layer 22, prio 28): AirHold/AirSlide ground shadow (`chu_notes_fieldjoint_v10.dds`
+    // in CHUNITHM, or UMIGURI AirSlide ground shadow `k.dc`) + AirAction ground shadows (`ntt_ahsdw`).
+    for &(_, idx) in &air_order {
+        let note = &chart.notes[idx];
+        let st = &engine.states[idx];
+        let draw_shadow = if chu_pack.is_some() {
+            matches!(note.kind, PlayNoteKind::AirHold { .. } | PlayNoteKind::AirSlide { .. })
+        } else {
+            matches!(note.kind, PlayNoteKind::AirSlide { .. })
+        };
+        if draw_shadow && st.long_state < 5 {
+            paint_air_slide_shadows(fb, chu_pf.as_deref(), chart, note, visual_time, hi_div, wall_pg, z_span);
         }
     }
     for &(_, idx) in &air_order {
@@ -426,69 +457,143 @@ pub fn render_3d_scene_with_text(
             );
         }
     }
-    for &(_, idx) in &air_order {
-        let note = &chart.notes[idx];
-        let st = &engine.states[idx];
-        if matches!(note.kind, PlayNoteKind::AirSlide { .. }) && st.long_state < 5 {
-            paint_air_long_body(fb, assets, chu_pf.as_deref(), chart, note, st.long_state, visual_time, hi_div, wall_pg, z_span);
-        }
-    }
-    for &(_, idx) in &air_order {
-        let note = &chart.notes[idx];
-        let st = &engine.states[idx];
-        if matches!(note.kind, PlayNoteKind::AirHold { .. } | PlayNoteKind::AirSlide { .. }) && st.long_state < 5 {
-            paint_air_long_post(fb, assets, chu_pf.as_deref(), chart, note, visual_time, hi_div, wall_pg, z_span);
-        }
-    }
 
-    // 9b. Active Air-Hold judge line (`txAirHoldJudgeLine.dds`, `k.Jl`, or CHUNITHM `CHU_EF_Airhold_Keep_v10.afb`).
-    if engine.air_hold_active {
-        if let Some(vfx) = chu_vfx.as_deref() {
+    if chu_pack.is_some() {
+        // Exact `LayerTableRecord.bin` order:
+        // Layer 23 (`AirNotesLeg`, prio 29) -> Layer 24 (`AirNotes`, prio 30) -> Layer 25 (`AirNotesRing`, prio 31).
+        for &(_, idx) in &air_order {
+            let note = &chart.notes[idx];
+            let st = &engine.states[idx];
+            if matches!(note.kind, PlayNoteKind::AirHold { .. } | PlayNoteKind::AirSlide { .. }) && st.long_state < 5 {
+                paint_air_long_post(
+                    fb,
+                    assets,
+                    chu_pf.as_deref(),
+                    chu_models.as_deref(),
+                    chart,
+                    note,
+                    st.long_state,
+                    visual_time,
+                    hi_div,
+                    wall_pg,
+                    z_span,
+                    engine.anim_time as f32,
+                );
+            }
+        }
+        for &(_, idx) in &air_order {
+            let note = &chart.notes[idx];
+            let st = &engine.states[idx];
+            if matches!(note.kind, PlayNoteKind::AirHold { .. } | PlayNoteKind::AirSlide { .. }) && st.long_state < 5 {
+                paint_air_long_body(fb, assets, chu_pf.as_deref(), chart, note, st.long_state, visual_time, hi_div, wall_pg, z_span);
+            }
+        }
+        for &(_, idx) in &air_order {
+            let note = &chart.notes[idx];
+            if let PlayNoteKind::AirCrush { color, axis, .. } = note.kind {
+                paint_air_crush_trace(fb, assets, chu_pf.as_deref(), chart, note, color, axis, visual_time, hi_div, wall_pg, z_span);
+            }
+        }
+        if engine.air_hold_active
+            && let Some(vfx) = chu_vfx.as_deref()
+        {
             crate::chunithm_skin::paint_chunithm_air_hold_bar(fb, vfx, engine.anim_time as f32);
-        } else if chu_pack.is_none() {
+        }
+        for &(_, idx) in &air_order {
+            let note = &chart.notes[idx];
+            if let PlayNoteKind::Air { down, dir, inverted, .. } = note.kind
+                && engine.states[idx].judgment.is_none()
+            {
+                paint_air_arrow(fb, assets, chu_models.as_deref(), chart, note, down, dir, inverted, visual_time, hi_div, wall_pg, z_span, engine.anim_time);
+            }
+        }
+        for &(_, idx) in &air_order {
+            let note = &chart.notes[idx];
+            let st = &engine.states[idx];
+            if matches!(note.kind, PlayNoteKind::AirHold { .. } | PlayNoteKind::AirSlide { .. }) && st.long_state < 5 {
+                paint_air_action_boxes(fb, assets, chu_models.as_deref(), chart, note, st, visual_time, hi_div, wall_pg, z_span, engine.anim_time);
+            }
+        }
+        for &(_, idx) in &air_order {
+            let note = &chart.notes[idx];
+            if let PlayNoteKind::AirCrush { head_judged, .. } = note.kind {
+                paint_air_crush_boxes(fb, assets, chu_models.as_deref(), chart, note, &engine.states[idx], head_judged, visual_time, hi_div, wall_pg, z_span, engine.anim_time as f32);
+            }
+        }
+    } else {
+        for &(_, idx) in &air_order {
+            let note = &chart.notes[idx];
+            let st = &engine.states[idx];
+            if matches!(note.kind, PlayNoteKind::AirSlide { .. }) && st.long_state < 5 {
+                paint_air_long_body(fb, assets, chu_pf.as_deref(), chart, note, st.long_state, visual_time, hi_div, wall_pg, z_span);
+            }
+        }
+        for &(_, idx) in &air_order {
+            let note = &chart.notes[idx];
+            let st = &engine.states[idx];
+            if matches!(note.kind, PlayNoteKind::AirHold { .. } | PlayNoteKind::AirSlide { .. }) && st.long_state < 5 {
+                paint_air_long_post(
+                    fb,
+                    assets,
+                    chu_pf.as_deref(),
+                    None,
+                    chart,
+                    note,
+                    st.long_state,
+                    visual_time,
+                    hi_div,
+                    wall_pg,
+                    z_span,
+                    engine.anim_time as f32,
+                );
+            }
+        }
+
+        // 9b. Active Air-Hold judge line (`txAirHoldJudgeLine.dds`, `k.Jl`).
+        if engine.air_hold_active {
             paint_air_hold_judge_line(fb, assets);
         }
-    }
 
-    // 10a. Air-Crush traces (`txAirTrace.dds`).
-    for &(_, idx) in &air_order {
-        let note = &chart.notes[idx];
-        if let PlayNoteKind::AirCrush { color, .. } = note.kind {
-            paint_air_crush_trace(fb, assets, chu_pf.as_deref(), chart, note, color, visual_time, hi_div, wall_pg, z_span);
+        // 10a. Air-Crush traces (`txAirTrace.dds`).
+        for &(_, idx) in &air_order {
+            let note = &chart.notes[idx];
+            if let PlayNoteKind::AirCrush { color, axis, .. } = note.kind {
+                paint_air_crush_trace(fb, assets, chu_pf.as_deref(), chart, note, color, axis, visual_time, hi_div, wall_pg, z_span);
+            }
         }
-    }
 
-    // 11. Air Arrows (CHUNITHM `ntt_air*.svo` + `.uvc`, or UMIGURI `txAirUp/Down/R`).
-    for &(_, idx) in &air_order {
-        let note = &chart.notes[idx];
-        if let PlayNoteKind::Air { down, dir, inverted, .. } = note.kind
-            && engine.states[idx].judgment.is_none()
-        {
-            paint_air_arrow(fb, assets, chu_models.as_deref(), chart, note, down, dir, inverted, visual_time, hi_div, wall_pg, z_span, engine.anim_time);
+        // 11. Air Arrows (UMIGURI `txAirUp/Down/R`).
+        for &(_, idx) in &air_order {
+            let note = &chart.notes[idx];
+            if let PlayNoteKind::Air { down, dir, inverted, .. } = note.kind
+                && engine.states[idx].judgment.is_none()
+            {
+                paint_air_arrow(fb, assets, chu_models.as_deref(), chart, note, down, dir, inverted, visual_time, hi_div, wall_pg, z_span, engine.anim_time);
+            }
         }
-    }
 
-    // 9c. AirHold bodies and 3D AirAction boxes + top walls.
-    for &(_, idx) in &air_order {
-        let note = &chart.notes[idx];
-        let st = &engine.states[idx];
-        if matches!(note.kind, PlayNoteKind::AirHold { .. }) && st.long_state < 5 {
-            paint_air_long_body(fb, assets, chu_pf.as_deref(), chart, note, st.long_state, visual_time, hi_div, wall_pg, z_span);
+        // 9c. AirHold bodies and 3D AirAction boxes + top walls.
+        for &(_, idx) in &air_order {
+            let note = &chart.notes[idx];
+            let st = &engine.states[idx];
+            if matches!(note.kind, PlayNoteKind::AirHold { .. }) && st.long_state < 5 {
+                paint_air_long_body(fb, assets, chu_pf.as_deref(), chart, note, st.long_state, visual_time, hi_div, wall_pg, z_span);
+            }
         }
-    }
-    for &(_, idx) in &air_order {
-        let note = &chart.notes[idx];
-        let st = &engine.states[idx];
-        if matches!(note.kind, PlayNoteKind::AirHold { .. } | PlayNoteKind::AirSlide { .. }) && st.long_state < 5 {
-            paint_air_action_boxes(fb, assets, chu_models.as_deref(), chart, note, st, visual_time, hi_div, wall_pg, z_span, engine.anim_time);
+        for &(_, idx) in &air_order {
+            let note = &chart.notes[idx];
+            let st = &engine.states[idx];
+            if matches!(note.kind, PlayNoteKind::AirHold { .. } | PlayNoteKind::AirSlide { .. }) && st.long_state < 5 {
+                paint_air_action_boxes(fb, assets, chu_models.as_deref(), chart, note, st, visual_time, hi_div, wall_pg, z_span, engine.anim_time);
+            }
         }
-    }
 
-    // 10b. Air-Crush 3D beveled boxes / CHUNITHM `ntt_airlad_*.svo` ladder steps.
-    for &(_, idx) in &air_order {
-        let note = &chart.notes[idx];
-        if let PlayNoteKind::AirCrush { head_judged, .. } = note.kind {
-            paint_air_crush_boxes(fb, assets, chu_models.as_deref(), chart, note, &engine.states[idx], head_judged, visual_time, hi_div, wall_pg, z_span, engine.anim_time as f32);
+        // 10b. Air-Crush 3D beveled boxes.
+        for &(_, idx) in &air_order {
+            let note = &chart.notes[idx];
+            if let PlayNoteKind::AirCrush { head_judged, .. } = note.kind {
+                paint_air_crush_boxes(fb, assets, chu_models.as_deref(), chart, note, &engine.states[idx], head_judged, visual_time, hi_div, wall_pg, z_span, engine.anim_time as f32);
+            }
         }
     }
     fb.sort_scratch = air_order;
@@ -498,10 +603,25 @@ pub fn render_3d_scene_with_text(
     fb.visible_scratch = visible;
     paint_hit_effects(fb, assets, is_chu, chu_vfx.as_deref(), engine);
     if let Some(vfx) = chu_vfx.as_deref() {
-        crate::chunithm_skin::paint_chunithm_air_line(fb, vfx, air_line_visibility(engine));
+        crate::chunithm_skin::paint_chunithm_air_line(
+            fb,
+            vfx,
+            air_line_visibility(engine),
+            engine.air_hold_active,
+            engine.air_hand_height,
+            engine.anim_time as f32,
+        );
     }
 
-    paint_judge_popups(fb, assets, is_chu, chu_vfx.as_deref(), engine, settings);
+    paint_judge_popups(
+        fb,
+        assets,
+        is_chu,
+        chu_vfx.as_deref(),
+        chu_pack.as_deref().map(|p| p.db.as_ref()),
+        engine,
+        settings,
+    );
 
     if !is_chu {
         paint_air_position_and_grid(fb, assets, engine);
@@ -552,6 +672,11 @@ fn frame_cache_key(
     }
     mix((engine.current_time + settings.visual_offset_secs()).to_bits());
     mix(engine.anim_time.to_bits());
+    mix(u64::from(engine.playing));
+    mix(engine.clear_reached_age.map_or(u64::MAX, f64::to_bits));
+    mix(engine.song_finish_age.map_or(u64::MAX, f64::to_bits));
+    mix(engine.result_ready_age.map_or(u64::MAX, f64::to_bits));
+    mix(engine.skill_mid_cutin_age.map_or(u64::MAX, f64::to_bits));
     mix(engine.summary.combo as u64);
     mix(engine.summary.max_combo as u64);
     mix(u64::from(engine.display_score_u32()));
@@ -577,17 +702,32 @@ fn frame_cache_key(
     mix(settings.skin_mode as u64);
     mix(u64::from(settings.acro_vfx_enabled));
     mix(u64::from(settings.skip_entry_anim));
+    mix(u64::from(settings.extap_effect_off));
+    mix(u64::from(settings.small_field_counter));
+    mix(u64::from(settings.bga_movie_enabled));
+    mix(u64::from(settings.gauge_set_id));
+    mix(u64::from(settings.result_page));
     mix(u64::from(settings.player_level));
     mix(u64::from(settings.player_rating_x100));
+    mix(u64::from(settings.player_overpower_x100));
+    mix(u64::from(settings.player_overpower_pct_x100));
     for s in [
         settings.chunithm_data_dir.as_str(),
         settings.stage_id.as_str(),
         settings.frame_id.as_str(),
         settings.nameplate_id.as_str(),
+        settings.field_wall_id.as_str(),
         settings.trophy_primary_id.as_str(),
         settings.trophy_secondary_id.as_str(),
         settings.character_id.as_str(),
         settings.skill_id.as_str(),
+        settings.avatar_wear_id.as_str(),
+        settings.avatar_head_id.as_str(),
+        settings.avatar_face_id.as_str(),
+        settings.avatar_skin_id.as_str(),
+        settings.avatar_item_id.as_str(),
+        settings.avatar_front_id.as_str(),
+        settings.avatar_back_id.as_str(),
         settings.player_team.as_str(),
         settings.player_name.as_str(),
         meta.title.as_str(),
@@ -613,13 +753,15 @@ fn frame_cache_key(
     }
     mix(u64::from(lane_mask));
     mix(engine.air_hand_y.map_or(0, f64::to_bits));
+    mix(u64::from(engine.air_hand_height.map_or(0, f32::to_bits)));
     mix(u64::from(engine.air_line_alpha.to_bits()));
     h | 1
 }
 
 /// Visibility of CHUNITHM's green AIR string line (`EF_Airhold_Float`): active only during
-/// AIR-HOLD / AIR-SLIDE / AIR-CRUSH notes (verified in `chusanApp.exe` where standalone AIR-UP /
-/// AIR-DOWN notes never activate the air judge line), fading out over the 5-frame color ramp.
+/// AIR-HOLD / AIR-SLIDE notes (`KeyBeamManager::update` @ `0xb59dd3`, where standalone AIR-UP /
+/// AIR-DOWN and AIR-CRUSH / `AirLadderNote` never activate the air judge line), fading out over
+/// the 5-frame color ramp.
 fn air_line_visibility(engine: &GameEngine) -> f32 {
     const HOLD_SEC: f64 = 0.1;
     const FADE_SEC: f64 = 5.0 / 60.0;
@@ -630,10 +772,7 @@ fn air_line_visibility(engine: &GameEngine) -> f32 {
         .filter(|f| {
             matches!(
                 f.kind,
-                HitEffectKind::AirAction
-                    | HitEffectKind::AirActionEnd
-                    | HitEffectKind::AirHoldEnd
-                    | HitEffectKind::AirCrush
+                HitEffectKind::AirAction | HitEffectKind::AirActionEnd | HitEffectKind::AirHoldEnd
             )
         })
         .map(|f| (1.0 - (f.age - HOLD_SEC).max(0.0) / FADE_SEC).clamp(0.0, 1.0) as f32)
@@ -695,12 +834,14 @@ pub fn paint_game_view(
         cache.last_meshes.clone()
     } else {
         let fb = cache.fb.get_or_insert_with(|| Framebuffer::new(fb_w, fb_h));
+        fb.recycle_layers(std::mem::take(&mut cache.prev_meshes));
         fb.resize(fb_w, fb_h);
         fb.set_jacket(cache.custom_jacket.clone(), cache.jacket_key);
         fb.set_track_number(cache.track_number);
 
         let text_slots = render_3d_scene_with_text(fb, chart, meta, engine, input, settings);
         let next = fb.finish_layers();
+        cache.prev_meshes = std::mem::take(&mut cache.last_meshes);
         cache.last_meshes.clone_from(&next);
         cache.last_surfride_text = text_slots;
         cache.last_frame_key = key;
@@ -914,23 +1055,15 @@ fn paint_field_static(
 }
 
 fn paint_lane_glows(fb: &mut Framebuffer, engine: &GameEngine, input: &InputState, skip_judge_beam: bool) {
-    // Active key touch, hold/slide sustain LED glow, & judgment lane glow beams (`k.zl`).
+    // Active key touch & judgment lane glow beams (`k.zl`, `J.Oo`/`J.Vo`: Z `[-960, +90]` touch, `[-960, 0]` judge).
+    // Suppressed on lanes covered by an active ground HOLD/SLIDE sustain (`active_ground_long_lanes`),
+    // matching both UMIGURI and `chusanApp.exe:0x00b5a610..0x00b5a632` (`KeyBeamManager::update`).
     for lane in 0..16 {
-        let x0 = lane_left_x(lane as f64) as f32;
-        let x1 = x0 + FIELD_LANE_WIDTH as f32;
         if (engine.active_ground_long_lanes & (1u16 << lane)) != 0 {
-            // Subtle continuous warm LED key-beam for active ground HOLD/SLIDE sustain lanes.
-            let near_c = [1.0, 0.94, 0.62, 0.34];
-            let far_c = [1.0, 0.94, 0.62, 0.0];
-            let quad = [
-                Vertex::with_color([x0, 0.0, -320.0], [0.0, 0.0], far_c),
-                Vertex::with_color([x1, 0.0, -320.0], [1.0, 0.0], far_c),
-                Vertex::with_color([x1, 0.0, 75.0], [1.0, 1.0], near_c),
-                Vertex::with_color([x0, 0.0, 75.0], [0.0, 1.0], near_c),
-            ];
-            fb.draw_quad_solid(quad, BlendMode::Additive);
             continue;
         }
+        let x0 = lane_left_x(lane as f64) as f32;
+        let x1 = x0 + FIELD_LANE_WIDTH as f32;
         let held = input.lane_held(lane);
         let glow = engine.lane_glows[lane];
         let (r, g, b, alpha, z_near) = match glow.kind {
@@ -1028,7 +1161,7 @@ fn paint_bar_lines(
         }
         let z = (-pg * z_span) as f32;
         if let Some(models) = chu_models {
-            crate::chunithm_skin::paint_chunithm_bar_line(fb, models, stage_line_color, settings, z, anim_time);
+            crate::chunithm_skin::paint_chunithm_bar_line(fb, models, stage_line_color, settings, z, wall_pg, anim_time);
         } else {
             fb.draw_3d_hline_aa(half, z, edge_c, mid_c);
         }
@@ -1240,35 +1373,202 @@ fn paint_ground_long_body(
     }
     let is_slide = note.kind == PlayNoteKind::Slide;
     let active = long_state == 1;
-    let opacity = if active || long_state == 0 {
-        if chu_pf.is_some() { 0.74_f32 } else { 1.0_f32 }
-    } else if long_state == 2 || long_state == 3 {
-        0.375_f32
-    } else {
+    let missed = long_state == 2 || long_state == 3;
+    if !(active || long_state == 0 || missed) {
         return;
-    };
+    }
+    let repeat = (WrapMode::Repeat, WrapMode::Repeat);
+    let clamp = (WrapMode::Clamp, WrapMode::Clamp);
+
+    if let Some(pf) = chu_pf {
+        // Exact `chusanApp.exe` `JointHold` (`0x00c3fa35..0xc462c8`) & `JointSlide`
+        // (`0x00c3fb78..0xc48660`):
+        // - Mesh 0 (`chu_notes_{hold,slide}joint_v10.dds`): `BlendMode::Additive` (mode 4),
+        //   `WrapMode::Clamp` U/V, per-relay-span `V ∈ [0.0, 1.0]` proportional to `|dpg|`,
+        //   normal/active RGBA `(1,1,1,1)` or missed `(0.4,0.4,0.4,1)`, active brightness pulse
+        //   `1.5 + 0.25 * sin(2π * fract(anim_time * 3.0))` (`1.25..1.75`), and 3-strip X
+        //   subdivision `[-hw, -0.7*hw, +0.7*hw, +hw]` (`U = 0, 0.15, 0.85, 1.0`) for Slide.
+        // - Mesh 1 (`chu_notes_slide_line_v10.dds`, skipped if `note.no_line`): `BlendMode::Alpha`
+        //   (mode 3), `hw = 32.0`, `U ∈ [0, 1]`, `V = span V`, `[1; 4]`.
+        // - Mesh 2 (`chu_notes_slidejoint_effect_v10.dds`, active only): `BlendMode::Alpha`
+        //   (mode 3), full width, `U ∈ [0, 1]`, `V = span V`, `[1, 1, 1, 32/255]`.
+        let Some(bg_tex) = (if is_slide { pf.slide_joint.as_ref() } else { pf.hold_joint.as_ref() }) else {
+            return;
+        };
+        let seg_count = note.path.len() - 1;
+        let mut seg_uvs: Vec<(f64, f64)> = vec![(0.0, 1.0); seg_count];
+        let mut span_start = 0usize;
+        for seg_idx in 0..seg_count {
+            let is_span_end = seg_idx + 1 == seg_count || note.path[seg_idx + 1].is_action_or_relay;
+            if is_span_end {
+                let mut total_dpg = 0.0_f64;
+                for k in span_start..=seg_idx {
+                    let a = note.path[k];
+                    let b = note.path[k + 1];
+                    let pga = chart.note_progress(a.timeline, a.note_speed, visual_time, a.time, hi_div);
+                    let pgb = chart.note_progress(b.timeline, b.note_speed, visual_time, b.time, hi_div);
+                    total_dpg += (pgb - pga).abs();
+                }
+                let inv_total = 1.0 / total_dpg.max(1e-5);
+                let mut cum = 0.0_f64;
+                for (offset, uv_slot) in seg_uvs[span_start..=seg_idx].iter_mut().enumerate() {
+                    let k = span_start + offset;
+                    let a = note.path[k];
+                    let b = note.path[k + 1];
+                    let pga = chart.note_progress(a.timeline, a.note_speed, visual_time, a.time, hi_div);
+                    let pgb = chart.note_progress(b.timeline, b.note_speed, visual_time, b.time, hi_div);
+                    let v0 = (cum * inv_total).clamp(0.0, 1.0);
+                    cum += (pgb - pga).abs();
+                    let v1 = (cum * inv_total).clamp(0.0, 1.0);
+                    *uv_slot = (v0, v1);
+                }
+                span_start = seg_idx + 1;
+            }
+        }
+
+        let base_rgb = if missed { 102.0_f32 / 255.0 } else { 1.0_f32 };
+        let pulse = if active {
+            let phase = (anim_time as f32 * 3.0).fract();
+            1.5 + 0.25 * (phase * std::f32::consts::TAU).sin()
+        } else {
+            1.0_f32
+        };
+        let bg_tint = [base_rgb * pulse, base_rgb * pulse, base_rgb * pulse, 1.0];
+        let clip_lo = if active { 0.0 } else { CHU_PG_MIN };
+        let clip_hi = wall_pg;
+
+        for (seg_idx, seg) in note.path.windows(2).enumerate().rev() {
+            let a = seg[0];
+            let b = seg[1];
+            let (seg_v0, seg_v1) = seg_uvs[seg_idx];
+            let (pieces, count) = split_path_segment_at_judge(chart, a, b, 0.0, 0.0, visual_time, hi_div);
+            let dt_seg = (b.time - a.time).max(1e-9);
+            for piece in pieces[..count].iter().rev() {
+                let mut pg0 = piece.pg0;
+                let mut pg1 = piece.pg1;
+                if (pg0 <= clip_lo && pg1 <= clip_lo) || (pg0 >= clip_hi && pg1 >= clip_hi) {
+                    continue;
+                }
+                let mut l0 = piece.l0;
+                let mut w0 = piece.w0;
+                let mut v0 = seg_v0 + (seg_v1 - seg_v0) * ((piece.t0 - a.time) / dt_seg).clamp(0.0, 1.0);
+                let mut l1 = piece.l1;
+                let mut w1 = piece.w1;
+                let mut v1 = seg_v0 + (seg_v1 - seg_v0) * ((piece.t1 - a.time) / dt_seg).clamp(0.0, 1.0);
+
+                if pg0 < clip_lo && pg1 > clip_lo {
+                    let t = (clip_lo - pg0) / (pg1 - pg0);
+                    l0 += (l1 - l0) * t;
+                    w0 += (w1 - w0) * t;
+                    v0 += (v1 - v0) * t;
+                    pg0 = clip_lo;
+                } else if pg1 < clip_lo && pg0 > clip_lo {
+                    let t = (clip_lo - pg0) / (pg1 - pg0);
+                    l1 = l0 + (l1 - l0) * t;
+                    w1 = w0 + (w1 - w0) * t;
+                    v1 = v0 + (v1 - v0) * t;
+                    pg1 = clip_lo;
+                }
+                if pg1 > clip_hi && pg0 < clip_hi {
+                    let t = (clip_hi - pg0) / (pg1 - pg0);
+                    l1 = l0 + (l1 - l0) * t;
+                    w1 = w0 + (w1 - w0) * t;
+                    v1 = v0 + (v1 - v0) * t;
+                    pg1 = clip_hi;
+                } else if pg0 > clip_hi && pg1 < clip_hi {
+                    let t = (clip_hi - pg0) / (pg1 - pg0);
+                    l0 += (l1 - l0) * t;
+                    w0 += (w1 - w0) * t;
+                    v0 += (v1 - v0) * t;
+                    pg0 = clip_hi;
+                }
+                if (pg1 - pg0).abs() <= 1e-6 {
+                    continue;
+                }
+
+                let z0 = (-pg0 * z_span) as f32;
+                let z1 = (-pg1 * z_span) as f32;
+                let x0_l = lane_left_x(l0) as f32;
+                let x0_r = lane_left_x(l0 + w0) as f32;
+                let x1_l = lane_left_x(l1) as f32;
+                let x1_r = lane_left_x(l1 + w1) as f32;
+                let bv0 = v0 as f32;
+                let bv1 = v1 as f32;
+
+                if is_slide {
+                    let us: [f32; 4] = [0.0, 0.15, 0.85, 1.0];
+                    let c0 = f32::midpoint(x0_l, x0_r);
+                    let c1 = f32::midpoint(x1_l, x1_r);
+                    let hw0 = (x0_r - x0_l) * 0.5;
+                    let hw1 = (x1_r - x1_l) * 0.5;
+                    let x0_pts = [x0_l, c0 - hw0 * 0.7, c0 + hw0 * 0.7, x0_r];
+                    let x1_pts = [x1_l, c1 - hw1 * 0.7, c1 + hw1 * 0.7, x1_r];
+                    for s in 0..3 {
+                        let strip = [
+                            Vertex::new([x1_pts[s], 0.0, z1], [us[s], bv1]),
+                            Vertex::new([x1_pts[s + 1], 0.0, z1], [us[s + 1], bv1]),
+                            Vertex::new([x0_pts[s + 1], 0.0, z0], [us[s + 1], bv0]),
+                            Vertex::new([x0_pts[s], 0.0, z0], [us[s], bv0]),
+                        ];
+                        fb.draw_quad_textured(strip, bg_tex, clamp, BlendMode::Additive, bg_tint);
+                    }
+                    if !note.no_line
+                        && let Some(line_tex) = pf.slide_line.as_ref()
+                    {
+                        let lquad = [
+                            Vertex::new([c1 - 32.0, 0.0, z1], [0.0, bv1]),
+                            Vertex::new([c1 + 32.0, 0.0, z1], [1.0, bv1]),
+                            Vertex::new([c0 + 32.0, 0.0, z0], [1.0, bv0]),
+                            Vertex::new([c0 - 32.0, 0.0, z0], [0.0, bv0]),
+                        ];
+                        fb.draw_quad_textured(lquad, line_tex, clamp, BlendMode::Alpha, [1.0; 4]);
+                    }
+                    if active
+                        && let Some(eff_tex) = pf.slide_joint_effect.as_ref()
+                    {
+                        let equad = [
+                            Vertex::new([x1_l, 0.0, z1], [0.0, bv1]),
+                            Vertex::new([x1_r, 0.0, z1], [1.0, bv1]),
+                            Vertex::new([x0_r, 0.0, z0], [1.0, bv0]),
+                            Vertex::new([x0_l, 0.0, z0], [0.0, bv0]),
+                        ];
+                        fb.draw_quad_textured(
+                            equad,
+                            eff_tex,
+                            clamp,
+                            BlendMode::Alpha,
+                            [1.0, 1.0, 1.0, 32.0 / 255.0],
+                        );
+                    }
+                } else {
+                    let bg_quad = [
+                        Vertex::new([x1_l, 0.0, z1], [0.0, bv1]),
+                        Vertex::new([x1_r, 0.0, z1], [1.0, bv1]),
+                        Vertex::new([x0_r, 0.0, z0], [1.0, bv0]),
+                        Vertex::new([x0_l, 0.0, z0], [0.0, bv0]),
+                    ];
+                    fb.draw_quad_textured(bg_quad, bg_tex, clamp, BlendMode::Additive, bg_tint);
+                }
+            }
+        }
+        return;
+    }
+
+    let opacity = if active || long_state == 0 { 1.0_f32 } else { 0.375_f32 };
     let pulse = if active {
         (0.12 * (anim_time as f32 * PI * 5.0 - PI * 0.5).sin() + 1.05).clamp(0.92, 1.18)
     } else {
         1.0
     };
-    let (bg_tex, active_tex, center_tex) = if let Some(pf) = chu_pf {
-        let Some(bg) = (if is_slide { pf.slide_joint.as_ref() } else { pf.hold_joint.as_ref() }) else {
-            return;
-        };
-        (bg, pf.slide_joint_effect.as_ref(), pf.slide_line.as_ref())
-    } else {
-        (
-            if is_slide { &*assets.slide_bg } else { &*assets.hold_bg },
-            Some(&*assets.slide_active),
-            Some(&*assets.slide_center),
-        )
-    };
-    let repeat = (WrapMode::Repeat, WrapMode::Repeat);
-    let clamp = (WrapMode::Clamp, WrapMode::Clamp);
+    let bg_tex = if is_slide { &*assets.slide_bg } else { &*assets.hold_bg };
+    let active_tex = &*assets.slide_active;
+    let center_tex = &*assets.slide_center;
     let t_start = note.path.first().map_or(0.0, |p| p.time);
     let t_end = note.path.last().map_or(t_start + 1.0, |p| p.time);
     let total_dur = (t_end - t_start).max(1e-4);
+
+    let clip_lo = if active { 0.0 } else { PG_MIN };
+    let clip_hi = wall_pg;
 
     for seg in note.path.windows(2).rev() {
         let a = seg[0];
@@ -1277,7 +1577,7 @@ fn paint_ground_long_body(
         for piece in pieces[..count].iter().rev() {
             let mut pg0 = piece.pg0;
             let mut pg1 = piece.pg1;
-            if (pg0 < PG_MIN && pg1 < PG_MIN) || (pg0 > wall_pg && pg1 > wall_pg) {
+            if (pg0 <= clip_lo && pg1 <= clip_lo) || (pg0 >= clip_hi && pg1 >= clip_hi) {
                 continue;
             }
             let mut l0 = piece.l0;
@@ -1287,24 +1587,35 @@ fn paint_ground_long_body(
             let mut w1 = piece.w1;
             let mut t1 = piece.t1;
 
-            // Clip bottom of held long note at judgment line (`Pg = 0`).
-            let clip_lo = if active { 0.0 } else { PG_MIN };
+            // Clip symmetrically against `[clip_lo, clip_hi]` so reversed segments under negative
+            // `SFL` stay cleanly inside the playfield rather than leaking past the wall/deck edge.
             if pg0 < clip_lo && pg1 > clip_lo {
                 let t = (clip_lo - pg0) / (pg1 - pg0);
                 l0 += (l1 - l0) * t;
                 w0 += (w1 - w0) * t;
                 t0 += (t1 - t0) * t;
                 pg0 = clip_lo;
+            } else if pg1 < clip_lo && pg0 > clip_lo {
+                let t = (clip_lo - pg0) / (pg1 - pg0);
+                l1 = l0 + (l1 - l0) * t;
+                w1 = w0 + (w1 - w0) * t;
+                t1 = t0 + (t1 - t0) * t;
+                pg1 = clip_lo;
             }
-            let clip_hi = wall_pg;
             if pg1 > clip_hi && pg0 < clip_hi {
                 let t = (clip_hi - pg0) / (pg1 - pg0);
                 l1 = l0 + (l1 - l0) * t;
                 w1 = w0 + (w1 - w0) * t;
                 t1 = t0 + (t1 - t0) * t;
                 pg1 = clip_hi;
+            } else if pg0 > clip_hi && pg1 < clip_hi {
+                let t = (clip_hi - pg0) / (pg1 - pg0);
+                l0 += (l1 - l0) * t;
+                w0 += (w1 - w0) * t;
+                t0 += (t1 - t0) * t;
+                pg0 = clip_hi;
             }
-            if pg1 <= pg0 + 1e-6 {
+            if (pg1 - pg0).abs() <= 1e-6 {
                 continue;
             }
 
@@ -1316,36 +1627,26 @@ fn paint_ground_long_body(
             let x1_r = lane_left_x(l1 + w1) as f32;
             let v0 = (1.0 - (t0 - t_start) / total_dur).clamp(0.0, 1.0) as f32;
             let v1 = (1.0 - (t1 - t_start) / total_dur).clamp(0.0, 1.0) as f32;
-            let (bv0, bv1, bg_wrap) = if chu_pf.is_some() {
-                (pg0 as f32, pg1 as f32, (WrapMode::Clamp, WrapMode::Repeat))
-            } else {
-                (1.0 - v0, 1.0 - v1, repeat)
-            };
             let bg_quad = [
-                Vertex::new([x1_l, 0.0, z1], [0.0, bv1]),
-                Vertex::new([x1_r, 0.0, z1], [1.0, bv1]),
-                Vertex::new([x0_r, 0.0, z0], [1.0, bv0]),
-                Vertex::new([x0_l, 0.0, z0], [0.0, bv0]),
+                Vertex::new([x1_l, 0.0, z1], [0.0, 1.0 - v1]),
+                Vertex::new([x1_r, 0.0, z1], [1.0, 1.0 - v1]),
+                Vertex::new([x0_r, 0.0, z0], [1.0, 1.0 - v0]),
+                Vertex::new([x0_l, 0.0, z0], [0.0, 1.0 - v0]),
             ];
 
-            fb.draw_quad_textured(bg_quad, bg_tex, bg_wrap, BlendMode::Alpha, [pulse, pulse, pulse, opacity]);
+            fb.draw_quad_textured(bg_quad, bg_tex, repeat, BlendMode::Alpha, [pulse, pulse, pulse, opacity]);
 
-            if is_slide && active && let Some(active_tex) = active_tex {
+            if is_slide && active {
                 let act_quad = [
                     Vertex::new([x1_l, 0.0, z1], [0.0, v1]),
                     Vertex::new([x1_r, 0.0, z1], [1.0, v1]),
                     Vertex::new([x0_r, 0.0, z0], [1.0, v0]),
                     Vertex::new([x0_l, 0.0, z0], [0.0, v0]),
                 ];
-                if chu_pf.is_some() {
-                    let eff_a = 0.14 + 0.05 * (anim_time as f32 * PI * 5.0).sin();
-                    fb.draw_quad_textured(act_quad, active_tex, clamp, BlendMode::Alpha, [1.0, 1.0, 1.0, eff_a]);
-                } else {
-                    fb.draw_quad_textured(act_quad, active_tex, clamp, BlendMode::Alpha, [1.0; 4]);
-                }
+                fb.draw_quad_textured(act_quad, active_tex, clamp, BlendMode::Alpha, [1.0; 4]);
             }
 
-            if is_slide && let Some(center_tex) = center_tex {
+            if is_slide && !note.no_line {
                 let c0 = f32::midpoint(x0_l, x0_r);
                 let c1 = f32::midpoint(x1_l, x1_r);
                 let cquad = [
@@ -1354,8 +1655,7 @@ fn paint_ground_long_body(
                     Vertex::new([c0 + 34.0, 0.0, z0], [1.0, 1.0]),
                     Vertex::new([c0 - 34.0, 0.0, z0], [0.0, 1.0]),
                 ];
-                let line_blend = if chu_pf.is_some() { BlendMode::Additive } else { BlendMode::Alpha };
-                fb.draw_quad_textured(cquad, center_tex, clamp, line_blend, [1.0; 4]);
+                fb.draw_quad_textured(cquad, center_tex, clamp, BlendMode::Alpha, [1.0; 4]);
             }
         }
     }
@@ -1484,9 +1784,11 @@ fn paint_ground_notes(
     hi_div: f64,
     wall_pg: f64,
     z_span: f64,
+    extap_effect_off: bool,
     anim_time: f32,
 ) {
     // Collect visible ground caps with exact `k.$l()` layer priority (0..7), width (16..1), and sub-order.
+    let pg_min = if chu_models.is_some() || chu_pf.is_some() { CHU_PG_MIN } else { PG_MIN };
     let mut caps = std::mem::take(&mut fb.caps_scratch);
     caps.clear();
     for &idx in visible {
@@ -1502,13 +1804,13 @@ fn paint_ground_notes(
                         if (0.0..=wall_pg).contains(&pg) {
                             caps.push((2, last.width.round() as i32, 0, last.lane, last.width, pg, TapSprite::AirEnd as u8));
                         }
-                    } else if pg > PG_MIN && pg <= wall_pg {
+                    } else if pg > pg_min && pg <= wall_pg {
                         caps.push((0, last.width.round() as i32, 0, last.lane, last.width, pg, TapSprite::HoldEnd as u8));
                     }
                 }
                 if st.judgment.is_none() {
                     let pg = chart.note_progress(note.timeline, note.note_speed, visual_time, note.time, hi_div);
-                    if pg > PG_MIN && pg <= wall_pg {
+                    if pg > pg_min && pg <= wall_pg {
                         let (layer, sub, sp) = if note.ex_head { (6, 0, TapSprite::ExTap) } else { (3, 0, TapSprite::HoldStart) };
                         caps.push((layer, note.width, sub, f64::from(note.lane), f64::from(note.width), pg, sp as u8));
                     }
@@ -1517,7 +1819,15 @@ fn paint_ground_notes(
             PlayNoteKind::Slide => {
                 if st.long_state < 5 {
                     for node in note.path.iter().skip(1) {
-                        if !node.is_action_or_relay || is_air_action_judged(note, st, node) {
+                        if !node.is_action_or_relay {
+                            continue;
+                        }
+                        // Intermediate relay caps (`!node.is_end`) disappear once passed at the
+                        // judgment line; end caps stay visible until `st.long_state == 5` (or
+                        // `pg < 0` when `has_air_child`), matching `chusanApp.exe` `SlideNote::v[8]`
+                        // (`0xc4b0b0..0xc4b195`) even when `note.ticks` is empty or stripped near
+                        // an AIR child (`chart.rs`).
+                        if !node.is_end && visual_time > node.time {
                             continue;
                         }
                         let pg = chart.note_progress(node.timeline, node.note_speed, visual_time, node.time, hi_div);
@@ -1525,14 +1835,16 @@ fn paint_ground_notes(
                             if (0.0..=wall_pg).contains(&pg) {
                                 caps.push((2, node.width.round() as i32, 0, node.lane, node.width, pg, TapSprite::AirEnd as u8));
                             }
-                        } else if pg > PG_MIN && pg <= wall_pg {
+                        } else if (node.is_end && pg > pg_min && pg <= wall_pg)
+                            || (!node.is_end && (0.0..=wall_pg).contains(&pg))
+                        {
                             caps.push((1, node.width.round() as i32, 0, node.lane, node.width, pg, TapSprite::SlideRelay as u8));
                         }
                     }
                 }
                 if st.judgment.is_none() {
                     let pg = chart.note_progress(note.timeline, note.note_speed, visual_time, note.time, hi_div);
-                    if pg > PG_MIN && pg <= wall_pg {
+                    if pg > pg_min && pg <= wall_pg {
                         let (layer, sub, sp) = if note.ex_head { (6, 0, TapSprite::ExTap) } else { (3, 1, TapSprite::SlideStart) };
                         caps.push((layer, note.width, sub, f64::from(note.lane), f64::from(note.width), pg, sp as u8));
                     }
@@ -1541,7 +1853,7 @@ fn paint_ground_notes(
             PlayNoteKind::Tap => {
                 if st.judgment.is_none() {
                     let pg = chart.note_progress(note.timeline, note.note_speed, visual_time, note.time, hi_div);
-                    if pg > PG_MIN && pg <= wall_pg {
+                    if pg > pg_min && pg <= wall_pg {
                         caps.push((5, note.width, 0, f64::from(note.lane), f64::from(note.width), pg, TapSprite::Tap as u8));
                     }
                 }
@@ -1549,7 +1861,7 @@ fn paint_ground_notes(
             PlayNoteKind::Flick(_) => {
                 if st.judgment.is_none() {
                     let pg = chart.note_progress(note.timeline, note.note_speed, visual_time, note.time, hi_div);
-                    if pg > PG_MIN && pg <= wall_pg {
+                    if pg > pg_min && pg <= wall_pg {
                         caps.push((5, note.width, 1, f64::from(note.lane), f64::from(note.width), pg, TapSprite::Flick as u8));
                     }
                 }
@@ -1557,14 +1869,14 @@ fn paint_ground_notes(
             PlayNoteKind::ExTap(_) => {
                 if st.judgment.is_none() {
                     let pg = chart.note_progress(note.timeline, note.note_speed, visual_time, note.time, hi_div);
-                    if pg > PG_MIN && pg <= wall_pg {
+                    if pg > pg_min && pg <= wall_pg {
                         caps.push((6, note.width, 0, f64::from(note.lane), f64::from(note.width), pg, TapSprite::ExTap as u8));
                     }
                 }
             }
             PlayNoteKind::Damage if st.judgment.is_none() => {
                 let pg = chart.note_progress(note.timeline, note.note_speed, visual_time, note.time, hi_div);
-                if pg > PG_MIN && pg <= wall_pg {
+                if pg > pg_min && pg <= wall_pg {
                     caps.push((7, note.width, 0, f64::from(note.lane), f64::from(note.width), pg, TapSprite::Damage as u8));
                 }
             }
@@ -1586,7 +1898,18 @@ fn paint_ground_notes(
             _ => TapSprite::Damage,
         };
         if let (Some(models), Some(pf)) = (chu_models, chu_pf) {
-            crate::chunithm_skin::draw_chunithm_tap_cap(fb, models, pf, lane, width, pg, sp_id, anim_time);
+            crate::chunithm_skin::draw_chunithm_tap_cap(
+                fb,
+                models,
+                pf,
+                lane,
+                width,
+                pg,
+                wall_pg,
+                sp_id,
+                extap_effect_off,
+                anim_time,
+            );
         } else {
             draw_tap_cap(fb, &assets.tap, lane, width, pg, z_span, sprite);
         }
@@ -1594,6 +1917,7 @@ fn paint_ground_notes(
     fb.caps_scratch = caps;
 }
 
+#[expect(clippy::too_many_arguments, reason = "ground idle VFX takes chart, engine, and Z-span")]
 fn paint_ground_idle_fx(
     fb: &mut Framebuffer,
     assets: &'static UmiguriAssets,
@@ -1603,6 +1927,7 @@ fn paint_ground_idle_fx(
     visual_time: f64,
     hi_div: f64,
     wall_pg: f64,
+    z_span: f64,
 ) {
     // Exact `J.ol` / `J.ll` 12-point left rounded-pill perimeter profile (`178484..178516`).
     const PILL_PROFILE: [[f32; 2]; 12] = [
@@ -1643,7 +1968,7 @@ fn paint_ground_idle_fx(
             if pg > PG_MIN && pg <= wall_pg {
                 let x0 = lane_left_x(f64::from(note.lane)) as f32;
                 let x1 = lane_left_x(f64::from(note.lane + note.width)) as f32;
-                let z_center = (-pg * FIELD_Z_SPAN) as f32;
+                let z_center = (-pg * z_span) as f32;
                 // Build 24 closed perimeter vertices around the rounded note cap.
                 let mut ring = [[0.0_f32; 2]; 24];
                 for (k, &[xf, zf]) in PILL_PROFILE.iter().enumerate() {
@@ -1670,7 +1995,7 @@ fn paint_ground_idle_fx(
             if pg > PG_MIN && pg <= wall_pg {
                 let x0 = lane_left_x(f64::from(note.lane)) as f32;
                 let x1 = lane_left_x(f64::from(note.lane + note.width)) as f32;
-                let z_center = (-pg * FIELD_Z_SPAN) as f32;
+                let z_center = (-pg * z_span) as f32;
                 let z_bot = z_center + 92.0 / 3.0;
                 let z_top = z_center - 20.0;
                 // Pass 1: full-width vertical tilted blue bolt (`8-col`, `v = [0.0..0.5]`, Alpha).
@@ -1809,6 +2134,7 @@ fn split_path_segment_at_judge(
 
 fn paint_air_slide_shadows(
     fb: &mut Framebuffer,
+    chu_pf: Option<&crate::chunithm_fs::ChunithmPlayfieldTex>,
     chart: &CompiledChart,
     note: &CompiledNote,
     visual_time: f64,
@@ -1820,23 +2146,25 @@ fn paint_air_slide_shadows(
         return;
     }
     let clip_hi = wall_pg;
+    let is_chu = chu_pf.is_some();
+    let clip_lo = if is_chu { CHU_PG_MIN } else { PG_MIN };
+    let chu_tex = chu_pf.and_then(|pf| pf.field_joint.as_ref());
+    if is_chu && chu_tex.is_none() {
+        return;
+    }
     let sh = [0.0, 0.0, 0.0, 0.45];
+    let chu_tint = [1.0, 1.0, 1.0, 64.0_f32 / 255.0];
+    let clamp = (WrapMode::Clamp, WrapMode::Clamp);
     for seg in note.path.windows(2).rev() {
         let a = seg[0];
         let b = seg[1];
-        let (pieces, count) = split_path_segment_at_judge(
-            chart,
-            a,
-            b,
-            air_height_to_y(a.height),
-            air_height_to_y(b.height),
-            visual_time,
-            hi_div,
-        );
+        let y_a = if is_chu { chu_air_height_to_y(a.height) } else { air_height_to_y(a.height) };
+        let y_b = if is_chu { chu_air_height_to_y(b.height) } else { air_height_to_y(b.height) };
+        let (pieces, count) = split_path_segment_at_judge(chart, a, b, y_a, y_b, visual_time, hi_div);
         for piece in pieces[..count].iter().rev() {
             let mut pg0 = piece.pg0;
             let mut pg1 = piece.pg1;
-            if (pg0 < PG_MIN && pg1 < PG_MIN) || (pg0 > clip_hi && pg1 > clip_hi) {
+            if (pg0 <= clip_lo && pg1 <= clip_lo) || (pg0 >= clip_hi && pg1 >= clip_hi) {
                 continue;
             }
             let mut l0 = piece.l0;
@@ -1845,12 +2173,18 @@ fn paint_air_slide_shadows(
             let mut l1 = piece.l1;
             let mut w1 = piece.w1;
             let mut y1 = piece.y1;
-            if pg0 < PG_MIN && pg1 > PG_MIN {
-                let t = (PG_MIN - pg0) / (pg1 - pg0);
+            if pg0 < clip_lo && pg1 > clip_lo {
+                let t = (clip_lo - pg0) / (pg1 - pg0);
                 l0 += (l1 - l0) * t;
                 w0 += (w1 - w0) * t;
                 y0 += (y1 - y0) * t;
-                pg0 = PG_MIN;
+                pg0 = clip_lo;
+            } else if pg1 < clip_lo && pg0 > clip_lo {
+                let t = (clip_lo - pg0) / (pg1 - pg0);
+                l1 = l0 + (l1 - l0) * t;
+                w1 = w0 + (w1 - w0) * t;
+                y1 = y0 + (y1 - y0) * t;
+                pg1 = clip_lo;
             }
             if pg1 > clip_hi && pg0 < clip_hi {
                 let t = (clip_hi - pg0) / (pg1 - pg0);
@@ -1858,23 +2192,47 @@ fn paint_air_slide_shadows(
                 w1 = w0 + (w1 - w0) * t;
                 y1 = y0 + (y1 - y0) * t;
                 pg1 = clip_hi;
+            } else if pg0 > clip_hi && pg1 < clip_hi {
+                let t = (clip_hi - pg0) / (pg1 - pg0);
+                l0 += (l1 - l0) * t;
+                w0 += (w1 - w0) * t;
+                y0 += (y1 - y0) * t;
+                pg0 = clip_hi;
             }
-            if pg1 <= pg0 + 1e-6 {
+            if (pg1 - pg0).abs() <= 1e-6 {
                 continue;
             }
             let c0 = lane_center_x(l0, w0) as f32;
             let c1 = lane_center_x(l1, w1) as f32;
-            let taper0 = (-0.25 * (y0 / 466.0) + 1.0).clamp(0.5, 1.0) as f32;
-            let taper1 = (-0.25 * (y1 / 466.0) + 1.0).clamp(0.5, 1.0) as f32;
-            let hw0 = (w0 as f32 * 64.0 * 0.734_375 * taper0) * 0.5;
-            let hw1 = (w1 as f32 * 64.0 * 0.734_375 * taper1) * 0.5;
-            let sq = [
-                Vertex::with_color([c1 - hw1, 0.0, (-pg1 * z_span) as f32], [0.0, 0.0], sh),
-                Vertex::with_color([c1 + hw1, 0.0, (-pg1 * z_span) as f32], [1.0, 0.0], sh),
-                Vertex::with_color([c0 + hw0, 0.0, (-pg0 * z_span) as f32], [1.0, 1.0], sh),
-                Vertex::with_color([c0 - hw0, 0.0, (-pg0 * z_span) as f32], [0.0, 1.0], sh),
-            ];
-            fb.draw_quad_solid(sq, BlendMode::Alpha);
+            if let Some(tex) = chu_tex {
+                // Exact `chusanApp.exe:0x00c4139d..0x00c413ed` height-tapered ground shadow ratio:
+                // `0.75` at `y_cab <= 0`, linearly down to `0.65` at `y_cab >= 15.574`.
+                let ratio = |y_lum: f64| -> f32 {
+                    let y_cab = (y_lum / 16.0) as f32;
+                    (1.0 - y_cab * 0.064_209_6).clamp(0.0, 1.0) * 0.1 + 0.65
+                };
+                let hw0 = (w0 as f32 * 64.0 * ratio(y0)) * 0.5;
+                let hw1 = (w1 as f32 * 64.0 * ratio(y1)) * 0.5;
+                let sq = [
+                    Vertex::new([c1 - hw1, 0.0, (-pg1 * z_span) as f32], [0.0, 0.0]),
+                    Vertex::new([c1 + hw1, 0.0, (-pg1 * z_span) as f32], [1.0, 0.0]),
+                    Vertex::new([c0 + hw0, 0.0, (-pg0 * z_span) as f32], [1.0, 1.0]),
+                    Vertex::new([c0 - hw0, 0.0, (-pg0 * z_span) as f32], [0.0, 1.0]),
+                ];
+                fb.draw_quad_textured(sq, tex, clamp, BlendMode::Alpha, chu_tint);
+            } else {
+                let taper0 = (-0.25 * (y0 / 466.0) + 1.0).clamp(0.5, 1.0) as f32;
+                let taper1 = (-0.25 * (y1 / 466.0) + 1.0).clamp(0.5, 1.0) as f32;
+                let hw0 = (w0 as f32 * 64.0 * 0.734_375 * taper0) * 0.5;
+                let hw1 = (w1 as f32 * 64.0 * 0.734_375 * taper1) * 0.5;
+                let sq = [
+                    Vertex::with_color([c1 - hw1, 0.0, (-pg1 * z_span) as f32], [0.0, 0.0], sh),
+                    Vertex::with_color([c1 + hw1, 0.0, (-pg1 * z_span) as f32], [1.0, 0.0], sh),
+                    Vertex::with_color([c0 + hw0, 0.0, (-pg0 * z_span) as f32], [1.0, 1.0], sh),
+                    Vertex::with_color([c0 - hw0, 0.0, (-pg0 * z_span) as f32], [0.0, 1.0], sh),
+                ];
+                fb.draw_quad_solid(sq, BlendMode::Alpha);
+            }
         }
     }
 }
@@ -1893,6 +2251,7 @@ fn paint_air_action_ground(
     z_span: f64,
     anim_time: f64,
 ) {
+    let pg_min = if chu_models.is_some() { CHU_PG_MIN } else { PG_MIN };
     let roll = -(anim_time as f32 * 0.5).rem_euclid(1.0);
     let wrap_bot = (WrapMode::Clamp, WrapMode::Repeat);
 
@@ -1901,7 +2260,7 @@ fn paint_air_action_ground(
             continue;
         }
         let pg = chart.note_progress(node.timeline, node.note_speed, visual_time, node.time, hi_div);
-        if pg <= PG_MIN || pg > wall_pg {
+        if pg <= pg_min || pg > wall_pg {
             continue;
         }
         if let Some(models) = chu_models {
@@ -1912,6 +2271,7 @@ fn paint_air_action_ground(
                 node.width,
                 node.height,
                 pg,
+                wall_pg,
                 anim_time as f32,
             );
             continue;
@@ -1962,17 +2322,22 @@ fn paint_air_long_post(
     fb: &mut Framebuffer,
     assets: &'static UmiguriAssets,
     chu_pf: Option<&crate::chunithm_fs::ChunithmPlayfieldTex>,
+    chu_models: Option<&crate::chunithm_fs::ChunithmNoteModels>,
     chart: &CompiledChart,
     note: &CompiledNote,
+    long_state: u8,
     visual_time: f64,
     hi_div: f64,
     wall_pg: f64,
     z_span: f64,
+    anim_time: f32,
 ) {
     let Some(first) = note.path.first() else {
         return;
     };
     let inverted = matches!(note.kind, PlayNoteKind::AirHold { inverted: true } | PlayNoteKind::AirSlide { inverted: true });
+    let is_slide = matches!(note.kind, PlayNoteKind::AirSlide { .. });
+    let active = if is_slide { long_state == 1 || long_state == 2 } else { long_state == 1 };
     let (center_tex, is_chu_line) = if let Some(pf) = chu_pf {
         let Some(t) = (if inverted { pf.airhold_line_pink.as_ref() } else { pf.airhold_line.as_ref() }) else {
             return;
@@ -1987,10 +2352,17 @@ fn paint_air_long_post(
     let clamp = (WrapMode::Clamp, WrapMode::Clamp);
 
     // Ground post (`k.uc`, `J.$o`, `txAirHoldCenter/R` or CHUNITHM `ntt_ahline*.dds`, Alpha only, alpha 1.0):
-    // ALWAYS at head `(first.lane, first.width, transZ = -(Pg|Og)*z_span)`.
-    let air_min = if is_chu_line { CHU_PG_AIR_MIN } else { PG_AIR_MIN };
+    // ALWAYS at head `(first.lane, first.width, transZ = -(Pg|Og)*z_span)`. In CHUNITHM (`JointAirSlide`
+    // `0x00c4076e`), AirHold/AirSlide near clip is `Z_cab = +50.0` (`CHU_PG_AIR_MIN`), never `pg = 0.0`.
+    let post_min = if is_chu_line {
+        CHU_PG_AIR_MIN
+    } else if active {
+        0.0
+    } else {
+        PG_AIR_MIN
+    };
     let pg = chart.note_progress(first.timeline, first.note_speed, visual_time, first.time, hi_div);
-    if pg > air_min && pg <= wall_pg {
+    if pg > post_min && pg <= wall_pg {
         let cx = lane_center_x(first.lane, first.width) as f32;
         let z = (-pg * z_span) as f32;
         let y_top = if is_chu_line { chu_air_height_to_y(first.height) } else { air_height_to_y(first.height) } as f32;
@@ -2002,6 +2374,18 @@ fn paint_air_long_post(
             Vertex::new([cx - line_hw, 0.0, z], [0.0, 1.0]),
         ];
         fb.draw_quad_textured(post, center_tex, clamp, BlendMode::Alpha, [1.0; 4]);
+        if let Some(models) = chu_models {
+            crate::chunithm_skin::draw_chunithm_air_hold_line_top(
+                fb,
+                models,
+                cx,
+                y_top,
+                z_top,
+                wall_pg,
+                inverted,
+                anim_time,
+            );
+        }
     }
 }
 
@@ -2062,7 +2446,17 @@ fn paint_air_long_body(
     let clamp = (WrapMode::Clamp, WrapMode::Clamp);
     let repeat = (WrapMode::Repeat, WrapMode::Repeat);
     let clip_hi = wall_pg;
-    let air_min = if is_chu_line { CHU_PG_AIR_MIN } else { PG_AIR_MIN };
+    // Exact `chusanApp.exe:0x00c4076e..0x00c409d5` (`JointAirSlide::update`): splits straddling
+    // segments at `Z_judge = -65.0` (`pg = 0.0`) and KEEPS BOTH PIECES clipped to `[-600.0, +50.0]`
+    // cabinet (`[CHU_PG_AIR_MIN, wall_pg]`), so active AirHold/AirSlide ribbons continue seamlessly
+    // past the green Air Judgment Line down toward the gold ground judge line & camera near plane.
+    let clip_lo = if is_chu_line {
+        CHU_PG_AIR_MIN
+    } else if active {
+        0.0
+    } else {
+        PG_AIR_MIN
+    };
 
     // 3D ribbon segments (`k._c` / `chusanApp.exe:0x00c3ffa0`), split at `t = visual_time` (`pg = 0`)
     // and iterated far-to-near so `SFL` speed discontinuities bend cleanly at the judgment plane.
@@ -2075,7 +2469,7 @@ fn paint_air_long_body(
         for piece in pieces[..count].iter().rev() {
             let mut pg0 = piece.pg0;
             let mut pg1 = piece.pg1;
-            if (pg0 < air_min && pg1 < air_min) || (pg0 > clip_hi && pg1 > clip_hi) {
+            if (pg0 <= clip_lo && pg1 <= clip_lo) || (pg0 >= clip_hi && pg1 >= clip_hi) {
                 continue;
             }
             let mut l0 = piece.l0;
@@ -2085,12 +2479,18 @@ fn paint_air_long_body(
             let mut w1 = piece.w1;
             let mut y1 = piece.y1;
 
-            if pg0 < air_min && pg1 > air_min {
-                let t = (air_min - pg0) / (pg1 - pg0);
+            if pg0 < clip_lo && pg1 > clip_lo {
+                let t = (clip_lo - pg0) / (pg1 - pg0);
                 l0 += (l1 - l0) * t;
                 w0 += (w1 - w0) * t;
                 y0 += (y1 - y0) * t;
-                pg0 = air_min;
+                pg0 = clip_lo;
+            } else if pg1 < clip_lo && pg0 > clip_lo {
+                let t = (clip_lo - pg0) / (pg1 - pg0);
+                l1 = l0 + (l1 - l0) * t;
+                w1 = w0 + (w1 - w0) * t;
+                y1 = y0 + (y1 - y0) * t;
+                pg1 = clip_lo;
             }
             if pg1 > clip_hi && pg0 < clip_hi {
                 let t = (clip_hi - pg0) / (pg1 - pg0);
@@ -2098,8 +2498,14 @@ fn paint_air_long_body(
                 w1 = w0 + (w1 - w0) * t;
                 y1 = y0 + (y1 - y0) * t;
                 pg1 = clip_hi;
+            } else if pg0 > clip_hi && pg1 < clip_hi {
+                let t = (clip_hi - pg0) / (pg1 - pg0);
+                l0 += (l1 - l0) * t;
+                w0 += (w1 - w0) * t;
+                y0 += (y1 - y0) * t;
+                pg0 = clip_hi;
             }
-            if pg1 <= pg0 + 1e-6 {
+            if (pg1 - pg0).abs() <= 1e-6 {
                 continue;
             }
 
@@ -2184,12 +2590,13 @@ fn paint_air_action_boxes(
     z_span: f64,
     anim_time: f64,
 ) {
+    let pg_min = if chu_models.is_some() { CHU_PG_MIN } else { PG_MIN };
     for node in note.path.iter().skip(1).rev() {
         if !node.is_action_or_relay || node.hidden_tail || is_air_action_judged(note, st, node) {
             continue;
         }
         let pg = chart.note_progress(node.timeline, node.note_speed, visual_time, node.time, hi_div);
-        if pg <= PG_MIN || pg > wall_pg {
+        if pg <= pg_min || pg > wall_pg {
             continue;
         }
         if let Some(models) = chu_models {
@@ -2200,6 +2607,7 @@ fn paint_air_action_boxes(
                 node.width,
                 node.height,
                 pg,
+                wall_pg,
                 anim_time as f32,
             );
         } else {
@@ -2530,6 +2938,7 @@ fn paint_air_crush_trace(
     chart: &CompiledChart,
     note: &CompiledNote,
     color_idx: u8,
+    axis: crate::chart::AirCrushAxis,
     visual_time: f64,
     hi_div: f64,
     wall_pg: f64,
@@ -2557,18 +2966,37 @@ fn paint_air_crush_trace(
         };
         (&*assets.air_trace, v)
     };
-    // `chusanApp.exe:0x00c415cd..0x00c41604` (`AirLadderLine`): half-width `1.96` (`DEF`) / `0.98`
-    // (colored) in cabinet units, scaled by `16.0` (`CHU_FIELD_Z_SPAN = 6400`), matching
-    // `ntt_airlad_line.dds` whose outer 25% on each side is transparent alpha padding.
+    // `chusanApp.exe:0x00c415cd..0x00c41c30` (`AirLadderLine`):
+    // - `DEF` (`0`): ±X ribbon, `hw = 1.96` (`DEF`) / `0.98` (colored) cabinet units (* 16.0 = 31.36 / 15.68).
+    // - `AxisY` (`1`): ±Y ribbon, same `hw`.
+    // - `AxisZ` (`2`): ±Z ribbon with `3.0x` multiplier (`0x00c41aee`).
+    // - `Trace` (`3`): thin camera-facing ribbon, `hw = 0.5` cabinet units (`8.0` Lumina units, `0x00c41629`).
     let hw = if chu_pf.is_some() {
-        if color_idx == 0 { 31.36_f32 } else { 15.68_f32 }
+        if axis == crate::chart::AirCrushAxis::Trace {
+            8.0_f32
+        } else if color_idx == 0 {
+            31.36_f32
+        } else {
+            15.68_f32
+        }
+    } else if axis == crate::chart::AirCrushAxis::Trace {
+        5.0_f32
     } else if color_idx == 0 {
         14.0_f32
     } else {
         7.0_f32
     };
+    let fixed_axis_off: Option<[f32; 3]> = match axis {
+        crate::chart::AirCrushAxis::AxisY => Some([0.0, hw, 0.0]),
+        crate::chart::AirCrushAxis::AxisZ => Some([0.0, 0.0, hw * 3.0]),
+        crate::chart::AirCrushAxis::Default if chu_pf.is_some() => Some([hw, 0.0, 0.0]),
+        _ => None,
+    };
     let clip_hi = wall_pg;
 
+    // Exact `chusanApp.exe:0x00c42da2..0x00c42f96` (`AirLadder::update`): splits straddling trace
+    // segments at `Z_judge = -65.0` (`pg = 0.0`) and keeps both pieces clipped to `Z_cab = +50.0`
+    // (`CHU_PG_AIR_MIN`).
     let air_min = if chu_pf.is_some() { CHU_PG_AIR_MIN } else { PG_AIR_MIN };
     let (eye, _) = fb.active_camera_eye_target();
     let mut segs = std::mem::take(&mut fb.trace_segs_scratch);
@@ -2582,7 +3010,7 @@ fn paint_air_crush_trace(
         for piece in &pieces[..count] {
             let mut pg0 = piece.pg0;
             let mut pg1 = piece.pg1;
-            if (pg0 < air_min && pg1 < air_min) || (pg0 > clip_hi && pg1 > clip_hi) {
+            if (pg0 <= air_min && pg1 <= air_min) || (pg0 >= clip_hi && pg1 >= clip_hi) {
                 continue;
             }
             let mut l0 = piece.l0;
@@ -2630,9 +3058,13 @@ fn paint_air_crush_trace(
             if dist_sq3(p0, p1) < 1e-4 {
                 continue;
             }
-            let perp = air_trace_unit_perp(p0, p1, eye);
-            let off = [perp[0] * hw, perp[1] * hw, perp[2] * hw];
-            segs.push(TraceSeg { p0, p1, perp, off0: off, off1: off });
+            if let Some(off) = fixed_axis_off {
+                segs.push(TraceSeg { p0, p1, perp: [0.0, 0.0, 0.0], off0: off, off1: off });
+            } else {
+                let perp = air_trace_unit_perp(p0, p1, eye);
+                let off = [perp[0] * hw, perp[1] * hw, perp[2] * hw];
+                segs.push(TraceSeg { p0, p1, perp, off0: off, off1: off });
+            }
         }
     }
     if segs.is_empty() {
@@ -2641,7 +3073,10 @@ fn paint_air_crush_trace(
     }
 
     let mut bevels = std::mem::take(&mut fb.trace_bevels_scratch);
-    apply_trace_miters(&mut segs, hw, &mut bevels);
+    bevels.clear();
+    if fixed_axis_off.is_none() {
+        apply_trace_miters(&mut segs, hw, &mut bevels);
+    }
     for &(a, b, c) in &bevels {
         let tri = [
             Vertex::new(a, [0.5, v_row]),
@@ -2681,16 +3116,17 @@ fn paint_air_crush_boxes(
     anim_time: f32,
 ) {
     // Draw interval ticks back-to-front, then head box (`note.path[0]`).
+    let pg_min = if chu_models.is_some() { CHU_PG_MIN } else { PG_MIN };
     for (ti, tk) in note.ticks.iter().enumerate().rev() {
         if ti < st.next_tick {
             continue;
         }
         let pg = chart.note_progress(tk.timeline, tk.note_speed, visual_time, tk.time, hi_div);
-        if pg <= PG_MIN || pg > wall_pg {
+        if pg <= pg_min || pg > wall_pg {
             continue;
         }
         if let Some(models) = chu_models {
-            crate::chunithm_skin::draw_chunithm_air_crush_bar(fb, models, tk.lane, tk.width, tk.height, pg, false, anim_time);
+            crate::chunithm_skin::draw_chunithm_air_crush_bar(fb, models, tk.lane, tk.width, tk.height, pg, wall_pg, false, anim_time);
         } else {
             paint_air_crush_box(fb, assets, tk.lane, tk.width, tk.height, pg, z_span, false);
         }
@@ -2700,9 +3136,9 @@ fn paint_air_crush_boxes(
         && let Some(head) = note.path.first()
     {
         let pg = chart.note_progress(head.timeline, head.note_speed, visual_time, head.time, hi_div);
-        if pg > PG_MIN && pg <= wall_pg {
+        if pg > pg_min && pg <= wall_pg {
             if let Some(models) = chu_models {
-                crate::chunithm_skin::draw_chunithm_air_crush_bar(fb, models, head.lane, head.width, head.height, pg, true, anim_time);
+                crate::chunithm_skin::draw_chunithm_air_crush_bar(fb, models, head.lane, head.width, head.height, pg, wall_pg, true, anim_time);
             } else {
                 paint_air_crush_box(fb, assets, head.lane, head.width, head.height, pg, z_span, true);
             }
@@ -2884,9 +3320,11 @@ fn paint_air_arrow(
     anim_time: f64,
 ) {
     const YT_HALF: f32 = 445.44;
-    // Exact UMIGURI past-judge clip: `-0.25 < Pg < 0.84` (`game_pretty.js:9465`).
+    // Exact past-judge clip: `-0.25 < Pg < 0.84` in UMIGURI (`game_pretty.js:9465`),
+    // `-0.125 < Pg <= wall_pg` in CHUNITHM (`+50.0` cabinet units in `chusanApp.exe`).
+    let air_min = if chu_models.is_some() { CHU_PG_AIR_MIN } else { PG_AIR_MIN };
     let pg = chart.note_progress(note.timeline, note.note_speed, visual_time, note.time, hi_div);
-    if pg <= PG_AIR_MIN || pg > wall_pg {
+    if pg <= air_min || pg > wall_pg {
         return;
     }
     if let Some(models) = chu_models {
@@ -2897,6 +3335,7 @@ fn paint_air_arrow(
             f64::from(note.width),
             note.height,
             pg,
+            wall_pg,
             down,
             dir,
             inverted,
@@ -3000,12 +3439,30 @@ fn paint_air_arrow(
 // 8. Field Wall Shutter (`txFieldWall.dds`, `J.Hs`)
 // ---------------------------------------------------------------------------
 
-fn paint_field_wall(fb: &mut Framebuffer, wall_pg: f64, z_span: f64) {
-    let field_wall = UmiguriAssets::decode_field_wall();
+fn paint_field_wall(
+    fb: &mut Framebuffer,
+    wall_pg: f64,
+    z_span: f64,
+    is_chu: bool,
+    chu_wall_tex: Option<&GpuTexture>,
+) {
     let rail = FIELD_RAIL_HALF_WIDTH as f32;
     let z_wall = (-wall_pg * z_span) as f32;
     let y_top = 1158.0_f32;
-    let z_top = z_wall + slant_j(f64::from(y_top)) as f32;
+    // CHUNITHM air notes are vertical (`z_top = z_wall`); UMIGURI applies `slant_j`.
+    let z_top = if is_chu { z_wall } else { z_wall + slant_j(f64::from(y_top)) as f32 };
+    if let Some(wall_tex) = chu_wall_tex {
+        // Official CHUNITHM `A000/ddsFieldWall/CHU_UI_Fieldwall_*.dds` artwork spans the full curtain.
+        let quad = [
+            Vertex::new([-rail, y_top, z_top], [0.0, 0.0]),
+            Vertex::new([rail, y_top, z_top], [1.0, 0.0]),
+            Vertex::new([rail, 0.0, z_wall], [1.0, 1.0]),
+            Vertex::new([-rail, 0.0, z_wall], [0.0, 1.0]),
+        ];
+        fb.draw_quad_textured_bilinear(quad, wall_tex, (WrapMode::Clamp, WrapMode::Clamp), BlendMode::Alpha, [1.0; 4]);
+        return;
+    }
+    let field_wall = UmiguriAssets::decode_field_wall();
     let quad = [
         Vertex::new([-rail, y_top, z_top], [0.0, 0.0]),
         Vertex::new([rail, y_top, z_top], [5.333_33, 0.0]),
@@ -4030,7 +4487,7 @@ fn paint_air_arrow_hit_fx(fb: &mut Framebuffer, assets: &'static UmiguriAssets, 
     }
 }
 
-fn paint_air_action_hit_fx(fb: &mut Framebuffer, assets: &'static UmiguriAssets, f: &HitFlash, cx: f32, frames: f32, is_end: bool) {
+fn paint_air_action_hit_fx(fb: &mut Framebuffer, assets: &'static UmiguriAssets, f: &HitFlash, cx: f32, frames: f32, is_end: bool, z_span: f64) {
     if frames >= 60.0 {
         return;
     }
@@ -4075,7 +4532,7 @@ fn paint_air_action_hit_fx(fb: &mut Framebuffer, assets: &'static UmiguriAssets,
 
     // `fxAirActionFeedback` beam shooting down track (Normal/Alpha blend, 128x1000, full 60f).
     let ft = (frames / 60.0).clamp(0.0, 1.0);
-    let fb_z = z - ft * FIELD_Z_SPAN as f32;
+    let fb_z = z - ft * z_span as f32;
     let fb_a = (1.0 - ft).powi(2) * 0.85;
     fb.draw_quad_textured(
         [
@@ -4314,6 +4771,11 @@ fn paint_hit_effects(
             }
             continue;
         }
+        let z_span = if fb.is_chunithm_playfield_mode() {
+            crate::chunithm_skin::CHU_FIELD_Z_SPAN
+        } else {
+            FIELD_Z_SPAN
+        };
         let frames = (f.age * 60.0) as f32;
         let cx = lane_center_x(f.lane_center - f.width * 0.5, f.width) as f32;
         match f.kind {
@@ -4324,11 +4786,13 @@ fn paint_hit_effects(
             HitEffectKind::FlickRight => paint_flick_hit_fx(fb, assets, f, cx, frames, false),
             HitEffectKind::AirUp => paint_air_arrow_hit_fx(fb, assets, f, cx, frames, false),
             HitEffectKind::AirDown => paint_air_arrow_hit_fx(fb, assets, f, cx, frames, true),
-            HitEffectKind::AirAction => paint_air_action_hit_fx(fb, assets, f, cx, frames, false),
-            HitEffectKind::AirActionEnd => paint_air_action_hit_fx(fb, assets, f, cx, frames, true),
+            HitEffectKind::AirAction => paint_air_action_hit_fx(fb, assets, f, cx, frames, false, z_span),
+            HitEffectKind::AirActionEnd => paint_air_action_hit_fx(fb, assets, f, cx, frames, true, z_span),
             // UMIGURI draws nothing when an AIR long ends without an AIR-ACTION.
             HitEffectKind::AirHoldEnd => {}
-            HitEffectKind::AirHoldTick => paint_air_hold_tick_fx(fb, assets, f, cx, frames),
+            HitEffectKind::AirHoldTick | HitEffectKind::AirSlideTick => {
+                paint_air_hold_tick_fx(fb, assets, f, cx, frames);
+            }
             HitEffectKind::AirCrush => paint_air_crush_hit_fx(fb, assets, f, cx, frames),
             HitEffectKind::Damage => paint_damage_hit_fx(fb, assets, f, cx, frames),
         }
@@ -4386,6 +4850,7 @@ fn paint_judge_popups(
     assets: &'static UmiguriAssets,
     is_chu: bool,
     chu_vfx: Option<&crate::chunithm_fs::ChunithmVfxPack>,
+    chu_db: Option<&crate::chunithm_db::ChunithmDatabase>,
     engine: &GameEngine,
     settings: &UmiguriSettings,
 ) {
@@ -4393,7 +4858,7 @@ fn paint_judge_popups(
         for p in engine.popups.iter().filter(|p| p.is_air == air && p.behind == behind) {
             if is_chu {
                 if let Some(vfx) = chu_vfx {
-                    crate::chunithm_skin::paint_chunithm_judge_popup(fb, vfx, p, settings);
+                    crate::chunithm_skin::paint_chunithm_judge_popup(fb, vfx, chu_db, p, settings);
                 }
                 continue;
             }
@@ -5322,6 +5787,18 @@ mod tests {
         assert!((pieces[1].l0 - 6.0).abs() < 1e-6);
         assert!((pieces[1].y0 - f64::midpoint(y_a, y_b)).abs() < 1e-6);
         assert!(!pieces[1].starts_at_a);
+
+        // Regression: when clipping active air/ground ribbons at `clip_lo = 0.0`, the past piece
+        // (`pg0 = -1.0, pg1 = 0.0`) must be rejected by `pg0 <= clip_lo && pg1 <= clip_lo` so it
+        // never leaks past the judge line to the bottom of the screen.
+        let clip_lo = 0.0;
+        let clip_hi = 1.0;
+        let past_skipped = (pieces[0].pg0 <= clip_lo && pieces[0].pg1 <= clip_lo)
+            || (pieces[0].pg0 >= clip_hi && pieces[0].pg1 >= clip_hi);
+        let future_skipped = (pieces[1].pg0 <= clip_lo && pieces[1].pg1 <= clip_lo)
+            || (pieces[1].pg0 >= clip_hi && pieces[1].pg1 >= clip_hi);
+        assert!(past_skipped, "past piece ending at pg=0.0 must be skipped at clip_lo=0.0");
+        assert!(!future_skipped, "future piece starting at pg=0.0 must remain visible");
     }
 
     #[test]
@@ -5340,16 +5817,20 @@ mod tests {
             age: 0.02,
         };
 
-        // Standalone AirUp and AirDown must NOT activate the air judge line.
-        engine.flashes = vec![make_flash(HitEffectKind::AirUp), make_flash(HitEffectKind::AirDown)];
+        // Standalone AirUp, AirDown, and AirCrush must NOT activate the air judge line
+        // (`KeyBeamManager::update` @ `0xb59dd3`).
+        engine.flashes = vec![
+            make_flash(HitEffectKind::AirUp),
+            make_flash(HitEffectKind::AirDown),
+            make_flash(HitEffectKind::AirCrush),
+        ];
         assert_eq!(air_line_visibility(&engine), 0.0);
 
-        // AirAction / AirHoldEnd / AirCrush flashes and active air_hold_active DO show it.
+        // AirAction / AirActionEnd / AirHoldEnd flashes and active air_hold_active DO show it.
         for kind in [
             HitEffectKind::AirAction,
             HitEffectKind::AirActionEnd,
             HitEffectKind::AirHoldEnd,
-            HitEffectKind::AirCrush,
         ] {
             engine.flashes = vec![make_flash(kind)];
             assert!(air_line_visibility(&engine) > 0.9, "expected visible air line for {kind:?}");

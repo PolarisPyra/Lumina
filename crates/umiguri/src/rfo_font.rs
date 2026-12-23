@@ -41,6 +41,8 @@ impl RfoGlyph {
 /// One decoded `.rfz` point-size font (metrics + glyph table + uploaded DDS atlas pages).
 #[derive(Debug)]
 pub struct RfoFont {
+    pub db_flags: u32,
+    pub nominal_pt: f32,
     pub point: f32,
     pub max_ascent: f32,
     pub max_descent: f32,
@@ -198,6 +200,7 @@ impl RfoFont {
 
         let db = YabxDb::parse(raw)?;
         let font_db = db.by_class("ruhuna::Database").next()?;
+        let db_flags = font_db.u32_field("flags");
         let point = font_db.u32_field("point") as f32;
         let max_ascent = font_db.u32_field("max_ascent") as f32;
         let max_descent = font_db.u32_field("max_descent") as f32;
@@ -250,13 +253,22 @@ impl RfoFont {
             return None;
         }
 
-        Some(Self { point, max_ascent, max_descent, glyph_margin, glyphs, pages })
+        let nominal_pt = (point * (4.0 / 3.0) + 0.5).trunc().max(max_ascent + max_descent);
+        Some(Self { db_flags, nominal_pt, point, max_ascent, max_descent, glyph_margin, glyphs, pages })
     }
 
     #[inline]
     #[must_use]
     pub fn line_height(&self) -> f32 {
         (self.max_ascent + self.max_descent).max(self.point)
+    }
+
+    /// Exact `fennel::FontGlyph` cell height from `chusanApp.exe` (`0x7cfb1b..0x7cfeaa`):
+    /// `trunc(db.point * 4/3 + 0.5)`.
+    #[inline]
+    #[must_use]
+    pub fn cell_height(&self) -> f32 {
+        (self.point * (4.0 / 3.0) + 0.5).trunc().max(self.line_height())
     }
 
     /// Resolves a character to its glyph, falling back between ASCII and fullwidth equivalents
@@ -304,41 +316,60 @@ impl RfoFont {
         text.chars().all(|ch| ch.is_whitespace() || self.lookup(ch).is_some())
     }
 
-    /// Draws a single line of text at `(pen_x, baseline_y)` scaled by `scale`, clipped to `clip`.
+    /// Draws a single line of text at `(pen_x, line_bottom_y)` scaled by `(scale_x, scale_y)`,
+    /// matching `chusanApp.exe` `fennel::FontGlyph` (`0x7cfb1b..0x7cfeaa`) and `fennel::FontText::draw`
+    /// (`0x7cc3de..0x7cc57a`).
     #[expect(clippy::too_many_arguments, reason = "glyph line draw parameters")]
     fn draw_line(
         &self,
         fb: &mut Framebuffer,
         text: &str,
         mut pen_x: f32,
-        baseline_y: f32,
-        scale: f32,
+        line_bottom_y: f32,
+        scale_x: f32,
+        scale_y: f32,
         color: [f32; 4],
         clip: [f32; 4],
     ) {
+        let flag_pad = f32::from(((self.db_flags & 1) * 2) as u16);
         for ch in text.chars() {
             let Some(g) = self.lookup(ch) else {
                 if ch == ' ' {
-                    pen_x += self.point * 0.35 * scale;
+                    pen_x += self.point * 0.35 * scale_x;
                 }
                 continue;
             };
             if g.has_bitmap()
                 && let Some(tex) = self.pages.get(usize::from(g.page))
             {
-                let sx = f32::from(g.box_x1);
-                let sy = f32::from(g.box_y1);
-                let sw = f32::from(g.box_x2 - g.box_x1);
-                let sh = f32::from(g.box_y2 - g.box_y1);
+                // `chusanApp.exe` (`0x7cfd27..0x7cfd4d`): inclusive glyph box with a 1-px
+                // bilinear atlas pad (`sx = box_x1 - 1`, `sw = (box_x2 - box_x1 + 1) + 2`).
+                let tex_w = tex.width as f32;
+                let tex_h = tex.height as f32;
+                let bx1 = f32::from(g.box_x1);
+                let by1 = f32::from(g.box_y1);
+                let bx2 = f32::from(g.box_x2);
+                let by2 = f32::from(g.box_y2);
+                let sx = (bx1 - 1.0).max(0.0);
+                let sy = (by1 - 1.0).max(0.0);
+                let pad_l = bx1 - sx;
+                let pad_t = by1 - sy;
+                let sw = ((bx2 + 2.0).min(tex_w) - sx).max(0.0);
+                let sh = ((by2 + 2.0).min(tex_h) - sy).max(0.0);
 
-                let dx = pen_x + (f32::from(g.origin_x) - self.glyph_margin) * scale;
-                let dy = baseline_y - (f32::from(g.origin_y) + self.glyph_margin) * scale;
-                let dw = sw * scale;
-                let dh = sh * scale;
+                // `0x7cc3de..0x7cc57a`:
+                //   dx = pen_x + (origin_x - 1) * scale_x
+                //   y_off = (max_ascent - origin_y + 4*f) - 2*f - (max_ascent + max_descent) + 3 - 1
+                //         = -max_descent - origin_y + 2*f + 2
+                let dx = pen_x + (f32::from(g.origin_x) - pad_l) * scale_x;
+                let y_off = -self.max_descent - f32::from(g.origin_y) + flag_pad + (3.0 - pad_t);
+                let dy = line_bottom_y + y_off * scale_y;
+                let dw = sw * scale_x;
+                let dh = sh * scale_y;
 
                 blit_clipped(fb, tex, (sx, sy, sw, sh), (dx, dy, dw, dh), clip, color);
             }
-            pen_x += f32::from(g.cell_inc_x) * scale;
+            pen_x += f32::from(g.cell_inc_x) * scale_x;
         }
     }
 }
@@ -385,8 +416,9 @@ impl RfoFontPack {
         for pt in [14u32, 18, 24, 32, 60] {
             let path = font_dir.join(format!("RFO_SEGAKAKUGOTHIC_DB_{pt}pt.rfz"));
             if let Ok(bytes) = std::fs::read(&path)
-                && let Some(font) = RfoFont::parse(&bytes)
+                && let Some(mut font) = RfoFont::parse(&bytes)
             {
+                font.nominal_pt = pt as f32;
                 fonts.push(font);
             }
         }
@@ -405,6 +437,16 @@ impl RfoFontPack {
             .iter()
             .find(|f| f.line_height() >= target_px * 0.92)
             .or_else(|| self.fonts.last())
+    }
+
+    /// Picks the exact `.rfz` font matching a SurfRide `FONT` chunk's nominal point size
+    /// (e.g. `14`, `18`, `24`, `32`, `60`), falling back to [`Self::pick_font`].
+    #[must_use]
+    pub fn pick_font_for_pt(&self, pt: f32) -> Option<&RfoFont> {
+        self.fonts
+            .iter()
+            .find(|f| (f.nominal_pt - pt).abs() < 0.5 || (f.cell_height() - pt).abs() <= 1.5)
+            .or_else(|| self.pick_font(pt))
     }
 
     /// Renders a [`SurfRideTextSlot`] directly into `fb` using the authentic SEGA Kaku Gothic DB
@@ -430,7 +472,7 @@ impl RfoFontPack {
         let scene_to_px_y = viewport[3] / 1080.0;
         let fp = slot.font_param.as_ref();
 
-        let (base_font_size, base_color, use_marquee, default_shadow) = match slot.cast_name.as_str() {
+        let (fallback_font_size, base_color, use_marquee, default_shadow) = match slot.cast_name.as_str() {
             "T_music_title" => (
                 (raw_h * 0.96).clamp(10.0, 32.0),
                 [0.08, 0.08, 0.12, slot.color[3]],
@@ -519,9 +561,24 @@ impl RfoFontPack {
             )
         });
 
-        let clip_bot_pad = if slot.cast_name == "T_player_name" { 8.0 * scene_to_px_y } else { 3.0 };
-        let clip = [x - 2.0, y - 3.0, x + w + 2.0, y + h + clip_bot_pad];
+        // Exact `chusanApp.exe` `FontText::draw` scissor (`0x7c55b6..0x7c564d`):
+        // strict horizontal `[x, x + w]` clip (zero horizontal bleed) with `±0.5*h` vertical pad
+        // so ascenders/descenders and shadows aren't clipped at the top/bottom of the cast box.
+        let clip = [x, y - 0.5 * h, x + w, y + 1.5 * h];
         let is_rich = slot.cast_name == "TXT_skill_detail" || slot.text.contains("$n") || slot.text.contains("$c");
+
+        let resolve_font_and_scale = |fallback_px: f32| -> Option<(&RfoFont, f32, f32)> {
+            if let Some(pt) = slot.font_point_size {
+                let font = self.pick_font_for_pt(pt)?;
+                let sx = slot.cast_scale[0].max(0.05) * slot.font_scale_x.max(0.1);
+                let sy = slot.cast_scale[1].max(0.05) * slot.font_scale.max(0.1);
+                Some((font, sx, sy))
+            } else {
+                let font = self.pick_font(fallback_px)?;
+                let s = fallback_px / font.cell_height().max(1.0);
+                Some((font, s, s))
+            }
+        };
 
         if is_rich {
             let lines = parse_rich_lines(&slot.text, base_color);
@@ -530,39 +587,47 @@ impl RfoFontPack {
             }
             let line_count = lines.len().max(1) as f32;
             let max_line_font = (h / (line_count * 1.18)).clamp(7.0, 24.0);
-            let rich_size = fp
+            let rich_fallback = fp
                 .filter(|p| p.point_size[1] > 1.0)
-                .map_or(base_font_size, |p| {
+                .map_or(fallback_font_size, |p| {
                     (p.point_size[1] * scene_to_px_y * slot.font_scale.clamp(0.5, 2.0)).clamp(7.0, 24.0)
                 })
                 .min(max_line_font);
 
-            let Some(font) = self.pick_font(rich_size) else {
+            let Some((font, scale_x, scale_y)) = resolve_font_and_scale(rich_fallback) else {
                 return false;
             };
             if !lines.iter().all(|l| l.iter().all(|(s, _)| font.supports_text(s))) {
                 return false;
             }
-            let scale = rich_size / font.line_height().max(1.0);
-            let line_h = font.line_height() * scale * 1.15;
+            let line_h = font.cell_height() * scale_y;
             let total_h = line_h * lines.len() as f32;
-            let start_y = match slot.valign {
-                TextSlotVAlign::Top => y,
-                TextSlotVAlign::Middle => y + (h - total_h).max(0.0) * 0.5,
-                TextSlotVAlign::Bottom => y + (h - total_h).max(0.0),
+            let valign_y = match slot.valign {
+                TextSlotVAlign::Top => 0.0,
+                TextSlotVAlign::Middle => ((h - total_h) * 0.5).trunc(),
+                TextSlotVAlign::Bottom => h - total_h,
             };
             let draw_rich_pass = |fb: &mut Framebuffer, dx: f32, dy: f32, override_col: Option<[f32; 4]>| {
                 for (li, spans) in lines.iter().enumerate() {
-                    let line_w: f32 = spans.iter().map(|(s, _)| font.measure_width(s, scale)).sum();
+                    let line_w: f32 = spans.iter().map(|(s, _)| font.measure_width(s, scale_x)).sum();
                     let mut pen_x = match slot.align {
                         TextSlotAlign::Left => x,
                         TextSlotAlign::Center => x + (w - line_w) * 0.5,
                         TextSlotAlign::Right => x + w - line_w,
                     } + dx;
-                    let baseline_y = start_y + li as f32 * line_h + font.max_ascent * scale + dy;
+                    let line_bottom_y = y + valign_y + (li as f32 + 1.0) * line_h + dy;
                     for (seg, col) in spans {
-                        font.draw_line(fb, seg, pen_x, baseline_y, scale, override_col.unwrap_or(*col), clip);
-                        pen_x += font.measure_width(seg, scale);
+                        font.draw_line(
+                            fb,
+                            seg,
+                            pen_x,
+                            line_bottom_y,
+                            scale_x,
+                            scale_y,
+                            override_col.unwrap_or(*col),
+                            clip,
+                        );
+                        pen_x += font.measure_width(seg, scale_x);
                     }
                 }
             };
@@ -578,46 +643,49 @@ impl RfoFontPack {
             return true;
         }
 
-        let Some(font) = self.pick_font(base_font_size) else {
+        let Some((font, scale_x, scale_y)) = resolve_font_and_scale(fallback_font_size) else {
             return false;
         };
         if !font.supports_text(&slot.text) {
             return false;
         }
-        let scale = base_font_size / font.line_height().max(1.0);
-        let text_w = font.measure_width(&slot.text, scale);
-        let line_h = font.line_height() * scale;
-        let box_h = if slot.cast_name == "T_music_artist" { raw_h } else { h };
+        let text_w = font.measure_width(&slot.text, scale_x);
+        let line_h = font.cell_height() * scale_y;
+        let box_h = if raw_h > 0.0 { raw_h } else { h };
 
-        let baseline_y = if slot.cast_name == "T_player_name" {
-            // `T_player_name` sits on the same baseline as the `Lv.XX` digits immediately to its left.
-            y + box_h + 2.0 * scene_to_px_y
-        } else {
-            match slot.valign {
-                TextSlotVAlign::Top => y + font.max_ascent * scale,
-                TextSlotVAlign::Middle => y + (box_h - line_h) * 0.5 + font.max_ascent * scale,
-                TextSlotVAlign::Bottom => y + box_h - font.max_descent * scale - (box_h * 0.06).min(3.0 * scene_to_px_y),
-            }
+        // Exact `chusanApp.exe` `FontText::layout` vertical placement (`0x7c72e7..0x7c731c`, `0x7c6f64`):
+        // `line_bottom_y = y + valign_y + line_h`.
+        let valign_y = match slot.valign {
+            TextSlotVAlign::Top => 0.0,
+            TextSlotVAlign::Middle => ((box_h - line_h) * 0.5).trunc(),
+            TextSlotVAlign::Bottom => box_h - line_h,
         };
+        let line_bottom_y = y + valign_y + line_h;
 
+        // Exact `chusanApp.exe` `noWrapPutMode == 4` marquee (`0x7c45c2..0x7c484b`, `0x7bb0c4`):
+        // triggers whenever `text_w > w`, loops with a 3-ideographic-space gap, default
+        // `scrollSpeed = 40` scene px/s and `scrollWait = 1` s.
+        let scrolling = (use_marquee || fp.is_some_and(|p| p.no_wrap_put_mode == 4)) && text_w > w;
         let marquee_speed = fp
             .filter(|p| p.scroll_speed > 0.5)
-            .map_or((w * 0.15).max(20.0), |p| (p.scroll_speed * scene_to_px_x).max(16.0));
-        let scrolling = use_marquee && text_w > w + 1.0;
+            .map_or(40.0, |p| p.scroll_speed)
+            * slot.cast_scale[0].max(0.05);
 
         let draw_pass = |fb: &mut Framebuffer, dx: f32, dy: f32, col: [f32; 4]| {
             if scrolling {
-                let gap = (w * 0.25).max(32.0 * scene_to_px_x);
+                let gap = font
+                    .measure_width("\u{3000}\u{3000}\u{3000}", scale_x)
+                    .max(font.cell_height() * 3.0 * scale_x);
                 let cycle = text_w + gap;
-                let wait = fp.map_or(1.5, |p| p.scroll_wait.max(0.5));
+                let wait = fp.map_or(1.0, |p| p.scroll_wait.max(0.0));
                 let scroll_dur = cycle / marquee_speed.max(1.0);
                 let period = wait + scroll_dur;
                 let phase = anim_time.rem_euclid(period);
                 let offset = if phase < wait { 0.0 } else { (phase - wait) * marquee_speed };
                 let x0 = x - offset + dx;
-                font.draw_line(fb, &slot.text, x0, baseline_y + dy, scale, col, clip);
+                font.draw_line(fb, &slot.text, x0, line_bottom_y + dy, scale_x, scale_y, col, clip);
                 if x0 + text_w < x + w {
-                    font.draw_line(fb, &slot.text, x0 + cycle, baseline_y + dy, scale, col, clip);
+                    font.draw_line(fb, &slot.text, x0 + cycle, line_bottom_y + dy, scale_x, scale_y, col, clip);
                 }
             } else {
                 let start_x = match slot.align {
@@ -625,7 +693,7 @@ impl RfoFontPack {
                     TextSlotAlign::Center => x + (w - text_w) * 0.5,
                     TextSlotAlign::Right => x + w - text_w,
                 } + dx;
-                font.draw_line(fb, &slot.text, start_x, baseline_y + dy, scale, col, clip);
+                font.draw_line(fb, &slot.text, start_x, line_bottom_y + dy, scale_x, scale_y, col, clip);
             }
         };
 

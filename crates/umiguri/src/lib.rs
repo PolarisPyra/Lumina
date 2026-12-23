@@ -15,13 +15,16 @@
 
 pub mod acroarts;
 pub mod assets;
+pub mod bga_movie;
 pub mod camera;
 pub mod chart;
+pub mod chunithm_db;
 pub mod chunithm_fs;
 mod chunithm_skin;
 pub mod dds;
 pub mod engine;
 pub mod input;
+pub mod profile;
 pub mod raster;
 pub mod render;
 pub mod rfo_font;

@@ -25,7 +25,7 @@ use crate::raster::{Framebuffer, GpuTexture};
 use super::model::SrdProject;
 use super::player::{
     MaskedCropKey, NumberOverride, SurfRideOverrides, SurfRideTextSlot, SurfRideTextureResolver,
-    TextureOverride, bake_masked_crop, render_layer, render_layer_with_overlay,
+    TextureOverride, bake_masked_crop, render_layer, render_layer_stacked, render_layer_with_overlay,
 };
 
 /// Live gameplay state fed into [`ChunithmSurfRideHud::render`] each frame.
@@ -53,14 +53,39 @@ pub struct ChunithmHudState<'a> {
     pub justice: u32,
     pub attack: u32,
     pub miss: u32,
-    /// Gauge progress in gauge-blocks (`0.0..=12.0`; `>= 3.0` is CLEAR, `3.0` = 3 filled blocks).
+    /// Gauge progress in gauge-blocks (`0.0..=12.0`; `>= clear_blocks` is CLEAR).
     /// Fractional part drives the live horizontal fill bar (`0.0..=1.0`).
     pub gauge_blocks: f32,
+    /// Required blocks to achieve CLEAR (`Gauge.xml` `normGauge / 100`, typically 2, 3, or 4).
+    pub gauge_clear_blocks: u8,
+    /// Maximum reachable blocks (`Gauge.xml` `maxGauge / 100`, typically 9..=12).
+    pub gauge_max_blocks: u8,
+    /// True when a `deathPenalty` skill forced Track Fail before the end of the song.
+    pub track_failed: bool,
+    /// Net gauge points contributed by the equipped skill (positive or negative).
+    pub skill_bonus_gauge_points: f32,
+    /// Optional dynamic CHUNITHM database for rating/color/effect thresholds.
+    pub db: Option<&'a crate::chunithm_db::ChunithmDatabase>,
+    /// Optional profile result delta (personal best, diff, new record, rating, overpower).
+    pub result_delta: Option<crate::profile::PlayResultDelta>,
+    /// Active result screen page (`0` = Score, `1` = Note-Type/Skill Detail, `2` = Map/Bonus `Result_02`).
+    pub result_page: u8,
+    /// Per-tier Fast/Late breakdown `[fast_a, fast_j, fast_jc, late_jc, late_j, late_a]`.
+    pub fast_late_detail: [u32; 6],
+    /// Per-note-category accuracy `[Tap, Hold, Slide, Air, Flick]` (`None` when 0 notes of that type).
+    pub note_type_accuracy: [Option<f32>; 5],
+    /// Per-note-category judgment counts `[Tap, Hold, Slide, Air, Flick] x [JC, J, Attack, Miss]`.
+    pub note_type_counts: [[u32; 4]; 5],
+    /// Equipped 7-slot avatar accessory textures `[Wear, Head, Face, Skin, Item, Front, Back]`.
+    /// Each `Some((tex, is_default_empty))` overrides the corresponding `L_Common_Avatar_00` cast.
+    pub avatar_accessories: [Option<(&'a GpuTexture, bool)>; 7],
     /// Player profile display settings.
     pub player_name: &'a str,
     pub player_team: &'a str,
     pub player_level: u32,
     pub player_rating: f32,
+    pub player_overpower: f32,
+    pub player_overpower_pct: f32,
     /// Optional text trophy label (used when `trophy_tex` is `None`).
     pub trophy_text: &'a str,
     /// Trophy rarity tier (`0..=10`) for text trophies.
@@ -99,18 +124,20 @@ pub struct ChunithmHudState<'a> {
     pub last_gauge_stock_age: f32,
     pub clear_reached_age: Option<f32>,
     pub song_finish_age: Option<f32>,
+    pub result_ready_age: Option<f32>,
     pub last_hit_age: f32,
     pub last_miss_age: f32,
 }
 
-/// Duration (in seconds) of Phase 1 (in-gameplay `FULL COMBO` / `ALL JUSTICE` banner) before
-/// transitioning to Phase 2 (`L_Background_Default` + `L_Result_BG` + `L_Result_success`).
+/// Duration (in seconds) of Phase 1 (in-gameplay `FULL COMBO` / `ALL JUSTICE` banner or
+/// `L_Playing_gauge::A_game_success` / `A_game_failed` finish animation) before transitioning
+/// to Phase 2 (`L_Background_Default` + `L_Result_BG` + `L_Result_success`).
 #[must_use]
 pub const fn result_phase1_duration(is_all_justice: bool, is_full_combo: bool) -> f32 {
     if is_all_justice || is_full_combo {
-        3.6
+        3.0
     } else {
-        0.8
+        1.17
     }
 }
 
@@ -146,10 +173,13 @@ pub struct ChunithmSurfRideHud {
     pub version_logo: Option<SrdProject>,
     pub transition: Option<SrdProject>,
     pub common_bk: Option<SrdProject>,
+    pub common_movie: Option<SrdProject>,
     pub result_00: Option<SrdProject>,
     pub result_01: Option<SrdProject>,
+    pub result_02: Option<SrdProject>,
     pub result_05: Option<SrdProject>,
     textures: HashMap<String, GpuTexture>,
+    tex_has_alpha: HashMap<String, bool>,
     masked_cpu_textures: HashMap<String, Arc<Texture>>,
     masked_textures: Mutex<HashMap<MaskedCropKey, GpuTexture>>,
     /// Official default avatar accessory textures (`01100001`..=`01700001`, indexed `0..7`) matching
@@ -204,29 +234,132 @@ impl ChunithmSurfRideHud {
         }
     }
 
-    /// Applies the official default avatar accessory overrides (`AvatarController::setAccessories`
-    /// in `chusanApp.exe`) onto a referenced `L_Common_Avatar_00` cast (`LINK_ref_Avatar` or
-    /// `LINK_ref_Avatar_00`). Hides empty/unused placeholder accessory casts (`PAT_FaceCover`,
-    /// `PAT_item00`, `PAT_item01`, `PAT_back`, and `DMY_Front_Item`) so placeholder balloons,
-    /// wisps, glasses, and the front banner never appear in gameplay.
-    fn apply_default_avatar_accessories<'a>(&'a self, ov: &mut SurfRideOverrides<'a>, ref_cast: &str) {
+    /// Applies all 7 CHUNITHM Avatar accessory slots (`Wear`, `Head`, `Face`, `Skin`, `Item`,
+    /// `Front`, `Back`) from `state.avatar_accessories` (falling back to the official default
+    /// textures `01100001`..=`01700001` loaded from `A000/avatarAccessory/`) onto a referenced
+    /// `L_Common_Avatar_00` cast (`LINK_ref_Avatar` or `LINK_ref_Avatar_00`).
+    fn apply_avatar_accessories<'a>(
+        &'a self,
+        ov: &mut SurfRideOverrides<'a>,
+        ref_cast: &str,
+        state: &ChunithmHudState<'a>,
+    ) {
         let scope = |cast: &str| (ref_cast.to_owned(), cast.to_owned());
-        if let Some(wear) = &self.default_avatar_accessories[0] {
-            ov.scoped_textures.insert(scope("PAT_Wear"), TextureOverride { tex: wear, src: None });
+
+        // Slot 0 (Cat 1: Wear) -> `PAT_Wear`
+        if let Some(tex) = state.avatar_accessories[0]
+            .map(|(t, _)| t)
+            .or(self.default_avatar_accessories[0].as_ref())
+        {
+            ov.scoped_textures.insert(scope("PAT_Wear"), TextureOverride { tex, src: None });
+            ov.scoped_visible.insert(scope("PAT_Wear"), true);
         }
-        if let Some(head) = &self.default_avatar_accessories[1] {
-            ov.scoped_textures.insert(scope("PAT_Head"), TextureOverride { tex: head, src: None });
+
+        // Slot 1 (Cat 2: Head) -> `PAT_Head`
+        if let Some(tex) = state.avatar_accessories[1]
+            .map(|(t, _)| t)
+            .or(self.default_avatar_accessories[1].as_ref())
+        {
+            ov.scoped_textures.insert(scope("PAT_Head"), TextureOverride { tex, src: None });
+            ov.scoped_visible.insert(scope("PAT_Head"), true);
         }
-        if let Some(skin) = &self.default_avatar_accessories[3] {
+
+        // Slot 2 (Cat 3: Face) -> `PAT_FaceCover`
+        if let Some((tex, is_empty)) = state.avatar_accessories[2]
+            && !is_empty
+        {
+            ov.scoped_textures.insert(scope("PAT_FaceCover"), TextureOverride { tex, src: None });
+            ov.scoped_visible.insert(scope("PAT_FaceCover"), true);
+        } else {
+            ov.scoped_visible.insert(scope("PAT_FaceCover"), false);
+        }
+
+        // Slot 3 (Cat 4: Skin) -> `PAT_Skin`, `PAT_Skin_Foot_00`, `PAT_Skin_Foot_01`
+        if let Some(tex) = state.avatar_accessories[3]
+            .map(|(t, _)| t)
+            .or(self.default_avatar_accessories[3].as_ref())
+        {
             for cast in ["PAT_Skin", "PAT_Skin_Foot_00", "PAT_Skin_Foot_01"] {
-                ov.scoped_textures.insert(scope(cast), TextureOverride { tex: skin, src: None });
+                ov.scoped_textures.insert(scope(cast), TextureOverride { tex, src: None });
             }
         }
-        // Categories 3 (FaceCover), 5 (Item L/R), 6 (Front — explicitly NULL in gameplay), and
-        // 7 (Back) default to empty transparent slots (`01300001`, `01500001`, `01600001`, `01700001`).
-        for cast in ["PAT_FaceCover", "PAT_item00", "PAT_item01", "DMY_Front_Item", "PAT_back"] {
-            ov.scoped_visible.insert(scope(cast), false);
+
+        // Slot 4 (Cat 5: Item L/R) -> `PAT_item00` (right hand) & `PAT_item01` (left hand)
+        if let Some((tex, is_empty)) = state.avatar_accessories[4]
+            && !is_empty
+        {
+            for cast in ["PAT_item00", "PAT_item01"] {
+                ov.scoped_textures.insert(scope(cast), TextureOverride { tex, src: None });
+                ov.scoped_visible.insert(scope(cast), true);
+            }
+        } else {
+            ov.scoped_visible.insert(scope("PAT_item00"), false);
+            ov.scoped_visible.insert(scope("PAT_item01"), false);
         }
+
+        // Slot 5 (Cat 6: Front) -> `DMY_Front_Item`
+        if let Some((tex, is_empty)) = state.avatar_accessories[5]
+            && !is_empty
+        {
+            ov.scoped_textures.insert(scope("DMY_Front_Item"), TextureOverride { tex, src: None });
+            ov.scoped_visible.insert(scope("DMY_Front_Item"), true);
+        } else {
+            ov.scoped_visible.insert(scope("DMY_Front_Item"), false);
+        }
+
+        // Slot 6 (Cat 7: Back) -> `PAT_back`
+        if let Some((tex, is_empty)) = state.avatar_accessories[6]
+            && !is_empty
+        {
+            ov.scoped_textures.insert(scope("PAT_back"), TextureOverride { tex, src: None });
+            ov.scoped_visible.insert(scope("PAT_back"), true);
+        } else {
+            ov.scoped_visible.insert(scope("PAT_back"), false);
+        }
+    }
+
+    /// Renders a decoded BGA video frame through official `CHU_UI_Common_movie_00.srd`
+    /// (`L_Common_movie_00::C_movie_dummy`), falling back to a full-viewport quad if absent.
+    pub fn render_bga_movie(
+        &self,
+        fb: &mut Framebuffer,
+        viewport: [f32; 4],
+        frame_tex: &GpuTexture,
+        song_time: f32,
+    ) {
+        if let Some(mv) = &self.common_movie
+            && let Some((scene, layer)) = mv.find_layer("L_Common_movie_00")
+        {
+            let mut ov = SurfRideOverrides::default();
+            ov.textures
+                .insert("C_movie_dummy".into(), TextureOverride { tex: frame_tex, src: None });
+            let in_max = anim_max_frame(layer, "A_in").max(15.0);
+            let f = (song_time * 60.0).clamp(0.0, in_max);
+            let mut dummy_slots = Vec::new();
+            render_layer(
+                fb,
+                mv,
+                [scene.width, scene.height],
+                layer,
+                Some("A_in"),
+                f,
+                viewport,
+                self,
+                &ov,
+                &mut dummy_slots,
+            );
+            return;
+        }
+        let [x, y, w, h] = viewport;
+        fb.blit_2d_quad_clamped_flipped(
+            [[x, y], [x + w, y], [x + w, y + h], [x, y + h]],
+            frame_tex,
+            (0.0, 0.0, frame_tex.width as f32, frame_tex.height as f32),
+            [[1.0; 4]; 4],
+            crate::raster::BlendMode::Alpha,
+            false,
+            false,
+        );
     }
     /// Applies the official `L_SkillData` icon overrides (`chusanApp.exe:0xc750f0`) onto a
     /// referenced skill icon cast (`LINK_ref_skill` or `LINK_ref_skillData`):
@@ -315,10 +448,16 @@ impl ChunithmSurfRideHud {
         let common_bk = std::fs::read(surfboard.join("common/commonBackGround/CHU_UI_Common_BK_00_v11.srd"))
             .ok()
             .and_then(|b| SrdProject::parse(&b));
+        let common_movie = std::fs::read(surfboard.join("common/movie/CHU_UI_Common_movie_00.srd"))
+            .ok()
+            .and_then(|b| SrdProject::parse(&b));
         let result_00 = std::fs::read(surfboard.join("play/result/CHU_UI_Result_00_v10.srd"))
             .ok()
             .and_then(|b| SrdProject::parse(&b));
         let result_01 = std::fs::read(surfboard.join("play/result/CHU_UI_Result_01_v10.srd"))
+            .ok()
+            .and_then(|b| SrdProject::parse(&b));
+        let result_02 = std::fs::read(surfboard.join("play/result/CHU_UI_Result_02_v10.srd"))
             .ok()
             .and_then(|b| SrdProject::parse(&b));
         let result_05 = std::fs::read(surfboard.join("play/result/CHU_UI_Result_05_v10.srd"))
@@ -446,6 +585,9 @@ impl ChunithmSurfRideHud {
         if let Some(bk) = &common_bk {
             collect_layer_tex(bk, &["L_Background_Default"], &mut needed);
         }
+        if let Some(mv) = &common_movie {
+            collect_layer_tex(mv, &["L_Common_movie_00"], &mut needed);
+        }
         if let Some(r00) = &result_00 {
             collect_layer_tex(r00, &["L_Result_BG", "L_Result_success", "L_Result_chara"], &mut needed);
         }
@@ -464,9 +606,27 @@ impl ChunithmSurfRideHud {
                     "L_Result_sco_clear",
                     "L_Result_sco_rating",
                     "L_Result_sco_ver_overpower",
+                    "L_Result_sco_notes",
+                    "L_Result_sco_notes_body",
+                    "L_Result_sco_notes_percentage_body",
                     "L_Result_chara_flv",
                     "L_Result_player_info",
                     "L_Skill_num_gauge",
+                    "L_SkillData",
+                ],
+                &mut needed,
+            );
+        }
+        if let Some(r02) = &result_02 {
+            collect_layer_tex(
+                r02,
+                &[
+                    "L_Result_base",
+                    "L_Result_map_common",
+                    "L_Result_BlockStock",
+                    "L_Result_step",
+                    "L_Result_clear_bonus",
+                    "L_Result_map_character_info",
                 ],
                 &mut needed,
             );
@@ -494,8 +654,14 @@ impl ChunithmSurfRideHud {
             }
         }
 
+        let mut tex_has_alpha: HashMap<String, bool> = HashMap::with_capacity(cpu_textures.len());
+        for (name, tex) in &cpu_textures {
+            let has_a = tex.rgba.as_chunks::<4>().0.iter().any(|px| px[3] < 250);
+            tex_has_alpha.insert(name.clone(), has_a);
+        }
+
         let mut masked_cpu_textures: HashMap<String, Arc<Texture>> = HashMap::new();
-        let mut masked_textures: HashMap<MaskedCropKey, GpuTexture> = HashMap::new();
+        let masked_textures: HashMap<MaskedCropKey, GpuTexture> = HashMap::new();
         let mut bake_layer_masks = |proj: &SrdProject, layer_names: &[&str]| {
             for &lname in layer_names {
                 let Some((_, layer)) = proj.find_layer(lname) else { continue };
@@ -504,23 +670,15 @@ impl ChunithmSurfRideHud {
                     if img.crops0.is_empty() || img.crops1.is_empty() {
                         continue;
                     }
-                    let additive = img.blend_mode() == super::model::SrdBlendMode::Additive;
                     for &c0 in &img.crops0 {
-                        let Some((t0_name, r0)) = proj.resolve_crop(c0) else { continue };
+                        let Some((t0_name, _)) = proj.resolve_crop(c0) else { continue };
                         let Some(t0_cpu) = cpu_textures.get(t0_name) else { continue };
                         masked_cpu_textures.entry(t0_name.to_owned()).or_insert_with(|| Arc::clone(t0_cpu));
-                        for &c1 in &img.crops1 {
-                            let Some((t1_name, r1)) = proj.resolve_crop(c1) else { continue };
-                            let Some(t1_cpu) = cpu_textures.get(t1_name) else { continue };
-                            masked_cpu_textures.entry(t1_name.to_owned()).or_insert_with(|| Arc::clone(t1_cpu));
-                            let key = MaskedCropKey::new(t0_name, r0, t1_name, r1, additive, img.crop1_blend);
-                            if masked_textures.contains_key(&key) {
-                                continue;
-                            }
-                            if let Some(baked) = bake_masked_crop(t0_cpu, r0, t1_cpu, r1, additive, img.crop1_blend) {
-                                masked_textures.insert(key, baked);
-                            }
-                        }
+                    }
+                    for &c1 in &img.crops1 {
+                        let Some((t1_name, _)) = proj.resolve_crop(c1) else { continue };
+                        let Some(t1_cpu) = cpu_textures.get(t1_name) else { continue };
+                        masked_cpu_textures.entry(t1_name.to_owned()).or_insert_with(|| Arc::clone(t1_cpu));
                     }
                 }
             }
@@ -576,9 +734,25 @@ impl ChunithmSurfRideHud {
                     "L_Result_sco_clear",
                     "L_Result_sco_rating",
                     "L_Result_sco_ver_overpower",
+                    "L_Result_sco_notes",
+                    "L_Result_sco_notes_body",
+                    "L_Result_sco_notes_percentage_body",
                     "L_Result_chara_flv",
                     "L_Result_player_info",
                     "L_Skill_num_gauge",
+                ],
+            );
+        }
+        if let Some(r02) = &result_02 {
+            bake_layer_masks(
+                r02,
+                &[
+                    "L_Result_base",
+                    "L_Result_map_common",
+                    "L_Result_BlockStock",
+                    "L_Result_step",
+                    "L_Result_clear_bonus",
+                    "L_Result_map_character_info",
                 ],
             );
         }
@@ -597,17 +771,35 @@ impl ChunithmSurfRideHud {
             version_logo,
             transition,
             common_bk,
+            common_movie,
             result_00,
             result_01,
+            result_02,
             result_05,
             textures,
+            tex_has_alpha,
             masked_cpu_textures,
             masked_textures: Mutex::new(masked_textures),
             default_avatar_accessories,
             rfo_fonts,
         })
     }
+}
 
+/// Selects which subset of gameplay HUD layers [`ChunithmHud::render_pass`] draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudRenderPass {
+    /// All HUD layers in one pass (used for intro, clear celebration, result screen, and tests).
+    All,
+    /// Event-driven gameplay HUD layers cached on the GPU (`difficulty`, `gauge`, `music`,
+    /// `character`, and non-aura `player`).
+    StaticGameplay,
+    /// Per-frame animated gameplay HUD layers (`L_Playing_Avatar`, rating aura `L_Playing_player`,
+    /// and trophy shimmer overlays).
+    LiveGameplay,
+}
+
+impl ChunithmSurfRideHud {
     /// Renders all gameplay HUD layers onto `fb` and returns screen-space text slots for GPUI.
     pub fn render(
         &self,
@@ -615,10 +807,23 @@ impl ChunithmSurfRideHud {
         viewport: [f32; 4],
         state: &ChunithmHudState<'_>,
     ) -> Vec<SurfRideTextSlot> {
+        self.render_pass(fb, viewport, state, HudRenderPass::All)
+    }
+
+    /// Renders either all HUD layers or the static/live split for GPU vertex caching.
+    pub fn render_pass(
+        &self,
+        fb: &mut Framebuffer,
+        viewport: [f32; 4],
+        state: &ChunithmHudState<'_>,
+        pass: HudRenderPass,
+    ) -> Vec<SurfRideTextSlot> {
+        let draw_static = matches!(pass, HudRenderPass::All | HudRenderPass::StaticGameplay);
+        let draw_live = matches!(pass, HudRenderPass::All | HudRenderPass::LiveGameplay);
         let mut text_slots = Vec::new();
         let diff_crop = map_difficulty_to_srd_crop(state.difficulty);
         let phase1_dur = result_phase1_duration(state.is_all_justice, state.is_full_combo);
-        let in_result = state.song_finish_age.is_some_and(|age| state.show_result_overlay && age >= phase1_dur);
+        let in_result = state.show_result_overlay && state.result_ready_age.is_some();
         let has_skill = state.skill_crop_idx.is_some() || state.skill_tex.is_some();
         let intro = self.pre_chart_intro_timeline(has_skill);
         let intro_elapsed = if state.playing && state.song_time < 0.0 {
@@ -631,15 +836,16 @@ impl ChunithmSurfRideHud {
         // during State 1 (the skill cut-in) and animate in starting at State 2 (`L_Playing_start`).
         let in_skill_cutin = intro_elapsed.is_some_and(|e| e < intro.start_banner_start);
 
-        if in_result && let Some(finish_age) = state.song_finish_age {
-            self.render_result_screen(fb, viewport, state, finish_age - phase1_dur, &mut text_slots);
+        if pass == HudRenderPass::All && in_result && let Some(result_age) = state.result_ready_age {
+            self.render_result_screen(fb, viewport, state, result_age, &mut text_slots);
         }
 
         // 0. Pre-chart skill activation cut-in (`PlayMusicInfoObject` State 1 in `chusanApp.exe`:
         //    `L_Playing_skill_background` + `_3D` + `_character` with `A_skill_window_in`).
         //    Drawn BEFORE the top HUD (`L_Playing_difficulty`, `L_Playing_gauge`, `L_Playing_music`,
         //    `L_Playing_player`) matching the `.srd` layer order so the top HUD always sits on top.
-        if !in_result
+        if pass == HudRenderPass::All
+            && !in_result
             && has_skill
             && let Some(elapsed) = intro_elapsed
             && elapsed >= intro.skill_start
@@ -709,7 +915,9 @@ impl ChunithmSurfRideHud {
         }
 
         // 1. `L_Playing_difficulty`: top wing banners, judgment header bar, shadow, zero covers.
-        if let Some((scene, layer)) = self.playing_00.find_layer("L_Playing_difficulty") {
+        if draw_static
+            && let Some((scene, layer)) = self.playing_00.find_layer("L_Playing_difficulty")
+        {
             let mut ov = SurfRideOverrides::default();
             ov.crop_idx0.insert("PAT_base_left".into(), diff_crop);
             ov.crop_idx0.insert("PAT_base_right".into(), diff_crop);
@@ -739,32 +947,64 @@ impl ChunithmSurfRideHud {
 
         // 2. `L_Playing_gauge`: back-meter (`GrayBase`), animated gauge bar (`C_gauge_body_00` +
         //    `C_gauge_eff_00`), `DMY_Frame` art overlay, 12 stock blocks, MAX COMBO & SCORE `CNUM`.
-        if let Some((scene, layer)) = self.playing_00.find_layer("L_Playing_gauge") {
+        if draw_static
+            && let Some((scene, layer)) = self.playing_00.find_layer("L_Playing_gauge")
+        {
             let mut ov = SurfRideOverrides::default();
-            let total_blocks = state.gauge_blocks.clamp(0.0, 12.0);
-            let filled_stocks = (total_blocks.floor() as usize).min(12);
-            let clear_threshold = 3usize;
-            let cleared = filled_stocks >= clear_threshold;
-            let bar_frac = if filled_stocks >= 12 || (total_blocks >= 1.0 && total_blocks.fract() < 0.001) {
+            let max_blocks = usize::from(state.gauge_max_blocks.clamp(1, 12));
+            let clear_threshold = usize::from(state.gauge_clear_blocks.clamp(1, 12));
+            let total_blocks = if state.track_failed {
+                0.0
+            } else {
+                state.gauge_blocks.clamp(0.0, max_blocks as f32)
+            };
+            let filled_stocks = (total_blocks.floor() as usize).min(max_blocks);
+            let cleared = !state.track_failed && filled_stocks >= clear_threshold;
+            let bar_frac = if filled_stocks >= max_blocks || (total_blocks >= 1.0 && total_blocks.fract() < 0.001) {
                 1.0
             } else {
                 total_blocks.fract().clamp(0.0, 1.0)
             };
             let gauge_frame = bar_frac * 1000.0;
 
-            let clear_flash_active = state.clear_reached_age.is_some_and(|a| a < 1.2);
             ov.crop_idx0.insert("C_gauge_body_00".into(), i32::from(cleared));
             ov.fill_ratio_x.insert("C_gauge_body_00".into(), bar_frac);
             ov.visible.insert("C_gauge_body_00".into(), bar_frac > 0.002);
             ov.visible.insert("C_gauge_eff_00".into(), bar_frac > 0.01 && bar_frac < 0.995);
-            ov.visible.insert("C_gauge_body_effect".into(), clear_flash_active);
             ov.crop_idx0.insert("C_gauge_body_effect".into(), i32::from(cleared));
             ov.fill_ratio_x.insert("C_gauge_body_effect".into(), bar_frac);
 
-            let show_clear_banner = cleared;
-            ov.visible.insert("C_gauge_result_txt_head".into(), false);
-            ov.visible.insert("C_gauge_box_success_action_head".into(), show_clear_banner);
-            ov.visible.insert("C_result_max_flash_head".into(), filled_stocks >= 12);
+            let mut gauge_anims: Vec<(&str, f32)> = vec![("A_gauge_up", gauge_frame)];
+            if in_result && let Some(res_age) = state.result_ready_age {
+                let res_f = (res_age * 60.0).max(0.0);
+                if cleared {
+                    let max_f = anim_max_frame(layer, "A_result_success").max(65.0);
+                    gauge_anims.push(("A_result_success", res_f.min(max_f)));
+                } else {
+                    let max_f = anim_max_frame(layer, "A_result_failed").max(20.0);
+                    gauge_anims.push(("A_result_failed", res_f.min(max_f)));
+                }
+            } else if let Some(finish_age) = state.song_finish_age {
+                let fin_f = (finish_age * 60.0).max(0.0);
+                if cleared {
+                    let max_f = anim_max_frame(layer, "A_game_success").max(70.0);
+                    gauge_anims.push(("A_game_success", fin_f.min(max_f)));
+                } else {
+                    let max_f = anim_max_frame(layer, "A_game_failed").max(40.0);
+                    gauge_anims.push(("A_game_failed", fin_f.min(max_f)));
+                }
+            } else if cleared {
+                let max_f = anim_max_frame(layer, "A_success_disp").max(26.0);
+                let disp_f = state.clear_reached_age.map_or(max_f, |a| (a * 60.0).clamp(0.0, max_f));
+                gauge_anims.push(("A_success_disp", disp_f));
+                ov.visible.insert("C_gauge_result_txt_head".into(), false);
+                ov.visible.insert("C_result_max_flash_head".into(), false);
+            } else {
+                ov.visible.insert("C_gauge_body_effect".into(), false);
+                ov.visible.insert("C_gauge_result_txt_head".into(), false);
+                ov.visible.insert("C_gauge_box_success_action_head".into(), false);
+                ov.visible.insert("C_result_max_flash_head".into(), false);
+            }
 
             if let Some(frame) = state.frame_tex {
                 ov.textures.insert("DMY_Frame".into(), TextureOverride { tex: frame, src: None });
@@ -809,13 +1049,12 @@ impl ChunithmSurfRideHud {
             ov.numbers.insert("C_combo_num".into(), NumberOverride::Int(u64::from(state.max_combo)));
             ov.numbers.insert("C_score_num".into(), NumberOverride::Int(u64::from(state.score)));
 
-            render_layer(
+            render_layer_stacked(
                 fb,
                 &self.playing_00,
                 [scene.width, scene.height],
                 layer,
-                Some("A_gauge_up"),
-                gauge_frame,
+                &gauge_anims,
                 viewport,
                 self,
                 &ov,
@@ -824,7 +1063,9 @@ impl ChunithmSurfRideHud {
         }
 
         // 3. `L_Playing_music`: speed/mirror, jacket, title/artist, level + plus, track number.
-        if let Some((scene, layer)) = self.playing_00.find_layer("L_Playing_music") {
+        if draw_static
+            && let Some((scene, layer)) = self.playing_00.find_layer("L_Playing_music")
+        {
             let mut ov = SurfRideOverrides::default();
             ov.visible.insert("DIS_sonic".into(), state.is_sonic);
             ov.visible.insert("NUM_speed".into(), !state.is_sonic);
@@ -839,10 +1080,6 @@ impl ChunithmSurfRideHud {
             }
             ov.texts.insert("T_music_title".into(), state.title.to_owned());
             ov.texts.insert("T_music_artist".into(), state.artist.to_owned());
-            // Shift `T_music_artist` (`Y = [143, 159]`) below the `PAT_base_right` divider line
-            // (`Y = 146`) so it sits cleanly in the `[150, 166]` artist strip aligned with the
-            // jacket bottom (`Y = 167`).
-            ov.pos_offset.insert("T_music_artist".into(), [0.0, 7.0]);
 
             let (lvl_num, has_plus) = parse_level_display(state.level_text);
             let is_we = state.difficulty == 5;
@@ -895,7 +1132,8 @@ impl ChunithmSurfRideHud {
 
         // 4. `L_Playing_character` + `L_SkillData` (hidden during State 1 skill cut-in and on the
         //    result screen; animates in with `A_in_1` starting at State 2 `L_Playing_start`).
-        if !in_result
+        if draw_static
+            && !in_result
             && !in_skill_cutin
             && let Some(p01) = &self.playing_01
             && let Some((scene, layer)) = p01.find_layer("L_Playing_character")
@@ -928,7 +1166,8 @@ impl ChunithmSurfRideHud {
         let in_clear_celebration = state.song_finish_age.is_some_and(|a| a < phase1_dur)
             && (state.is_all_justice || state.is_full_combo);
 
-        if !in_result
+        if draw_live
+            && !in_result
             && !in_skill_cutin
             && !in_clear_celebration
             && state.show_avatar
@@ -940,11 +1179,13 @@ impl ChunithmSurfRideHud {
             let miss_max_f = av_layer.map_or(60.0, |l| anim_max_frame(l, "017_Miss_00").max(1.0));
             let miss_dur = miss_max_f / 60.0;
             let (avatar_motion, avatar_frame) = if let Some(finish_age) = state.song_finish_age {
-                let anim = if state.is_all_justice {
+                let anim = if state.track_failed {
+                    "029_Failure_00"
+                } else if state.is_all_justice {
                     "026_AJ_00"
                 } else if state.is_full_combo {
                     "027_FC_00"
-                } else if state.gauge_blocks >= 3.0 {
+                } else if state.gauge_blocks >= f32::from(state.gauge_clear_blocks.max(1)) {
                     "002_Joy_00"
                 } else {
                     "029_Failure_00"
@@ -991,7 +1232,7 @@ impl ChunithmSurfRideHud {
                 (anim, frame)
             };
             ov.ref_anims.insert("LINK_ref_Avatar".into(), (avatar_motion.into(), avatar_frame));
-            self.apply_default_avatar_accessories(&mut ov, "LINK_ref_Avatar");
+            self.apply_avatar_accessories(&mut ov, "LINK_ref_Avatar", state);
             let (wrapper_anim, wrapper_frame) = if let Some(finish_age) = state.song_finish_age {
                 let max_f = anim_max_frame(layer, "A_Avatar_out").max(80.0);
                 ("A_Avatar_out", (finish_age * 60.0).min(max_f))
@@ -1023,8 +1264,16 @@ impl ChunithmSurfRideHud {
         }
 
         // 5. `L_Playing_player` + `L_CHU_UI_Common_Rating_00`.
+        let has_rating_aura_top = state.player_rating >= 13.25;
+        let player_in_this_pass = match pass {
+            HudRenderPass::All => true,
+            HudRenderPass::StaticGameplay => !has_rating_aura_top,
+            HudRenderPass::LiveGameplay => has_rating_aura_top,
+        };
         if let Some(pd) = &self.player_data
-            && let Some((scene, layer)) = pd.find_layer("L_Playing_player") {
+            && let Some((scene, layer)) = pd.find_layer("L_Playing_player")
+        {
+            if player_in_this_pass {
                 let mut ov = SurfRideOverrides::default();
                 if let Some(np) = state.nameplate_tex {
                     ov.textures.insert("C_nameplate_dummy".into(), TextureOverride { tex: np, src: None });
@@ -1071,8 +1320,11 @@ impl ChunithmSurfRideHud {
                 ov.visible.insert("C_rating_eff_top".into(), state.player_rating >= 15.25);
                 ov.visible.insert("C_rating_eff_top_up".into(), state.player_rating >= 17.0);
 
-                // Drive `L_CHU_UI_Common_Rating_00` color tier via `A_rating_change_color`.
-                let tier_frame = rating_to_color_frame(state.player_rating);
+                // Drive `L_CHU_UI_Common_Rating_00` color tier via `A_rating_change_color`
+                // using dynamic `RatingColorTableRecord.bin` when loaded.
+                let tier_frame = state
+                    .db
+                    .map_or_else(|| rating_to_color_frame(state.player_rating), |d| d.rating_color_frame(state.player_rating));
                 ov.ref_anims
                     .insert("LINK_Ref_player_rating".into(), ("A_rating_change_color".into(), tier_frame));
                 let r_ov = NumberOverride::FixedDecimal { value: state.player_rating.max(0.0), frac_digits: 2 };
@@ -1120,12 +1372,14 @@ impl ChunithmSurfRideHud {
                 }
 
                 // Trophy special shimmer & rotating star overlays (`CHU_UI_Character_title_rank_00_v10`).
-                let has_trophy = state.trophy_tex.is_some() || !state.trophy_text.trim().is_empty();
-                if has_trophy
-                    && state.trophy_rare_type >= 3
-                    && let Some(tr) = &self.trophy_rank
-                    && let Some((tx, ty, tw, th)) = trophy_cast_scene_rect(layer)
-                {
+            }
+            let has_trophy = state.trophy_tex.is_some() || !state.trophy_text.trim().is_empty();
+            if draw_live
+                && has_trophy
+                && state.trophy_rare_type >= 3
+                && let Some(tr) = &self.trophy_rank
+                && let Some((tx, ty, tw, th)) = trophy_cast_scene_rect(layer)
+            {
                     let vp_sx = viewport[2] / scene.width.max(1.0);
                     let vp_sy = viewport[3] / scene.height.max(1.0);
                     let screen_cx = viewport[0] + tx * vp_sx;
@@ -1197,7 +1451,8 @@ impl ChunithmSurfRideHud {
 
         // 5b. Pre-chart track start banner (`PlayMusicInfoObject` State 2 in `chusanApp.exe`:
         //     `L_Playing_start::A_in` -> 500 ms hold -> `A_out`).
-        if !in_result
+        if pass == HudRenderPass::All
+            && !in_result
             && let Some(elapsed) = intro_elapsed
             && elapsed >= intro.start_banner_start
             && let Some((scene, layer)) = self.playing_00.find_layer("L_Playing_start")
@@ -1208,7 +1463,10 @@ impl ChunithmSurfRideHud {
                 let mut ov = SurfRideOverrides::default();
                 ov.crop_idx0.insert("PAT_difficulty".into(), diff_crop);
                 ov.crop_idx0.insert("C_start_tracks_num".into(), (state.track_number.saturating_sub(1).min(8)) as i32);
-                ov.numbers.insert("NUM_ClearBlock".into(), NumberOverride::Int(3));
+                ov.numbers.insert(
+                    "NUM_ClearBlock".into(),
+                    NumberOverride::Int(u64::from(state.gauge_clear_blocks.clamp(1, 12))),
+                );
                 ov.visible.insert("C_start_course_condition_head".into(), false);
                 let (anim, frame) = if banner_t < hold_end {
                     let max_f = anim_max_frame(layer, "A_in").max(20.0);
@@ -1232,7 +1490,8 @@ impl ChunithmSurfRideHud {
             }
         }
 
-        if !in_result
+        if pass == HudRenderPass::All
+            && !in_result
             && let Some(finish_age) = state.song_finish_age
             && finish_age < phase1_dur
             && (state.is_all_justice || state.is_full_combo)
@@ -1246,7 +1505,7 @@ impl ChunithmSurfRideHud {
             };
             let clear_frame = (finish_age * 60.0).min(anim_max_frame(layer, anim).max(120.0));
             ov.ref_anims.insert("LINK_ref_Avatar_00".into(), (av_motion.into(), (finish_age * 60.0).max(0.0)));
-            self.apply_default_avatar_accessories(&mut ov, "LINK_ref_Avatar_00");
+            self.apply_avatar_accessories(&mut ov, "LINK_ref_Avatar_00", state);
             if !state.show_avatar {
                 ov.visible.insert("Avatar_POS_head".into(), false);
             }
@@ -1310,7 +1569,8 @@ impl ChunithmSurfRideHud {
         res_age: f32,
         text_slots: &mut Vec<SurfRideTextSlot>,
     ) {
-        let cleared = state.gauge_blocks >= 3.0;
+        let clear_req = state.gauge_clear_blocks.clamp(1, 12);
+        let cleared = !state.track_failed && state.gauge_blocks >= f32::from(clear_req);
         let res_frame = (res_age * 60.0).max(0.0);
 
         // Full-screen authentic CHUNITHM common background (`L_Background_Default`) replacing
@@ -1360,8 +1620,9 @@ impl ChunithmSurfRideHud {
 
             // Phase 3 right-side character (`L_Result_chara`) uses its native 60fps timeline
             // (`A_in_0` keyframes at `[0, 150, 170]`), sliding in cleanly right as `L_Result_BG`
-            // finishes expanding at frame 150.
-            if res_frame >= 150.0
+            // finishes expanding at frame 150 (hidden on Page 2 `Result_02` map screen).
+            if state.result_page != 2
+                && res_frame >= 150.0
                 && let Some((scene, layer)) = r00.find_layer("L_Result_chara")
             {
                 let mut ov = SurfRideOverrides::default();
@@ -1385,129 +1646,129 @@ impl ChunithmSurfRideHud {
             }
         }
 
-        // Phase 3 staggered result cards (`CHU_UI_Result_01_v10`), paced to the arcade 60fps
-        // SurfRide timeline and evaluated smoothly at 120 FPS.
-        if let Some(r01) = &self.result_01 {
-            // 1. SCORE card enters first after `L_Result_BG` finishes expanding (`res_frame >= 155`).
-            if res_frame >= 155.0
-                && let Some((scene, layer)) = r01.find_layer("L_Result_sco_score")
-            {
-                let score_f = res_frame - 155.0;
-                let mut ov = SurfRideOverrides::default();
-                let show_new_record = state.score > 0;
-                ov.visible.insert("C_new_base_v250".into(), show_new_record);
-                let score_num = NumberOverride::Int(u64::from(state.score));
-                let score_tier = if state.score >= 1_007_500 {
-                    "NUM_Score_Platinum"
-                } else if state.score >= 1_000_000 {
-                    "NUM_Score_Gold"
-                } else if state.score >= 975_000 {
-                    "NUM_Score_Silver"
-                } else if state.score >= 900_000 {
-                    "NUM_Score_Broze"
-                } else {
-                    "NUM_Score_Normal"
-                };
-                for n in [
-                    "NUM_Score_Normal",
-                    "NUM_Score_Broze",
-                    "NUM_Score_Silver",
-                    "NUM_Score_Gold",
-                    "NUM_Score_Platinum",
-                ] {
-                    ov.scoped_visible.insert(("LINK_ref_Result_socre".into(), n.into()), n == score_tier);
-                    ov.scoped_numbers.insert(("LINK_ref_Result_socre".into(), n.into()), score_num);
-                }
-                ov.scoped_visible
-                    .insert(("LINK_ref_Result_socre".into(), "C_high_score_head".into()), show_new_record);
-                ov.scoped_numbers
-                    .insert(("LINK_ref_Result_socre".into(), "C_high_score_num".into()), score_num);
-                ov.scoped_visible
-                    .insert(("LINK_ref_Result_socre".into(), "C_high_socre_num_difference".into()), false);
-                ov.scoped_visible
-                    .insert(("LINK_ref_Result_socre".into(), "C_high_socre_same_plate1".into()), false);
-                ov.scoped_visible
-                    .insert(("LINK_ref_Result_socre".into(), "C_score_new_record".into()), show_new_record);
-                let sc_max = r01.find_layer("L_Result_score").map_or(40.0, |(_, l)| anim_max_frame(l, "A_score_in").max(40.0));
-                ov.ref_anims.insert("LINK_ref_Result_socre".into(), ("A_score_in".into(), score_f.min(sc_max)));
-                if show_new_record && score_f >= sc_max {
-                    let nr_max = r01
+        // Phase 3 staggered result cards (`CHU_UI_Result_01_v10`), matching `PlayMusicResult`
+        // (`chusanApp.exe:0xd068f0`) Step 0 (170f), Step 1 (215f), Step 2 (275f), Step 3 (315f).
+        // Skipped completely on Page 2 (`CHU_UI_Result_02_v10` Map / Clear Bonus screen).
+        if state.result_page != 2
+            && let Some(r01) = &self.result_01
+        {
+            // Step 0 (`res_frame >= 170`): Page 0 draws SCORE + CLEAR + MAX COMBO + CHARACTER RANK;
+            // Page 1 draws `L_Result_player_info` (equipped skill card) cleanly without Page 0 overlap.
+            if res_frame >= 170.0 {
+                let step0_f = res_frame - 170.0;
+
+                if state.result_page == 0
+                    && let Some((scene, layer)) = r01.find_layer("L_Result_sco_score")
+                {
+                    let mut ov = SurfRideOverrides::default();
+                    let delta = state.result_delta;
+                    let show_new_record = delta.map_or(state.score > 0, |d| d.is_new_record);
+                    let high_score = delta.map_or(state.score, |d| {
+                        d.previous_best.map_or(state.score, |pb| pb.max(state.score))
+                    });
+                    let has_prev = delta.and_then(|d| d.previous_best).is_some();
+                    let score_diff = delta.map_or(0, |d| d.score_diff);
+                    ov.visible.insert("C_new_base_v250".into(), show_new_record);
+                    let score_num = NumberOverride::Int(u64::from(state.score));
+                    let score_tier = if state.score >= 1_007_500 {
+                        "NUM_Score_Platinum"
+                    } else if state.score >= 1_000_000 {
+                        "NUM_Score_Gold"
+                    } else if state.score >= 975_000 {
+                        "NUM_Score_Silver"
+                    } else if state.score >= 900_000 {
+                        "NUM_Score_Broze"
+                    } else {
+                        "NUM_Score_Normal"
+                    };
+                    for n in [
+                        "NUM_Score_Normal",
+                        "NUM_Score_Broze",
+                        "NUM_Score_Silver",
+                        "NUM_Score_Gold",
+                        "NUM_Score_Platinum",
+                    ] {
+                        ov.scoped_visible.insert(("LINK_ref_Result_socre".into(), n.into()), n == score_tier);
+                        ov.scoped_numbers.insert(("LINK_ref_Result_socre".into(), n.into()), score_num);
+                    }
+                    ov.scoped_visible
+                        .insert(("LINK_ref_Result_socre".into(), "C_high_score_head".into()), has_prev || show_new_record);
+                    ov.scoped_numbers.insert(
+                        ("LINK_ref_Result_socre".into(), "C_high_score_num".into()),
+                        NumberOverride::Int(u64::from(high_score)),
+                    );
+                    ov.scoped_visible.insert(
+                        ("LINK_ref_Result_socre".into(), "C_high_socre_num_difference".into()),
+                        has_prev && score_diff != 0,
+                    );
+                    if has_prev && score_diff != 0 {
+                        ov.scoped_numbers.insert(
+                            ("LINK_ref_Result_socre".into(), "C_high_socre_num_difference".into()),
+                            NumberOverride::SignedInt(i64::from(score_diff)),
+                        );
+                    }
+                    ov.scoped_visible.insert(
+                        ("LINK_ref_Result_socre".into(), "C_high_socre_same_plate1".into()),
+                        has_prev && score_diff == 0,
+                    );
+                    ov.scoped_visible
+                        .insert(("LINK_ref_Result_socre".into(), "C_score_new_record".into()), show_new_record);
+                    let sc_max = r01
                         .find_layer("L_Result_score")
-                        .map_or(100.0, |(_, l)| anim_max_frame(l, "A_score_new_record").max(100.0));
-                    ov.ref_overlay_anims.insert(
-                        "LINK_ref_Result_socre".into(),
-                        ("A_score_new_record".into(), (score_f - sc_max).min(nr_max)),
+                        .map_or(40.0, |(_, l)| anim_max_frame(l, "A_score_in").max(40.0));
+                    ov.ref_anims
+                        .insert("LINK_ref_Result_socre".into(), ("A_score_in".into(), step0_f.min(sc_max)));
+                    if show_new_record && step0_f >= sc_max {
+                        let nr_max = r01
+                            .find_layer("L_Result_score")
+                            .map_or(100.0, |(_, l)| anim_max_frame(l, "A_score_new_record").max(100.0));
+                        ov.ref_overlay_anims.insert(
+                            "LINK_ref_Result_socre".into(),
+                            ("A_score_new_record".into(), (step0_f - sc_max).min(nr_max)),
+                        );
+                    }
+                    let max_f = anim_max_frame(layer, "A_score_in").max(5.0);
+                    render_layer(
+                        fb,
+                        r01,
+                        [scene.width, scene.height],
+                        layer,
+                        Some("A_score_in"),
+                        step0_f.min(max_f),
+                        viewport,
+                        self,
+                        &ov,
+                        text_slots,
                     );
                 }
-                let max_f = anim_max_frame(layer, "A_score_in").max(5.0);
-                render_layer(
-                    fb,
-                    r01,
-                    [scene.width, scene.height],
-                    layer,
-                    Some("A_score_in"),
-                    score_f.min(max_f),
-                    viewport,
-                    self,
-                    &ov,
-                    text_slots,
-                );
-            }
 
-            // 2. RANK card + glowing swirl & rank stamp (`res_frame >= 205`), looping cleanly
-            //    after the entrance animation finishes.
-            if res_frame >= 205.0
-                && let Some((scene, layer)) = r01.find_layer("L_Result_sco_rank")
-            {
-                let rank_f = res_frame - 205.0;
-                let mut ov = SurfRideOverrides::default();
-                ov.visible.insert("new_base".into(), false);
-                ov.scoped_visible.insert(("LINK_ref_Result_rank".into(), "C_BG_control_00".into()), false);
-                ov.scoped_visible.insert(("LINK_ref_Result_rank".into(), "Cast_17211".into()), false);
-                let rank_anim = score_to_rank_anim(state.score);
-                let rk_max = r01.find_layer("L_Result_rank").map_or(60.0, |(_, l)| anim_max_frame(l, rank_anim).max(60.0));
-                if rank_f <= rk_max {
-                    ov.ref_anims.insert("LINK_ref_Result_rank".into(), (rank_anim.into(), rank_f));
+                let filled_stocks = if state.track_failed {
+                    0
                 } else {
-                    let loop_anim = score_to_rank_loop_anim(state.score);
-                    let lp_max = r01.find_layer("L_Result_rank").map_or(120.0, |(_, l)| anim_max_frame(l, loop_anim).max(1.0));
-                    ov.ref_anims.insert(
-                        "LINK_ref_Result_rank".into(),
-                        (loop_anim.into(), (rank_f - rk_max).rem_euclid(lp_max)),
-                    );
-                }
-                let max_f = anim_max_frame(layer, "A_score_in").max(5.0);
-                render_layer(
-                    fb,
-                    r01,
-                    [scene.width, scene.height],
-                    layer,
-                    Some("A_score_in"),
-                    rank_f.min(max_f),
-                    viewport,
-                    self,
-                    &ov,
-                    text_slots,
-                );
-            }
-
-            // 3. CLEAR card (left) + MAX COMBO card (right) + JUDGE (`res_frame >= 290`).
-            if res_frame >= 290.0 {
-                let combo_f = res_frame - 290.0;
-                let filled_stocks = (state.gauge_blocks.floor() as u64).min(12);
-                if let Some((scene, layer)) = r01.find_layer("L_Result_sco_clear") {
+                    (state.gauge_blocks.floor() as u64).min(u64::from(state.gauge_max_blocks.clamp(1, 12)))
+                };
+                let clear_req_u64 = u64::from(clear_req);
+                if state.result_page == 0
+                    && let Some((scene, layer)) = r01.find_layer("L_Result_sco_clear")
+                {
                     let mut ov = SurfRideOverrides::default();
                     ov.numbers.insert("C_score_max_clear_num_top".into(), NumberOverride::Int(filled_stocks));
-                    ov.numbers.insert("C_score_max_clear_num_bottom".into(), NumberOverride::Int(3));
+                    ov.numbers.insert("C_score_max_clear_num_bottom".into(), NumberOverride::Int(clear_req_u64));
                     ov.visible.insert("DIS_clear_hyphen".into(), false);
                     let max_f = anim_max_frame(layer, "A_score_in").max(30.0);
-                    render_layer(
+                    let pos_switch_f = if clear_req_u64 >= 100 {
+                        2.0
+                    } else if clear_req_u64 >= 10 {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    render_layer_stacked(
                         fb,
                         r01,
                         [scene.width, scene.height],
                         layer,
-                        Some("A_score_in"),
-                        combo_f.min(max_f),
+                        &[("A_score_in", step0_f.min(max_f)), ("A_num_pos_switch", pos_switch_f)],
                         viewport,
                         self,
                         &ov,
@@ -1515,9 +1776,12 @@ impl ChunithmSurfRideHud {
                     );
                 }
 
-                if let Some((scene, layer)) = r01.find_layer("L_Result_sco_combo") {
+                if state.result_page == 0
+                    && let Some((scene, layer)) = r01.find_layer("L_Result_sco_combo")
+                {
                     let mut ov = SurfRideOverrides::default();
-                    ov.numbers.insert("C_score_max_combo_num".into(), NumberOverride::Int(u64::from(state.max_combo)));
+                    ov.numbers
+                        .insert("C_score_max_combo_num".into(), NumberOverride::Int(u64::from(state.max_combo)));
                     let max_f = anim_max_frame(layer, "A_score_in").max(30.0);
                     render_layer(
                         fb,
@@ -1525,7 +1789,7 @@ impl ChunithmSurfRideHud {
                         [scene.width, scene.height],
                         layer,
                         Some("A_score_in"),
-                        combo_f.min(max_f),
+                        step0_f.min(max_f),
                         viewport,
                         self,
                         &ov,
@@ -1533,7 +1797,393 @@ impl ChunithmSurfRideHud {
                     );
                 }
 
-                if let Some((scene, layer)) = r01.find_layer("L_Result_sco_judge") {
+                // Page 0 bottom-left card: `L_Result_chara_flv` (character rank & gauge).
+                // Page 1 bottom-left card: `L_Result_player_info` (equipped skill + net gauge bonus).
+                if state.result_page == 1 {
+                    if let Some((scene, layer)) = r01.find_layer("L_Result_player_info") {
+                        let mut ov = SurfRideOverrides::default();
+                        Self::apply_skill_data_overrides(&mut ov, "LINK_ref_skillData", state);
+                        ov.texts.insert("TXT_skill_name".into(), state.skill_name.to_owned());
+                        ov.texts.insert("TXT_skill_detail".into(), state.skill_detail.to_owned());
+                        let bonus_pts = state.skill_bonus_gauge_points.round() as i64;
+                        ov.scoped_visible
+                            .insert(("C_SkillResult_ref".into(), "C_death".into()), state.track_failed);
+                        ov.scoped_visible.insert(
+                            ("C_SkillResult_ref".into(), "C_skill_num_plus".into()),
+                            !state.track_failed && bonus_pts >= 0,
+                        );
+                        ov.scoped_visible.insert(
+                            ("C_SkillResult_ref".into(), "C_skill_num_minus".into()),
+                            !state.track_failed && bonus_pts < 0,
+                        );
+                        ov.scoped_numbers.insert(
+                            ("C_SkillResult_ref".into(), "C_skill_num_plus".into()),
+                            NumberOverride::Int(bonus_pts.unsigned_abs()),
+                        );
+                        ov.scoped_numbers.insert(
+                            ("C_SkillResult_ref".into(), "C_skill_num_minus".into()),
+                            NumberOverride::Int(bonus_pts.unsigned_abs()),
+                        );
+                        let max_f = anim_max_frame(layer, "A_score_in").max(25.0);
+                        render_layer(
+                            fb,
+                            r01,
+                            [scene.width, scene.height],
+                            layer,
+                            Some("A_score_in"),
+                            step0_f.min(max_f),
+                            viewport,
+                            self,
+                            &ov,
+                            text_slots,
+                        );
+                    }
+                } else if let Some((scene, layer)) = r01.find_layer("L_Result_chara_flv") {
+                    let mut ov = SurfRideOverrides::default();
+                    ov.visible.insert("DIS_max".into(), false);
+                    ov.visible.insert("C_arrow".into(), false);
+                    ov.visible.insert("NUM_chara_flvgauge_up".into(), false);
+                    ov.numbers
+                        .insert("NUM_chara_flvgauge".into(), NumberOverride::Int(u64::from(state.player_level.max(1))));
+                    ov.crop_idx0.insert("C_chara_flvgauge_body".into(), 1);
+                    ov.texts.insert("TXT_charal_name".into(), String::new());
+                    let max_f = anim_max_frame(layer, "A_score_in").max(150.0);
+                    let gauge_f = (state.gauge_blocks / 12.0).clamp(0.15, 1.0) * 1000.0;
+                    render_layer_stacked(
+                        fb,
+                        r01,
+                        [scene.width, scene.height],
+                        layer,
+                        &[
+                            ("A_score_in", (step0_f + 135.0).min(max_f)),
+                            ("A_switch_status", 0.0),
+                            ("A_flv_gauge_up", gauge_f),
+                        ],
+                        viewport,
+                        self,
+                        &ov,
+                        text_slots,
+                    );
+                }
+            }
+
+            // Step 1 (`res_frame >= 215`): RANK (Page 0 only) + RATING + VERSION OVER POWER.
+            if res_frame >= 215.0 {
+                let step1_f = res_frame - 215.0;
+
+                if state.result_page == 0
+                    && let Some((scene, layer)) = r01.find_layer("L_Result_sco_rank")
+                {
+                    let mut ov = SurfRideOverrides::default();
+                    ov.visible.insert("new_base".into(), false);
+                    ov.scoped_visible.insert(("LINK_ref_Result_rank".into(), "C_BG_control_00".into()), false);
+                    ov.scoped_visible.insert(("LINK_ref_Result_rank".into(), "Cast_17211".into()), false);
+                    let rank_anim = score_to_rank_anim(state.score);
+                    let rk_end = r01
+                        .find_layer("L_Result_rank")
+                        .map_or(180.0, |(_, l)| anim_end_frame(l, rank_anim).max(60.0));
+                    // Stack `A_loop_0` (positions `C_sco_rank_control` at `(0,0,-316)`) underneath
+                    // `A_in_<rank>`, then stack `A_loop_sss`/`aaa`/`bbb` once entrance completes so
+                    // the rank letters remain visible while their glow loops.
+                    ov.ref_anims.insert("LINK_ref_Result_rank".into(), ("A_loop_0".into(), 0.0));
+                    let mut extra = vec![(rank_anim.to_owned(), step1_f.min(rk_end))];
+                    if step1_f > rk_end {
+                        let loop_anim = score_to_rank_loop_anim(state.score);
+                        let lp_max = r01
+                            .find_layer("L_Result_rank")
+                            .map_or(120.0, |(_, l)| anim_max_frame(l, loop_anim).max(1.0));
+                        extra.push((loop_anim.to_owned(), (step1_f - rk_end).rem_euclid(lp_max)));
+                    }
+                    ov.ref_extra_anims.insert("LINK_ref_Result_rank".into(), extra);
+                    let max_f = anim_max_frame(layer, "A_score_in").max(5.0);
+                    render_layer(
+                        fb,
+                        r01,
+                        [scene.width, scene.height],
+                        layer,
+                        Some("A_score_in"),
+                        step1_f.min(max_f),
+                        viewport,
+                        self,
+                        &ov,
+                        text_slots,
+                    );
+                }
+
+                let eff_rating = state.player_rating.max(0.0);
+                let color_f = state
+                    .db
+                    .map_or_else(|| rating_to_color_frame(eff_rating), |d| d.rating_color_frame(eff_rating));
+                let eff_f = state
+                    .db
+                    .map_or_else(|| rating_to_result_eff_frame(eff_rating), |d| d.rating_effect_frame(eff_rating));
+
+                if let Some((scene, layer)) = r01.find_layer("L_Result_sco_rating") {
+                    let mut ov = SurfRideOverrides::default();
+                    let r_ov = NumberOverride::FixedDecimal { value: eff_rating, frac_digits: 2 };
+                    for cast_name in RESULT_RATING_TIERS {
+                        ov.numbers.insert(cast_name.into(), r_ov);
+                    }
+                    let max_f = anim_max_frame(layer, "A_score_in").max(10.0);
+                    let ef_loop_f = loop_anim_frame(layer, "A_rating_color_ef_loop", state.anim_time);
+                    let rating_change_anim = "A_rating_in_same";
+                    let change_max = anim_max_frame(layer, rating_change_anim).max(15.0);
+                    render_layer_stacked(
+                        fb,
+                        r01,
+                        [scene.width, scene.height],
+                        layer,
+                        &[
+                            ("A_score_in", step1_f.min(max_f)),
+                            ("A_rating_color_change", color_f),
+                            ("A_rating_eff_change", eff_f),
+                            ("A_rating_color_ef_loop", ef_loop_f),
+                            (rating_change_anim, step1_f.min(change_max)),
+                        ],
+                        viewport,
+                        self,
+                        &ov,
+                        text_slots,
+                    );
+                }
+
+                if let Some((scene, layer)) = r01.find_layer("L_Result_sco_ver_overpower") {
+                    let mut ov = SurfRideOverrides::default();
+                    let (op_val, pct_val) =
+                        (state.player_overpower.max(0.0), state.player_overpower_pct.clamp(0.0, 100.0));
+                    let op_ov = NumberOverride::FixedDecimal { value: op_val, frac_digits: 2 };
+                    let pct_ov = NumberOverride::FixedDecimal { value: pct_val, frac_digits: 2 };
+                    for cast_name in RESULT_RATING_TIERS {
+                        ov.scoped_numbers
+                            .insert(("L_Result_sco_overpower_font_head".into(), cast_name.into()), op_ov);
+                        ov.scoped_numbers
+                            .insert(("C_overpower_num_pos_digit_head".into(), cast_name.into()), pct_ov);
+                    }
+                    ov.visible.insert("L_Result_sco_percent_font_head".into(), true);
+                    ov.visible.insert("Small_base_v250".into(), false);
+                    ov.visible.insert("L_Result_sco_rating_small_num".into(), false);
+                    ov.visible.insert("C_rating_arrow".into(), false);
+                    ov.visible.insert("C_hide".into(), false);
+                    ov.visible.insert("L_verop_logo".into(), self.version_logo.is_some());
+                    let op_int_digits = if op_val >= 100_000.0 {
+                        5.0
+                    } else if op_val >= 10_000.0 {
+                        4.0
+                    } else if op_val >= 1_000.0 {
+                        3.0
+                    } else if op_val >= 100.0 {
+                        2.0
+                    } else if op_val >= 10.0 {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    let pct_digits = if pct_val >= 100.0 {
+                        2.0
+                    } else if pct_val >= 10.0 {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    let max_f = anim_max_frame(layer, "A_score_in").max(30.0);
+                    let eff_max = anim_max_frame(layer, "A_rating_eff_change").max(5.0);
+                    let ef_loop_f = loop_anim_frame(layer, "A_rating_color_ef_loop", state.anim_time);
+                    render_layer_stacked(
+                        fb,
+                        r01,
+                        [scene.width, scene.height],
+                        layer,
+                        &[
+                            ("A_score_in", step1_f.min(max_f)),
+                            ("A_rating_color_change", color_f),
+                            ("A_rating_eff_change", eff_f.min(eff_max)),
+                            ("A_rating_color_ef_loop", ef_loop_f),
+                            ("A_overpower_num_pos_digit", op_int_digits),
+                            ("A_overpower_percent_pos_digit", pct_digits),
+                        ],
+                        viewport,
+                        self,
+                        &ov,
+                        text_slots,
+                    );
+                }
+            }
+
+            // Step 2 (`res_frame >= 275`): AWARD lamps (`CLEAR` + `FULL COMBO` / `ALL JUSTICE` / `AJC`)
+            // on Page 0 only.
+            if state.result_page == 0
+                && res_frame >= 275.0
+                && let Some((scene, layer)) = r01.find_layer("L_Result_sco_award")
+            {
+                let step2_f = res_frame - 275.0;
+                let right_award = if state.is_all_justice_critical {
+                    Some(("A_in_AJC", "C_sco_award_all_AJC_pos"))
+                } else if state.is_all_justice {
+                    Some(("A_in_perfect", "C_sco_award_all_perfect_pos"))
+                } else if state.is_full_combo {
+                    Some(("A_in_fullcombo", "C_sco_award_all_full_combo_pos"))
+                } else {
+                    None
+                };
+                if cleared || right_award.is_some() {
+                    let mut ov = SurfRideOverrides::default();
+                    ov.visible.insert("C_sco_new".into(), false);
+                    ov.visible.insert("C_sco_full_chain_head".into(), false);
+                    ov.visible.insert("C_sco_full_chain_OM_head".into(), false);
+                    if cleared {
+                        // `PAT_sco_award_clear` defaults to `c0=1` (transparent slot); index `2`
+                        // selects `CHU_UI_Result_score_batch` crop 6 (vivid gold `CLEAR`).
+                        ov.crop_idx0.insert("PAT_sco_award_clear".into(), 2);
+                        ov.crop_idx0.insert("PAT_sco_award_clear_eff_00".into(), 2);
+                    } else {
+                        ov.visible.insert("C_sco_clear_head".into(), false);
+                    }
+                    let active_right_head = right_award.map(|(_, h)| h);
+                    for head in [
+                        "C_sco_award_all_AJC_pos",
+                        "C_sco_award_all_perfect_pos",
+                        "C_sco_award_all_full_combo_pos",
+                    ] {
+                        if active_right_head != Some(head) {
+                            ov.visible.insert(head.into(), false);
+                        }
+                    }
+
+                    let mut award_anims: Vec<(&str, f32)> = vec![("A_score_in", step2_f.min(30.0))];
+                    if cleared {
+                        let max_f = anim_max_frame(layer, "A_in_clear").max(63.0);
+                        award_anims.push(("A_in_clear", step2_f.min(max_f)));
+                    }
+                    if let Some((award_anim, right_head)) = right_award {
+                        let stagger = if cleared { 20.0 } else { 0.0 };
+                        if step2_f >= stagger {
+                            let max_f = anim_max_frame(layer, award_anim).max(73.0);
+                            award_anims.push((award_anim, (step2_f - stagger).min(max_f)));
+                        } else {
+                            ov.visible.insert(right_head.into(), false);
+                        }
+                    }
+                    render_layer_stacked(
+                        fb,
+                        r01,
+                        [scene.width, scene.height],
+                        layer,
+                        &award_anims,
+                        viewport,
+                        self,
+                        &ov,
+                        text_slots,
+                    );
+                }
+            }
+
+            // Step 3 (`res_frame >= 315`):
+            // - Page 0: `L_Result_sco_judge` (`J-CRITICAL`/`JUSTICE`/`ATTACK`/`MISS`/`FAST`/`LATE`).
+            // - Page 1: `L_Result_sco_notes` (Fast/Late detail distribution + TAP/HOLD/SLIDE/AIR/FLICK accuracy).
+            if res_frame >= 315.0 {
+                let step3_f = res_frame - 315.0;
+                if state.result_page == 1 {
+                    if let Some((scene, layer)) = r01.find_layer("L_Result_sco_notes") {
+                        let mut ov = SurfRideOverrides::default();
+                        ov.numbers.insert("NUM_Fast".into(), NumberOverride::Int(u64::from(state.fast)));
+                        ov.numbers.insert("NUM_Late".into(), NumberOverride::Int(u64::from(state.late)));
+                        ov.numbers
+                            .insert("NUM_Fast_Attack".into(), NumberOverride::Int(u64::from(state.fast_late_detail[0])));
+                        ov.numbers
+                            .insert("NUM_Fast_Justice".into(), NumberOverride::Int(u64::from(state.fast_late_detail[1])));
+                        ov.numbers
+                            .insert("NUM_Fast_JC".into(), NumberOverride::Int(u64::from(state.fast_late_detail[2])));
+                        ov.numbers
+                            .insert("NUM_Late_JC".into(), NumberOverride::Int(u64::from(state.fast_late_detail[3])));
+                        ov.numbers
+                            .insert("NUM_Late_Juctice".into(), NumberOverride::Int(u64::from(state.fast_late_detail[4])));
+                        ov.numbers
+                            .insert("NUM_Late_Attack".into(), NumberOverride::Int(u64::from(state.fast_late_detail[5])));
+
+                        let pct_refs = [
+                            "REF_num_Percent_Tap",
+                            "REF_num_Percent_Hold",
+                            "REF_num_Percent_Slide",
+                            "REF_num_Percent_Air",
+                            "REF_num_Percent_Flick",
+                        ];
+                        for (cat_idx, ref_name) in pct_refs.iter().enumerate() {
+                            if let Some(pct) = state.note_type_accuracy[cat_idx] {
+                                ov.scoped_visible
+                                    .insert(((*ref_name).to_owned(), "C_notes_ref_hide_line".into()), false);
+                                ov.scoped_visible
+                                    .insert(((*ref_name).to_owned(), "C_notes_percent_num".into()), true);
+                                ov.scoped_numbers.insert(
+                                    ((*ref_name).to_owned(), "C_notes_percent_num".into()),
+                                    NumberOverride::FixedDecimal { value: pct, frac_digits: 2 },
+                                );
+                            } else {
+                                ov.scoped_visible
+                                    .insert(((*ref_name).to_owned(), "C_notes_ref_hide_line".into()), true);
+                                ov.scoped_visible
+                                    .insert(((*ref_name).to_owned(), "C_notes_percent_num".into()), false);
+                            }
+                        }
+
+                        // Populate all 20 note-type x judgment cells (`notes_num_{Jc,Justice,Attack,Miss}/REF_num_*`).
+                        let judge_groups = [
+                            "notes_num_Jc",
+                            "notes_num_Justice",
+                            "notes_num_Attack",
+                            "notes_num_Miss",
+                        ];
+                        let cat_refs = [
+                            "REF_num_Tap",
+                            "REF_num_Hold",
+                            "REF_num_Slide",
+                            "REF_num_Air",
+                            "REF_num_Flick",
+                        ];
+                        for (cat_idx, cat_ref) in cat_refs.iter().enumerate() {
+                            let cat_has_notes = state.note_type_accuracy[cat_idx].is_some();
+                            for (j_idx, j_group) in judge_groups.iter().enumerate() {
+                                let scope_key = format!("{j_group}/{cat_ref}");
+                                let count = u64::from(state.note_type_counts[cat_idx][j_idx]);
+                                ov.scoped_visible
+                                    .insert((scope_key.clone(), "C_notes_ref_hide_line_score".into()), !cat_has_notes);
+                                ov.scoped_visible
+                                    .insert((scope_key.clone(), "C_notes_score_num".into()), cat_has_notes);
+                                ov.scoped_numbers.insert(
+                                    (scope_key, "C_notes_score_num".into()),
+                                    NumberOverride::Int(count),
+                                );
+                            }
+                        }
+
+                        // Compute normalized bar heights (`0..=100` frames) for the 7 timing distribution bars.
+                        let total_judged = state.total_notes.max(1) as f32;
+                        let bar_f = |n: u32| -> f32 { ((n as f32 / total_judged) * 100.0).clamp(0.0, 100.0) };
+                        let exact_jc = state
+                            .justice_critical
+                            .saturating_sub(state.fast_late_detail[2] + state.fast_late_detail[3]);
+                        let max_f = anim_max_frame(layer, "A_score_in").max(20.0);
+                        render_layer_stacked(
+                            fb,
+                            r01,
+                            [scene.width, scene.height],
+                            layer,
+                            &[
+                                ("A_score_in", step3_f.min(max_f)),
+                                ("A_FAST_Graf_01_Filled", bar_f(state.fast_late_detail[0])),
+                                ("A_FAST_Graf_00_Filled", bar_f(state.fast_late_detail[1])),
+                                ("A_JS_Graf_00_Filled", bar_f(state.fast_late_detail[2])),
+                                ("A_JS_Graf_01_Filled", bar_f(exact_jc)),
+                                ("A_JS_Graf_02_Filled", bar_f(state.fast_late_detail[3])),
+                                ("A_LATE_Graf_00_Filled", bar_f(state.fast_late_detail[4])),
+                                ("A_LATE_Graf_01_Filled", bar_f(state.fast_late_detail[5])),
+                            ],
+                            viewport,
+                            self,
+                            &ov,
+                            text_slots,
+                        );
+                    }
+                } else if let Some((scene, layer)) = r01.find_layer("L_Result_sco_judge") {
                     let mut ov = SurfRideOverrides::default();
                     ov.scoped_numbers.insert(
                         ("C_judge_00".into(), "C_judge_00_num".into()),
@@ -1560,192 +2210,83 @@ impl ChunithmSurfRideHud {
                         [scene.width, scene.height],
                         layer,
                         Some("A_score_in"),
-                        combo_f.min(max_f),
+                        step3_f.min(max_f),
                         viewport,
                         self,
                         &ov,
                         text_slots,
                     );
-                }
-
-                if res_frame >= 325.0
-                    && let Some((scene, layer)) = r01.find_layer("L_Result_sco_award")
-                {
-                    let award_f = res_frame - 325.0;
-                    // Left lamp: CLEAR / skill clear badge over `L_Result_sco_clear`.
-                    if cleared {
-                        let mut ov = SurfRideOverrides::default();
-                        ov.visible.insert("C_sco_new".into(), false);
-                        ov.visible.insert("C_sco_full_chain_head".into(), false);
-                        ov.visible.insert("C_sco_full_chain_OM_head".into(), false);
-                        ov.visible.insert("C_sco_award_all_AJC_pos".into(), false);
-                        ov.visible.insert("C_sco_award_all_perfect_pos".into(), false);
-                        ov.visible.insert("C_sco_award_all_full_combo_pos".into(), false);
-                        let max_f = anim_max_frame(layer, "A_in_clear").max(63.0);
-                        render_layer(
-                            fb,
-                            r01,
-                            [scene.width, scene.height],
-                            layer,
-                            Some("A_in_clear"),
-                            award_f.min(max_f),
-                            viewport,
-                            self,
-                            &ov,
-                            text_slots,
-                        );
-                    }
-
-                    // Right lamp: AJC / ALL JUSTICE / FULL COMBO badge over `L_Result_sco_combo`.
-                    let right_award = if state.is_all_justice_critical {
-                        Some("A_in_AJC")
-                    } else if state.is_all_justice {
-                        Some("A_in_perfect")
-                    } else if state.is_full_combo {
-                        Some("A_in_fullcombo")
-                    } else {
-                        None
-                    };
-                    if let Some(award_anim) = right_award {
-                        let mut ov = SurfRideOverrides::default();
-                        ov.visible.insert("C_sco_new".into(), false);
-                        ov.visible.insert("C_sco_clear_head".into(), false);
-                        ov.visible.insert("C_sco_full_chain_head".into(), false);
-                        ov.visible.insert("C_sco_full_chain_OM_head".into(), false);
-                        let max_f = anim_max_frame(layer, award_anim).max(73.0);
-                        render_layer(
-                            fb,
-                            r01,
-                            [scene.width, scene.height],
-                            layer,
-                            Some(award_anim),
-                            award_f.min(max_f),
-                            viewport,
-                            self,
-                            &ov,
-                            text_slots,
-                        );
-                    }
                 }
             }
+        }
 
-            // 4. RATING + VERSION OVER POWER + CHARACTER RANK (`res_frame >= 370`).
-            if res_frame >= 370.0 {
-                let detail_f = res_frame - 370.0;
-                let active_tier = rating_to_result_cast_name(state.player_rating);
-
-                if let Some((scene, layer)) = r01.find_layer("L_Result_sco_rating") {
-                    let mut ov = SurfRideOverrides::default();
-                    let r_ov = NumberOverride::FixedDecimal { value: state.player_rating.max(0.0), frac_digits: 2 };
-                    for cast_name in RESULT_RATING_TIERS {
-                        ov.visible.insert(cast_name.into(), cast_name == active_tier);
-                        ov.numbers.insert(cast_name.into(), r_ov);
-                    }
-                    ov.visible.insert("C_hide".into(), false);
-                    ov.visible.insert("C_rating_arrow".into(), false);
-                    ov.visible.insert("L_Result_sco_rating_small_num".into(), false);
-                    let max_f = anim_max_frame(layer, "A_score_in").max(10.0);
-                    render_layer(
-                        fb,
-                        r01,
-                        [scene.width, scene.height],
-                        layer,
-                        Some("A_score_in"),
-                        detail_f.min(max_f),
-                        viewport,
-                        self,
-                        &ov,
-                        text_slots,
-                    );
+        // Page 2 (`state.result_page == 2` and `res_frame >= 170`): `CHU_UI_Result_02_v10.srd`
+        // (Map / Clear Bonus / Block Stock summary page).
+        if state.result_page == 2
+            && res_frame >= 170.0
+            && let Some(r02) = &self.result_02
+        {
+            let page2_f = res_frame - 170.0;
+            let clear_steps = if cleared {
+                let mut s = 2u64;
+                if state.is_all_justice {
+                    s += 2;
+                } else if state.is_full_combo {
+                    s += 1;
                 }
-
-                if let Some((scene, layer)) = r01.find_layer("L_Result_sco_ver_overpower") {
+                if state.score >= 1_000_000 {
+                    s += 1;
+                }
+                s
+            } else {
+                1
+            };
+            let filled_stocks = if state.track_failed {
+                0u64
+            } else {
+                (state.gauge_blocks.floor() as u64).min(u64::from(state.gauge_max_blocks.clamp(1, 12)))
+            };
+            for (lname, anim) in [
+                ("L_Result_base", "A_in"),
+                ("L_Result_map_common", "A_in_1"),
+                ("L_Result_BlockStock", "A_in"),
+                ("L_Result_clear_bonus", "A_in"),
+                ("L_Result_step", "A_in"),
+            ] {
+                if let Some((scene, layer)) = r02.find_layer(lname) {
                     let mut ov = SurfRideOverrides::default();
-                    let bonus = if state.is_all_justice_critical {
-                        1.25_f32
-                    } else if state.is_all_justice {
-                        1.0_f32
-                    } else if state.is_full_combo {
-                        0.5_f32
+                    match lname {
+                        "L_Result_clear_bonus" => {
+                            ov.numbers.insert("C_bonus_num".into(), NumberOverride::Int(clear_steps));
+                        }
+                        "L_Result_BlockStock" => {
+                            ov.numbers.insert("NUM_BlockStock".into(), NumberOverride::Int(filled_stocks));
+                        }
+                        "L_Result_step" => {
+                            ov.numbers.insert("C_step_num_suc".into(), NumberOverride::Int(clear_steps));
+                        }
+                        "L_Result_map_common" => {
+                            if let Some(icon) = state.chara_icon_tex {
+                                ov.textures.insert("C_mapicon_dummy".into(), TextureOverride { tex: icon, src: None });
+                            } else {
+                                ov.visible.insert("C_mapicon_dummy".into(), false);
+                            }
+                        }
+                        _ => {}
+                    }
+                    let eff_anim = if layer.anim_index_by_name.contains_key(anim) {
+                        Some(anim)
                     } else {
-                        0.0_f32
+                        layer.animations.first().map(|a| a.name.as_str())
                     };
-                    let op_val = (state.player_rating.max(0.0) * 5.0 + bonus).max(0.0);
-                    let op_ov = NumberOverride::FixedDecimal { value: op_val, frac_digits: 2 };
-                    for cast_name in RESULT_RATING_TIERS {
-                        ov.visible.insert(cast_name.into(), cast_name == active_tier);
-                        ov.numbers.insert(cast_name.into(), op_ov);
-                    }
-                    ov.visible.insert("L_Result_sco_percent_font_head".into(), false);
-                    ov.visible.insert("L_Result_sco_rating_small_num".into(), false);
-                    ov.visible.insert("C_rating_arrow".into(), false);
-                    ov.visible.insert("C_hide".into(), false);
-                    ov.visible.insert("L_verop_logo".into(), self.version_logo.is_some());
-                    let max_f = anim_max_frame(layer, "A_score_in").max(30.0);
+                    let max_f = eff_anim.map_or(30.0, |a| anim_max_frame(layer, a).max(1.0));
                     render_layer(
                         fb,
-                        r01,
+                        r02,
                         [scene.width, scene.height],
                         layer,
-                        Some("A_score_in"),
-                        detail_f.min(max_f),
-                        viewport,
-                        self,
-                        &ov,
-                        text_slots,
-                    );
-                }
-
-                if let Some((scene, layer)) = r01.find_layer("L_Result_chara_flv") {
-                    let mut ov = SurfRideOverrides::default();
-                    ov.visible.insert("DIS_max".into(), false);
-                    ov.visible.insert("C_arrow".into(), false);
-                    ov.visible.insert("NUM_chara_flvgauge_up".into(), false);
-                    ov.numbers.insert("NUM_chara_flvgauge".into(), NumberOverride::Int(u64::from(state.player_level.max(1))));
-                    ov.crop_idx0.insert("C_chara_flvgauge_body".into(), 1);
-                    ov.width.insert("C_chara_flvgauge_body".into(), 364.0);
-                    ov.fill_ratio_x
-                        .insert("C_chara_flvgauge_body".into(), (state.gauge_blocks / 12.0).clamp(0.15, 1.0));
-                    ov.texts.insert("TXT_charal_name".into(), String::new());
-                    let max_f = anim_max_frame(layer, "A_score_in").max(150.0);
-                    render_layer(
-                        fb,
-                        r01,
-                        [scene.width, scene.height],
-                        layer,
-                        Some("A_score_in"),
-                        (detail_f + 135.0).min(max_f),
-                        viewport,
-                        self,
-                        &ov,
-                        text_slots,
-                    );
-                }
-
-                // Result skill card (`L_Result_player_info` + `L_Skill_num_gauge` + `L_SkillData`).
-                if (state.skill_crop_idx.is_some() || state.skill_tex.is_some() || !state.skill_name.is_empty())
-                    && let Some((scene, layer)) = r01.find_layer("L_Result_player_info")
-                {
-                    let mut ov = SurfRideOverrides::default();
-                    Self::apply_skill_data_overrides(&mut ov, "LINK_ref_skillData", state);
-                    ov.scoped_visible.insert(("C_SkillResult_ref".into(), "C_skill_num_minus".into()), false);
-                    ov.scoped_visible.insert(("C_SkillResult_ref".into(), "C_death".into()), false);
-                    ov.scoped_visible.insert(("C_SkillResult_ref".into(), "C_skill_num_plus".into()), true);
-                    let skill_bonus = (state.gauge_blocks * 1000.0).round().max(0.0) as u64;
-                    ov.scoped_numbers.insert(
-                        ("C_SkillResult_ref".into(), "C_skill_num_plus".into()),
-                        NumberOverride::Int(skill_bonus),
-                    );
-                    ov.texts.insert("TXT_skill_name".into(), state.skill_name.to_owned());
-                    ov.texts.insert("TXT_skill_detail".into(), state.skill_detail.to_owned());
-                    let max_f = anim_max_frame(layer, "A_score_in").max(150.0);
-                    render_layer(
-                        fb,
-                        r01,
-                        [scene.width, scene.height],
-                        layer,
-                        Some("A_score_in"),
-                        (detail_f + 135.0).min(max_f),
+                        eff_anim,
+                        page2_f.min(max_f),
                         viewport,
                         self,
                         &ov,
@@ -1847,6 +2388,26 @@ impl SurfRideTextureResolver for ChunithmSurfRideHud {
         Some(baked)
     }
 
+    fn resolve_crop_has_alpha(&self, tex_name: &str, crop: [f32; 4]) -> Option<bool> {
+        if !*self.tex_has_alpha.get(tex_name)? {
+            return Some(false);
+        }
+        let tex = self.masked_cpu_textures.get(tex_name)?;
+        let x0 = (crop[0].floor().max(0.0) as u32).min(tex.width.saturating_sub(1));
+        let y0 = (crop[1].floor().max(0.0) as u32).min(tex.height.saturating_sub(1));
+        let x1 = (crop[2].ceil().max(0.0) as u32).min(tex.width);
+        let y1 = (crop[3].ceil().max(0.0) as u32).min(tex.height);
+        for y in y0..y1 {
+            let row = (y as usize) * (tex.width as usize);
+            for x in x0..x1 {
+                if tex.rgba[(row + x as usize) * 4 + 3] < 250 {
+                    return Some(true);
+                }
+            }
+        }
+        Some(false)
+    }
+
     fn resolve_project(&self, scene_name: &str) -> Option<&SrdProject> {
         let matches = |p: &SrdProject| p.name == scene_name || p.scenes.iter().any(|s| s.name == scene_name);
         if matches(&self.playing_00) {
@@ -1865,10 +2426,14 @@ impl SurfRideTextureResolver for ChunithmSurfRideHud {
             self.transition.as_ref()
         } else if self.common_bk.as_ref().is_some_and(matches) {
             self.common_bk.as_ref()
+        } else if self.common_movie.as_ref().is_some_and(matches) {
+            self.common_movie.as_ref()
         } else if self.result_00.as_ref().is_some_and(matches) {
             self.result_00.as_ref()
         } else if self.result_01.as_ref().is_some_and(matches) {
             self.result_01.as_ref()
+        } else if self.result_02.as_ref().is_some_and(matches) {
+            self.result_02.as_ref()
         } else if self.result_05.as_ref().is_some_and(matches) {
             self.result_05.as_ref()
         } else {
@@ -1883,6 +2448,14 @@ fn anim_max_frame(layer: &super::model::SrdLayer, anim_name: &str) -> f32 {
         .get(anim_name)
         .and_then(|&idx| layer.animations.get(idx))
         .map_or(0.0, super::model::SrdAnimation::max_frame)
+}
+
+fn anim_end_frame(layer: &super::model::SrdLayer, anim_name: &str) -> f32 {
+    layer
+        .anim_index_by_name
+        .get(anim_name)
+        .and_then(|&idx| layer.animations.get(idx))
+        .map_or(0.0, |a| if a.end_frame > 0 { a.end_frame as f32 } else { a.max_frame() })
 }
 
 fn loop_anim_frame(layer: &super::model::SrdLayer, anim_name: &str, anim_time: f32) -> f32 {
@@ -1959,6 +2532,27 @@ fn parse_level_display(level_text: &str) -> (u64, bool) {
     let digits: String = trimmed.chars().take_while(char::is_ascii_digit).collect();
     let num = digits.parse::<u64>().unwrap_or(14);
     (num, has_plus)
+}
+
+/// Maps CHUNITHM player rating to `L_Result_sco_rating` / `L_Result_sco_ver_overpower`
+/// `A_rating_eff_change` tier frame (`0` = none, `1..=6` = bronze..kiwami).
+#[must_use]
+fn rating_to_result_eff_frame(rating: f32) -> f32 {
+    if rating >= 18.0 {
+        6.0
+    } else if rating >= 17.0 {
+        5.0
+    } else if rating >= 16.0 {
+        4.0
+    } else if rating >= 15.25 {
+        3.0
+    } else if rating >= 14.5 {
+        2.0
+    } else if rating >= 13.25 {
+        1.0
+    } else {
+        0.0
+    }
 }
 
 /// Maps CHUNITHM player rating to `L_Playing_player :: A_rating_change_eff` tier frame (`0..=5`).
@@ -2065,34 +2659,6 @@ const RESULT_RATING_TIERS: [&str; 11] = [
     "L_Result_sco_rating_num_kiwami",
 ];
 
-/// Maps CHUNITHM player rating to the color-tier `CNUM` cast inside `L_Result_sco_rating`.
-#[must_use]
-fn rating_to_result_cast_name(rating: f32) -> &'static str {
-    if rating >= 18.0 {
-        "L_Result_sco_rating_num_kiwami"
-    } else if rating >= 17.0 {
-        "L_Result_sco_rating_num_rainbow"
-    } else if rating >= 16.0 {
-        "L_Result_sco_rating_num_pl"
-    } else if rating >= 15.25 {
-        "L_Result_sco_rating_num_go"
-    } else if rating >= 14.5 {
-        "L_Result_sco_rating_num_si"
-    } else if rating >= 13.25 {
-        "L_Result_sco_rating_num_br"
-    } else if rating >= 12.0 {
-        "L_Result_sco_rating_num_co_purple"
-    } else if rating >= 10.0 {
-        "L_Result_sco_rating_num_co_red"
-    } else if rating >= 7.0 {
-        "L_Result_sco_rating_num_co_orange"
-    } else if rating >= 4.0 {
-        "L_Result_sco_rating_num_co_green"
-    } else {
-        "L_Result_sco_rating_num_co_bule"
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2117,10 +2683,23 @@ mod tests {
             attack: 0,
             miss: 0,
             gauge_blocks: 3.5,
+            gauge_clear_blocks: 3,
+            gauge_max_blocks: 10,
+            track_failed: false,
+            skill_bonus_gauge_points: 0.0,
+            db: None,
+            result_delta: None,
+            result_page: 0,
+            fast_late_detail: [0; 6],
+            note_type_accuracy: [Some(101.0), None, None, None, None],
+            note_type_counts: [[10, 0, 0, 0], [0; 4], [0; 4], [0; 4], [0; 4]],
+            avatar_accessories: [None; 7],
             player_name: "Polaris",
             player_team: "",
             player_level: 71,
             player_rating: 9.89,
+            player_overpower: 0.0,
+            player_overpower_pct: 0.0,
             trophy_text: "",
             trophy_rare_type: 0,
             skill_crop_idx: Some(6),
@@ -2150,6 +2729,7 @@ mod tests {
             last_gauge_stock_age: 10.0,
             clear_reached_age,
             song_finish_age: None,
+            result_ready_age: None,
             last_hit_age: 10.0,
             last_miss_age: 10.0,
         }
@@ -2235,6 +2815,53 @@ mod tests {
         crate::raster::rasterize_mesh_rgba(&s2_mesh, 960, 540, &mut rgba, &mut zbuf, &mut tcache);
         let avatar_luma_state2 = sample_rect_max_luma(&rgba, 960, 540, 20, 360, 140, 520);
         assert!(avatar_luma_state2 > 128, "avatar must appear during State 2 ARE YOU READY?");
+    }
+
+    #[test]
+    fn result_phase1_durations_and_result_screen_cards_render_cleanly() {
+        assert!((result_phase1_duration(true, false) - 3.0).abs() < 1e-6);
+        assert!((result_phase1_duration(false, true) - 3.0).abs() < 1e-6);
+        assert!((result_phase1_duration(false, false) - 1.17).abs() < 1e-6);
+
+        let data_dir = Path::new("/home/polaris/Documents/Chunithm Mate Plus/App/data");
+        if !data_dir.is_dir() {
+            return;
+        }
+        let hud = ChunithmSurfRideHud::load_from_data_dir(data_dir).expect("HUD loads from CHUNITHM data dir");
+        let vp = [0.0, 0.0, 960.0, 540.0];
+        let mut rgba = vec![0u8; 960 * 540 * 4];
+        let mut zbuf = vec![0.0f32; 960 * 540];
+        let mut tcache = Vec::new();
+
+        // Render full result screen (Phase 3 after all reveal steps settle).
+        let mut res = test_hud_state(120.0, Some(30.0));
+        res.score = 1_010_000;
+        res.max_combo = 1234;
+        res.justice_critical = 1234;
+        res.gauge_blocks = 6.0;
+        res.is_all_justice = true;
+        res.is_all_justice_critical = true;
+        res.show_result_overlay = true;
+        res.song_finish_age = Some(3.0 + 468.0 / 60.0);
+        res.result_ready_age = Some(468.0 / 60.0);
+
+        let mut fb = Framebuffer::new(960, 540);
+        fb.begin_frame();
+        let _ = hud.render(&mut fb, vp, &res);
+        let mesh = fb.finish_frame();
+        crate::raster::rasterize_mesh_rgba(&mesh, 960, 540, &mut rgba, &mut zbuf, &mut tcache);
+
+        // Verify vivid gold CLEAR badge rendered in the left award slot (high red/green, low blue).
+        let mut gold_pixels = 0usize;
+        for y in 270..305 {
+            for x in 168..305 {
+                let i = (y * 960 + x) * 4;
+                if rgba[i] > 200 && rgba[i + 1] > 160 && rgba[i + 2] < 80 {
+                    gold_pixels += 1;
+                }
+            }
+        }
+        assert!(gold_pixels > 200, "gold CLEAR badge must render in left award slot (found {gold_pixels} px)");
     }
 
     fn sample_rect_max_luma(rgba: &[u8], w: u32, h: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> u8 {

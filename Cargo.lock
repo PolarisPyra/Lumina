@@ -5977,6 +5977,7 @@ dependencies = [
  "gpui-pre",
  "image",
  "margrete-edit",
+ "margrete-format",
  "margrete-model",
 ]
 

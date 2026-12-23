@@ -11,6 +11,7 @@
 // Rust guideline compliant 2026-10-09
 
 pub mod bpm;
+mod chunithm_acf;
 mod chunithm_se;
 mod engine;
 mod schedule;
@@ -19,6 +20,16 @@ mod tags;
 mod waveform;
 
 pub use bpm::{BpmAnalysis, BpmOptions};
+pub use chunithm_acf::{
+    AISAC_CTRL_AIR_VOLUME, AISAC_CTRL_COUNT_VOLUME, AISAC_CTRL_EXTAP_VOLUME, AISAC_CTRL_FLICK_VOLUME,
+    AISAC_CTRL_GUIDE_VOLUME, AISAC_CTRL_HOLD_VOLUME, AISAC_CTRL_SKILL_VOLUME, AISAC_CTRL_TAP_VOLUME, AcfBus,
+    AcfCategory, AcfReact, AcfSelector, AisacGraph, AisacGraphPoint, CAT_BGM, CAT_DUCKING_AIME, CAT_DUCKING_COUNT,
+    CAT_LIMIT_HOLDSLIDE_CRIT, CAT_LIMIT_TAP, CAT_MUSIC, CAT_SE, CAT_SE_GAME, CAT_VOICE, CAT_VOICE_SYSTEM,
+    CAT_VOL_AIR, CAT_VOL_EXTAP, CAT_VOL_FLICK, CAT_VOL_GUIDE, CAT_VOL_HOLD, CAT_VOL_SKILL, CAT_VOL_TAP, ChunithmAcf,
+    ChunithmMixConfig, ChunithmSoundTables, DEFAULT_VOLUME_STEPS, GlobalAisac, PlayOptionTapSeRecord,
+    SoundAisacRecord, SoundChRecord, SoundCueLabelRecord, SoundCueRecord, SoundCueSheetRecord, TAP_SE_SELECTOR_LABELS,
+    TAP_SE_VARIANT_COUNT,
+};
 pub use chunithm_se::ChunithmSeBank;
 pub use engine::{
     Engine, UmiguriSe, Volumes, decode_audio_stereo_f32, decode_umiguri_se_stereo, mix_stereo_at, resample_to_stereo,

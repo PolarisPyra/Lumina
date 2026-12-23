@@ -1006,6 +1006,7 @@ pub struct Shell {
     /// The sound output, opened on the first playback.
     engine: Option<Engine>,
     playback: Option<playback::Playback>,
+    paused_playback: Option<playback::PausedPlayback>,
     /// Play > Metronome (`DAT_1404066dc`); off at start and not saved.
     metronome: bool,
     /// Play > Fix Cursor to Bottom; off at start and not saved.
@@ -1206,6 +1207,7 @@ impl Shell {
             menu_images: Toolbar::new(include_bytes!("../assets/toolbar_edit.png"), &toolbar::MENU_IMAGES),
             engine: None,
             playback: None,
+            paused_playback: None,
             metronome: false,
             fix_cursor: false,
             loop_a: None,
@@ -1985,7 +1987,7 @@ impl Shell {
             Command::SrdPreviewer => self.open_srd_preview_dialog(window, cx),
             Command::ToggleUmiguriPlay => {
                 self.panes.toggle(panes::PaneKind::Umiguri);
-                if self.panes.is_shown(panes::PaneKind::Umiguri) {
+                if self.panes.is_shown(panes::PaneKind::Umiguri) && self.paused_playback.is_none() {
                     let secs = self.playback_seconds();
                     self.sync_umiguri_seek(secs);
                 }
@@ -2693,6 +2695,7 @@ impl Shell {
             self.scroll_to(scroll);
         }
         if self.playback.is_none() {
+            self.discard_paused_playback();
             let secs = self.chart.events.seconds_at(Tick(self.cursor.max(0)));
             self.sync_umiguri_seek(secs);
         }
@@ -5560,6 +5563,7 @@ impl Focusable for Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_paused_playback_validity();
         self.advance_playback_frame(window);
         self.menu.max_height = window.viewport_size().height - px(menubar::BAR_HEIGHT + 16.);
         let popup_key = if let Some(index) = self.menu.open_index() {

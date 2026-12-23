@@ -296,6 +296,34 @@ fn build_chara_options(catalog: Option<&ChunithmCatalog>, filter: &str, current:
     out
 }
 
+fn build_avatar_options(
+    catalog: Option<&ChunithmCatalog>,
+    cat_idx: usize,
+    filter: &str,
+    current: &str,
+) -> Vec<CatalogOption> {
+    let mut out = vec![CatalogOption::new("", "Default (Normal)")];
+    let Some(cat) = catalog else { return out };
+    let list = &cat.avatar_accessories[cat_idx];
+    if !current.is_empty()
+        && let Some(cur) = list.iter().find(|e| e.id == current)
+    {
+        out.push(CatalogOption::new(cur.id.clone(), format_catalog_label(&cur.id, &cur.name)));
+    }
+    for entry in list {
+        if out.len() >= MAX_CATALOG_ITEMS {
+            break;
+        }
+        if entry.id == current {
+            continue;
+        }
+        if matches_catalog_filter(filter, &entry.id, &entry.name) {
+            out.push(CatalogOption::new(entry.id.clone(), format_catalog_label(&entry.id, &entry.name)));
+        }
+    }
+    out
+}
+
 fn build_skill_options(catalog: Option<&ChunithmCatalog>, filter: &str, current: &str) -> Vec<CatalogOption> {
     let Some(cat) = catalog else {
         return vec![CatalogOption::new("skill000000", "スキルなし")];
@@ -449,6 +477,10 @@ pub(super) struct PreferenceDialog {
     catalog_filter_input: Entity<InputState>,
     team_input: Entity<InputState>,
     player_name_input: Entity<InputState>,
+    player_level_input: Entity<InputState>,
+    player_rating_input: Entity<InputState>,
+    player_overpower_input: Entity<InputState>,
+    player_overpower_pct_input: Entity<InputState>,
     convert_select: LabelSelect,
     /// The update channel, which applies as soon as it is picked.
     channel_select: LabelSelect,
@@ -459,10 +491,12 @@ pub(super) struct PreferenceDialog {
     stage_select: CatalogSelect,
     frame_select: CatalogSelect,
     nameplate_select: CatalogSelect,
+    field_wall_select: CatalogSelect,
     trophy1_select: CatalogSelect,
     trophy2_select: CatalogSelect,
     chara_select: CatalogSelect,
     skill_select: CatalogSelect,
+    avatar_selects: [CatalogSelect; 7],
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -510,6 +544,22 @@ impl PreferenceDialog {
         let catalog_filter_input = text_input("", window, cx);
         let team_input = text_input(&settings.umiguri.player_team, window, cx);
         let player_name_input = text_input(&settings.umiguri.player_name, window, cx);
+        let player_level_input = text_input(&settings.umiguri.player_level.to_string(), window, cx);
+        let player_rating_input = text_input(
+            &format!("{:.2}", f64::from(settings.umiguri.player_rating_x100) / 100.0),
+            window,
+            cx,
+        );
+        let player_overpower_input = text_input(
+            &format!("{:.2}", f64::from(settings.umiguri.player_overpower_x100) / 100.0),
+            window,
+            cx,
+        );
+        let player_overpower_pct_input = text_input(
+            &format!("{:.2}", f64::from(settings.umiguri.player_overpower_pct_x100) / 100.0),
+            window,
+            cx,
+        );
         let mut subscriptions = vec![
             cx.subscribe_in(&keymap_input, window, |_, _, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -640,6 +690,19 @@ impl PreferenceDialog {
             window,
             cx,
         );
+        let field_wall_select = make_catalog_select(
+            build_image_options(
+                cat_ref.map_or(&[], |c| c.field_walls.as_slice()),
+                "",
+                &settings.umiguri.field_wall_id,
+                false,
+            ),
+            &settings.umiguri.field_wall_id,
+            |s, id| s.field_wall_id = id,
+            &mut subscriptions,
+            window,
+            cx,
+        );
         let trophy1_select = make_catalog_select(
             build_trophy_options(cat_ref, "", &settings.umiguri.trophy_primary_id),
             &settings.umiguri.trophy_primary_id,
@@ -675,6 +738,26 @@ impl PreferenceDialog {
             window,
             cx,
         );
+        let avatar_setters: [fn(&mut UmiguriSettings, String); 7] = [
+            |s, id| s.avatar_wear_id = id,
+            |s, id| s.avatar_head_id = id,
+            |s, id| s.avatar_face_id = id,
+            |s, id| s.avatar_skin_id = id,
+            |s, id| s.avatar_item_id = id,
+            |s, id| s.avatar_front_id = id,
+            |s, id| s.avatar_back_id = id,
+        ];
+        let avatar_cur = settings.umiguri.avatar_accessory_ids();
+        let avatar_selects: [CatalogSelect; 7] = std::array::from_fn(|cat_idx| {
+            make_catalog_select(
+                build_avatar_options(cat_ref, cat_idx, "", avatar_cur[cat_idx]),
+                avatar_cur[cat_idx],
+                avatar_setters[cat_idx],
+                &mut subscriptions,
+                window,
+                cx,
+            )
+        });
 
         // Closing the dialog any other way than OK or Cancel (its close button) still puts the
         // previewed volumes back.
@@ -703,6 +786,10 @@ impl PreferenceDialog {
             catalog_filter_input,
             team_input,
             player_name_input,
+            player_level_input,
+            player_rating_input,
+            player_overpower_input,
+            player_overpower_pct_input,
             convert_select,
             channel_select,
             choice_selects,
@@ -710,10 +797,12 @@ impl PreferenceDialog {
             stage_select,
             frame_select,
             nameplate_select,
+            field_wall_select,
             trophy1_select,
             trophy2_select,
             chara_select,
             skill_select,
+            avatar_selects,
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         }
@@ -746,6 +835,12 @@ impl PreferenceDialog {
             cx,
         );
         update_select(
+            &self.field_wall_select,
+            build_image_options(cat.map_or(&[], |c| c.field_walls.as_slice()), &filter, &u.field_wall_id, false),
+            &u.field_wall_id,
+            cx,
+        );
+        update_select(
             &self.trophy1_select,
             build_trophy_options(cat, &filter, &u.trophy_primary_id),
             &u.trophy_primary_id,
@@ -767,6 +862,15 @@ impl PreferenceDialog {
             resolved_skill_id,
             cx,
         );
+        let avatar_cur = u.avatar_accessory_ids();
+        for (cat_idx, sel) in self.avatar_selects.iter().enumerate() {
+            update_select(
+                sel,
+                build_avatar_options(cat, cat_idx, &filter, avatar_cur[cat_idx]),
+                avatar_cur[cat_idx],
+                cx,
+            );
+        }
         cx.notify();
     }
 
@@ -846,6 +950,31 @@ impl PreferenceDialog {
             let pname = self.player_name_input.read(cx).value().trim().to_owned();
             if !pname.is_empty() {
                 self.draft.umiguri.player_name = pname;
+            }
+            if let Ok(level) = self.player_level_input.read(cx).value().trim().parse::<u16>() {
+                self.draft.umiguri.player_level = level.clamp(1, 999);
+            }
+            if let Ok(rating) = self.player_rating_input.read(cx).value().trim().parse::<f64>()
+                && rating.is_finite()
+            {
+                self.draft.umiguri.player_rating_x100 = (rating * 100.0).round().clamp(0.0, 2500.0) as u16;
+            }
+            if let Ok(op) = self.player_overpower_input.read(cx).value().trim().parse::<f64>()
+                && op.is_finite()
+            {
+                self.draft.umiguri.player_overpower_x100 = (op * 100.0).round().clamp(0.0, 99_999_999.0) as u32;
+            }
+            if let Ok(pct) = self
+                .player_overpower_pct_input
+                .read(cx)
+                .value()
+                .trim()
+                .trim_end_matches('%')
+                .trim()
+                .parse::<f64>()
+                && pct.is_finite()
+            {
+                self.draft.umiguri.player_overpower_pct_x100 = (pct * 100.0).round().clamp(0.0, 10_000.0) as u16;
             }
             let settings = self.draft.clone();
             self.shell
@@ -1217,10 +1346,78 @@ impl PreferenceDialog {
                 .child(Self::catalog_row("umi-scene-stage", "Stage:", &self.stage_select, cx))
                 .child(Self::catalog_row("umi-scene-frame", "HUD Art Version:", &self.frame_select, cx))
                 .child(Self::catalog_row("umi-scene-plate", "Nameplate:", &self.nameplate_select, cx))
+                .child(Self::catalog_row("umi-scene-wall", "Field Wall Art:", &self.field_wall_select, cx))
                 .child(Self::catalog_row("umi-scene-trophy1", "Trophy (Primary):", &self.trophy1_select, cx))
                 .child(Self::catalog_row("umi-scene-trophy2", "Trophy (Secondary):", &self.trophy2_select, cx))
                 .child(Self::catalog_row("umi-scene-chara", "Character:", &self.chara_select, cx))
                 .child(Self::catalog_row("umi-scene-skill", "Skill:", &self.skill_select, cx))
+                .child(Self::catalog_row("umi-av-wear", "Avatar Wear:", &self.avatar_selects[0], cx))
+                .child(Self::catalog_row("umi-av-head", "Avatar Head:", &self.avatar_selects[1], cx))
+                .child(Self::catalog_row("umi-av-face", "Avatar Face:", &self.avatar_selects[2], cx))
+                .child(Self::catalog_row("umi-av-skin", "Avatar Skin:", &self.avatar_selects[3], cx))
+                .child(Self::catalog_row("umi-av-item", "Avatar Item:", &self.avatar_selects[4], cx))
+                .child(Self::catalog_row("umi-av-front", "Avatar Front:", &self.avatar_selects[5], cx))
+                .child(Self::catalog_row("umi-av-back", "Avatar Back:", &self.avatar_selects[6], cx))
+                .child(Self::step_row(
+                    "umi-scene-gauge",
+                    "Gauge Rule Set:",
+                    match u.gauge_set_id {
+                        31 => "Easy (2-Block Clear)".to_owned(),
+                        34 => "Hard (4-Block / 12 Max)".to_owned(),
+                        _ => "Normal (3-Block / 10 Max)".to_owned(),
+                    },
+                    |s| {
+                        s.gauge_set_id = match s.gauge_set_id {
+                            34 => 32,
+                            32 => 31,
+                            _ => 34,
+                        };
+                    },
+                    |s| {
+                        s.gauge_set_id = match s.gauge_set_id {
+                            31 => 32,
+                            32 => 34,
+                            _ => 31,
+                        };
+                    },
+                    cx,
+                ))
+                .child(Self::step_row(
+                    "umi-scene-res-page",
+                    "Result Screen Page:",
+                    match u.result_page {
+                        1 => "Page 2: Note Detail & Skill".to_owned(),
+                        2 => "Page 3: Map & Bonus (Result_02)".to_owned(),
+                        _ => "Page 1: Score & Rank".to_owned(),
+                    },
+                    |s| s.result_page = (s.result_page + 2) % 3,
+                    |s| s.result_page = (s.result_page + 1) % 3,
+                    cx,
+                ))
+                .child(Self::switch_row(
+                    "umi-scene-extap-off",
+                    u.extap_effect_off,
+                    "ExTAP Effect OFF",
+                    Some("Use no-effect ExTAP models (ntt_extap_noeff) and disable ExTAP background bursts."),
+                    |this| this.draft.umiguri.extap_effect_off = !this.draft.umiguri.extap_effect_off,
+                    cx,
+                ))
+                .child(Self::switch_row(
+                    "umi-scene-small-cnt",
+                    u.small_field_counter,
+                    "Compact Playfield Counters",
+                    Some("Use small on-field combo/score/border counters (chu_count_*_s.afb)."),
+                    |this| this.draft.umiguri.small_field_counter = !this.draft.umiguri.small_field_counter,
+                    cx,
+                ))
+                .child(Self::switch_row(
+                    "umi-scene-bga",
+                    u.bga_movie_enabled,
+                    "BGA Movie Backdrop",
+                    Some("Play matching CHUNITHM USM BGA movies (A000/movie/*.enc) behind the highway."),
+                    |this| this.draft.umiguri.bga_movie_enabled = !this.draft.umiguri.bga_movie_enabled,
+                    cx,
+                ))
                 .child(Self::switch_row(
                     "umi-scene-skip-entry",
                     u.skip_entry_anim,
@@ -1259,21 +1456,25 @@ impl PreferenceDialog {
                     None,
                     div().w(px(NAME_WIDTH)).child(Input::new(&self.player_name_input)),
                 ))
-                .child(Self::step_row(
-                    "umi-scene-lv",
+                .child(setting_row(
                     "Player Level:",
-                    format!("Lv. {}", u.player_level),
-                    |s| s.player_level = s.player_level.saturating_sub(1).max(1),
-                    |s| s.player_level = (s.player_level + 1).min(999),
-                    cx,
+                    None,
+                    div().w(px(96.0)).child(Input::new(&self.player_level_input)),
                 ))
-                .child(Self::step_row(
-                    "umi-scene-rat",
+                .child(setting_row(
                     "Player Rating:",
-                    format!("{:.2}", f64::from(u.player_rating_x100) / 100.0),
-                    |s| s.player_rating_x100 = s.player_rating_x100.saturating_sub(5),
-                    |s| s.player_rating_x100 = (s.player_rating_x100 + 5).min(2500),
-                    cx,
+                    None,
+                    div().w(px(96.0)).child(Input::new(&self.player_rating_input)),
+                ))
+                .child(setting_row(
+                    "Over Power:",
+                    Some("Value and completion percentage shown on the result screen."),
+                    crate::chrome::row()
+                        .gap_2()
+                        .child(div().w(px(120.0)).child(Input::new(&self.player_overpower_input)))
+                        .child(div().type_meta().child("("))
+                        .child(div().w(px(84.0)).child(Input::new(&self.player_overpower_pct_input)))
+                        .child(div().type_meta().child("% )")),
                 ))
         });
 
@@ -1404,6 +1605,40 @@ impl PreferenceDialog {
                 |s| s.vol_flick = s.vol_flick.saturating_sub(1),
                 |s| s.vol_flick = (s.vol_flick + 1).min(10),
                 cx,
+            ))
+            .child(volume(
+                "umi-vol-skill",
+                "Skill SE:",
+                u.vol_skill,
+                |s| s.vol_skill = s.vol_skill.saturating_sub(1),
+                |s| s.vol_skill = (s.vol_skill + 1).min(10),
+                cx,
+            ))
+            .child(setting_row(
+                "Tap SE Type:",
+                Some("CHUNITHM Options_Tap_Inst instrument selector (A..J)."),
+                crate::chrome::row()
+                    .w(px(VALUE_WIDTH))
+                    .justify_between()
+                    .child(Self::icon_button(("umi-tap-se-kind", 0usize), IconName::Minus).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            let next = (this.draft.umiguri.tap_se_kind + 9) % 10;
+                            this.draft.umiguri.tap_se_kind = next;
+                            let vol_tap = this.draft.umiguri.vol_tap;
+                            this.shell.update(cx, |shell, _| shell.preview_chunithm_tap_se(next, vol_tap)).ok();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(div().type_body().child(u.tap_se_label()))
+                    .child(Self::icon_button(("umi-tap-se-kind", 1usize), IconName::Plus).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            let next = (this.draft.umiguri.tap_se_kind + 1) % 10;
+                            this.draft.umiguri.tap_se_kind = next;
+                            let vol_tap = this.draft.umiguri.vol_tap;
+                            this.shell.update(cx, |shell, _| shell.preview_chunithm_tap_se(next, vol_tap)).ok();
+                            cx.notify();
+                        }),
+                    )),
             ));
 
         crate::chrome::column()

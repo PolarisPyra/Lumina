@@ -136,6 +136,8 @@ byte_enum! {
         AxisY = 4,
         /// AIR-CRUSH Z axis.
         AxisZ = 5,
+        /// AIR-CRUSH camera-facing trace (`Trace` in CHUNITHM `.c2s`).
+        Trace = 6,
     }
 }
 

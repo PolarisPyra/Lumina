@@ -17,10 +17,12 @@ pub struct UvcKey {
     pub step: bool,
 }
 
-/// UV offset animation bound to a material / texture name.
+/// UV offset animation bound to a `(texture_name, slot_name, material_name)` triplet.
 #[derive(Debug, Clone)]
 pub struct UvcUvTrack {
     pub target_name: String,
+    pub texture_name: String,
+    pub slot_name: String,
     pub u_keys: Vec<UvcKey>,
     pub v_keys: Vec<UvcKey>,
 }
@@ -126,9 +128,15 @@ impl UvcAnim {
             // Collect all non-0xaa payload blocks after the string table.
             let blocks = collect_blocks(data, align_up(p, 0x80));
 
-            // Classify keyframe blocks by exact record stride (`12B` = unquantized f32, `8B` = quantized i16).
+            // Classify keyframe blocks by exact record stride:
+            // `12B` = unquantized f32 Hermite (`ct == 0`),
+            // `8B`  = quantized i16 Hermite (`ct == 1`),
+            // `4B`  = dense per-frame f32 samples (`ct == 2`, e.g. `chu_mark_number_countup_v10.uvc`),
+            // `2B`  = dense per-frame quantized i16 samples (`ct == 3`, e.g. `ntt_dmg.uvc` spark flipbook).
             let mut f32_keys: Vec<UvcKey> = Vec::new();
             let mut q16_keys: Vec<UvcKey> = Vec::new();
+            let mut dense_f32_keys: Vec<f32> = Vec::new();
+            let mut dense_i16_keys: Vec<f32> = Vec::new();
             let mut track_blk: Option<(usize, usize, usize)> = None; // (off, count, stride)
 
             for (bi, &(st, blen)) in blocks.iter().enumerate() {
@@ -146,6 +154,10 @@ impl UvcAnim {
                     f32_keys = decode_f32_keys(data, st + 4, cnt);
                 } else if payload == cnt * 8 && q16_keys.is_empty() {
                     q16_keys = decode_q16_keys(data, st + 4, cnt);
+                } else if payload == cnt * 4 && dense_f32_keys.is_empty() {
+                    dense_f32_keys = decode_dense_f32(data, st + 4, cnt);
+                } else if payload == cnt * 2 && dense_i16_keys.is_empty() {
+                    dense_i16_keys = decode_dense_i16(data, st + 4, cnt);
                 }
             }
 
@@ -159,7 +171,15 @@ impl UvcAnim {
                         let ct = read_u32(data, toff + c * 12);
                         let start_idx = read_u32(data, toff + c * 12 + 4) as usize;
                         let key_count = read_u32(data, toff + c * 12 + 8) as usize;
-                        slice_keys(ct, start_idx, key_count, &f32_keys, &q16_keys)
+                        slice_keys(
+                            ct,
+                            start_idx,
+                            key_count,
+                            &f32_keys,
+                            &q16_keys,
+                            &dense_f32_keys,
+                            &dense_i16_keys,
+                        )
                     });
 
                     // 40-byte tail at `+132`: packed default quat at `+136/+140`, trans at `+148..+160`, scale at `+160..+172`.
@@ -195,13 +215,10 @@ impl UvcAnim {
                 }
             } else if let Some((st, cnt, 68)) = track_blk {
                 // UV offset animation tracks (`68B` stride: 4 channels * 12B + 20B tail).
-                let mut targets = Vec::new();
-                for s in &strings {
-                    if s != "UV0" && s != "Others" && !targets.contains(s) {
-                        targets.push(s.clone());
-                    }
-                }
+                // Each track owns a 3-string triplet in the string table:
+                // `(texture_name, slot_name ("UV0"/"UV1"/"Others"), material_name)`.
                 let track_count = cnt.max(uv_count).min(cnt);
+                let has_triplets = strings.len() >= track_count * 3;
                 for ti in 0..track_count {
                     let toff = st + 4 + ti * 68;
                     let u_ct = read_u32(data, toff);
@@ -211,15 +228,45 @@ impl UvcAnim {
                     let v_start = read_u32(data, toff + 16) as usize;
                     let v_cnt = read_u32(data, toff + 20) as usize;
 
-                    let target_name = targets
-                        .get(ti)
-                        .cloned()
-                        .or_else(|| targets.first().cloned())
-                        .unwrap_or_default();
+                    let (texture_name, slot_name, target_name) = if has_triplets {
+                        (
+                            strings[ti * 3].clone(),
+                            strings[ti * 3 + 1].clone(),
+                            strings[ti * 3 + 2].clone(),
+                        )
+                    } else {
+                        (
+                            String::new(),
+                            "UV0".to_string(),
+                            strings
+                                .get(ti)
+                                .cloned()
+                                .or_else(|| strings.first().cloned())
+                                .unwrap_or_default(),
+                        )
+                    };
                     uv_tracks.push(UvcUvTrack {
                         target_name,
-                        u_keys: slice_keys(u_ct, u_start, u_cnt, &f32_keys, &q16_keys),
-                        v_keys: slice_keys(v_ct, v_start, v_cnt, &f32_keys, &q16_keys),
+                        texture_name,
+                        slot_name,
+                        u_keys: slice_keys(
+                            u_ct,
+                            u_start,
+                            u_cnt,
+                            &f32_keys,
+                            &q16_keys,
+                            &dense_f32_keys,
+                            &dense_i16_keys,
+                        ),
+                        v_keys: slice_keys(
+                            v_ct,
+                            v_start,
+                            v_cnt,
+                            &f32_keys,
+                            &q16_keys,
+                            &dense_f32_keys,
+                            &dense_i16_keys,
+                        ),
                     });
                 }
             } else if trans_count > 0 {
@@ -239,21 +286,34 @@ impl UvcAnim {
     }
 
     /// Evaluates UV scrolling offset `(du, dv)` for `material_name` or `texture_name` at `time_sec`.
+    ///
+    /// Official SEGA `uva`/Stevia animation clock is 60 frames/sec (`chusanApp.exe:0x0138bfcd`
+    /// `60.0f / live_fps` using `0x019e82bc`, with `uva::SceneProperty` storing only `_frameNumber`).
     #[must_use]
     pub fn sample_uv_offset(&self, material_name: &str, texture_name: &str, time_sec: f32) -> [f32; 2] {
         if self.uv_tracks.is_empty() {
             return [0.0, 0.0];
         }
-        let frame = (time_sec * 30.0).rem_euclid(self.frame_count);
-        let track = self
-            .uv_tracks
-            .iter()
-            .find(|t| t.target_name == material_name || t.target_name == texture_name)
+        let frame = (time_sec * 60.0).rem_euclid(self.frame_count);
+        let find_prefer_uv0 = |pred: &dyn Fn(&UvcUvTrack) -> bool| -> Option<&UvcUvTrack> {
+            self.uv_tracks
+                .iter()
+                .find(|t| pred(t) && t.slot_name == "UV0")
+                .or_else(|| self.uv_tracks.iter().find(|t| pred(t)))
+        };
+        let track = (!material_name.is_empty())
+            .then(|| find_prefer_uv0(&|t| t.target_name == material_name))
+            .flatten()
+            .or_else(|| {
+                (!texture_name.is_empty())
+                    .then(|| find_prefer_uv0(&|t| t.texture_name == texture_name || t.target_name == texture_name))
+                    .flatten()
+            })
             .or_else(|| {
                 if texture_name.starts_with("ntt_airupadd_") || texture_name.starts_with("ntt_airdwadd_") {
-                    self.uv_tracks.iter().find(|t| t.target_name.starts_with("ntt_airupadd_"))
+                    find_prefer_uv0(&|t| t.texture_name.starts_with("ntt_airupadd_"))
                 } else if texture_name.starts_with("ntt_airup_") || texture_name.starts_with("ntt_airdw_") {
-                    self.uv_tracks.iter().find(|t| t.target_name.starts_with("ntt_airup_"))
+                    find_prefer_uv0(&|t| t.texture_name.starts_with("ntt_airup_"))
                 } else {
                     None
                 }
@@ -264,13 +324,28 @@ impl UvcAnim {
         [eval_curve(&t.u_keys, frame, 0.0), eval_curve(&t.v_keys, frame, 0.0)]
     }
 
-    /// Evaluates transform overrides for `node_name` at `time_sec`.
+    /// Evaluates looping transform overrides for `node_name` at `time_sec` (60 fps clock).
     /// Returns `None` if `node_name` has no track in this clip.
     #[must_use]
     pub fn sample_node_trs(&self, node_name: &str, time_sec: f32) -> Option<UvcNodeSample> {
+        let frame = (time_sec * 60.0).rem_euclid(self.frame_count);
+        self.sample_node_trs_at_frame(node_name, frame)
+    }
+
+    /// Evaluates non-looping (one-shot) transform overrides for `node_name` at `time_sec` (60 fps),
+    /// clamping `frame` to `[0.0, frame_count - 1.0]`.
+    #[must_use]
+    pub fn sample_node_trs_clamped(&self, node_name: &str, time_sec: f32) -> Option<UvcNodeSample> {
+        let max_frame = (self.frame_count - 1.0).max(0.0);
+        let frame = (time_sec * 60.0).clamp(0.0, max_frame);
+        self.sample_node_trs_at_frame(node_name, frame)
+    }
+
+    /// Evaluates transform overrides for `node_name` at an exact 60 fps `frame` index.
+    #[must_use]
+    pub fn sample_node_trs_at_frame(&self, node_name: &str, frame: f32) -> Option<UvcNodeSample> {
         let &idx = self.node_lookup.get(node_name)?;
         let trk = &self.transform_tracks[idx];
-        let frame = (time_sec * 30.0).rem_euclid(self.frame_count);
 
         // A node that has a track takes its whole pose from the clip: channels without keys
         // hold the track's default value (e.g. `b_closs_02` in `st_00012_obj` sits higher and
@@ -383,15 +458,84 @@ fn decode_q16_keys(data: &[u8], start: usize, count: usize) -> Vec<UvcKey> {
     out
 }
 
+fn decode_dense_f32(data: &[u8], start: usize, count: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let o = start + i * 4;
+        if o + 4 > data.len() {
+            break;
+        }
+        out.push(finite_or(read_f32(data, o), 0.0));
+    }
+    out
+}
+
+fn decode_dense_i16(data: &[u8], start: usize, count: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let o = start + i * 2;
+        if o + 2 > data.len() {
+            break;
+        }
+        let raw = i16::from_le_bytes([data[o], data[o + 1]]);
+        out.push(f32::from(raw) / 32767.0);
+    }
+    out
+}
+
 fn slice_keys(
     ct: u32,
     start_idx: usize,
     key_count: usize,
     f32_keys: &[UvcKey],
     q16_keys: &[UvcKey],
+    dense_f32_keys: &[f32],
+    dense_i16_keys: &[f32],
 ) -> Vec<UvcKey> {
     if key_count == 0 {
         return Vec::new();
+    }
+    if ct == 2 {
+        let end = start_idx.saturating_add(key_count).min(dense_f32_keys.len());
+        if start_idx >= end {
+            return Vec::new();
+        }
+        let slice = &dense_f32_keys[start_idx..end];
+        let mut out = Vec::with_capacity(slice.len());
+        for (i, &value) in slice.iter().enumerate() {
+            let slope = if slice.len() <= 1 {
+                0.0
+            } else if i == 0 {
+                slice[1] - value
+            } else if i + 1 == slice.len() {
+                value - slice[i - 1]
+            } else {
+                0.5 * (slice[i + 1] - slice[i - 1])
+            };
+            out.push(UvcKey {
+                frame: i as f32,
+                value,
+                slope,
+                step: false,
+            });
+        }
+        return out;
+    }
+    if ct == 3 {
+        let end = start_idx.saturating_add(key_count).min(dense_i16_keys.len());
+        if start_idx >= end {
+            return Vec::new();
+        }
+        return dense_i16_keys[start_idx..end]
+            .iter()
+            .enumerate()
+            .map(|(i, &value)| UvcKey {
+                frame: i as f32,
+                value,
+                slope: 0.0,
+                step: true,
+            })
+            .collect();
     }
     let src = if ct == 0 { f32_keys } else { q16_keys };
     let end = start_idx.saturating_add(key_count);

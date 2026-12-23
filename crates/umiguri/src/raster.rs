@@ -11,11 +11,18 @@
 #![expect(clippy::many_single_char_names, reason = "standard 3D vertex math")]
 
 use std::fmt;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
-use gpui::{MeshBlend, MeshData, MeshDraw, MeshMip, MeshShade, MeshTexture, MeshVertex, MeshWrap, ShapedLine};
+use gpui::{
+    MeshBlend, MeshCommand, MeshData, MeshDraw, MeshMip, MeshShade, MeshTexture, MeshVertex,
+    MeshWrap, ShapedLine, SvoBoneGpu, SvoCameraGpu, SvoDraw, SvoLightsGpu,
+};
 
 use crate::dds::{Texture, WrapMode};
+
+/// One vertex for a dual-textured stencil-masked 2D polygon: `(pos_px, uv0, uv1, rgba)`.
+pub type DualMaskedVertex = ([f32; 2], [f32; 2], [f32; 2], [f32; 4]);
 
 /// Reusable 3D ribbon segment for Air-Crush trace miter computation.
 #[derive(Debug, Clone, Copy)]
@@ -122,6 +129,8 @@ pub enum StageLightingModel {
     Constant,
     Lambert,
     Phong,
+    HalfLambert,
+    TwoSided,
 }
 
 /// Material parameters for 3D `.svo` vertex lighting.
@@ -199,6 +208,28 @@ impl StageLights {
         (fog.min_alpha + (fog.max_alpha - fog.min_alpha) * curve).clamp(0.0, 1.0)
     }
 
+    /// Computes pre-summed ambient RGB for `light_group` (hoistable outside per-vertex loops).
+    #[must_use]
+    pub fn ambient_for_group(&self, light_group: u32, additive: bool) -> [f32; 3] {
+        if additive {
+            return [0.0, 0.0, 0.0];
+        }
+        if self.ambient_lights.is_empty() {
+            return self.ambient;
+        }
+        let mut r = 0.0_f32;
+        let mut g = 0.0_f32;
+        let mut b = 0.0_f32;
+        for &(c, mask) in &self.ambient_lights {
+            if (mask & light_group) != 0 {
+                r += c[0];
+                g += c[1];
+                b += c[2];
+            }
+        }
+        [r, g, b]
+    }
+
     #[must_use]
     pub fn shade_vertex(
         &self,
@@ -209,6 +240,23 @@ impl StageLights {
         mat: &StageMaterial,
         light_group: u32,
     ) -> [f32; 4] {
+        let amb = self.ambient_for_group(light_group, mat.additive);
+        self.shade_vertex_unit_normal(world_pos, normalize(world_normal), eye_pos, base_color, mat, light_group, amb)
+    }
+
+    /// Fast per-vertex lighting given an already-normalized `world_normal` and pre-summed `ambient_rgb`.
+    #[inline]
+    #[must_use]
+    pub fn shade_vertex_unit_normal(
+        &self,
+        world_pos: [f32; 3],
+        n: [f32; 3],
+        eye_pos: [f32; 3],
+        base_color: [f32; 4],
+        mat: &StageMaterial,
+        light_group: u32,
+        ambient_rgb: [f32; 3],
+    ) -> [f32; 4] {
         let a = (base_color[3] * mat.diffuse[3]).clamp(0.0, 2.0);
         if mat.model == StageLightingModel::Constant {
             return [
@@ -218,25 +266,17 @@ impl StageLights {
                 a,
             ];
         }
-        let n = normalize(world_normal);
-        let v = normalize([eye_pos[0] - world_pos[0], eye_pos[1] - world_pos[1], eye_pos[2] - world_pos[2]]);
-        let mut r = 0.0_f32;
-        let mut g = 0.0_f32;
-        let mut b = 0.0_f32;
+        let is_phong = mat.model == StageLightingModel::Phong;
+        let has_rim = !self.rim.is_empty();
+        let v = if is_phong || has_rim {
+            normalize([eye_pos[0] - world_pos[0], eye_pos[1] - world_pos[1], eye_pos[2] - world_pos[2]])
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        let mut r = ambient_rgb[0];
+        let mut g = ambient_rgb[1];
+        let mut b = ambient_rgb[2];
         if !mat.additive {
-            if self.ambient_lights.is_empty() {
-                r = self.ambient[0];
-                g = self.ambient[1];
-                b = self.ambient[2];
-            } else {
-                for &(c, mask) in &self.ambient_lights {
-                    if (mask & light_group) != 0 {
-                        r += c[0];
-                        g += c[1];
-                        b += c[2];
-                    }
-                }
-            }
             for hemi in &self.hemisphere {
                 if (hemi.mask & light_group) == 0 {
                     continue;
@@ -255,11 +295,21 @@ impl StageLights {
             if (light.mask & light_group) == 0 {
                 continue;
             }
-            let ndotl = dot(n, light.dir_to_light).max(0.0);
+            let raw_ndl = dot(n, light.dir_to_light);
+            let ndotl = match mat.model {
+                StageLightingModel::HalfLambert => {
+                    let hl = raw_ndl * 0.5 + 0.5;
+                    hl * hl
+                }
+                StageLightingModel::TwoSided => {
+                    if raw_ndl < 0.0 { -raw_ndl * 0.25 } else { raw_ndl * 0.75 }
+                }
+                _ => raw_ndl.max(0.0),
+            };
             r += light.color[0] * ndotl;
             g += light.color[1] * ndotl;
             b += light.color[2] * ndotl;
-            if mat.model == StageLightingModel::Phong && ndotl > 0.0 {
+            if is_phong && ndotl > 0.0 {
                 let h = normalize([
                     light.dir_to_light[0] + v[0],
                     light.dir_to_light[1] + v[1],
@@ -278,10 +328,11 @@ impl StageLights {
             let lx = light.pos[0] - world_pos[0];
             let ly = light.pos[1] - world_pos[1];
             let lz = light.pos[2] - world_pos[2];
-            let dist = (lx * lx + ly * ly + lz * lz).sqrt();
-            if dist >= light.end_radius {
+            let dist_sq = lx * lx + ly * ly + lz * lz;
+            if dist_sq >= light.end_radius * light.end_radius {
                 continue;
             }
+            let dist = dist_sq.sqrt();
             let atten = if dist <= light.start_radius {
                 1.0
             } else {
@@ -293,7 +344,7 @@ impl StageLights {
             r += light.color[0] * ndotl;
             g += light.color[1] * ndotl;
             b += light.color[2] * ndotl;
-            if mat.model == StageLightingModel::Phong && ndotl > 0.0 {
+            if is_phong && ndotl > 0.0 {
                 let h = normalize([ldir[0] + v[0], ldir[1] + v[1], ldir[2] + v[2]]);
                 let spec = dot(n, h).max(0.0).powf(mat.shininess.max(2.0)) * atten;
                 sr += light.color[0] * spec * mat.specular[0];
@@ -301,7 +352,7 @@ impl StageLights {
                 sb += light.color[2] * spec * mat.specular[2];
             }
         }
-        if !self.rim.is_empty() {
+        if has_rim {
             let ndotv = dot(n, v).abs().clamp(0.0, 1.0);
             for rim in &self.rim {
                 if (rim.mask & light_group) == 0 {
@@ -405,6 +456,16 @@ impl GpuTexture {
             mesh: Arc::new(MeshTexture::new(width, height, Box::new(loader))),
             predecode: None,
         }
+    }
+
+    #[must_use]
+    pub fn mesh_texture(&self) -> Arc<MeshTexture> {
+        Arc::clone(&self.mesh)
+    }
+
+    #[must_use]
+    pub const fn mips(&self) -> u32 {
+        self.mips
     }
 
     pub fn predecode(&self) {
@@ -526,25 +587,88 @@ impl ClipVert {
     }
 }
 
-/// Appends `seg` to `dst`.
+/// Appends `seg` to `dst`, preserving interleaved `Tri` and `Svo` command order.
 fn append_mesh(dst: &mut MeshData, seg: &MeshData) {
-    let offset = dst.vertices.len() as u32;
+    let v_off = dst.vertices.len() as u32;
+    let cam_off = dst.svo_cameras.len() as u32;
+    let light_off = dst.svo_lights.len() as u32;
+    let bone_off = dst.svo_bones.len() as u32;
+
     dst.vertices.extend_from_slice(&seg.vertices);
-    for d in &seg.draws {
-        let mut d = d.clone();
-        d.first += offset;
-        push_draw(dst, d);
+    dst.svo_cameras.extend_from_slice(&seg.svo_cameras);
+    dst.svo_lights.extend_from_slice(&seg.svo_lights);
+    dst.svo_bones.extend_from_slice(&seg.svo_bones);
+
+    if seg.commands.is_empty() {
+        for d in &seg.draws {
+            let mut d = d.clone();
+            d.first += v_off;
+            push_draw(dst, d);
+        }
+        for s in &seg.svo_draws {
+            let mut s = s.clone();
+            s.camera_idx += cam_off;
+            s.lights_idx += light_off;
+            if s.bone_count > 0 {
+                s.bone_offset += bone_off;
+            }
+            let idx = dst.svo_draws.len() as u32;
+            dst.svo_draws.push(s);
+            dst.commands.push(MeshCommand::Svo(idx));
+        }
+        return;
+    }
+
+    for &cmd in &seg.commands {
+        match cmd {
+            MeshCommand::Tri(i) => {
+                if let Some(d) = seg.draws.get(i as usize) {
+                    let mut d = d.clone();
+                    d.first += v_off;
+                    push_draw(dst, d);
+                }
+            }
+            MeshCommand::Svo(i) => {
+                if let Some(s) = seg.svo_draws.get(i as usize) {
+                    let mut s = s.clone();
+                    s.camera_idx += cam_off;
+                    s.lights_idx += light_off;
+                    if s.bone_count > 0 {
+                        s.bone_offset += bone_off;
+                    }
+                    let idx = dst.svo_draws.len() as u32;
+                    dst.svo_draws.push(s);
+                    dst.commands.push(MeshCommand::Svo(idx));
+                }
+            }
+        }
     }
 }
 
 fn push_draw(dst: &mut MeshData, d: MeshDraw) {
-    if let Some(last) = dst.draws.last_mut()
-        && last.merges_with(&d)
+    let can_merge = match dst.commands.last() {
+        Some(&MeshCommand::Tri(idx)) => dst.draws.get(idx as usize).is_some_and(|last| last.merges_with(&d)),
+        None => dst.draws.last().is_some_and(|last| last.merges_with(&d)),
+        Some(MeshCommand::Svo(_)) => false,
+    };
+    if can_merge
+        && let Some(last) = dst.draws.last_mut()
     {
         last.count += d.count;
-    } else {
-        dst.draws.push(d);
+        return;
     }
+    let idx = dst.draws.len() as u32;
+    dst.draws.push(d);
+    dst.commands.push(MeshCommand::Tri(idx));
+}
+
+/// Reusable scratch buffers for [`crate::acroarts::player`] SVO rendering (zero per-note allocations).
+#[derive(Debug, Default)]
+pub(crate) struct SvoScratch {
+    pub resolved: Vec<Option<([[f32; 4]; 4], bool)>>,
+    pub world_mats: Vec<[[f32; 4]; 4]>,
+    pub visible_flags: Vec<bool>,
+    pub bone_gpu: Vec<SvoBoneGpu>,
 }
 
 /// UMIGURI view recorder + 3D view-projection matrices. The pixel grid is `width × height`; the
@@ -557,12 +681,18 @@ pub struct Framebuffer {
     view_height: u32,
     /// Combined `Projection * View * Model(translate(0,0,-6))` matrix (row-major).
     mvp: [[f32; 4]; 4],
+    /// View matrix (row-major) for view-space sphere env mapping on GPU SVO draws.
+    view_mat: [[f32; 4]; 4],
+    /// World-space camera eye position for GPU SVO lighting/fresnel/fog.
+    eye_pos: [f32; 3],
     /// Whether the active playfield camera is CHUNITHM's `nf_gamecamera` (`* 16.0`) rather than UMIGURI's 45° camera.
     chunithm_camera: bool,
     /// Mesh of the frame being recorded (or of the segment being captured).
     mesh: MeshData,
     /// Ordered mesh layers emitted for the current frame (retained static layers + dynamic chunks).
     layers: Vec<Arc<MeshData>>,
+    /// Recycled dynamic layer buffers (already-faulted RAM pages) to eliminate per-frame mmap/munmap.
+    dyn_pool: VecDeque<MeshData>,
     /// The frame mesh, parked while a static segment records into `mesh`.
     outer: Option<MeshData>,
     /// Cached static sky segment (retained as `Arc<MeshData>` so GPUI caches its GPU vertex buffer).
@@ -580,6 +710,12 @@ pub struct Framebuffer {
     srd_hud_mesh: Arc<MeshData>,
     srd_hud_slots: Vec<crate::surfride::SurfRideTextSlot>,
     srd_hud_key: u64,
+    srd_hud_static_mesh: Arc<MeshData>,
+    srd_hud_static_slots: Vec<crate::surfride::SurfRideTextSlot>,
+    srd_hud_static_key: u64,
+    srd_hud_live_mesh: Arc<MeshData>,
+    srd_hud_live_slots: Vec<crate::surfride::SurfRideTextSlot>,
+    srd_hud_live_key: u64,
     /// Vertex and draw counts of the last finished frame, to presize the next one.
     last_len: (usize, usize),
     /// Reusable scratch buffer for sorted ground note caps `(layer, width, sub_order, lane, w_f, pg, sprite_id)`.
@@ -591,7 +727,10 @@ pub struct Framebuffer {
     /// Reusable scratch buffers for Air-Crush trace ribbon miter computation.
     pub(crate) trace_segs_scratch: Vec<TraceSeg>,
     pub(crate) trace_bevels_scratch: Vec<([f32; 3], [f32; 3], [f32; 3])>,
+    pub(crate) svo_scratch: SvoScratch,
     clip_scratch: Vec<ClipVert>,
+    clip_outcodes: Vec<u8>,
+    clip_mesh_verts: Vec<MeshVertex>,
     /// Optional decoded custom song jacket image (falls back to `dummy_jacket` when `None`).
     pub(crate) custom_jacket: Option<GpuTexture>,
     /// Content/mtime fingerprint for `custom_jacket` (`0` when `None`).
@@ -611,9 +750,17 @@ impl Framebuffer {
             height: h,
             view_height: h,
             mvp: [[0.0; 4]; 4],
+            view_mat: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            eye_pos: [0.0, 0.0, 0.0],
             chunithm_camera: false,
             mesh: MeshData::default(),
             layers: Vec::with_capacity(8),
+            dyn_pool: VecDeque::with_capacity(8),
             outer: None,
             sky: Arc::new(MeshData::default()),
             field: Arc::new(MeshData::default()),
@@ -626,13 +773,22 @@ impl Framebuffer {
             srd_hud_mesh: Arc::new(MeshData::default()),
             srd_hud_slots: Vec::new(),
             srd_hud_key: 0,
+            srd_hud_static_mesh: Arc::new(MeshData::default()),
+            srd_hud_static_slots: Vec::new(),
+            srd_hud_static_key: 0,
+            srd_hud_live_mesh: Arc::new(MeshData::default()),
+            srd_hud_live_slots: Vec::new(),
+            srd_hud_live_key: 0,
             last_len: (0, 0),
             caps_scratch: Vec::with_capacity(128),
             visible_scratch: Vec::with_capacity(128),
             sort_scratch: Vec::with_capacity(64),
             trace_segs_scratch: Vec::with_capacity(32),
             trace_bevels_scratch: Vec::with_capacity(16),
+            svo_scratch: SvoScratch::default(),
             clip_scratch: Vec::with_capacity(256),
+            clip_outcodes: Vec::with_capacity(256),
+            clip_mesh_verts: Vec::with_capacity(256),
             custom_jacket: None,
             jacket_key: 0,
             track_number: 1,
@@ -650,6 +806,8 @@ impl Framebuffer {
             self.hud_static_key = 0;
             self.hud_cache_key = 0;
             self.srd_hud_key = 0;
+            self.srd_hud_static_key = 0;
+            self.srd_hud_live_key = 0;
         }
     }
 
@@ -661,39 +819,81 @@ impl Framebuffer {
             self.hud_static_key = 0;
             self.hud_cache_key = 0;
             self.srd_hud_key = 0;
+            self.srd_hud_static_key = 0;
+            self.srd_hud_live_key = 0;
         }
     }
 
     /// Starts recording a new frame.
+    /// Returns dynamic mesh buffers from a completed frame back to this recorder's pool so their
+    /// backing allocations can be reused on the next frame without `mmap`/`munmap` page-fault churn.
+    pub fn recycle_layers(&mut self, layers: Vec<Arc<MeshData>>) {
+        for layer in layers {
+            if layer.cacheable || self.dyn_pool.len() >= 8 {
+                continue;
+            }
+            if let Ok(mut data) = Arc::try_unwrap(layer) {
+                data.clear();
+                self.dyn_pool.push_back(data);
+            }
+        }
+    }
+
+    fn take_pooled_mesh(&mut self, fallback_v: usize, fallback_d: usize) -> MeshData {
+        if let Some(mut pooled) = self.dyn_pool.pop_front() {
+            pooled.clear();
+            pooled.cacheable = false;
+            pooled
+        } else {
+            MeshData {
+                vertices: Vec::with_capacity(fallback_v),
+                draws: Vec::with_capacity(fallback_d),
+                commands: Vec::with_capacity(fallback_d),
+                svo_cameras: Vec::new(),
+                svo_lights: Vec::new(),
+                svo_bones: Vec::new(),
+                svo_draws: Vec::new(),
+                cacheable: false,
+            }
+        }
+    }
+
     pub fn begin_frame(&mut self) {
         let (v, d) = self.last_len;
-        self.mesh = MeshData { vertices: Vec::with_capacity(v), draws: Vec::with_capacity(d) };
+        self.mesh = self.take_pooled_mesh(v, d);
         self.layers.clear();
         self.outer = None;
         self.height = self.view_height;
     }
 
     fn flush_dynamic_layer(&mut self) {
-        if !self.mesh.draws.is_empty() {
-            let chunk = std::mem::take(&mut self.mesh);
+        if self.mesh.has_draws() {
+            let next = self.take_pooled_mesh(0, 0);
+            let chunk = std::mem::replace(&mut self.mesh, next);
             self.layers.push(Arc::new(chunk));
         }
     }
 
     /// Finishes the frame and returns its ordered mesh layers, preserving `Arc` identity on
-    /// cached static layers (`sky`, `field`, `srd_hud_mesh`) for zero-copy GPU vertex reuse.
+    /// cached static layers (`sky`, `field`, `srd_hud_mesh`, `srd_hud_static_mesh`) for zero-copy GPU vertex reuse.
     pub fn finish_layers(&mut self) -> Vec<Arc<MeshData>> {
         self.flush_dynamic_layer();
+        let is_cached = |m: &&Arc<MeshData>| {
+            Arc::ptr_eq(m, &self.sky)
+                || Arc::ptr_eq(m, &self.field)
+                || Arc::ptr_eq(m, &self.srd_hud_mesh)
+                || Arc::ptr_eq(m, &self.srd_hud_static_mesh)
+        };
         let dyn_v: usize = self
             .layers
             .iter()
-            .filter(|m| !Arc::ptr_eq(m, &self.sky) && !Arc::ptr_eq(m, &self.field) && !Arc::ptr_eq(m, &self.srd_hud_mesh))
+            .filter(|m| !is_cached(m))
             .map(|m| m.vertices.len())
             .sum();
         let dyn_d: usize = self
             .layers
             .iter()
-            .filter(|m| !Arc::ptr_eq(m, &self.sky) && !Arc::ptr_eq(m, &self.field) && !Arc::ptr_eq(m, &self.srd_hud_mesh))
+            .filter(|m| !is_cached(m))
             .map(|m| m.draws.len())
             .sum();
         self.last_len = (dyn_v, dyn_d);
@@ -708,9 +908,17 @@ impl Framebuffer {
         }
         let total_v: usize = layers.iter().map(|m| m.vertices.len()).sum();
         let total_d: usize = layers.iter().map(|m| m.draws.len()).sum();
+        let total_c: usize = layers.iter().map(|m| m.commands.len().max(m.draws.len())).sum();
+        let total_s: usize = layers.iter().map(|m| m.svo_draws.len()).sum();
         let mut merged = MeshData {
             vertices: Vec::with_capacity(total_v),
             draws: Vec::with_capacity(total_d),
+            commands: Vec::with_capacity(total_c),
+            svo_cameras: Vec::new(),
+            svo_lights: Vec::new(),
+            svo_bones: Vec::new(),
+            svo_draws: Vec::with_capacity(total_s),
+            cacheable: false,
         };
         for layer in &layers {
             append_mesh(&mut merged, layer);
@@ -736,13 +944,16 @@ impl Framebuffer {
             self.hud_static_key = 0;
             self.hud_cache_key = 0;
             self.srd_hud_key = 0;
+            self.srd_hud_static_key = 0;
+            self.srd_hud_live_key = 0;
             self.update_camera();
         }
     }
 
     /// Records `paint` into a separate mesh (with `height` limited to `height`) and returns it.
     fn record_segment(&mut self, height: u32, paint: impl FnOnce(&mut Self)) -> MeshData {
-        let outer = std::mem::take(&mut self.mesh);
+        let pooled = self.take_pooled_mesh(512, 64);
+        let outer = std::mem::replace(&mut self.mesh, pooled);
         let orig_h = self.height;
         self.height = height;
         paint(self);
@@ -784,19 +995,69 @@ impl Framebuffer {
         let hud_h = self.height;
         if self.srd_hud_key != key || self.hud_height != hud_h {
             let mut slots = Vec::new();
-            let recorded = self.record_segment(hud_h, |fb| {
+            let mut recorded = self.record_segment(hud_h, |fb| {
                 slots = paint(fb);
             });
+            recorded.cacheable = true;
             self.srd_hud_mesh = Arc::new(recorded);
             self.srd_hud_slots = slots;
             self.srd_hud_key = key;
             self.hud_height = hud_h;
         }
-        if !self.srd_hud_mesh.draws.is_empty() {
+        if self.srd_hud_mesh.has_draws() {
             self.flush_dynamic_layer();
             self.layers.push(Arc::clone(&self.srd_hud_mesh));
         }
         self.srd_hud_slots.clone()
+    }
+
+    /// Caches event-driven SurfRide HUD layers (`cacheable = true`) separately from live per-frame
+    /// animated layers (`L_Playing_Avatar`, rating/trophy shimmer, stock pop, clear flash).
+    pub(crate) fn render_and_composite_surfride_hud_split(
+        &mut self,
+        static_key: u64,
+        live_key: u64,
+        paint_static: impl FnOnce(&mut Self) -> Vec<crate::surfride::SurfRideTextSlot>,
+        paint_live: impl FnOnce(&mut Self) -> Vec<crate::surfride::SurfRideTextSlot>,
+    ) -> Vec<crate::surfride::SurfRideTextSlot> {
+        let hud_h = self.height;
+        if self.srd_hud_static_key != static_key || self.hud_height != hud_h {
+            let mut slots = Vec::new();
+            let mut recorded = self.record_segment(hud_h, |fb| {
+                slots = paint_static(fb);
+            });
+            recorded.cacheable = true;
+            self.srd_hud_static_mesh = Arc::new(recorded);
+            self.srd_hud_static_slots = slots;
+            self.srd_hud_static_key = static_key;
+        }
+        if self.srd_hud_live_key != live_key || self.hud_height != hud_h {
+            let mut slots = Vec::new();
+            let recorded = self.record_segment(hud_h, |fb| {
+                slots = paint_live(fb);
+            });
+            // Live animated HUD updates every frame: keep in dynamic VB (`cacheable = false`).
+            self.srd_hud_live_mesh = Arc::new(recorded);
+            self.srd_hud_live_slots = slots;
+            self.srd_hud_live_key = live_key;
+        }
+        self.hud_height = hud_h;
+        if self.srd_hud_static_mesh.has_draws() {
+            self.flush_dynamic_layer();
+            self.layers.push(Arc::clone(&self.srd_hud_static_mesh));
+        }
+        if self.srd_hud_live_mesh.has_draws() {
+            self.flush_dynamic_layer();
+            self.layers.push(Arc::clone(&self.srd_hud_live_mesh));
+        }
+        if self.srd_hud_live_slots.is_empty() {
+            self.srd_hud_static_slots.clone()
+        } else {
+            let mut merged = Vec::with_capacity(self.srd_hud_static_slots.len() + self.srd_hud_live_slots.len());
+            merged.extend_from_slice(&self.srd_hud_static_slots);
+            merged.extend_from_slice(&self.srd_hud_live_slots);
+            merged
+        }
     }
 
     /// Returns `true` if the static sky + field cache already matches `key`.
@@ -807,7 +1068,9 @@ impl Framebuffer {
 
     /// Moves everything recorded so far this frame (the sky) into the static sky cache.
     pub(crate) fn capture_static_sky(&mut self) {
-        self.sky = Arc::new(std::mem::take(&mut self.mesh));
+        let mut sky = std::mem::take(&mut self.mesh);
+        sky.cacheable = true;
+        self.sky = Arc::new(sky);
     }
 
     /// Starts recording the static field layer.
@@ -818,14 +1081,16 @@ impl Framebuffer {
     /// Ends the static field layer started by [`Self::clear_transparent`] and caches it under `key`.
     pub(crate) fn capture_static_field(&mut self, key: u64) {
         let outer = self.outer.take().unwrap_or_default();
-        self.field = Arc::new(std::mem::replace(&mut self.mesh, outer));
+        let mut field = std::mem::replace(&mut self.mesh, outer);
+        field.cacheable = true;
+        self.field = Arc::new(field);
         self.static_base_key = key;
     }
 
     /// Emits the cached static sky layer without copying vertices.
     #[inline]
     pub(crate) fn blit_static_sky(&mut self) {
-        if !self.sky.draws.is_empty() {
+        if self.sky.has_draws() {
             self.flush_dynamic_layer();
             self.layers.push(Arc::clone(&self.sky));
         }
@@ -834,7 +1099,7 @@ impl Framebuffer {
     /// Emits the cached static field layer without copying vertices.
     #[inline]
     pub(crate) fn blit_static_field(&mut self) {
-        if !self.field.draws.is_empty() {
+        if self.field.has_draws() {
             self.flush_dynamic_layer();
             self.layers.push(Arc::clone(&self.field));
         }
@@ -848,6 +1113,12 @@ impl Framebuffer {
             self.static_base_key = 0;
         }
         self.update_camera();
+    }
+
+    /// Returns whether the active playfield camera is CHUNITHM's `nf_gamecamera`.
+    #[must_use]
+    pub const fn is_chunithm_playfield_mode(&self) -> bool {
+        self.chunithm_camera
     }
 
     /// Returns `(eye, target)` for the currently active playfield camera (for 3D VFX billboards/lighting).
@@ -912,7 +1183,10 @@ impl Framebuffer {
             [0.0, 0.0, 0.0, 1.0],
         ];
 
-        self.mvp = mat4_mul(proj, mat4_mul(view, model));
+        let view_model = mat4_mul(view, model);
+        self.view_mat = view_model;
+        self.eye_pos = eye;
+        self.mvp = mat4_mul(proj, view_model);
     }
 
     /// Overrides the 3D view-projection matrix for an AcroArts 3D stage camera (`SglBasicCamera2`).
@@ -951,7 +1225,75 @@ impl Framebuffer {
             [-fwd[0], -fwd[1], -fwd[2], dot(fwd, eye)],
             [0.0, 0.0, 0.0, 1.0],
         ];
+        self.view_mat = view;
+        self.eye_pos = eye;
         self.mvp = mat4_mul(proj, view);
+    }
+
+    #[must_use]
+    pub fn current_svo_camera(&self) -> SvoCameraGpu {
+        SvoCameraGpu {
+            view_proj: self.mvp,
+            view_rows: [self.view_mat[0], self.view_mat[1], self.view_mat[2]],
+            eye_pos: [self.eye_pos[0], self.eye_pos[1], self.eye_pos[2], 1.0],
+        }
+    }
+
+    #[expect(clippy::float_cmp, reason = "exact deduplication of identical per-pass GPU camera uniforms")]
+    pub fn push_svo_camera(&mut self) -> u32 {
+        let cam = self.current_svo_camera();
+        if let Some(last) = self.mesh.svo_cameras.last()
+            && last.view_proj == cam.view_proj
+            && last.view_rows == cam.view_rows
+            && last.eye_pos == cam.eye_pos
+        {
+            return (self.mesh.svo_cameras.len() - 1) as u32;
+        }
+        let idx = self.mesh.svo_cameras.len() as u32;
+        self.mesh.svo_cameras.push(cam);
+        idx
+    }
+
+    #[expect(clippy::float_cmp, reason = "exact deduplication of identical per-pass GPU light uniforms")]
+    pub fn push_svo_lights(&mut self, lights: SvoLightsGpu) -> u32 {
+        if let Some(last) = self.mesh.svo_lights.last()
+            && last.ambient == lights.ambient
+            && last.hemi_dir == lights.hemi_dir
+            && last.hemi_sky == lights.hemi_sky
+            && last.hemi_ground == lights.hemi_ground
+            && last.parallel_dir == lights.parallel_dir
+            && last.parallel_color == lights.parallel_color
+            && last.point_pos_end == lights.point_pos_end
+            && last.point_color_invspan == lights.point_color_invspan
+            && last.rim_color_bias == lights.rim_color_bias
+            && last.rim_power_enable == lights.rim_power_enable
+            && last.fog_color == lights.fog_color
+            && last.fog_range == lights.fog_range
+            && last.fog_height == lights.fog_height
+            && last.counts == lights.counts
+            && last.parallel_masks == lights.parallel_masks
+            && last.point_masks == lights.point_masks
+        {
+            return (self.mesh.svo_lights.len() - 1) as u32;
+        }
+        let idx = self.mesh.svo_lights.len() as u32;
+        self.mesh.svo_lights.push(lights);
+        idx
+    }
+
+    pub fn push_svo_bones(&mut self, bones: &[SvoBoneGpu]) -> (u32, u32) {
+        if bones.is_empty() {
+            return (0, 0);
+        }
+        let offset = self.mesh.svo_bones.len() as u32;
+        self.mesh.svo_bones.extend_from_slice(bones);
+        (offset, bones.len() as u32)
+    }
+
+    pub fn push_svo_draw(&mut self, draw: SvoDraw) {
+        let idx = self.mesh.svo_draws.len() as u32;
+        self.mesh.svo_draws.push(draw);
+        self.mesh.commands.push(MeshCommand::Svo(idx));
     }
 
     /// Restores the default UMIGURI playfield 3D camera.
@@ -1230,6 +1572,79 @@ impl Framebuffer {
         let safe_crop_lod = if min_dim >= 32.0 { 2 } else { u32::from(min_dim >= 12.0) };
         let max_lod = if full_tex { tex.mips } else { tex.mips.min(safe_crop_lod) };
         self.push_quad(&q, Self::state(Some(tex), blend.mesh(), MeshShade::TexturedLinear, [MeshWrap::Clamp; 2], max_lod));
+    }
+
+    /// Draws a 2D or 3D-projected dual-textured quad (`tex0` base + `tex1` mask) on the GPU
+    /// without CPU crop baking.
+    #[expect(clippy::too_many_arguments, reason = "dual-textured quad with per-texture crops and colors")]
+    pub fn blit_2d_quad_dual_masked(
+        &mut self,
+        pts3: [[f32; 3]; 4],
+        is_3d: bool,
+        tex0: &GpuTexture,
+        uv0: [[f32; 2]; 4],
+        tex1: &GpuTexture,
+        uv1: [[f32; 2]; 4],
+        colors: [[f32; 4]; 4],
+        blend: BlendMode,
+        shade: MeshShade,
+    ) {
+        if colors.iter().all(|c| c[3] <= 0.001) {
+            return;
+        }
+        let q: [MeshVertex; 4] = std::array::from_fn(|i| {
+            let mut pos = self.px_clip(pts3[i][0], pts3[i][1]);
+            if is_3d {
+                let w = pts3[i][2].max(1e-4);
+                pos = [pos[0] * w, pos[1] * w, 0.0, w];
+            }
+            MeshVertex {
+                pos,
+                uv: [uv0[i][0], uv0[i][1], 0.0, 0.0],
+                color: colors[i].map(|c| c.clamp(0.0, 1.0)),
+                aa: [0.0; 4],
+                extra: [0.0, 0.0, uv1[i][0], uv1[i][1]],
+            }
+        });
+        let mut d = Self::state(Some(tex0), blend.mesh(), shade, [MeshWrap::Clamp; 2], 0);
+        d.texture1 = Some(Arc::clone(&tex1.mesh));
+        d.wrap1 = [MeshWrap::Clamp; 2];
+        d.max_lod1 = 0;
+        self.push_quad(&q, d);
+    }
+
+    /// Draws a clipped convex 2D dual-textured polygon (fan-triangulated) for stencil-masked
+    /// SurfRide `crop0` + `crop1` casts without CPU texture baking.
+    pub fn blit_2d_poly_dual_masked(
+        &mut self,
+        verts: &[DualMaskedVertex],
+        tex0: &GpuTexture,
+        tex1: &GpuTexture,
+        blend: BlendMode,
+        shade: MeshShade,
+    ) {
+        if verts.len() < 3 || verts.iter().all(|v| v.3[3] <= 0.001) {
+            return;
+        }
+        let to_mv = |v: DualMaskedVertex| MeshVertex {
+            pos: self.px_clip(v.0[0], v.0[1]),
+            uv: [v.1[0], v.1[1], 0.0, 0.0],
+            color: v.3.map(|c| c.clamp(0.0, 1.0)),
+            aa: [0.0; 4],
+            extra: [0.0, 0.0, v.2[0], v.2[1]],
+        };
+        let mut tris = Vec::with_capacity((verts.len() - 2) * 3);
+        let v0 = to_mv(verts[0]);
+        for i in 1..(verts.len() - 1) {
+            tris.push(v0);
+            tris.push(to_mv(verts[i]));
+            tris.push(to_mv(verts[i + 1]));
+        }
+        let mut d = Self::state(Some(tex0), blend.mesh(), shade, [MeshWrap::Clamp; 2], 0);
+        d.texture1 = Some(Arc::clone(&tex1.mesh));
+        d.wrap1 = [MeshWrap::Clamp; 2];
+        d.max_lod1 = 0;
+        self.push(&tris, d);
     }
 
     /// Draws an arbitrary 2D solid/vertex-colored quad `[p0, p1, p2, p3]` in pixel coordinates.
@@ -1582,12 +1997,28 @@ impl Framebuffer {
         }
         let aa = [fog_color[0], fog_color[1], fog_color[2], alpha_cutoff];
         let mut clip_buf = std::mem::take(&mut self.clip_scratch);
+        let mut outcodes = std::mem::take(&mut self.clip_outcodes);
+        let mut mesh_verts = std::mem::take(&mut self.clip_mesh_verts);
         clip_buf.clear();
         clip_buf.reserve(verts.len());
+        outcodes.clear();
+        outcodes.reserve(verts.len());
+        mesh_verts.clear();
+        mesh_verts.reserve(verts.len());
         for (i, &v) in verts.iter().enumerate() {
             let mut cv = self.to_clip(v);
             cv.fog = fog_factors.and_then(|fs| fs.get(i).copied()).unwrap_or(0.0);
             cv.aa = aa;
+            let [cx, cy, cz, cw] = cv.clip;
+            let oc = u8::from(cx < -cw)
+                | (u8::from(cx > cw) << 1)
+                | (u8::from(cy < -cw) << 2)
+                | (u8::from(cy > cw) << 3)
+                | (u8::from(cz < 0.0) << 4)
+                | (u8::from(cz > cw) << 5)
+                | (u8::from(cw < 1.0) << 6);
+            outcodes.push(oc);
+            mesh_verts.push(cv.mesh());
             clip_buf.push(cv);
         }
 
@@ -1627,6 +2058,12 @@ impl Framebuffer {
             let i1 = tri[1] as usize;
             let i2 = tri[2] as usize;
             if i0 >= vlen || i1 >= vlen || i2 >= vlen {
+                continue;
+            }
+            let oc0 = outcodes[i0];
+            let oc1 = outcodes[i1];
+            let oc2 = outcodes[i2];
+            if ((oc0 & oc1 & oc2) & 0x3F) != 0 {
                 continue;
             }
             let a = &verts[i0];
@@ -1677,9 +2114,17 @@ impl Framebuffer {
                 }
             }
 
-            emit_clipped_tri(&mut self.mesh.vertices, clip_buf[i0], clip_buf[i1], clip_buf[i2]);
+            if ((oc0 | oc1 | oc2) & 0x40) == 0 {
+                self.mesh.vertices.push(mesh_verts[i0]);
+                self.mesh.vertices.push(mesh_verts[i1]);
+                self.mesh.vertices.push(mesh_verts[i2]);
+            } else {
+                emit_clipped_tri(&mut self.mesh.vertices, clip_buf[i0], clip_buf[i1], clip_buf[i2]);
+            }
         }
         self.clip_scratch = clip_buf;
+        self.clip_outcodes = outcodes;
+        self.clip_mesh_verts = mesh_verts;
 
         let added = self.mesh.vertices.len() - start_vert;
         if added > 0 {
@@ -2042,6 +2487,9 @@ impl HudTextCache {
 #[derive(Debug)]
 pub struct RendererCache {
     pub fb: Option<Framebuffer>,
+    /// Previous frame's meshes (frame `N - 2`), guaranteed released by GPUI's `rendered_frame`
+    /// before frame `N` paints so `Arc::try_unwrap` recycles dynamic vertex buffers cleanly.
+    pub prev_meshes: Vec<Arc<MeshData>>,
     pub last_meshes: Vec<Arc<MeshData>>,
     /// Fingerprint of the last recorded scene so unchanged/idle frames reuse `last_meshes`.
     pub last_frame_key: u64,
@@ -2063,6 +2511,7 @@ impl Default for RendererCache {
     fn default() -> Self {
         Self {
             fb: None,
+            prev_meshes: Vec::new(),
             last_meshes: Vec::new(),
             last_frame_key: 0,
             custom_jacket: None,
@@ -2118,24 +2567,41 @@ pub type RasterTexMap = std::collections::HashMap<u64, Arc<(usize, usize, Vec<[u
 
 /// Pre-loads all textures referenced by `mesh` into `tex_map` so worker threads can rasterize in parallel.
 pub fn populate_raster_tex_map(mesh: &gpui::MeshData, tex_map: &mut RasterTexMap) {
+    let mut insert_tex = |tex: &Arc<MeshTexture>| {
+        let key = tex.id();
+        tex_map.entry(key).or_insert_with(|| {
+            let mips = tex.load();
+            if let Some(m) = mips.first()
+                && m.width > 0
+                && m.height > 0
+            {
+                let px: Vec<[u8; 4]> =
+                    m.rgba.as_chunks::<4>().0.iter().map(|c| [c[0], c[1], c[2], c[3]]).collect();
+                let expected = (m.width as usize).saturating_mul(m.height as usize);
+                if px.len() >= expected {
+                    return Arc::new((m.width as usize, m.height as usize, px));
+                }
+            }
+            Arc::new((1, 1, vec![[0, 0, 0, 0]]))
+        });
+    };
     for d in &mesh.draws {
         for tex in [d.texture.as_ref(), d.texture1.as_ref()].into_iter().flatten() {
-            let key = tex.id();
-            tex_map.entry(key).or_insert_with(|| {
-                let mips = tex.load();
-                if let Some(m) = mips.first()
-                    && m.width > 0
-                    && m.height > 0
-                {
-                    let px: Vec<[u8; 4]> =
-                        m.rgba.as_chunks::<4>().0.iter().map(|c| [c[0], c[1], c[2], c[3]]).collect();
-                    let expected = (m.width as usize).saturating_mul(m.height as usize);
-                    if px.len() >= expected {
-                        return Arc::new((m.width as usize, m.height as usize, px));
-                    }
-                }
-                Arc::new((1, 1, vec![[0, 0, 0, 0]]))
-            });
+            insert_tex(tex);
+        }
+    }
+    for s in &mesh.svo_draws {
+        for slot in [
+            &s.tex_base,
+            &s.tex_multi0,
+            &s.tex_env,
+            &s.tex_specular,
+            &s.tex_incand,
+            &s.tex_normal,
+        ] {
+            if let Some(tex) = slot.texture.as_ref() {
+                insert_tex(tex);
+            }
         }
     }
 }
@@ -2245,7 +2711,35 @@ pub fn rasterize_mesh_rgba_with_map(
     }
     zbuf.fill(0.0);
 
-    for d in &mesh.draws {
+    let use_commands = !mesh.commands.is_empty()
+        && mesh.commands.len() >= mesh.draws.len() + mesh.svo_draws.len();
+    let cmd_count = if use_commands {
+        mesh.commands.len()
+    } else {
+        mesh.draws.len() + mesh.svo_draws.len()
+    };
+
+    for ci in 0..cmd_count {
+        let cmd = if use_commands {
+            mesh.commands[ci]
+        } else if ci < mesh.draws.len() {
+            MeshCommand::Tri(ci as u32)
+        } else {
+            MeshCommand::Svo((ci - mesh.draws.len()) as u32)
+        };
+
+        let d = match cmd {
+            MeshCommand::Tri(idx) => {
+                let Some(d) = mesh.draws.get(idx as usize) else { continue };
+                d
+            }
+            MeshCommand::Svo(idx) => {
+                if let Some(sd) = mesh.svo_draws.get(idx as usize) {
+                    rasterize_svo_draw(mesh, sd, width, height, buf, zbuf, tex_map);
+                }
+                continue;
+            }
+        };
         let tex_ref = d.texture.as_ref().and_then(|tex| tex_map.get(&tex.id()));
         let tex1_ref = d.texture1.as_ref().and_then(|tex| tex_map.get(&tex.id()));
         let additive = d.blend.is_additive();
@@ -2255,7 +2749,11 @@ pub fn rasterize_mesh_rgba_with_map(
         let depth_write = d.blend.writes_depth();
         let linear = matches!(
             d.shade,
-            gpui::MeshShade::TexturedLinear | gpui::MeshShade::TexturedDualMultiply | gpui::MeshShade::FieldLine
+            gpui::MeshShade::TexturedLinear
+                | gpui::MeshShade::TexturedDualMultiply
+                | gpui::MeshShade::TexturedDualLumaMask
+                | gpui::MeshShade::TexturedDualTintLumaMask
+                | gpui::MeshShade::FieldLine
         );
         let end = (d.first + d.count) as usize;
         let mut vi = d.first as usize;
@@ -2370,10 +2868,19 @@ pub fn rasterize_mesh_rgba_with_map(
             continue;
         }
 
-        let is_dual_multiply = d.shade == gpui::MeshShade::TexturedDualMultiply;
+        let is_dual = matches!(
+            d.shade,
+            gpui::MeshShade::TexturedDualMultiply
+                | gpui::MeshShade::TexturedDualLumaMask
+                | gpui::MeshShade::TexturedDualTintLumaMask
+        );
         let is_textured = matches!(
             d.shade,
-            gpui::MeshShade::Textured | gpui::MeshShade::TexturedLinear | gpui::MeshShade::TexturedDualMultiply
+            gpui::MeshShade::Textured
+                | gpui::MeshShade::TexturedLinear
+                | gpui::MeshShade::TexturedDualMultiply
+                | gpui::MeshShade::TexturedDualLumaMask
+                | gpui::MeshShade::TexturedDualTintLumaMask
         );
         while vi + 2 < end {
             let v0 = &mesh.vertices[vi];
@@ -2411,7 +2918,7 @@ pub fn rasterize_mesh_rgba_with_map(
             let rz2 = (0.5 - 0.499 * (v2.pos[2] * iw2)).clamp(0.001, 0.999);
 
             let flat_aa = v0.aa;
-            let has_tex_clamp = is_textured && !is_dual_multiply && v0.extra[0] > 0.5;
+            let has_tex_clamp = is_textured && !is_dual && v0.extra[0] > 0.5;
             let alpha_cutoff = if !has_tex_clamp && flat_aa[3] > 0.0 { flat_aa[3] } else { 0.5 / 255.0 };
             let fog_enabled = !has_tex_clamp && (v0.uv[2] > 0.0 || v1.uv[2] > 0.0 || v2.uv[2] > 0.0);
 
@@ -2470,7 +2977,7 @@ pub fn rasterize_mesh_rgba_with_map(
                             let vg = (b0 * v0.color[1] + b1 * v1.color[1] + b2 * v2.color[1]).clamp(0.0, 2.5);
                             let vb = (b0 * v0.color[2] + b1 * v1.color[2] + b2 * v2.color[2]).clamp(0.0, 2.5);
                             let va = (b0 * v0.color[3] + b1 * v1.color[3] + b2 * v2.color[3]).clamp(0.0, 2.0);
-                            let (mut sr, mut sg, mut sb, alpha) = if is_dual_multiply
+                            let (mut sr, mut sg, mut sb, alpha) = if is_dual
                                 && let (Some(tex0), Some(tex1)) = (tex_ref, tex1_ref)
                             {
                                 let (tw0, th0, px0) = &**tex0;
@@ -2481,12 +2988,34 @@ pub fn rasterize_mesh_rgba_with_map(
                                 let v1_uv = b0 * v0.extra[3] + b1 * v1.extra[3] + b2 * v2.extra[3];
                                 let t0 = sample_tex(px0, *tw0, *th0, u0, v0_uv, d.wrap, true);
                                 let t1 = sample_tex(px1, *tw1, *th1, u1, v1_uv, d.wrap1, true);
-                                (
-                                    (t0[0] * (t1[0] / 255.0) * vr).min(255.0),
-                                    (t0[1] * (t1[1] / 255.0) * vg).min(255.0),
-                                    (t0[2] * (t1[2] / 255.0) * vb).min(255.0),
-                                    (t0[3] * t1[3] * va).min(1.0),
-                                )
+                                match d.shade {
+                                    gpui::MeshShade::TexturedDualLumaMask => {
+                                        let m_luma = (0.299 * t1[0] + 0.587 * t1[1] + 0.114 * t1[2]) / 255.0;
+                                        let ma = m_luma.min(t1[3]);
+                                        (
+                                            (t0[0] * vr).min(255.0),
+                                            (t0[1] * vg).min(255.0),
+                                            (t0[2] * vb).min(255.0),
+                                            (t0[3] * ma * va).min(1.0),
+                                        )
+                                    }
+                                    gpui::MeshShade::TexturedDualTintLumaMask => {
+                                        let m_luma = (0.299 * t1[0] + 0.587 * t1[1] + 0.114 * t1[2]) / 255.0;
+                                        let ma = m_luma.min(t1[3]);
+                                        (
+                                            (t0[0] * (t1[0] / 255.0) * vr).min(255.0),
+                                            (t0[1] * (t1[1] / 255.0) * vg).min(255.0),
+                                            (t0[2] * (t1[2] / 255.0) * vb).min(255.0),
+                                            (t0[3] * ma * va).min(1.0),
+                                        )
+                                    }
+                                    _ => (
+                                        (t0[0] * (t1[0] / 255.0) * vr).min(255.0),
+                                        (t0[1] * (t1[1] / 255.0) * vg).min(255.0),
+                                        (t0[2] * (t1[2] / 255.0) * vb).min(255.0),
+                                        (t0[3] * t1[3] * va).min(1.0),
+                                    ),
+                                }
                             } else if is_textured
                                 && let Some(tex) = tex_ref
                             {
@@ -2531,6 +3060,649 @@ pub fn rasterize_mesh_rgba_with_map(
                                     buf[o + 1] = 0;
                                     buf[o + 2] = 0;
                                 } else if multiply {
+                                    let mr = 1.0 - alpha + (sr / 255.0) * alpha;
+                                    let mg = 1.0 - alpha + (sg / 255.0) * alpha;
+                                    let mb = 1.0 - alpha + (sb / 255.0) * alpha;
+                                    buf[o] = (f32::from(buf[o]) * mr).clamp(0.0, 255.0) as u8;
+                                    buf[o + 1] = (f32::from(buf[o + 1]) * mg).clamp(0.0, 255.0) as u8;
+                                    buf[o + 2] = (f32::from(buf[o + 2]) * mb).clamp(0.0, 255.0) as u8;
+                                } else if additive {
+                                    buf[o] = (f32::from(buf[o]) + sr * alpha).min(255.0) as u8;
+                                    buf[o + 1] = (f32::from(buf[o + 1]) + sg * alpha).min(255.0) as u8;
+                                    buf[o + 2] = (f32::from(buf[o + 2]) + sb * alpha).min(255.0) as u8;
+                                } else if subtract {
+                                    buf[o] = (f32::from(buf[o]) - sr * alpha).max(0.0) as u8;
+                                    buf[o + 1] = (f32::from(buf[o + 1]) - sg * alpha).max(0.0) as u8;
+                                    buf[o + 2] = (f32::from(buf[o + 2]) - sb * alpha).max(0.0) as u8;
+                                } else {
+                                    let inv = 1.0 - alpha;
+                                    buf[o] = (f32::from(buf[o]) * inv + sr * alpha).clamp(0.0, 255.0) as u8;
+                                    buf[o + 1] = (f32::from(buf[o + 1]) * inv + sg * alpha).clamp(0.0, 255.0) as u8;
+                                    buf[o + 2] = (f32::from(buf[o + 2]) * inv + sb * alpha).clamp(0.0, 255.0) as u8;
+                                }
+                            }
+                        }
+                    } else if hit_row {
+                        break;
+                    }
+                    l0 += dl0_dx;
+                    l1 += dl1_dx;
+                }
+                row_l0 += dl0_dy;
+                row_l1 += dl1_dy;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SvoClipVert {
+    clip: [f32; 4],
+    world_pos: [f32; 3],
+    world_normal: [f32; 3],
+    uv0: [f32; 2],
+    uv1: [f32; 2],
+    color: [f32; 4],
+}
+
+impl SvoClipVert {
+    #[inline]
+    fn lerp(a: Self, b: Self, t: f32) -> Self {
+        let s = 1.0 - t;
+        Self {
+            clip: std::array::from_fn(|i| a.clip[i] * s + b.clip[i] * t),
+            world_pos: std::array::from_fn(|i| a.world_pos[i] * s + b.world_pos[i] * t),
+            world_normal: std::array::from_fn(|i| a.world_normal[i] * s + b.world_normal[i] * t),
+            uv0: [a.uv0[0] * s + b.uv0[0] * t, a.uv0[1] * s + b.uv0[1] * t],
+            uv1: [a.uv1[0] * s + b.uv1[0] * t, a.uv1[1] * s + b.uv1[1] * t],
+            color: std::array::from_fn(|i| a.color[i] * s + b.color[i] * t),
+        }
+    }
+}
+
+#[inline]
+fn svo_mul_row4(m: [[f32; 4]; 4], v: [f32; 4]) -> [f32; 4] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2] + m[0][3] * v[3],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2] + m[1][3] * v[3],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2] + m[2][3] * v[3],
+        m[3][0] * v[0] + m[3][1] * v[1] + m[3][2] * v[2] + m[3][3] * v[3],
+    ]
+}
+
+#[inline]
+fn svo_teagfx_alpha(factor: u8, dst_a: f32, src_a: f32) -> f32 {
+    match factor {
+        0 => 0.0,
+        2 => src_a,
+        3 => 1.0 - src_a,
+        4 => dst_a,
+        5 => 1.0 - dst_a,
+        _ => 1.0,
+    }
+}
+
+#[inline]
+fn svo_light_mask_matches(lmask: u32, nmask: u32) -> bool {
+    lmask == 0 || nmask == 0 || (lmask & nmask) != 0
+}
+
+#[expect(clippy::too_many_lines, reason = "software rasterizer parity path for GPU SvoDraw")]
+fn rasterize_svo_draw(
+    mesh: &gpui::MeshData,
+    draw: &SvoDraw,
+    width: u32,
+    height: u32,
+    buf: &mut [u8],
+    zbuf: &mut [f32],
+    tex_map: &RasterTexMap,
+) {
+    let Some(cam) = mesh.svo_cameras.get(draw.camera_idx as usize) else { return };
+    let lights = mesh
+        .svo_lights
+        .get(draw.lights_idx as usize)
+        .copied()
+        .unwrap_or_default();
+    let svo_verts = &draw.mesh.vertices;
+    let svo_indices = &draw.mesh.indices;
+    if svo_verts.is_empty() || svo_indices.len() < 3 {
+        return;
+    }
+
+    let flags = draw.flags;
+    let use_skin = draw.bone_count > 0 && (draw.bone_offset as usize) < mesh.svo_bones.len();
+    let bones = if use_skin {
+        let start = draw.bone_offset as usize;
+        let end = (start + draw.bone_count as usize).min(mesh.svo_bones.len());
+        &mesh.svo_bones[start..end]
+    } else {
+        &[]
+    };
+
+    let m = draw.model;
+    let m0 = [m[0][0], m[0][1], m[0][2]];
+    let m1 = [m[1][0], m[1][1], m[1][2]];
+    let m2 = [m[2][0], m[2][1], m[2][2]];
+    let c0 = cross(m1, m2);
+    let c1 = cross(m2, m0);
+    let c2 = cross(m0, m1);
+    let det = dot(m0, c0);
+    let det_sign = if det < 0.0 { -1.0_f32 } else { 1.0_f32 };
+
+    let mut xformed: Vec<SvoClipVert> = Vec::with_capacity(svo_verts.len());
+    for v in svo_verts {
+        let (mut lp, mut ln) = (v.pos, v.normal);
+        if !bones.is_empty() {
+            let mut sp = [0.0_f32; 3];
+            let mut sn = [0.0_f32; 3];
+            let mut wsum = 0.0_f32;
+            for k in 0..4 {
+                let w = v.blend_weights[k];
+                let bi = usize::from(v.blend_indices[k]);
+                if w > 1e-4 && bi < bones.len() {
+                    let b = bones[bi].rows;
+                    sp[0] += (b[0][0] * v.pos[0] + b[0][1] * v.pos[1] + b[0][2] * v.pos[2] + b[0][3]) * w;
+                    sp[1] += (b[1][0] * v.pos[0] + b[1][1] * v.pos[1] + b[1][2] * v.pos[2] + b[1][3]) * w;
+                    sp[2] += (b[2][0] * v.pos[0] + b[2][1] * v.pos[1] + b[2][2] * v.pos[2] + b[2][3]) * w;
+                    sn[0] += (b[0][0] * v.normal[0] + b[0][1] * v.normal[1] + b[0][2] * v.normal[2]) * w;
+                    sn[1] += (b[1][0] * v.normal[0] + b[1][1] * v.normal[1] + b[1][2] * v.normal[2]) * w;
+                    sn[2] += (b[2][0] * v.normal[0] + b[2][1] * v.normal[1] + b[2][2] * v.normal[2]) * w;
+                    wsum += w;
+                }
+            }
+            if wsum > 1e-4 {
+                let inv = wsum.recip();
+                lp = [sp[0] * inv, sp[1] * inv, sp[2] * inv];
+                ln = [sn[0] * inv, sn[1] * inv, sn[2] * inv];
+            }
+        }
+        let wp4 = svo_mul_row4(m, [lp[0], lp[1], lp[2], 1.0]);
+        let world_pos = [wp4[0], wp4[1], wp4[2]];
+        let wn_raw = [dot(c0, ln) * det_sign, dot(c1, ln) * det_sign, dot(c2, ln) * det_sign];
+        let wn_len = (wn_raw[0] * wn_raw[0] + wn_raw[1] * wn_raw[1] + wn_raw[2] * wn_raw[2]).sqrt();
+        let world_normal = if wn_len > 1e-6 {
+            [wn_raw[0] / wn_len, wn_raw[1] / wn_len, wn_raw[2] / wn_len]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let clip = svo_mul_row4(cam.view_proj, [world_pos[0], world_pos[1], world_pos[2], 1.0]);
+        let color = if (flags & gpui::svo_flags::USE_VERTEX_COLOR) != 0 {
+            v.color
+        } else if (flags & gpui::svo_flags::USE_VERTEX_ALPHA) != 0 {
+            [1.0, 1.0, 1.0, v.color[3]]
+        } else {
+            [1.0; 4]
+        };
+        xformed.push(SvoClipVert {
+            clip,
+            world_pos,
+            world_normal,
+            uv0: [
+                v.uv0[0] * draw.uv0_xform[0] + draw.uv0_xform[2],
+                v.uv0[1] * draw.uv0_xform[1] + draw.uv0_xform[3],
+            ],
+            uv1: [
+                v.uv1[0] * draw.uv1_xform[0] + draw.uv1_xform[2],
+                v.uv1[1] * draw.uv1_xform[1] + draw.uv1_xform[3],
+            ],
+            color,
+        });
+    }
+
+    let lookup_slot = |slot: &gpui::SvoTexSlot| {
+        slot.texture
+            .as_ref()
+            .and_then(|tex| tex_map.get(&tex.id()).map(|t| (t, slot.wrap)))
+    };
+    let tex_base = if (flags & gpui::svo_flags::HAS_TEX_BASE) != 0 { lookup_slot(&draw.tex_base) } else { None };
+    let tex_multi0 = if (flags & gpui::svo_flags::HAS_TEX_MULTI0) != 0 { lookup_slot(&draw.tex_multi0) } else { None };
+    let tex_env = if (flags & gpui::svo_flags::HAS_TEX_ENV) != 0 { lookup_slot(&draw.tex_env) } else { None };
+    let tex_spec = if (flags & gpui::svo_flags::HAS_TEX_SPECULAR) != 0 { lookup_slot(&draw.tex_specular) } else { None };
+    let tex_incand = if (flags & gpui::svo_flags::HAS_TEX_INCAND) != 0 { lookup_slot(&draw.tex_incand) } else { None };
+
+    let alpha_ref = draw.alpha_clip_fog[0];
+    let z_clip_min = draw.alpha_clip_fog[1];
+    let z_clip_max = draw.edge_alpha_sb[2];
+    let z_clip_enabled = draw.alpha_clip_fog[2] > 0.5;
+    let fog_enabled = draw.alpha_clip_fog[3] > 0.5;
+
+    let w = width as usize;
+    let h = height as usize;
+    let wf = width as f32;
+    let hf = height as f32;
+    let additive = draw.blend.is_additive();
+    let multiply = draw.blend.is_multiply();
+    let subtract = draw.blend.is_subtract();
+    let depth_test = draw.blend.uses_depth();
+    let depth_write = draw.blend.writes_depth();
+    let eye_pos = [cam.eye_pos[0], cam.eye_pos[1], cam.eye_pos[2]];
+
+    for tri in svo_indices.as_chunks::<3>().0 {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= xformed.len() || i1 >= xformed.len() || i2 >= xformed.len() {
+            continue;
+        }
+        let c0 = xformed[i0];
+        let c1 = xformed[i1];
+        let c2 = xformed[i2];
+        if z_clip_enabled {
+            let z0 = c0.world_pos[2];
+            let z1 = c1.world_pos[2];
+            let z2 = c2.world_pos[2];
+            if (z0 < z_clip_min && z1 < z_clip_min && z2 < z_clip_min)
+                || (z0 > z_clip_max && z1 > z_clip_max && z2 > z_clip_max)
+            {
+                continue;
+            }
+        }
+        if (c0.clip[0] < -c0.clip[3] && c1.clip[0] < -c1.clip[3] && c2.clip[0] < -c2.clip[3])
+            || (c0.clip[0] > c0.clip[3] && c1.clip[0] > c1.clip[3] && c2.clip[0] > c2.clip[3])
+            || (c0.clip[1] < -c0.clip[3] && c1.clip[1] < -c1.clip[3] && c2.clip[1] < -c2.clip[3])
+            || (c0.clip[1] > c0.clip[3] && c1.clip[1] > c1.clip[3] && c2.clip[1] > c2.clip[3])
+        {
+            continue;
+        }
+
+        // Near-plane clip against `w >= 1.0`.
+        let mut poly = [c0; 6];
+        let poly_len = if c0.clip[3] >= 1.0 && c1.clip[3] >= 1.0 && c2.clip[3] >= 1.0 {
+            poly[0] = c0;
+            poly[1] = c1;
+            poly[2] = c2;
+            3
+        } else {
+            let inp = [c0, c1, c2];
+            let mut n = 0usize;
+            for k in 0..3 {
+                let a = inp[k];
+                let b = inp[(k + 1) % 3];
+                let a_in = a.clip[3] >= 1.0;
+                let b_in = b.clip[3] >= 1.0;
+                if a_in {
+                    poly[n] = a;
+                    n += 1;
+                }
+                if a_in != b_in {
+                    let t = (1.0 - a.clip[3]) / (b.clip[3] - a.clip[3]);
+                    poly[n] = SvoClipVert::lerp(a, b, t);
+                    n += 1;
+                }
+            }
+            n
+        };
+        if poly_len < 3 {
+            continue;
+        }
+
+        for k in 1..(poly_len - 1) {
+            let v0 = poly[0];
+            let v1 = poly[k];
+            let v2 = poly[k + 1];
+            let iw0 = 1.0 / v0.clip[3];
+            let iw1 = 1.0 / v1.clip[3];
+            let iw2 = 1.0 / v2.clip[3];
+            let x0 = (v0.clip[0] * iw0 * 0.5 + 0.5) * wf;
+            let y0 = (1.0 - (v0.clip[1] * iw0 * 0.5 + 0.5)) * hf;
+            let x1 = (v1.clip[0] * iw1 * 0.5 + 0.5) * wf;
+            let y1 = (1.0 - (v1.clip[1] * iw1 * 0.5 + 0.5)) * hf;
+            let x2 = (v2.clip[0] * iw2 * 0.5 + 0.5) * wf;
+            let y2 = (1.0 - (v2.clip[1] * iw2 * 0.5 + 0.5)) * hf;
+
+            let denom = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+            if denom.abs() < 1e-6 {
+                continue;
+            }
+            match draw.cull {
+                gpui::SvoCullMode::Back if denom > 0.0 => continue,
+                gpui::SvoCullMode::Front if denom < 0.0 => continue,
+                _ => {}
+            }
+            let inv_denom = 1.0 / denom;
+            let min_x = x0.min(x1).min(x2).floor().max(0.0) as usize;
+            let max_x = (x0.max(x1).max(x2).ceil().max(0.0) as usize).min(w);
+            let min_y = y0.min(y1).min(y2).floor().max(0.0) as usize;
+            let max_y = (y0.max(y1).max(y2).ceil().max(0.0) as usize).min(h);
+            if min_x >= max_x || min_y >= max_y {
+                continue;
+            }
+
+            let rz0 = (0.5 - 0.499 * (v0.clip[2] * iw0)).clamp(0.001, 0.999);
+            let rz1 = (0.5 - 0.499 * (v1.clip[2] * iw1)).clamp(0.001, 0.999);
+            let rz2 = (0.5 - 0.499 * (v2.clip[2] * iw2)).clamp(0.001, 0.999);
+
+            let dl0_dx = -(y2 - y1) * inv_denom;
+            let dl0_dy = (x2 - x1) * inv_denom;
+            let dl1_dx = -(y0 - y2) * inv_denom;
+            let dl1_dy = (x0 - x2) * inv_denom;
+            let start_px = min_x as f32 + 0.5;
+            let start_py = min_y as f32 + 0.5;
+            let mut row_l0 = ((x2 - x1) * (start_py - y1) - (y2 - y1) * (start_px - x1)) * inv_denom;
+            let mut row_l1 = ((x0 - x2) * (start_py - y2) - (y0 - y2) * (start_px - x2)) * inv_denom;
+
+            for py in min_y..max_y {
+                let mut l0 = row_l0;
+                let mut l1 = row_l1;
+                let row_z_off = py * w;
+                let mut hit_row = false;
+                for pxx in min_x..max_x {
+                    let l2 = 1.0 - l0 - l1;
+                    if l0 >= -1e-6 && l1 >= -1e-6 && l2 >= -1e-6 {
+                        hit_row = true;
+                        let z_idx = row_z_off + pxx;
+                        let rz = l0 * rz0 + l1 * rz1 + l2 * rz2;
+                        if !depth_test || rz >= zbuf[z_idx] {
+                            let p0 = l0 * iw0;
+                            let p1 = l1 * iw1;
+                            let p2 = l2 * iw2;
+                            let w_sum = p0 + p1 + p2;
+                            let (b0, b1, b2) = if w_sum > 1e-8 {
+                                let inv_ws = 1.0 / w_sum;
+                                (p0 * inv_ws, p1 * inv_ws, p2 * inv_ws)
+                            } else {
+                                (l0, l1, l2)
+                            };
+                            let wp = [
+                                b0 * v0.world_pos[0] + b1 * v1.world_pos[0] + b2 * v2.world_pos[0],
+                                b0 * v0.world_pos[1] + b1 * v1.world_pos[1] + b2 * v2.world_pos[1],
+                                b0 * v0.world_pos[2] + b1 * v1.world_pos[2] + b2 * v2.world_pos[2],
+                            ];
+                            if z_clip_enabled && (wp[2] < z_clip_min || wp[2] > z_clip_max) {
+                                l0 += dl0_dx;
+                                l1 += dl1_dx;
+                                continue;
+                            }
+                            let u0 = b0 * v0.uv0[0] + b1 * v1.uv0[0] + b2 * v2.uv0[0];
+                            let v0_uv = b0 * v0.uv0[1] + b1 * v1.uv0[1] + b2 * v2.uv0[1];
+                            let mut base = if let Some((tex, wrap)) = tex_base {
+                                let s = sample_tex(&tex.2, tex.0, tex.1, u0, v0_uv, wrap, true);
+                                [s[0] / 255.0, s[1] / 255.0, s[2] / 255.0, s[3]]
+                            } else {
+                                [1.0; 4]
+                            };
+                            if let Some((tex1, wrap1)) = tex_multi0 {
+                                let u1 = b0 * v0.uv1[0] + b1 * v1.uv1[0] + b2 * v2.uv1[0];
+                                let v1_uv = b0 * v0.uv1[1] + b1 * v1.uv1[1] + b2 * v2.uv1[1];
+                                let s1 = sample_tex(&tex1.2, tex1.0, tex1.1, u1, v1_uv, wrap1, true);
+                                let src = [s1[0] / 255.0, s1[1] / 255.0, s1[2] / 255.0, s1[3]];
+                                match draw.layer_blend_fn {
+                                    1 => {
+                                        let sa = svo_teagfx_alpha(draw.layer_blend_src, base[3], src[3]);
+                                        let da = svo_teagfx_alpha(draw.layer_blend_dst, base[3], src[3]);
+                                        for c in 0..3 {
+                                            base[c] = (base[c] * da - src[c] * sa).max(0.0);
+                                        }
+                                    }
+                                    2 => {
+                                        for c in 0..4 {
+                                            base[c] *= src[c];
+                                        }
+                                    }
+                                    _ => {
+                                        let sa = svo_teagfx_alpha(draw.layer_blend_src, base[3], src[3]);
+                                        let da = svo_teagfx_alpha(draw.layer_blend_dst, base[3], src[3]);
+                                        for c in 0..3 {
+                                            base[c] = src[c] * sa + base[c] * da;
+                                        }
+                                    }
+                                }
+                            }
+                            let vc = [
+                                b0 * v0.color[0] + b1 * v1.color[0] + b2 * v2.color[0],
+                                b0 * v0.color[1] + b1 * v1.color[1] + b2 * v2.color[1],
+                                b0 * v0.color[2] + b1 * v1.color[2] + b2 * v2.color[2],
+                                b0 * v0.color[3] + b1 * v1.color[3] + b2 * v2.color[3],
+                            ];
+                            let mut out_a = (base[3] * vc[3] * draw.diffuse_color[3]).clamp(0.0, 2.0);
+                            if alpha_ref >= 0.0 && out_a < alpha_ref {
+                                l0 += dl0_dx;
+                                l1 += dl1_dx;
+                                continue;
+                            }
+                            let n = normalize([
+                                b0 * v0.world_normal[0] + b1 * v1.world_normal[0] + b2 * v2.world_normal[0],
+                                b0 * v0.world_normal[1] + b1 * v1.world_normal[1] + b2 * v2.world_normal[1],
+                                b0 * v0.world_normal[2] + b1 * v1.world_normal[2] + b2 * v2.world_normal[2],
+                            ]);
+                            let view_v = normalize([eye_pos[0] - wp[0], eye_pos[1] - wp[1], eye_pos[2] - wp[2]]);
+                            let ndv = dot(n, view_v).clamp(0.0, 1.0);
+                            let fn_val = if (flags & gpui::svo_flags::USE_FRESNEL) != 0 {
+                                ((1.0 - ndv).powf(draw.fresnel[2].max(0.01)) * draw.fresnel[0] + draw.fresnel[1]).clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            };
+                            let albedo = [
+                                base[0] * vc[0] * draw.diffuse_color[0],
+                                base[1] * vc[1] * draw.diffuse_color[1],
+                                base[2] * vc[2] * draw.diffuse_color[2],
+                            ];
+                            let spec_type = (flags >> gpui::svo_flags::SPEC_MAP_TYPE_SHIFT) & 3;
+                            let mut spec_mask_rgb = [
+                                draw.specular_shininess[0],
+                                draw.specular_shininess[1],
+                                draw.specular_shininess[2],
+                            ];
+                            let mut shin = draw.specular_shininess[3].max(1.0);
+                            let mut env_mask = 0.299 * spec_mask_rgb[0] + 0.587 * spec_mask_rgb[1] + 0.114 * spec_mask_rgb[2];
+                            if let Some((stex, swrap)) = tex_spec {
+                                let s = sample_tex(&stex.2, stex.0, stex.1, u0, v0_uv, swrap, true);
+                                let sr = [s[0] / 255.0, s[1] / 255.0, s[2] / 255.0];
+                                let sa = s[3];
+                                spec_mask_rgb = [
+                                    sr[0] * draw.specular_shininess[0],
+                                    sr[1] * draw.specular_shininess[1],
+                                    sr[2] * draw.specular_shininess[2],
+                                ];
+                                env_mask = 0.299 * spec_mask_rgb[0] + 0.587 * spec_mask_rgb[1] + 0.114 * spec_mask_rgb[2];
+                                match spec_type {
+                                    1 => shin = (sa * 256.0).max(1.0),
+                                    2 => env_mask = sa,
+                                    3 => {
+                                        spec_mask_rgb = [
+                                            sr[0] * (1.0 + (draw.specular_shininess[0] - 1.0) * sa),
+                                            sr[1] * (1.0 + (draw.specular_shininess[1] - 1.0) * sa),
+                                            sr[2] * (1.0 + (draw.specular_shininess[2] - 1.0) * sa),
+                                        ];
+                                        env_mask = 0.299 * spec_mask_rgb[0] + 0.587 * spec_mask_rgb[1] + 0.114 * spec_mask_rgb[2];
+                                    }
+                                    _ => {}
+                                }
+                            } else if env_mask <= 1e-4 {
+                                env_mask = 1.0;
+                            }
+                            let mut rgb = if draw.lighting_model == 0 {
+                                albedo
+                            } else {
+                                let mut diff = [
+                                    lights.ambient[0] + draw.mat_ambient_normal[0],
+                                    lights.ambient[1] + draw.mat_ambient_normal[1],
+                                    lights.ambient[2] + draw.mat_ambient_normal[2],
+                                ];
+                                if !additive
+                                    && lights.hemi_dir[3] > 0.5
+                                    && svo_light_mask_matches(lights.counts[3], draw.light_mask)
+                                {
+                                    let t = (dot(n, [lights.hemi_dir[0], lights.hemi_dir[1], lights.hemi_dir[2]]) * 0.5 + 0.5).clamp(0.0, 1.0);
+                                    for (c, d) in diff.iter_mut().enumerate() {
+                                        *d += lights.hemi_ground[c] + (lights.hemi_sky[c] - lights.hemi_ground[c]) * t;
+                                    }
+                                }
+                                let do_spec = draw.lighting_model >= 2;
+                                let mut spec = [0.0_f32; 3];
+                                let eval_diff = |ndl: f32| match draw.lighting_model {
+                                    3 => {
+                                        let hl = ndl * 0.5 + 0.5;
+                                        hl * hl
+                                    }
+                                    4 => if ndl < 0.0 { -ndl * 0.25 } else { ndl * 0.75 },
+                                    _ => ndl.max(0.0),
+                                };
+                                for i in 0..(lights.counts[0].min(3) as usize) {
+                                    if !svo_light_mask_matches(lights.parallel_masks[i], draw.light_mask) {
+                                        continue;
+                                    }
+                                    let ldir = [lights.parallel_dir[i][0], lights.parallel_dir[i][1], lights.parallel_dir[i][2]];
+                                    let lc = lights.parallel_color[i];
+                                    let ndl = dot(n, ldir);
+                                    let dterm = eval_diff(ndl);
+                                    for (c, d) in diff.iter_mut().enumerate() {
+                                        *d += lc[c] * dterm;
+                                    }
+                                    if do_spec && ndl > 0.0 {
+                                        let hdir = normalize([ldir[0] + view_v[0], ldir[1] + view_v[1], ldir[2] + view_v[2]]);
+                                        let sp = dot(n, hdir).max(0.0).powf(shin);
+                                        for (c, s) in spec.iter_mut().enumerate() {
+                                            *s += lc[c] * sp;
+                                        }
+                                    }
+                                }
+                                for i in 0..(lights.counts[1].min(3) as usize) {
+                                    if !svo_light_mask_matches(lights.point_masks[i], draw.light_mask) {
+                                        continue;
+                                    }
+                                    let to_l = [
+                                        lights.point_pos_end[i][0] - wp[0],
+                                        lights.point_pos_end[i][1] - wp[1],
+                                        lights.point_pos_end[i][2] - wp[2],
+                                    ];
+                                    let dist = (to_l[0] * to_l[0] + to_l[1] * to_l[1] + to_l[2] * to_l[2]).sqrt().max(1e-5);
+                                    let attn = ((lights.point_pos_end[i][3] - dist) * lights.point_color_invspan[i][3]).clamp(0.0, 1.0);
+                                    if attn <= 0.0 {
+                                        continue;
+                                    }
+                                    let ldir = [to_l[0] / dist, to_l[1] / dist, to_l[2] / dist];
+                                    let ndl = dot(n, ldir);
+                                    let dterm = eval_diff(ndl) * attn;
+                                    for (c, d) in diff.iter_mut().enumerate() {
+                                        *d += lights.point_color_invspan[i][c] * dterm;
+                                    }
+                                    if do_spec && ndl > 0.0 {
+                                        let hdir = normalize([ldir[0] + view_v[0], ldir[1] + view_v[1], ldir[2] + view_v[2]]);
+                                        let sp = dot(n, hdir).max(0.0).powf(shin) * attn;
+                                        for (c, s) in spec.iter_mut().enumerate() {
+                                            *s += lights.point_color_invspan[i][c] * sp;
+                                        }
+                                    }
+                                }
+                                let mut out = [
+                                    albedo[0] * diff[0] + spec[0] * spec_mask_rgb[0] * fn_val,
+                                    albedo[1] * diff[1] + spec[1] * spec_mask_rgb[1] * fn_val,
+                                    albedo[2] * diff[2] + spec[2] * spec_mask_rgb[2] * fn_val,
+                                ];
+                                if (flags & gpui::svo_flags::USE_RIM_LIGHT) != 0
+                                    && lights.rim_power_enable[1] > 0.5
+                                    && svo_light_mask_matches(lights.parallel_masks[3], draw.light_mask)
+                                {
+                                    let rim = (1.0 - dot(n, view_v).abs().clamp(0.0, 1.0)).powf(lights.rim_power_enable[0].max(0.5));
+                                    let k = lights.rim_color_bias[3] * draw.emissive_rim[3] * rim;
+                                    for (c, o) in out.iter_mut().enumerate() {
+                                        *o += lights.rim_color_bias[c] * k;
+                                    }
+                                }
+                                out
+                            };
+                            if let Some((etex, ewrap)) = tex_env {
+                                let vn_x = cam.view_rows[0][0] * n[0] + cam.view_rows[0][1] * n[1] + cam.view_rows[0][2] * n[2];
+                                let vn_y = cam.view_rows[1][0] * n[0] + cam.view_rows[1][1] * n[1] + cam.view_rows[1][2] * n[2];
+                                let s = sample_tex(&etex.2, etex.0, etex.1, vn_x * 0.5 + 0.5, 0.5 - vn_y * 0.5, ewrap, true);
+                                let k = draw.fresnel[3] * env_mask * fn_val / 255.0;
+                                rgb[0] += s[0] * k;
+                                rgb[1] += s[1] * k;
+                                rgb[2] += s[2] * k;
+                            }
+                            if let Some((itex, iwrap)) = tex_incand {
+                                let s = sample_tex(&itex.2, itex.0, itex.1, u0, v0_uv, iwrap, true);
+                                rgb[0] += s[0] / 255.0 + draw.emissive_rim[0];
+                                rgb[1] += s[1] / 255.0 + draw.emissive_rim[1];
+                                rgb[2] += s[2] / 255.0 + draw.emissive_rim[2];
+                            } else {
+                                rgb[0] += draw.emissive_rim[0];
+                                rgb[1] += draw.emissive_rim[1];
+                                rgb[2] += draw.emissive_rim[2];
+                            }
+                            if (flags & gpui::svo_flags::USE_EDGE_ALPHA) != 0 {
+                                let ea = (1.0 - dot(view_v, n).abs()).powf(draw.edge_alpha_sb[3].max(0.01))
+                                    * draw.edge_alpha_sb[0]
+                                    + draw.edge_alpha_sb[1];
+                                out_a = (out_a - ea).clamp(0.0, 1.0);
+                            }
+                            if fog_enabled && lights.counts[2] != 0 && svo_light_mask_matches(lights.point_masks[3], draw.light_mask) {
+                                let dx = wp[0] - eye_pos[0];
+                                let dy = wp[1] - eye_pos[1];
+                                let dz = wp[2] - eye_pos[2];
+                                let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                                let min_a = lights.fog_range[2].clamp(0.0, 1.0);
+                                let max_a = lights.fog_range[3].clamp(min_a, 1.0);
+                                let fog = if lights.counts[2] == 1 {
+                                    let vis = ((lights.fog_range[0] - dist) * lights.fog_range[1]).clamp(0.0, 1.0);
+                                    (1.0 - vis).clamp(min_a, max_a)
+                                } else {
+                                    let min_vis = 1.0 - max_a;
+                                    let max_vis = 1.0 - min_a;
+                                    let vis = ((lights.fog_range[0] - dist) * lights.fog_range[1] + min_vis).clamp(min_vis, max_vis);
+                                    (1.0 - vis).clamp(0.0, 1.0)
+                                };
+                                if fog > 1e-4 {
+                                    let fc = if additive {
+                                        [0.0; 3]
+                                    } else if multiply {
+                                        [1.0; 3]
+                                    } else {
+                                        [lights.fog_color[0], lights.fog_color[1], lights.fog_color[2]]
+                                    };
+                                    for (c, ch) in rgb.iter_mut().enumerate() {
+                                        *ch = *ch * (1.0 - fog) + fc[c] * fog;
+                                    }
+                                }
+                            }
+                            if (flags & gpui::svo_flags::HAS_POST_GRADE) != 0 && !multiply {
+                                let eval_pe = |src: [f32; 3]| -> [f32; 3] {
+                                    let p0 = draw.post_grade_tint;
+                                    let p1 = draw.post_grade_adj;
+                                    let mut c = [
+                                        ((src[0].max(0.0) + 1.0).powf(p1[3]) - 1.0).max(0.0).powf(p1[2]) + p1[0],
+                                        ((src[1].max(0.0) + 1.0).powf(p1[3]) - 1.0).max(0.0).powf(p1[2]) + p1[0],
+                                        ((src[2].max(0.0) + 1.0).powf(p1[3]) - 1.0).max(0.0).powf(p1[2]) + p1[0],
+                                    ];
+                                    for ch in &mut c {
+                                        *ch = (*ch * p1[1] + 0.5).max(0.0);
+                                    }
+                                    let luma = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+                                    [
+                                        luma * p0[0] + (c[0] - luma * p0[0]) * p0[3],
+                                        luma * p0[1] + (c[1] - luma * p0[1]) * p0[3],
+                                        luma * p0[2] + (c[2] - luma * p0[2]) * p0[3],
+                                    ]
+                                };
+                                rgb = if additive {
+                                    let a = eval_pe(rgb);
+                                    let z = eval_pe([0.0; 3]);
+                                    [(a[0] - z[0]).max(0.0), (a[1] - z[1]).max(0.0), (a[2] - z[2]).max(0.0)]
+                                } else {
+                                    eval_pe(rgb)
+                                };
+                                if draw.bloom_lift > 1e-3 {
+                                    let luma = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+                                    if luma > 0.65 {
+                                        let boost = (luma - 0.65) * draw.bloom_lift;
+                                        for ch in &mut rgb {
+                                            *ch += boost;
+                                        }
+                                    }
+                                }
+                            }
+                            if (flags & gpui::svo_flags::OPAQUE_ALPHA_ONE) != 0 {
+                                out_a = 1.0;
+                            }
+                            let sr = rgb[0].clamp(0.0, 1.0) * 255.0;
+                            let sg = rgb[1].clamp(0.0, 1.0) * 255.0;
+                            let sb = rgb[2].clamp(0.0, 1.0) * 255.0;
+                            let alpha = out_a.clamp(0.0, 1.0);
+                            if alpha > 0.5 / 255.0 {
+                                if depth_write {
+                                    zbuf[z_idx] = rz;
+                                }
+                                let o = z_idx * 4;
+                                if multiply {
                                     let mr = 1.0 - alpha + (sr / 255.0) * alpha;
                                     let mg = 1.0 - alpha + (sg / 255.0) * alpha;
                                     let mb = 1.0 - alpha + (sb / 255.0) * alpha;

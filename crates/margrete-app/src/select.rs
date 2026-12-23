@@ -72,6 +72,13 @@ struct Popup {
 }
 type Pick = dyn Fn(usize, &mut Window, &mut App);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TriggerStyle {
+    Standard,
+    ExpressiveChip,
+    ConnectedLeft,
+}
+
 #[derive(IntoElement)]
 pub(crate) struct Select {
     id: ElementId,
@@ -80,7 +87,7 @@ pub(crate) struct Select {
     rows: Vec<AnyElement>,
     current: Option<usize>,
     trigger: Option<AnyElement>,
-    compact: bool,
+    trigger_style: TriggerStyle,
     compact_active: bool,
     pick: Rc<Pick>,
     disabled: bool,
@@ -101,7 +108,7 @@ impl Select {
             trigger: Some(
                 model.current.and_then(|i| model.items.get(i)).map_or_else(|| div().into_any_element(), T::label),
             ),
-            compact: false,
+            trigger_style: TriggerStyle::Standard,
             compact_active: false,
             pick: Rc::new(move |index, _, cx| {
                 entity.update(cx, |model, cx| {
@@ -132,14 +139,15 @@ impl Select {
             labels,
             pick: Rc::new(pick),
             trigger: None,
-            compact: false,
+            trigger_style: TriggerStyle::Standard,
             compact_active: false,
             disabled: false,
             height: px(280.),
             width: px(144.),
         }
     }
-    pub(crate) fn compact_trigger(
+    /// Material 3 Expressive pill filter-chip trigger with a leading checkmark when active.
+    pub(crate) fn expressive_chip(
         mut self,
         prefix: impl Into<SharedString>,
         value: impl Into<SharedString>,
@@ -148,7 +156,7 @@ impl Select {
         let palette = ui();
         let prefix = prefix.into();
         let value = value.into();
-        self.compact = true;
+        self.trigger_style = TriggerStyle::ExpressiveChip;
         self.compact_active = active;
         self.trigger = Some(
             div()
@@ -156,6 +164,15 @@ impl Select {
                 .items_center()
                 .gap(px(5.0))
                 .min_w_0()
+                .when(active, |d| {
+                    d.child(
+                        gpui::svg()
+                            .path(IconName::Check.path())
+                            .size(px(13.0))
+                            .flex_none()
+                            .text_color(palette.accent_hover),
+                    )
+                })
                 .when(!prefix.is_empty(), |d| {
                     d.child(
                         div()
@@ -169,6 +186,45 @@ impl Select {
                     div()
                         .type_caption()
                         .font_weight(if active { gpui::FontWeight::SEMIBOLD } else { gpui::FontWeight::MEDIUM })
+                        .text_color(palette.text)
+                        .truncate()
+                        .child(value),
+                )
+                .into_any_element(),
+        );
+        self
+    }
+
+    /// Material 3 Expressive connected-left button trigger (for split/connected button groups).
+    pub(crate) fn connected_left(
+        mut self,
+        prefix: impl Into<SharedString>,
+        value: impl Into<SharedString>,
+    ) -> Self {
+        let palette = ui();
+        let prefix = prefix.into();
+        let value = value.into();
+        self.trigger_style = TriggerStyle::ConnectedLeft;
+        self.compact_active = false;
+        self.trigger = Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .min_w_0()
+                .when(!prefix.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .type_caption()
+                            .text_color(palette.text_muted)
+                            .whitespace_nowrap()
+                            .child(prefix),
+                    )
+                })
+                .child(
+                    div()
+                        .type_meta()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(palette.text)
                         .truncate()
                         .child(value),
@@ -264,10 +320,12 @@ fn choice_list(
     cursor: usize,
     state: &Entity<Popup>,
     pick: &Rc<Pick>,
-    (width, height): (Pixels, Pixels),
+    (width, height, expressive): (Pixels, Pixels, bool),
     cx: &App,
 ) -> impl IntoElement + use<> {
     let popup = state.read(cx);
+    let menu_radius = if expressive { px(16.0) } else { px(radius::CONTROL) };
+    let item_radius = if expressive { px(10.0) } else { px(4.0) };
     div()
         .id("choices")
         .occlude()
@@ -279,9 +337,9 @@ fn choice_list(
         .bg(ui().overlay)
         .border_1()
         .border_color(ui().border_strong)
-        .rounded_md()
+        .rounded(menu_radius)
         .shadow_lg()
-        .p_1()
+        .p(if expressive { px(6.0) } else { px(4.0) })
         .on_mouse_down(MouseButton::Left, |_, window, cx| {
             cx.stop_propagation();
             window.prevent_default();
@@ -294,13 +352,18 @@ fn choice_list(
                 .flex()
                 .items_center()
                 .gap_2()
-                .px_2()
-                .h(px(size::ROW))
+                .px(if expressive { px(10.0) } else { px(8.0) })
+                .h(px(if expressive { 32.0 } else { size::ROW }))
+                .rounded(item_radius)
                 .whitespace_nowrap()
                 .when(i == cursor, |e| e.bg(ui().selected))
                 .hover(|e| e.bg(ui().hover))
                 .child(div().size_4().when(Some(i) == current, |e| {
-                    e.child(gpui::svg().path(IconName::Check.path()).size_4().text_color(ui().text))
+                    e.child(gpui::svg().path(IconName::Check.path()).size_4().text_color(if expressive {
+                        ui().accent_hover
+                    } else {
+                        ui().text
+                    }))
                 }))
                 .child(row)
                 .on_click(move |_, window, cx| {
@@ -311,50 +374,76 @@ fn choice_list(
         }))
 }
 
+fn styled_trigger(
+    id: ElementId,
+    trigger: Option<AnyElement>,
+    style: TriggerStyle,
+    active: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let palette = ui();
+    let full = trigger.is_some() && style == TriggerStyle::Standard;
+    let chip_bg = if active { gpui::Hsla { a: 0.18, ..palette.accent } } else { palette.interactive };
+    let chip_hover = if active { gpui::Hsla { a: 0.26, ..palette.accent } } else { palette.hover };
+    let chip_border = if active { gpui::Hsla { a: 0.56, ..palette.accent } } else { palette.border_strong };
+
+    div()
+        .id(id)
+        .relative()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .min_w_0()
+        .type_body()
+        .text_color(palette.text)
+        .when(full, |el| {
+            el.w_full()
+                .h(px(size::FIELD))
+                .rounded(px(radius::CONTROL))
+                .bg(palette.interactive)
+                .px_2()
+                .border_1()
+                .border_color(palette.border_strong)
+        })
+        .when(style == TriggerStyle::ExpressiveChip, |el| {
+            el.h(px(30.0))
+                .px(px(12.0))
+                .rounded_full()
+                .bg(chip_bg)
+                .border_1()
+                .border_color(chip_border)
+                .hover(move |s| s.bg(chip_hover))
+        })
+        .when(style == TriggerStyle::ConnectedLeft, |el| {
+            el.h(px(36.0))
+                .px(px(13.0))
+                .rounded_l_full()
+                .rounded_r(px(6.0))
+                .bg(palette.interactive)
+                .border_1()
+                .border_color(palette.border_strong)
+                .hover(move |s| s.bg(palette.hover))
+        })
+        .when(style == TriggerStyle::Standard && !full, |el| el.rounded(px(radius::CONTROL)))
+        .children(trigger)
+        .child(
+            gpui::svg()
+                .path(IconName::ChevronDown.path())
+                .text_color(if active { palette.accent_hover } else { palette.text_secondary })
+                .size(px(if style == TriggerStyle::ExpressiveChip { 13.0 } else { 15.0 }))
+                .flex_none(),
+        )
+}
+
 impl RenderOnce for Select {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let state = window.use_keyed_state(self.id.clone(), cx, |window, cx| Popup::new(self.focus, window, cx));
         let popup = state.read(cx);
         let focus = popup.focus.clone();
-        let full = self.trigger.is_some() && !self.compact;
-        let compact = self.compact;
-        let compact_active = self.compact_active;
+        let full = self.trigger.is_some() && self.trigger_style == TriggerStyle::Standard;
+        let is_expressive = self.trigger_style != TriggerStyle::Standard;
         let disabled = self.disabled || self.labels.is_empty();
-        let palette = ui();
-        let compact_bg = if compact_active { gpui::Hsla { a: 0.16, ..palette.accent } } else { palette.interactive };
-        let compact_hover = if compact_active { gpui::Hsla { a: 0.24, ..palette.accent } } else { palette.hover };
-        let compact_border =
-            if compact_active { gpui::Hsla { a: 0.60, ..palette.accent } } else { palette.border_strong };
-        let mut button = div()
-            .id(self.id)
-            .relative()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(6.0))
-            .min_w_0()
-            .type_body()
-            .text_color(palette.text)
-            .rounded(px(radius::CONTROL))
-            .when(full, |el| {
-                el.w_full().h(px(size::FIELD)).bg(palette.interactive).px_2().border_1().border_color(palette.border_strong)
-            })
-            .when(compact, |el| {
-                el.h(px(28.0))
-                    .px(px(9.0))
-                    .bg(compact_bg)
-                    .border_1()
-                    .border_color(compact_border)
-                    .hover(move |s| s.bg(compact_hover))
-            })
-            .children(self.trigger)
-            .child(
-                gpui::svg()
-                    .path(IconName::ChevronDown.path())
-                    .text_color(if compact_active { palette.text } else { palette.text_secondary })
-                    .size(px(if compact { 13.0 } else { 16.0 }))
-                    .flex_none(),
-            );
+        let mut button = styled_trigger(self.id, self.trigger, self.trigger_style, self.compact_active);
         if disabled {
             return button.opacity(0.5);
         }
@@ -365,11 +454,11 @@ impl RenderOnce for Select {
                 cursor,
                 &state,
                 &self.pick,
-                (self.width, self.height.min(window.viewport_size().height * 0.7)),
+                (self.width, self.height.min(window.viewport_size().height * 0.7), is_expressive),
                 cx,
             );
             button = button
-                .child(deferred(div().absolute().top_full().left_0().child(anchored().child(list))).with_priority(10));
+                .child(deferred(div().absolute().top_full().mt(px(4.0)).left_0().child(anchored().child(list))).with_priority(10));
         }
         let pointer = state.clone();
         let current = self.current;

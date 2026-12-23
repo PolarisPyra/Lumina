@@ -1520,6 +1520,18 @@ impl Shell {
                     .child(i18n::ui("Live", "再生中")),
             );
             items.extend(texts.into_iter().map(item));
+        } else if let Some(texts) = self.paused_playback.as_ref().map(super::playback::PausedPlayback::status_texts) {
+            items.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .type_caption()
+                    .text_color(ui().warning)
+                    .child(div().size_1p5().rounded_full().bg(ui().warning))
+                    .child(i18n::ui("Paused", "一時停止")),
+            );
+            items.extend(texts.into_iter().map(item));
         } else {
             let cursor = self.cursor.max(0);
             let bpm = self

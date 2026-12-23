@@ -112,6 +112,10 @@ pub struct ChartMeta {
     pub ex_long: bool,
     /// Wait until the BGM ends (`bgmw`).
     pub bgm_wait_end: bool,
+    /// CHUNITHM `PROGJUDGE_BPM` threshold (default `240.0`).
+    pub progjudge_bpm: f64,
+    /// CHUNITHM `PROGJUDGE_AER` cutoff ratio (default `0.999`; negative disables cutoff).
+    pub progjudge_aer: f64,
     /// Author list (`atls`).
     pub author_list: String,
     /// Author sites (`atst`).
@@ -169,6 +173,8 @@ impl Default for ChartMeta {
             use_click: false,
             ex_long: false,
             bgm_wait_end: false,
+            progjudge_bpm: 240.0,
+            progjudge_aer: 0.999,
             author_list: String::new(),
             author_sites: String::new(),
             download_url: String::new(),

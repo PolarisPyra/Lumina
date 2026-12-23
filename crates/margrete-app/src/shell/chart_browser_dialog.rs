@@ -31,24 +31,28 @@ use umiguri::chunithm_fs::{ChunithmCatalog, FumenEntry, MusicEntry};
 
 use super::Shell;
 use super::panes::decode_jacket_texture;
-use crate::button::Button;
-use crate::design::{DialogSpec, TypeScale as _, radius, size, ui};
+use crate::design::{DialogSpec, TypeScale as _, size, ui};
 use crate::i18n;
 use crate::icons::IconName;
 use crate::input::{Input, InputEvent, InputState};
 use crate::select::Select;
 
-const DIALOG_WIDTH: f32 = 1194.0;
-const SIDEBAR_WIDTH: f32 = 184.0;
-const INSPECTOR_WIDTH: f32 = 288.0;
-const ROW_HEIGHT: f32 = 56.0;
+const DIALOG_WIDTH: f32 = 1228.0;
+const SIDEBAR_WIDTH: f32 = 204.0;
+const INSPECTOR_WIDTH: f32 = 304.0;
+const ROW_HEIGHT: f32 = 64.0;
 const DIFF_PILL_W: f32 = 54.0;
-const DIFF_PILL_H: f32 = 22.0;
-const DIFF_PILL_GAP: f32 = 4.0;
+const DIFF_PILL_H: f32 = 24.0;
+const DIFF_PILL_GAP: f32 = 5.0;
 const DIFF_GRID_W: f32 = DIFF_PILL_W * 5.0 + DIFF_PILL_GAP * 4.0;
 const JACKET_DECODE_PX: u32 = 160;
-const JACKET_ROW_PX: f32 = 38.0;
-const JACKET_INSPECTOR_PX: f32 = 76.0;
+const JACKET_ROW_PX: f32 = 42.0;
+const JACKET_INSPECTOR_PX: f32 = 84.0;
+const M3_PANEL_RADIUS: f32 = 22.0;
+const M3_HERO_RADIUS: f32 = 18.0;
+const M3_CARD_RADIUS: f32 = 16.0;
+const M3_FAB_RADIUS: f32 = 16.0;
+const M3_INNER_RADIUS: f32 = 12.0;
 const JACKET_BATCH_SIZE: usize = 16;
 const LOCAL_CHART_EXTS: &[&str] = &["mgxc", "c2s", "sus", "ugc", "usc", "scp", "mgcf"];
 const JACKET_EXTS: &[&str] = &["dds", "png", "jpg", "jpeg", "webp"];
@@ -72,46 +76,51 @@ enum SourceFilter {
     Local,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LevelRange {
-    All,
-    Lv1To10,
-    Lv11To12Plus,
-    Lv13To13Plus,
-    Lv14To14Plus,
-    Lv15Plus,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct LevelBucket {
+    major: u8,
+    plus: bool,
 }
 
-impl LevelRange {
-    const ALL: [Self; 6] = [
-        Self::All,
-        Self::Lv1To10,
-        Self::Lv11To12Plus,
-        Self::Lv13To13Plus,
-        Self::Lv14To14Plus,
-        Self::Lv15Plus,
-    ];
+impl LevelBucket {
+    fn from_constant(constant: f64) -> Option<Self> {
+        if !constant.is_finite() || constant <= 0.0 {
+            return None;
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "chart constants are small positive numbers (0..100)")]
+        let scaled = (constant * 100.0).round() as i32;
+        if scaled <= 0 {
+            return None;
+        }
+        let major = u8::try_from(scaled / 100).ok()?;
+        if major == 0 {
+            return None;
+        }
+        let plus = (scaled % 100) >= 50;
+        Some(Self { major, plus })
+    }
 
-    const fn label(self) -> &'static str {
-        match self {
-            Self::All => "All Lv",
-            Self::Lv1To10 => "1–10+",
-            Self::Lv11To12Plus => "11–12+",
-            Self::Lv13To13Plus => "13–13+",
-            Self::Lv14To14Plus => "14–14+",
-            Self::Lv15Plus => "15+",
+    fn label(self) -> String {
+        if self.plus {
+            format!("{}+", self.major)
+        } else {
+            self.major.to_string()
         }
     }
 
     fn matches(self, constant: f64) -> bool {
-        match self {
-            Self::All => true,
-            Self::Lv1To10 => constant > 0.0 && constant < 11.0,
-            Self::Lv11To12Plus => (11.0..13.0).contains(&constant),
-            Self::Lv13To13Plus => (13.0..14.0).contains(&constant),
-            Self::Lv14To14Plus => (14.0..15.0).contains(&constant),
-            Self::Lv15Plus => constant >= 15.0,
+        Self::from_constant(constant) == Some(self)
+    }
+
+    fn standard_levels() -> Vec<Self> {
+        let mut out = Vec::with_capacity(24);
+        for major in 1..=15 {
+            out.push(Self { major, plus: false });
+            if major >= 7 {
+                out.push(Self { major, plus: true });
+            }
         }
+        out
     }
 }
 
@@ -287,6 +296,7 @@ struct ChartBrowserLibrary {
     local_favorites: Vec<String>,
     local_recent: Vec<String>,
     wip_charts: Vec<WipChartEntry>,
+    hide_worlds_end: bool,
 }
 
 impl ChartBrowserLibrary {
@@ -363,6 +373,7 @@ impl ChartBrowserLibrary {
             local_favorites: string_vec("local_favorites"),
             local_recent: string_vec("local_recent"),
             wip_charts,
+            hide_worlds_end: root.get("hide_worlds_end").and_then(Value::as_bool).unwrap_or(false),
         }
     }
 
@@ -397,6 +408,7 @@ impl ChartBrowserLibrary {
             "local_favorites": self.local_favorites,
             "local_recent": self.local_recent,
             "wip_charts": wips,
+            "hide_worlds_end": self.hide_worlds_end,
         });
         let bytes = serde_json::to_vec_pretty(&doc).map_err(std::io::Error::other)?;
         super::replace_file(path, &bytes)
@@ -478,6 +490,7 @@ pub(super) struct ChartBrowserDialog {
     current_chart_title: String,
     catalog: Option<Arc<ChunithmCatalog>>,
     genres: Vec<String>,
+    levels: Vec<LevelBucket>,
     collection: BrowserCollection,
     source_filter: SourceFilter,
     catalog_sort: CatalogSortField,
@@ -487,7 +500,8 @@ pub(super) struct ChartBrowserDialog {
     local_sort: LocalSortField,
     local_sort_dir: SortDirection,
     diff_filter: Option<Difficulty>,
-    level_filter: LevelRange,
+    hide_worlds_end: bool,
+    level_filter: Option<LevelBucket>,
     genre_filter: Option<String>,
     wip_status_filter: Option<WipStatus>,
     wip_pinned_only: bool,
@@ -518,7 +532,7 @@ pub(super) struct ChartBrowserDialog {
 }
 
 impl ChartBrowserDialog {
-    #[expect(clippy::too_many_arguments, reason = "dialog constructor receives Shell state snapshots")]
+    #[expect(clippy::too_many_arguments, clippy::too_many_lines, reason = "dialog constructor initializes Shell state snapshots and filters")]
     fn new(
         shell: WeakEntity<Shell>,
         data_dir: String,
@@ -539,7 +553,21 @@ impl ChartBrowserDialog {
             }
             set.into_iter().collect()
         });
+        let levels = catalog.as_deref().map_or_else(LevelBucket::standard_levels, |cat| {
+            let mut set = BTreeSet::new();
+            for m in &cat.music {
+                for f in &m.fumens {
+                    if f.difficulty != Difficulty::WorldsEnd
+                        && let Some(lv) = LevelBucket::from_constant(f.chart_constant)
+                    {
+                        set.insert(lv);
+                    }
+                }
+            }
+            if set.is_empty() { LevelBucket::standard_levels() } else { set.into_iter().collect() }
+        });
         let library = ChartBrowserLibrary::load_default(legacy_local_dir);
+        let hide_worlds_end = library.hide_worlds_end;
         let initial_collection = if catalog.as_ref().is_some_and(|c| !c.music.is_empty()) {
             BrowserCollection::Catalog
         } else if !library.wip_charts.is_empty() {
@@ -572,6 +600,7 @@ impl ChartBrowserDialog {
             current_chart_title,
             catalog,
             genres,
+            levels,
             collection: initial_collection,
             source_filter: SourceFilter::All,
             catalog_sort: CatalogSortField::Id,
@@ -581,7 +610,8 @@ impl ChartBrowserDialog {
             local_sort: LocalSortField::Modified,
             local_sort_dir: SortDirection::Desc,
             diff_filter: None,
-            level_filter: LevelRange::All,
+            hide_worlds_end,
+            level_filter: None,
             genre_filter: None,
             wip_status_filter: None,
             wip_pinned_only: false,
@@ -657,7 +687,8 @@ impl ChartBrowserDialog {
     fn has_active_filters(&self) -> bool {
         !self.query.trim().is_empty()
             || self.diff_filter.is_some()
-            || self.level_filter != LevelRange::All
+            || self.hide_worlds_end
+            || self.level_filter.is_some()
             || self.genre_filter.is_some()
             || self.wip_status_filter.is_some()
             || self.wip_pinned_only
@@ -670,7 +701,12 @@ impl ChartBrowserDialog {
         self.query.clear();
         self.search.update(cx, |state, cx| state.set_value("", window, cx));
         self.diff_filter = None;
-        self.level_filter = LevelRange::All;
+        if self.hide_worlds_end {
+            self.hide_worlds_end = false;
+            self.library.hide_worlds_end = false;
+            self.persist_library();
+        }
+        self.level_filter = None;
         self.genre_filter = None;
         self.wip_status_filter = None;
         self.wip_pinned_only = false;
@@ -716,6 +752,9 @@ impl ChartBrowserDialog {
                         if self.wip_pinned_only && !w.pinned {
                             return false;
                         }
+                        if self.hide_worlds_end && is_worlds_end_diff_label(&w.difficulty) {
+                            return false;
+                        }
                         matches_wip_query(w, &q)
                     })
                     .map(|(i, _)| i)
@@ -737,6 +776,9 @@ impl ChartBrowserDialog {
                         if let Some(fmt) = &self.local_format_filter
                             && entry.ext != *fmt
                         {
+                            return false;
+                        }
+                        if self.hide_worlds_end && is_worlds_end_diff_label(&entry.difficulty) {
                             return false;
                         }
                         matches_local_query(entry, &q)
@@ -811,16 +853,18 @@ impl ChartBrowserDialog {
     }
 
     fn filtered_catalog_indices(&self, music: &[MusicEntry]) -> Vec<usize> {
-        let mut list = filter_catalog_songs(music, &self.query, self.diff_filter);
-        if self.level_filter != LevelRange::All {
+        let mut list = filter_catalog_songs(music, &self.query, self.diff_filter, self.hide_worlds_end);
+        if let Some(level) = self.level_filter {
             list.retain(|&idx| {
                 let song = &music[idx];
                 if let Some(df) = self.diff_filter {
                     song.fumens
                         .iter()
-                        .any(|f| f.difficulty == df && self.level_filter.matches(f.chart_constant))
+                        .any(|f| f.difficulty == df && f.difficulty != Difficulty::WorldsEnd && level.matches(f.chart_constant))
                 } else {
-                    song.fumens.iter().any(|f| self.level_filter.matches(f.chart_constant))
+                    song.fumens
+                        .iter()
+                        .any(|f| f.difficulty != Difficulty::WorldsEnd && level.matches(f.chart_constant))
                 }
             });
         }
@@ -833,10 +877,16 @@ impl ChartBrowserDialog {
     fn resolve_path_row(&self, path: &str, query: &str) -> Option<ListRow> {
         if let Some(wip_idx) = self.library.wip_charts.iter().position(|w| w.path == path) {
             let w = &self.library.wip_charts[wip_idx];
+            if self.hide_worlds_end && is_worlds_end_diff_label(&w.difficulty) {
+                return None;
+            }
             return matches_wip_query(w, query).then_some(ListRow::Wip(wip_idx));
         }
         if let Some(&local_idx) = self.local_by_path.get(path) {
             let l = &self.local_charts[local_idx];
+            if self.hide_worlds_end && is_worlds_end_diff_label(&l.difficulty) {
+                return None;
+            }
             return matches_local_query(l, query).then_some(ListRow::Local(local_idx));
         }
         (query.is_empty() || path.to_ascii_lowercase().contains(query)).then(|| ListRow::PathFallback(path.to_owned()))
@@ -1267,6 +1317,13 @@ impl ChartBrowserDialog {
                         .diff_filter
                         .and_then(|df| song.fumens.iter().find(|f| f.difficulty == df))
                         .or_else(|| song.fumens.iter().find(|f| f.difficulty == Difficulty::Master))
+                        .or_else(|| {
+                            if self.hide_worlds_end {
+                                song.fumens.iter().rfind(|f| f.difficulty != Difficulty::WorldsEnd)
+                            } else {
+                                song.fumens.last()
+                            }
+                        })
                         .or_else(|| song.fumens.last());
                     if let Some(fumen) = fumen {
                         self.open_fumen(song, fumen, window, cx);
@@ -1372,7 +1429,7 @@ impl ChartBrowserDialog {
         }
     }
 
-    #[expect(clippy::too_many_lines, reason = "sidebar holds collection nav, quick actions, and active chart card")]
+    #[expect(clippy::too_many_lines, reason = "sidebar holds M3 Expressive FAB, pill navigation drawer, quick actions, and active chart card")]
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ui();
         let cat_count = self.catalog.as_ref().map_or(0, |c| c.music.len());
@@ -1380,6 +1437,7 @@ impl ChartBrowserDialog {
         let fav_count = self.favorites.len() + self.library.local_favorites.len();
         let local_count = self.local_charts.len();
         let recent_count = self.recent.len() + self.library.local_recent.len();
+        let random_disabled = self.rows.is_empty();
 
         let nav_items = [
             (BrowserCollection::Catalog, IconName::Music, i18n::ui("CHUNITHM", "CHUNITHM"), cat_count),
@@ -1396,9 +1454,9 @@ impl ChartBrowserDialog {
             .flex_col()
             .justify_between()
             .min_h_0()
-            .p(px(10.0))
-            .gap(px(12.0))
-            .rounded(px(radius::CARD))
+            .p(px(12.0))
+            .gap(px(14.0))
+            .rounded(px(M3_PANEL_RADIUS))
             .bg(palette.raised)
             .border_1()
             .border_color(palette.border)
@@ -1407,31 +1465,63 @@ impl ChartBrowserDialog {
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
+                    // M3 Expressive Extended FAB at top of Navigation Drawer
                     .child(
                         div()
-                            .px(px(8.0))
+                            .id("cb-save-wip")
+                            .h(px(44.0))
+                            .w_full()
+                            .mb(px(8.0))
+                            .px(px(16.0))
+                            .rounded(px(M3_FAB_RADIUS))
+                            .bg(palette.accent)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(8.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(palette.accent_hover))
+                            .active(|s| s.bg(palette.accent_pressed))
+                            .on_click(cx.listener(|this, _, window, cx| this.save_current_as_wip(window, cx)))
+                            .child(
+                                svg()
+                                    .path(IconName::Save.path())
+                                    .size(px(size::ICON))
+                                    .flex_none()
+                                    .text_color(palette.on_accent),
+                            )
+                            .child(
+                                div()
+                                    .type_body()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(palette.on_accent)
+                                    .truncate()
+                                    .child(i18n::ui("Save as WIP", "WIP保存")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(12.0))
                             .pb(px(4.0))
                             .type_caption()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(palette.text_muted)
                             .child(i18n::ui("COLLECTIONS", "コレクション")),
                     )
                     .children(nav_items.into_iter().enumerate().map(|(idx, (col, icon, label, count))| {
                         let active = self.collection == col;
-                        let active_bg = gpui::Hsla { a: 0.16, ..palette.accent };
-                        let active_hover = gpui::Hsla { a: 0.22, ..palette.accent };
-                        let active_border = gpui::Hsla { a: 0.48, ..palette.accent };
+                        let active_bg = palette.focus;
+                        let active_hover = m3_tonal_hover(palette.focus);
+                        let active_badge_bg = palette.interactive;
                         div()
                             .id(("cb-nav", idx))
-                            .h(px(34.0))
-                            .pr(px(8.0))
-                            .rounded(px(radius::CONTROL))
-                            .overflow_hidden()
-                            .border_1()
-                            .border_color(if active { active_border } else { gpui::transparent_black() })
+                            .h(px(38.0))
+                            .px(px(12.0))
+                            .rounded_full()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(6.0))
+                            .gap(px(8.0))
                             .cursor_pointer()
                             .bg(if active { active_bg } else { gpui::transparent_black() })
                             .hover(move |s| if active { s.bg(active_hover) } else { s.bg(palette.hover) })
@@ -1445,22 +1535,14 @@ impl ChartBrowserDialog {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
-                                    .h_full()
+                                    .gap(px(10.0))
                                     .min_w_0()
-                                    .child(
-                                        div()
-                                            .w(px(3.0))
-                                            .h_full()
-                                            .flex_none()
-                                            .bg(if active { palette.accent } else { gpui::transparent_black() }),
-                                    )
                                     .child(
                                         svg()
                                             .path(icon.path())
-                                            .size(px(size::ICON_SM))
+                                            .size(px(size::ICON))
                                             .flex_none()
-                                            .text_color(if active { rgb(0x7c_b3ff).into() } else { palette.text_secondary }),
+                                            .text_color(if active { palette.text } else { palette.text_secondary }),
                                     )
                                     .child(
                                         div()
@@ -1478,92 +1560,126 @@ impl ChartBrowserDialog {
                             .child(
                                 div()
                                     .flex_none()
-                                    .px(px(6.0))
-                                    .py(px(1.0))
-                                    .rounded(px(10.0))
-                                    .bg(if active { palette.raised } else { palette.interactive })
-                                    .border_1()
-                                    .border_color(if active { active_border } else { palette.border })
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded_full()
+                                    .bg(if active { active_badge_bg } else { gpui::transparent_black() })
                                     .type_caption()
+                                    .font_weight(if active {
+                                        gpui::FontWeight::SEMIBOLD
+                                    } else {
+                                        gpui::FontWeight::MEDIUM
+                                    })
                                     .tabular()
                                     .text_color(if active { palette.text } else { palette.text_muted })
                                     .child(count.to_string()),
                             )
                     }))
-                    .child(div().my(px(6.0)).h(px(1.0)).w_full().bg(palette.border))
+                    .child(div().my(px(8.0)).h(px(1.0)).w_full().bg(palette.border))
                     .child(
                         div()
-                            .px(px(8.0))
-                            .pb(px(2.0))
+                            .px(px(12.0))
+                            .pb(px(4.0))
                             .type_caption()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(palette.text_muted)
                             .child(i18n::ui("QUICK ACTIONS", "クイック操作")),
                     )
                     .child(
                         div()
-                            .id("cb-save-wip")
-                            .h(px(32.0))
+                            .id("cb-random")
+                            .h(px(36.0))
                             .w_full()
-                            .px(px(10.0))
-                            .rounded(px(radius::CONTROL))
-                            .bg(rgb(0x1d_4ed8))
+                            .px(px(14.0))
+                            .rounded_full()
+                            .bg(palette.interactive)
                             .border_1()
-                            .border_color(rgb(0x3b_82f6))
+                            .border_color(palette.border)
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .gap(px(6.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(0x25_63eb)))
-                            .active(|s| s.bg(rgb(0x1e_40af)))
-                            .on_click(cx.listener(|this, _, window, cx| this.save_current_as_wip(window, cx)))
+                            .gap(px(8.0))
+                            .when(random_disabled, |d| d.opacity(0.45))
+                            .when(!random_disabled, |d| {
+                                d.cursor_pointer()
+                                    .hover(|s| s.bg(palette.hover).border_color(palette.border_strong))
+                                    .active(|s| s.bg(palette.pressed))
+                                    .on_click(cx.listener(|this, _, _, cx| this.pick_random(cx)))
+                            })
                             .child(
                                 svg()
-                                    .path(IconName::Save.path())
+                                    .path(IconName::Sparkles.path())
                                     .size(px(size::ICON_SM))
                                     .flex_none()
-                                    .text_color(rgb(0xff_ffff)),
+                                    .text_color(palette.accent_hover),
                             )
                             .child(
                                 div()
                                     .type_meta()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xff_ffff))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(palette.text)
                                     .truncate()
-                                    .child(i18n::ui("Save Current as WIP", "現在の譜面をWIP保存")),
+                                    .child(i18n::ui("Random Chart", "ランダム選択")),
                             ),
                     )
                     .child(
-                        Button::new("cb-random")
-                            .small()
-                            .icon(IconName::Sparkles)
-                            .label(i18n::ui("Random Chart", "ランダム選択"))
-                            .disabled(self.rows.is_empty())
-                            .on_click(cx.listener(|this, _, _, cx| this.pick_random(cx))),
-                    )
-                    .child(
-                        Button::new("cb-prefs-side")
-                            .small()
-                            .ghost()
-                            .icon(IconName::Settings)
-                            .label(i18n::ui("Game Folder...", "データフォルダ設定..."))
-                            .on_click(cx.listener(|this, _, window, cx| this.open_preferences(window, cx))),
+                        div()
+                            .id("cb-prefs-side")
+                            .h(px(34.0))
+                            .w_full()
+                            .px(px(14.0))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(palette.hover))
+                            .active(|s| s.bg(palette.pressed))
+                            .on_click(cx.listener(|this, _, window, cx| this.open_preferences(window, cx)))
+                            .child(
+                                svg()
+                                    .path(IconName::Settings.path())
+                                    .size(px(size::ICON_SM))
+                                    .flex_none()
+                                    .text_color(palette.text_secondary),
+                            )
+                            .child(
+                                div()
+                                    .type_meta()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(palette.text_secondary)
+                                    .truncate()
+                                    .child(i18n::ui("Game Folder...", "データフォルダ設定...")),
+                            ),
                     ),
             )
             .child(
                 div()
-                    .p(px(8.0))
-                    .rounded(px(radius::CONTROL))
+                    .p(px(12.0))
+                    .rounded(px(M3_CARD_RADIUS))
                     .bg(palette.interactive)
                     .border_1()
                     .border_color(palette.border)
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
-                    .child(div().type_caption().text_color(palette.text_muted).child(i18n::ui("ACTIVE EDITOR CHART", "編集中の譜面")))
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(div().size(px(7.0)).rounded_full().flex_none().bg(palette.accent_hover))
+                            .child(
+                                div()
+                                    .type_caption()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(palette.text_muted)
+                                    .child(i18n::ui("ACTIVE EDITOR", "編集中の譜面")),
+                            ),
+                    )
                     .child(
                         div()
                             .type_meta()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(palette.text)
                             .truncate()
                             .child(self.current_chart_title.clone()),
@@ -1571,7 +1687,7 @@ impl ChartBrowserDialog {
             )
     }
 
-    #[expect(clippy::too_many_lines, reason = "renders compact dropdown filter bar for all five collections")]
+    #[expect(clippy::too_many_lines, reason = "renders M3 Expressive pill filter chip bar for all five collections")]
     fn render_filters(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ui();
         let show_catalog_filters = matches!(self.collection, BrowserCollection::Catalog)
@@ -1611,8 +1727,8 @@ impl ChartBrowserDialog {
                         });
                     }
                 })
-                .compact_trigger("Source", value_short, self.source_filter != SourceFilter::All)
-                .menu_min_w(px(150.0)),
+                .expressive_chip("Source", value_short, self.source_filter != SourceFilter::All)
+                .menu_min_w(px(156.0)),
             );
         }
 
@@ -1648,51 +1764,45 @@ impl ChartBrowserDialog {
                     {
                         this.update(cx, |this, cx| {
                             this.diff_filter = diff;
+                            if diff == Some(Difficulty::WorldsEnd) && this.hide_worlds_end {
+                                this.hide_worlds_end = false;
+                                this.library.hide_worlds_end = false;
+                                this.persist_library();
+                            }
                             this.rebuild_rows(cx);
                             cx.notify();
                         });
                     }
                 })
                 .with_rows(diff_rows)
-                .compact_trigger("Difficulty", current_diff.1, self.diff_filter.is_some())
-                .menu_min_w(px(176.0)),
+                .expressive_chip("Difficulty", current_diff.1, self.diff_filter.is_some())
+                .menu_min_w(px(184.0)),
             );
 
-            let level_labels: Vec<gpui::SharedString> = LevelRange::ALL
+            let level_opts: Vec<Option<LevelBucket>> =
+                std::iter::once(None).chain(self.levels.iter().copied().map(Some)).collect();
+            let level_labels: Vec<gpui::SharedString> = level_opts
                 .iter()
-                .map(|r| {
-                    if *r == LevelRange::All {
-                        "All Levels".into()
-                    } else {
-                        r.label().into()
-                    }
-                })
+                .map(|lv| lv.map_or_else(|| "All Levels".to_owned(), LevelBucket::label).into())
                 .collect();
-            let current_level_full = if self.level_filter == LevelRange::All {
-                "All Levels"
-            } else {
-                self.level_filter.label()
-            };
-            let current_level_short = if self.level_filter == LevelRange::All {
-                "All"
-            } else {
-                self.level_filter.label()
-            };
+            let current_level_full = self.level_filter.map_or_else(|| "All Levels".to_owned(), LevelBucket::label);
+            let current_level_short = self.level_filter.map_or_else(|| "All".to_owned(), LevelBucket::label);
             let e_lvl = entity.clone();
             bar = bar.child(
-                Select::dropdown("cb-dd-level", level_labels, current_level_full, move |idx, _, cx| {
-                    if let Some(&range) = LevelRange::ALL.get(idx)
+                Select::dropdown("cb-dd-level", level_labels, &current_level_full, move |idx, _, cx| {
+                    if let Some(&choice) = level_opts.get(idx)
                         && let Some(this) = e_lvl.upgrade()
                     {
                         this.update(cx, |this, cx| {
-                            this.level_filter = range;
+                            this.level_filter = choice;
                             this.rebuild_rows(cx);
                             cx.notify();
                         });
                     }
                 })
-                .compact_trigger("Level", current_level_short, self.level_filter != LevelRange::All)
-                .menu_min_w(px(140.0)),
+                .expressive_chip("Level", current_level_short, self.level_filter.is_some())
+                .menu_min_w(px(132.0))
+                .menu_max_h(px(320.0)),
             );
 
             if self.collection == BrowserCollection::Catalog && !self.genres.is_empty() {
@@ -1717,8 +1827,8 @@ impl ChartBrowserDialog {
                             });
                         }
                     })
-                    .compact_trigger("Genre", current_genre_short, self.genre_filter.is_some())
-                    .menu_min_w(px(184.0)),
+                    .expressive_chip("Genre", current_genre_short, self.genre_filter.is_some())
+                    .menu_min_w(px(192.0)),
                 );
             }
         }
@@ -1751,44 +1861,17 @@ impl ChartBrowserDialog {
                         }
                     })
                     .with_rows(status_rows)
-                    .compact_trigger("Status", current_st_short, self.wip_status_filter.is_some())
-                    .menu_min_w(px(150.0)),
+                    .expressive_chip("Status", current_st_short, self.wip_status_filter.is_some())
+                    .menu_min_w(px(156.0)),
                 )
                 .child(
-                    div()
-                        .id("cb-wip-pin")
-                        .h(px(28.0))
-                        .px(px(10.0))
-                        .rounded(px(radius::CONTROL))
-                        .border_1()
-                        .border_color(if self.wip_pinned_only {
-                            gpui::Hsla { a: 0.60, ..palette.accent }
-                        } else {
-                            palette.border_strong
-                        })
-                        .bg(if self.wip_pinned_only {
-                            gpui::Hsla { a: 0.16, ..palette.accent }
-                        } else {
-                            palette.interactive
-                        })
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .cursor_pointer()
-                        .type_caption()
-                        .font_weight(if self.wip_pinned_only {
-                            gpui::FontWeight::SEMIBOLD
-                        } else {
-                            gpui::FontWeight::MEDIUM
-                        })
-                        .text_color(if self.wip_pinned_only { palette.text } else { palette.text_secondary })
-                        .hover(|s| s.bg(palette.hover).text_color(palette.text))
-                        .on_click(cx.listener(|this, _, _, cx| {
+                    m3_filter_chip("cb-wip-pin", "Pinned Only", self.wip_pinned_only, None).on_click(cx.listener(
+                        |this, _, _, cx| {
                             this.wip_pinned_only = !this.wip_pinned_only;
                             this.rebuild_rows(cx);
                             cx.notify();
-                        }))
-                        .child("Pinned Only"),
+                        },
+                    )),
                 );
         }
 
@@ -1840,22 +1923,19 @@ impl ChartBrowserDialog {
                 .map_or_else(|| "All".to_owned(), str::to_ascii_uppercase);
             let e_fmt = entity.clone();
             let selected_folder_to_remove = self.local_folder_filter.clone();
+            let rescan_disabled = self.library.local_dirs.is_empty() || self.scanning_local;
 
             bar = bar
                 .child(
-                    Button::new("cb-add-dir")
-                        .xsmall()
-                        .icon(IconName::Plus)
-                        .label(i18n::ui("Add Folder", "フォルダ追加"))
+                    m3_action_chip("cb-add-dir", IconName::Plus, Some(i18n::ui("Add Folder", "フォルダ追加")), false)
                         .on_click(cx.listener(|this, _, window, cx| this.add_local_dir(window, cx))),
                 )
                 .child(
-                    Button::new("cb-rescan")
-                        .xsmall()
-                        .icon(IconName::RotateCw)
-                        .tooltip("Rescan local folders")
-                        .disabled(self.library.local_dirs.is_empty() || self.scanning_local)
-                        .on_click(cx.listener(|this, _, _, cx| this.start_local_scan(cx))),
+                    m3_action_chip("cb-rescan", IconName::RotateCw, None, rescan_disabled)
+                        .tooltip(|_, cx| crate::chrome::hint("Rescan local folders", cx))
+                        .when(!rescan_disabled, |d| {
+                            d.on_click(cx.listener(|this, _, _, cx| this.start_local_scan(cx)))
+                        }),
                 )
                 .when(!self.library.local_dirs.is_empty(), |d| {
                     d.child(
@@ -1870,17 +1950,14 @@ impl ChartBrowserDialog {
                                 });
                             }
                         })
-                        .compact_trigger("Folder", current_folder_short, self.local_folder_filter.is_some())
-                        .menu_min_w(px(184.0)),
+                        .expressive_chip("Folder", current_folder_short, self.local_folder_filter.is_some())
+                        .menu_min_w(px(192.0)),
                     )
                 })
                 .when_some(selected_folder_to_remove, |d, dir_remove| {
                     d.child(
-                        Button::new("cb-rm-dir")
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::Trash)
-                            .tooltip("Remove selected folder from Local Library")
+                        m3_action_chip("cb-rm-dir", IconName::Trash, None, false)
+                            .tooltip(|_, cx| crate::chrome::hint("Remove selected folder from Local Library", cx))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.remove_local_dir(&dir_remove, cx);
                             })),
@@ -1898,35 +1975,55 @@ impl ChartBrowserDialog {
                             });
                         }
                     })
-                    .compact_trigger("Format", current_fmt_short, self.local_format_filter.is_some())
-                    .menu_min_w(px(140.0)),
+                    .expressive_chip("Format", current_fmt_short, self.local_format_filter.is_some())
+                    .menu_min_w(px(148.0)),
                 );
         }
+
+        bar = bar.child(
+            m3_filter_chip(
+                "cb-hide-we",
+                i18n::ui("Hide World's End", "WORLD'S END非表示"),
+                self.hide_worlds_end,
+                Some(diff_badge_color(Difficulty::WorldsEnd)),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.hide_worlds_end = !this.hide_worlds_end;
+                if this.hide_worlds_end && this.diff_filter == Some(Difficulty::WorldsEnd) {
+                    this.diff_filter = None;
+                }
+                this.library.hide_worlds_end = this.hide_worlds_end;
+                this.persist_library();
+                this.rebuild_rows(cx);
+                cx.notify();
+            })),
+        );
 
         if has_filters {
             bar = bar.child(div().flex_1()).child(
                 div()
                     .id("cb-reset-filters")
-                    .h(px(28.0))
-                    .px(px(9.0))
-                    .rounded(px(radius::CONTROL))
+                    .h(px(30.0))
+                    .px(px(12.0))
+                    .rounded_full()
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(5.0))
                     .cursor_pointer()
                     .type_caption()
+                    .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(palette.text_secondary)
                     .hover(|s| s.bg(palette.hover).text_color(palette.text))
                     .on_click(cx.listener(|this, _, window, cx| this.clear_filters(window, cx)))
                     .child(svg().path(IconName::X.path()).size(px(12.0)).text_color(palette.text_muted))
-                    .child("Reset Filters"),
+                    .child("Reset"),
             );
         }
 
         bar
     }
 
-    #[expect(clippy::too_many_lines, reason = "virtualized list renders unified CHUNITHM, WIP, and Local chart rows")]
+    #[expect(clippy::too_many_lines, reason = "virtualized list renders M3 Expressive inset cards for CHUNITHM, WIP, and Local charts")]
     fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ui();
         let count = self.rows.len();
@@ -1967,7 +2064,7 @@ impl ChartBrowserDialog {
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .rounded(px(radius::CARD))
+                .rounded(px(M3_PANEL_RADIUS))
                 .bg(palette.raised)
                 .border_1()
                 .border_color(palette.border)
@@ -1975,18 +2072,20 @@ impl ChartBrowserDialog {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .p(px(24.0))
-                .gap(px(12.0))
-                .child(div().type_meta().text_color(palette.text_muted).child(msg))
+                .p(px(28.0))
+                .gap(px(14.0))
+                .child(div().type_body().text_color(palette.text_secondary).child(msg))
                 .when_some(cta, |d, (label, kind)| {
-                    d.child(Button::new("cb-empty-cta").primary().label(label).on_click(cx.listener(
-                        move |this, _, window, cx| match kind {
-                            BrowserCollection::Catalog => this.open_preferences(window, cx),
-                            BrowserCollection::Wip => this.save_current_as_wip(window, cx),
-                            BrowserCollection::Local => this.add_local_dir(window, cx),
-                            _ => {}
-                        },
-                    )))
+                    d.child(
+                        m3_filled_pill_btn("cb-empty-cta", None, label, px(38.0))
+                            .px(px(20.0))
+                            .on_click(cx.listener(move |this, _, window, cx| match kind {
+                                BrowserCollection::Catalog => this.open_preferences(window, cx),
+                                BrowserCollection::Wip => this.save_current_as_wip(window, cx),
+                                BrowserCollection::Local => this.add_local_dir(window, cx),
+                                _ => {}
+                            })),
+                    )
                 })
                 .into_any_element();
         }
@@ -1997,17 +2096,14 @@ impl ChartBrowserDialog {
             cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
                 this.queue_jackets_for_range(range.clone(), cx);
                 let palette = ui();
+                let sel_bg = palette.focus;
+                let sel_hover_bg = m3_tonal_hover(palette.focus);
+                let sel_indicator = gpui::Hsla { a: 0.85, ..palette.text };
                 range
                     .map(|row_idx| {
                         let row = this.rows[row_idx].clone();
                         let is_selected = this.selection_for_row(&row) == this.selected;
-                        let base_bg = if is_selected {
-                            palette.selected
-                        } else if row_idx % 2 == 0 {
-                            palette.raised
-                        } else {
-                            palette.base
-                        };
+                        let card_bg = if is_selected { sel_bg } else { gpui::transparent_black() };
 
                         match row {
                             ListRow::Chunithm(song_idx) => {
@@ -2047,7 +2143,7 @@ impl ChartBrowserDialog {
                                                 format!("WE {} ★{}", song.we_tag, fumen.level_text)
                                             };
                                             diff_pill_button(("cb-fumen", row_idx * 16 + fi), fumen.difficulty, label, None)
-                                                .px(px(8.0))
+                                                .px(px(10.0))
                                                 .on_click(cx.listener(move |this, _, window, cx| {
                                                     cx.stop_propagation();
                                                     this.open_fumen(&s, &f, window, cx);
@@ -2104,85 +2200,125 @@ impl ChartBrowserDialog {
                                 };
 
                                 div()
-                                    .id(("cb-row", row_idx))
                                     .w_full()
                                     .h(px(ROW_HEIGHT))
-                                    .pr(px(12.0))
-                                    .bg(base_bg)
-                                    .border_b_1()
-                                    .border_color(palette.border)
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(palette.hover))
-                                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                                        this.selected = Some(SelectedItem::Chunithm(song_id));
-                                        if ev.click_count() >= 2 {
-                                            this.open_selected(window, cx);
-                                        } else {
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(selection_bar(is_selected, palette.accent))
-                                    .child(favorite_star(("cb-fav", row_idx), is_fav).on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.toggle_chunithm_favorite(song_id, window, cx);
-                                        },
-                                    )))
+                                    .px(px(6.0))
+                                    .py(px(3.0))
                                     .child(
                                         div()
-                                            .id(("cb-prev", row_idx))
-                                            .flex_none()
-                                            .w(px(24.0))
-                                            .h(px(24.0))
-                                            .rounded(px(radius::CONTROL))
+                                            .id(("cb-row", row_idx))
+                                            .relative()
+                                            .size_full()
+                                            .pl(px(14.0))
+                                            .pr(px(10.0))
+                                            .rounded(px(M3_CARD_RADIUS))
+                                            .bg(card_bg)
                                             .flex()
                                             .items_center()
-                                            .justify_center()
+                                            .gap(px(10.0))
                                             .cursor_pointer()
-                                            .bg(if is_playing { palette.accent } else { palette.interactive })
-                                            .type_caption()
-                                            .text_color(if is_playing { palette.on_accent } else { palette.text_secondary })
-                                            .hover(|s| if is_playing { s } else { s.bg(palette.hover).text_color(palette.text) })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.toggle_preview(song_id, cue_id, cx);
+                                            .hover(move |s| {
+                                                if is_selected {
+                                                    s.bg(sel_hover_bg)
+                                                } else {
+                                                    s.bg(palette.hover)
+                                                }
+                                            })
+                                            .when(is_selected, |d| {
+                                                d.child(
+                                                    div()
+                                                        .absolute()
+                                                        .left(px(4.0))
+                                                        .top(px(15.0))
+                                                        .bottom(px(15.0))
+                                                        .w(px(3.5))
+                                                        .rounded_full()
+                                                        .bg(sel_indicator),
+                                                )
+                                            })
+                                            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                                                this.selected = Some(SelectedItem::Chunithm(song_id));
+                                                if ev.click_count() >= 2 {
+                                                    this.open_selected(window, cx);
+                                                } else {
+                                                    cx.notify();
+                                                }
                                             }))
-                                            .child(if is_playing {
-                                                "■"
-                                            } else if is_loading_audio {
-                                                "…"
-                                            } else {
-                                                "▶"
-                                            }),
-                                    )
-                                    .child(row_thumb(jacket, "CHU", 0x25_63eb))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.0))
+                                            .child(favorite_star(("cb-fav", row_idx), is_fav).on_click(cx.listener(
+                                                move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toggle_chunithm_favorite(song_id, window, cx);
+                                                },
+                                            )))
                                             .child(
                                                 div()
-                                                    .type_body()
-                                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(palette.text)
-                                                    .truncate()
-                                                    .child(song.title),
-                                            )
-                                            .child(
-                                                div()
+                                                    .id(("cb-prev", row_idx))
+                                                    .flex_none()
+                                                    .w(px(30.0))
+                                                    .h(px(30.0))
+                                                    .rounded_full()
+                                                    .border_1()
+                                                    .border_color(if is_playing {
+                                                        palette.accent_hover
+                                                    } else {
+                                                        palette.border
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .bg(if is_playing { palette.accent } else { palette.interactive })
                                                     .type_caption()
-                                                    .text_color(palette.text_secondary)
-                                                    .truncate()
-                                                    .child(format!("{} · {} · #{:04}", song.artist, song.genre, song.num_id)),
-                                            ),
+                                                    .text_color(if is_playing {
+                                                        palette.on_accent
+                                                    } else {
+                                                        palette.text_secondary
+                                                    })
+                                                    .hover(|s| {
+                                                        if is_playing {
+                                                            s.bg(palette.accent_hover)
+                                                        } else {
+                                                            s.bg(palette.focus).text_color(palette.text)
+                                                        }
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.toggle_preview(song_id, cue_id, cx);
+                                                    }))
+                                                    .child(if is_playing {
+                                                        "■"
+                                                    } else if is_loading_audio {
+                                                        "…"
+                                                    } else {
+                                                        "▶"
+                                                    }),
+                                            )
+                                            .child(row_thumb(jacket, "CHU", 0x25_63eb))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.0))
+                                                    .child(
+                                                        div()
+                                                            .type_body()
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(palette.text)
+                                                            .truncate()
+                                                            .child(song.title),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .type_caption()
+                                                            .text_color(palette.text_secondary)
+                                                            .truncate()
+                                                            .child(format!("{} · {} · #{:04}", song.artist, song.genre, song.num_id)),
+                                                    ),
+                                            )
+                                            .child(diff_row),
                                     )
-                                    .child(diff_row)
                                     .into_any_element()
                             }
                             ListRow::Wip(wip_idx) => {
@@ -2199,100 +2335,129 @@ impl ChartBrowserDialog {
                                 let subtitle = format_wip_subtitle(&wip);
 
                                 div()
-                                    .id(("cb-row", row_idx))
                                     .w_full()
                                     .h(px(ROW_HEIGHT))
-                                    .pr(px(10.0))
-                                    .bg(base_bg)
-                                    .border_b_1()
-                                    .border_color(palette.border)
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(palette.hover))
-                                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                                        this.selected = Some(SelectedItem::Wip(path_sel.clone()));
-                                        if ev.click_count() >= 2 {
-                                            this.open_selected(window, cx);
-                                        } else {
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(selection_bar(is_selected, palette.accent))
-                                    .child(favorite_star(("cb-fav", row_idx), is_fav).on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.toggle_local_favorite(&path_fav, cx);
-                                        },
-                                    )))
-                                    .child(row_thumb(jacket, "WIP", wip.status.color()))
+                                    .px(px(6.0))
+                                    .py(px(3.0))
                                     .child(
                                         div()
-                                            .flex_1()
-                                            .min_w_0()
+                                            .id(("cb-row", row_idx))
+                                            .relative()
+                                            .size_full()
+                                            .pl(px(14.0))
+                                            .pr(px(10.0))
+                                            .rounded(px(M3_CARD_RADIUS))
+                                            .bg(card_bg)
                                             .flex()
-                                            .flex_col()
-                                            .gap(px(1.0))
+                                            .items_center()
+                                            .gap(px(10.0))
+                                            .cursor_pointer()
+                                            .hover(move |s| {
+                                                if is_selected {
+                                                    s.bg(sel_hover_bg)
+                                                } else {
+                                                    s.bg(palette.hover)
+                                                }
+                                            })
+                                            .when(is_selected, |d| {
+                                                d.child(
+                                                    div()
+                                                        .absolute()
+                                                        .left(px(4.0))
+                                                        .top(px(15.0))
+                                                        .bottom(px(15.0))
+                                                        .w(px(3.5))
+                                                        .rounded_full()
+                                                        .bg(sel_indicator),
+                                                )
+                                            })
+                                            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                                                this.selected = Some(SelectedItem::Wip(path_sel.clone()));
+                                                if ev.click_count() >= 2 {
+                                                    this.open_selected(window, cx);
+                                                } else {
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(favorite_star(("cb-fav", row_idx), is_fav).on_click(cx.listener(
+                                                move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toggle_local_favorite(&path_fav, cx);
+                                                },
+                                            )))
+                                            .child(row_thumb(jacket, "WIP", wip.status.color()))
                                             .child(
                                                 div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.0))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(6.0))
+                                                            .when(wip.pinned, |d| {
+                                                                d.child(
+                                                                    div()
+                                                                        .px(px(7.0))
+                                                                        .py(px(1.0))
+                                                                        .rounded_full()
+                                                                        .bg(palette.accent)
+                                                                        .type_caption()
+                                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                        .text_color(palette.on_accent)
+                                                                        .child("PIN"),
+                                                                )
+                                                            })
+                                                            .child(
+                                                                div()
+                                                                    .type_body()
+                                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                    .text_color(palette.text)
+                                                                    .truncate()
+                                                                    .child(wip.title),
+                                                            ),
+                                                    )
+                                                    .child(div().type_caption().text_color(palette.text_secondary).truncate().child(subtitle)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_none()
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(6.0))
-                                                    .when(wip.pinned, |d| {
+                                                    .when(!wip.level.is_empty(), |d| {
                                                         d.child(
                                                             div()
-                                                                .px(px(5.0))
-                                                                .rounded(px(4.0))
-                                                                .bg(palette.accent)
+                                                                .h(px(DIFF_PILL_H))
+                                                                .px(px(9.0))
+                                                                .rounded_full()
+                                                                .bg(palette.interactive)
+                                                                .border_1()
+                                                                .border_color(palette.border)
+                                                                .flex()
+                                                                .items_center()
                                                                 .type_caption()
-                                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                                .text_color(palette.on_accent)
-                                                                .child("PIN"),
+                                                                .tabular()
+                                                                .text_color(palette.text)
+                                                                .child(format!("{} {}", wip.difficulty, wip.level).trim().to_owned()),
                                                         )
                                                     })
                                                     .child(
                                                         div()
-                                                            .type_body()
-                                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                                            .text_color(palette.text)
-                                                            .truncate()
-                                                            .child(wip.title),
+                                                            .h(px(DIFF_PILL_H))
+                                                            .px(px(10.0))
+                                                            .rounded_full()
+                                                            .bg(rgb(wip.status.color()))
+                                                            .flex()
+                                                            .items_center()
+                                                            .type_caption()
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(0xff_ffff))
+                                                            .child(wip.status.label()),
                                                     ),
-                                            )
-                                            .child(div().type_caption().text_color(palette.text_secondary).truncate().child(subtitle)),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .when(!wip.level.is_empty(), |d| {
-                                                d.child(
-                                                    div()
-                                                        .px(px(6.0))
-                                                        .py(px(2.0))
-                                                        .rounded(px(4.0))
-                                                        .bg(palette.interactive)
-                                                        .border_1()
-                                                        .border_color(palette.border)
-                                                        .type_caption()
-                                                        .tabular()
-                                                        .text_color(palette.text)
-                                                        .child(format!("{} {}", wip.difficulty, wip.level).trim().to_owned()),
-                                                )
-                                            })
-                                            .child(
-                                                div()
-                                                    .px(px(7.0))
-                                                    .py(px(2.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(rgb(wip.status.color()))
-                                                    .type_caption()
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(0xff_ffff))
-                                                    .child(wip.status.label()),
                                             ),
                                     )
                                     .into_any_element()
@@ -2312,73 +2477,110 @@ impl ChartBrowserDialog {
                                 let subtitle = format_local_subtitle(&entry);
 
                                 div()
-                                    .id(("cb-row", row_idx))
                                     .w_full()
                                     .h(px(ROW_HEIGHT))
-                                    .pr(px(10.0))
-                                    .bg(base_bg)
-                                    .border_b_1()
-                                    .border_color(palette.border)
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(palette.hover))
-                                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                                        this.selected = Some(SelectedItem::Local(path_sel.clone()));
-                                        if ev.click_count() >= 2 {
-                                            this.open_selected(window, cx);
-                                        } else {
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(selection_bar(is_selected, palette.accent))
-                                    .child(favorite_star(("cb-fav", row_idx), is_fav).on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.toggle_local_favorite(&path_fav, cx);
-                                        },
-                                    )))
-                                    .child(row_thumb(jacket, &ext_upper, ext_badge_color(&entry.ext)))
+                                    .px(px(6.0))
+                                    .py(px(3.0))
                                     .child(
                                         div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(1.0))
-                                            .child(div().type_body().text_color(palette.text).truncate().child(entry.title))
-                                            .child(div().type_caption().text_color(palette.text_muted).truncate().child(subtitle)),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_none()
+                                            .id(("cb-row", row_idx))
+                                            .relative()
+                                            .size_full()
+                                            .pl(px(14.0))
+                                            .pr(px(10.0))
+                                            .rounded(px(M3_CARD_RADIUS))
+                                            .bg(card_bg)
                                             .flex()
                                             .items_center()
-                                            .gap(px(4.0))
-                                            .when(!entry.level.is_empty(), |d| {
+                                            .gap(px(10.0))
+                                            .cursor_pointer()
+                                            .hover(move |s| {
+                                                if is_selected {
+                                                    s.bg(sel_hover_bg)
+                                                } else {
+                                                    s.bg(palette.hover)
+                                                }
+                                            })
+                                            .when(is_selected, |d| {
                                                 d.child(
                                                     div()
-                                                        .px(px(6.0))
-                                                        .py(px(2.0))
-                                                        .rounded(px(4.0))
-                                                        .bg(palette.interactive)
-                                                        .type_caption()
-                                                        .tabular()
-                                                        .text_color(palette.text)
-                                                        .child(format!("{} {}", entry.difficulty, entry.level).trim().to_owned()),
+                                                        .absolute()
+                                                        .left(px(4.0))
+                                                        .top(px(15.0))
+                                                        .bottom(px(15.0))
+                                                        .w(px(3.5))
+                                                        .rounded_full()
+                                                        .bg(sel_indicator),
                                                 )
                                             })
+                                            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                                                this.selected = Some(SelectedItem::Local(path_sel.clone()));
+                                                if ev.click_count() >= 2 {
+                                                    this.open_selected(window, cx);
+                                                } else {
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(favorite_star(("cb-fav", row_idx), is_fav).on_click(cx.listener(
+                                                move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toggle_local_favorite(&path_fav, cx);
+                                                },
+                                            )))
+                                            .child(row_thumb(jacket, &ext_upper, ext_badge_color(&entry.ext)))
                                             .child(
                                                 div()
-                                                    .px(px(7.0))
-                                                    .py(px(2.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(rgb(ext_badge_color(&entry.ext)))
-                                                    .type_caption()
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(0xff_ffff))
-                                                    .child(ext_upper),
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.0))
+                                                    .child(
+                                                        div()
+                                                            .type_body()
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(palette.text)
+                                                            .truncate()
+                                                            .child(entry.title),
+                                                    )
+                                                    .child(div().type_caption().text_color(palette.text_secondary).truncate().child(subtitle)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .when(!entry.level.is_empty(), |d| {
+                                                        d.child(
+                                                            div()
+                                                                .h(px(DIFF_PILL_H))
+                                                                .px(px(9.0))
+                                                                .rounded_full()
+                                                                .bg(palette.interactive)
+                                                                .border_1()
+                                                                .border_color(palette.border)
+                                                                .flex()
+                                                                .items_center()
+                                                                .type_caption()
+                                                                .tabular()
+                                                                .text_color(palette.text)
+                                                                .child(format!("{} {}", entry.difficulty, entry.level).trim().to_owned()),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .h(px(DIFF_PILL_H))
+                                                            .px(px(10.0))
+                                                            .rounded_full()
+                                                            .bg(rgb(ext_badge_color(&entry.ext)))
+                                                            .flex()
+                                                            .items_center()
+                                                            .type_caption()
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(0xff_ffff))
+                                                            .child(ext_upper),
+                                                    ),
                                             ),
                                     )
                                     .into_any_element()
@@ -2396,43 +2598,74 @@ impl ChartBrowserDialog {
                                 let is_fav = this.library.is_local_favorite(&path);
 
                                 div()
-                                    .id(("cb-row", row_idx))
                                     .w_full()
                                     .h(px(ROW_HEIGHT))
-                                    .pr(px(10.0))
-                                    .bg(base_bg)
-                                    .border_b_1()
-                                    .border_color(palette.border)
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(palette.hover))
-                                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                                        this.selected = Some(SelectedItem::Local(path_sel.clone()));
-                                        if ev.click_count() >= 2 {
-                                            this.open_selected(window, cx);
-                                        } else {
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(selection_bar(is_selected, palette.accent))
-                                    .child(favorite_star(("cb-fav", row_idx), is_fav).on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.toggle_local_favorite(&path_fav, cx);
-                                        },
-                                    )))
-                                    .child(row_thumb(None, &ext.to_ascii_uppercase(), ext_badge_color(&ext)))
+                                    .px(px(6.0))
+                                    .py(px(3.0))
                                     .child(
                                         div()
-                                            .flex_1()
-                                            .min_w_0()
+                                            .id(("cb-row", row_idx))
+                                            .relative()
+                                            .size_full()
+                                            .pl(px(14.0))
+                                            .pr(px(10.0))
+                                            .rounded(px(M3_CARD_RADIUS))
+                                            .bg(card_bg)
                                             .flex()
-                                            .flex_col()
-                                            .gap(px(1.0))
-                                            .child(div().type_body().text_color(palette.text).truncate().child(name))
-                                            .child(div().type_caption().text_color(palette.text_muted).truncate().child(path)),
+                                            .items_center()
+                                            .gap(px(10.0))
+                                            .cursor_pointer()
+                                            .hover(move |s| {
+                                                if is_selected {
+                                                    s.bg(sel_hover_bg)
+                                                } else {
+                                                    s.bg(palette.hover)
+                                                }
+                                            })
+                                            .when(is_selected, |d| {
+                                                d.child(
+                                                    div()
+                                                        .absolute()
+                                                        .left(px(4.0))
+                                                        .top(px(15.0))
+                                                        .bottom(px(15.0))
+                                                        .w(px(3.5))
+                                                        .rounded_full()
+                                                        .bg(sel_indicator),
+                                                )
+                                            })
+                                            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                                                this.selected = Some(SelectedItem::Local(path_sel.clone()));
+                                                if ev.click_count() >= 2 {
+                                                    this.open_selected(window, cx);
+                                                } else {
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(favorite_star(("cb-fav", row_idx), is_fav).on_click(cx.listener(
+                                                move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toggle_local_favorite(&path_fav, cx);
+                                                },
+                                            )))
+                                            .child(row_thumb(None, &ext.to_ascii_uppercase(), ext_badge_color(&ext)))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.0))
+                                                    .child(
+                                                        div()
+                                                            .type_body()
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(palette.text)
+                                                            .truncate()
+                                                            .child(name),
+                                                    )
+                                                    .child(div().type_caption().text_color(palette.text_secondary).truncate().child(path)),
+                                            ),
                                     )
                                     .into_any_element()
                             }
@@ -2449,7 +2682,8 @@ impl ChartBrowserDialog {
             .flex_1()
             .min_h_0()
             .w_full()
-            .rounded(px(radius::CARD))
+            .py(px(4.0))
+            .rounded(px(M3_PANEL_RADIUS))
             .bg(palette.raised)
             .border_1()
             .border_color(palette.border)
@@ -2461,7 +2695,7 @@ impl ChartBrowserDialog {
             .into_any_element()
     }
 
-    #[expect(clippy::too_many_lines, reason = "inspector shows detail card and actions for CHUNITHM, WIP, or Local selection")]
+    #[expect(clippy::too_many_lines, reason = "inspector shows M3 Expressive hero card and actions for CHUNITHM, WIP, or Local selection")]
     fn render_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ui();
         let container = div()
@@ -2472,9 +2706,9 @@ impl ChartBrowserDialog {
             .flex_col()
             .min_h_0()
             .overflow_y_scroll()
-            .p(px(12.0))
-            .gap(px(10.0))
-            .rounded(px(radius::CARD))
+            .p(px(14.0))
+            .gap(px(12.0))
+            .rounded(px(M3_PANEL_RADIUS))
             .bg(palette.raised)
             .border_1()
             .border_color(palette.border);
@@ -2498,7 +2732,12 @@ impl ChartBrowserDialog {
                     .and_then(|p| this_jacket(&self.jackets, p));
                 let folder = song.fumens.first().and_then(|f| f.c2s_path.parent()).map(Path::to_path_buf);
 
-                let fumen_cards = song.fumens.iter().enumerate().map(|(fi, fumen)| {
+                let fumen_cards = song
+                    .fumens
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| !self.hide_worlds_end || f.difficulty != Difficulty::WorldsEnd)
+                    .map(|(fi, fumen)| {
                     let s_open = song.clone();
                     let f_open = fumen.clone();
                     let s_fork = song.clone();
@@ -2528,16 +2767,16 @@ impl ChartBrowserDialog {
                         .id(("cb-insp-diff", fi))
                         .flex_none()
                         .w_full()
-                        .rounded(px(radius::CONTROL))
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(M3_CARD_RADIUS))
                         .bg(palette.interactive)
                         .border_1()
                         .border_color(palette.border)
-                        .overflow_hidden()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(6.0))
-                        .pr(px(6.0))
+                        .gap(px(8.0))
                         .cursor_pointer()
                         .hover(|s| s.bg(palette.hover).border_color(palette.border_strong))
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -2549,19 +2788,19 @@ impl ChartBrowserDialog {
                                 .min_w_0()
                                 .flex()
                                 .items_center()
-                                .gap(px(8.0))
-                                .child(div().flex_none().w(px(4.0)).h(px(44.0)).bg(color))
+                                .gap(px(10.0))
+                                .child(div().flex_none().w(px(5.0)).h(px(34.0)).rounded_full().bg(color))
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .py(px(4.0))
                                         .flex()
                                         .flex_col()
+                                        .gap(px(1.0))
                                         .child(
                                             div()
                                                 .type_meta()
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .font_weight(gpui::FontWeight::BOLD)
                                                 .text_color(palette.text)
                                                 .truncate()
                                                 .child(diff_title),
@@ -2577,30 +2816,70 @@ impl ChartBrowserDialog {
                                 ),
                         )
                         .child(
-                            div().flex_none().child(
-                                Button::new(("cb-fork-wip", fi))
-                                    .xsmall()
-                                    .icon(IconName::Copy)
-                                    .label("WIP")
-                                    .tooltip("Fork this chart into WIP Charts as editable .mgxc")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.fork_chunithm_to_wip(&s_fork, &f_fork, window, cx);
-                                    })),
-                            ),
+                            div()
+                                .id(("cb-fork-wip", fi))
+                                .flex_none()
+                                .h(px(28.0))
+                                .px(px(11.0))
+                                .rounded_full()
+                                .bg(palette.focus)
+                                .border_1()
+                                .border_color(palette.border_strong)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(5.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(m3_tonal_hover(palette.focus)))
+                                .active(|s| s.bg(palette.pressed))
+                                .tooltip(|_, cx| {
+                                    crate::chrome::hint("Fork this chart into WIP Charts as editable .mgxc", cx)
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.fork_chunithm_to_wip(&s_fork, &f_fork, window, cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .path(IconName::Copy.path())
+                                        .size(px(12.0))
+                                        .flex_none()
+                                        .text_color(palette.text),
+                                )
+                                .child(
+                                    div()
+                                        .type_caption()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(palette.text)
+                                        .whitespace_nowrap()
+                                        .child("WIP"),
+                                ),
                         )
                 });
 
                 let sid = song.num_id;
                 let cid = song.cue_id;
+                let bgm_label = if is_playing {
+                    "Stop BGM"
+                } else if is_loading_audio {
+                    "Loading..."
+                } else {
+                    "Preview BGM"
+                };
+
                 container
                     .child(
                         div()
                             .flex_none()
                             .w_full()
+                            .p(px(12.0))
+                            .rounded(px(M3_HERO_RADIUS))
+                            .bg(palette.interactive)
+                            .border_1()
+                            .border_color(palette.border)
                             .flex()
                             .items_start()
-                            .gap(px(10.0))
+                            .gap(px(12.0))
                             .child(inspector_cover(jacket, "CHU", 0x25_63eb))
                             .child(
                                 div()
@@ -2608,10 +2887,11 @@ impl ChartBrowserDialog {
                                     .min_w_0()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(3.0))
+                                    .gap(px(4.0))
                                     .child(
                                         div()
                                             .type_section()
+                                            .font_weight(gpui::FontWeight::BOLD)
                                             .text_color(palette.text)
                                             .truncate()
                                             .child(song.title.clone()),
@@ -2629,7 +2909,7 @@ impl ChartBrowserDialog {
                                             .flex()
                                             .items_center()
                                             .flex_wrap()
-                                            .gap(px(4.0))
+                                            .gap(px(5.0))
                                             .when(!song.genre.is_empty(), |d| d.child(meta_chip(song.genre.clone())))
                                             .child(meta_chip(format!("#{:04}", song.num_id))),
                                     ),
@@ -2641,47 +2921,33 @@ impl ChartBrowserDialog {
                             .w_full()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(8.0))
                             .child(
-                                Button::new("cb-insp-bgm")
-                                    .small()
+                                m3_tonal_pill_btn("cb-insp-bgm", Some(IconName::Play), bgm_label, is_playing, px(38.0))
                                     .flex_1()
-                                    .icon(IconName::Play)
-                                    .selected(is_playing)
-                                    .label(if is_playing {
-                                        "Stop BGM"
-                                    } else if is_loading_audio {
-                                        "Loading..."
-                                    } else {
-                                        "Preview BGM"
-                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_preview(sid, cid, cx))),
                             )
                             .child(
-                                Button::new("cb-insp-fav")
-                                    .small()
-                                    .selected(is_fav)
-                                    .label(if is_fav { "★" } else { "☆" })
-                                    .tooltip("Toggle Favorite")
+                                m3_fav_circle_btn("cb-insp-fav", is_fav, px(38.0))
+                                    .tooltip(|_, cx| crate::chrome::hint("Toggle Favorite", cx))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.toggle_chunithm_favorite(sid, window, cx);
                                     })),
                             )
                             .when_some(folder, |d, dir| {
                                 d.child(
-                                    Button::new("cb-insp-dir")
-                                        .small()
-                                        .icon(IconName::ExternalLink)
-                                        .tooltip("Reveal folder")
+                                    m3_icon_circle_btn("cb-insp-dir", IconName::ExternalLink, px(38.0))
+                                        .tooltip(|_, cx| crate::chrome::hint("Reveal folder", cx))
                                         .on_click(move |_, _, _| reveal_in_file_manager(&dir)),
                                 )
                             }),
                     )
-                    .child(div().flex_none().h(px(1.0)).w_full().bg(palette.border))
                     .child(
                         div()
                             .flex_none()
                             .w_full()
+                            .px(px(4.0))
+                            .pt(px(2.0))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -2689,6 +2955,7 @@ impl ChartBrowserDialog {
                             .child(
                                 div()
                                     .type_caption()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(palette.text_muted)
                                     .whitespace_nowrap()
                                     .child(i18n::ui("DIFFICULTIES", "難易度")),
@@ -2701,7 +2968,7 @@ impl ChartBrowserDialog {
                                     .child(i18n::ui("Click to open", "クリックで開く")),
                             ),
                     )
-                    .child(div().flex_none().w_full().flex().flex_col().gap(px(6.0)).children(fumen_cards))
+                    .child(div().flex_none().w_full().flex().flex_col().gap(px(8.0)).children(fumen_cards))
             }
             Some(SelectedItem::Wip(path)) => {
                 let Some(wip) = self.library.wip_charts.iter().find(|w| w.path == *path).cloned() else {
@@ -2721,14 +2988,16 @@ impl ChartBrowserDialog {
                 let p_dup = wip.path.clone();
                 let p_rm = wip.path.clone();
 
+                let status_count = WipStatus::ALL.len();
                 let status_btns = WipStatus::ALL.into_iter().enumerate().map(|(i, st)| {
                     let active = wip.status == st;
                     let p_st = wip.path.clone();
-                    div()
+                    let seg = div()
                         .id(("cb-insp-st", i))
                         .flex_1()
-                        .h(px(26.0))
-                        .rounded(px(radius::CONTROL))
+                        .h(px(32.0))
+                        .border_1()
+                        .border_color(if active { rgb(st.color()).into() } else { palette.border })
                         .flex()
                         .items_center()
                         .justify_center()
@@ -2739,7 +3008,14 @@ impl ChartBrowserDialog {
                         .text_color(if active { rgb(0xff_ffff).into() } else { palette.text_secondary })
                         .hover(|s| if active { s } else { s.bg(palette.hover).text_color(palette.text) })
                         .on_click(cx.listener(move |this, _, _, cx| this.set_wip_status(&p_st, st, cx)))
-                        .child(st.label())
+                        .child(st.label());
+                    if i == 0 {
+                        seg.rounded_l_full().rounded_r(px(6.0))
+                    } else if i + 1 == status_count {
+                        seg.rounded_l(px(6.0)).rounded_r_full()
+                    } else {
+                        seg.rounded(px(6.0))
+                    }
                 });
 
                 container
@@ -2747,9 +3023,14 @@ impl ChartBrowserDialog {
                         div()
                             .flex_none()
                             .w_full()
+                            .p(px(12.0))
+                            .rounded(px(M3_HERO_RADIUS))
+                            .bg(palette.interactive)
+                            .border_1()
+                            .border_color(palette.border)
                             .flex()
                             .items_start()
-                            .gap(px(10.0))
+                            .gap(px(12.0))
                             .child(inspector_cover(jacket, wip.status.label(), wip.status.color()))
                             .child(
                                 div()
@@ -2757,8 +3038,15 @@ impl ChartBrowserDialog {
                                     .min_w_0()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(3.0))
-                                    .child(div().type_section().text_color(palette.text).truncate().child(wip.title.clone()))
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .type_section()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(palette.text)
+                                            .truncate()
+                                            .child(wip.title.clone()),
+                                    )
                                     .when(!wip.artist.is_empty(), |d| {
                                         d.child(div().type_meta().text_color(palette.text_secondary).truncate().child(wip.artist.clone()))
                                     })
@@ -2768,7 +3056,7 @@ impl ChartBrowserDialog {
                                             .flex()
                                             .items_center()
                                             .flex_wrap()
-                                            .gap(px(4.0))
+                                            .gap(px(5.0))
                                             .when(!wip.level.is_empty(), |d| {
                                                 d.child(meta_chip(format!("{} {}", wip.difficulty, wip.level).trim().to_owned()))
                                             })
@@ -2783,21 +3071,28 @@ impl ChartBrowserDialog {
                             .w_full()
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
-                            .child(div().type_caption().text_color(palette.text_muted).child("STATUS"))
-                            .child(div().flex().items_center().gap(px(4.0)).children(status_btns)),
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .px(px(4.0))
+                                    .type_caption()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(palette.text_muted)
+                                    .child("STATUS"),
+                            )
+                            .child(div().flex().items_center().gap(px(2.0)).children(status_btns)),
                     )
                     .child(
-                        div().flex_none().w_full().child(
-                            Button::new("cb-wip-open")
-                                .primary()
-                                .large()
-                                .icon(IconName::Play)
-                                .label(i18n::ui("Open in Editor", "エディタで開く"))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_local_chart(open_path.clone(), window, cx);
-                                })),
-                        ),
+                        m3_filled_pill_btn(
+                            "cb-wip-open",
+                            Some(IconName::Play),
+                            i18n::ui("Open in Editor", "エディタで開く"),
+                            px(40.0),
+                        )
+                        .w_full()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_local_chart(open_path.clone(), window, cx);
+                        })),
                     )
                     .child(
                         div()
@@ -2807,43 +3102,44 @@ impl ChartBrowserDialog {
                             .items_center()
                             .gap(px(6.0))
                             .child(
-                                Button::new("cb-wip-pin-btn")
-                                    .small()
-                                    .flex_1()
-                                    .selected(wip.pinned)
-                                    .label(if wip.pinned { "Pinned" } else { "Pin" })
-                                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_wip_pin(&p_pin, cx))),
+                                m3_tonal_pill_btn(
+                                    "cb-wip-pin-btn",
+                                    None,
+                                    if wip.pinned { "Pinned" } else { "Pin" },
+                                    wip.pinned,
+                                    px(36.0),
+                                )
+                                .flex_1()
+                                .on_click(cx.listener(move |this, _, _, cx| this.toggle_wip_pin(&p_pin, cx))),
                             )
                             .child(
-                                Button::new("cb-wip-fav-btn")
-                                    .small()
-                                    .selected(is_fav)
-                                    .label(if is_fav { "★" } else { "☆" })
+                                m3_fav_circle_btn("cb-wip-fav-btn", is_fav, px(36.0))
+                                    .tooltip(|_, cx| crate::chrome::hint("Toggle Favorite", cx))
                                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_local_favorite(&p_fav, cx))),
                             )
                             .child(
-                                Button::new("cb-wip-dup")
-                                    .small()
-                                    .icon(IconName::Copy)
-                                    .tooltip("Duplicate WIP chart")
+                                m3_icon_circle_btn("cb-wip-dup", IconName::Copy, px(36.0))
+                                    .tooltip(|_, cx| crate::chrome::hint("Duplicate WIP chart", cx))
                                     .on_click(cx.listener(move |this, _, _, cx| this.duplicate_wip(&p_dup, cx))),
                             )
                             .child(
-                                Button::new("cb-wip-rev")
-                                    .small()
-                                    .icon(IconName::ExternalLink)
-                                    .tooltip("Reveal file")
+                                m3_icon_circle_btn("cb-wip-rev", IconName::ExternalLink, px(36.0))
+                                    .tooltip(|_, cx| crate::chrome::hint("Reveal file", cx))
                                     .on_click(move |_, _, _| reveal_in_file_manager(&reveal_path)),
                             ),
                     )
-                    .child(div().flex_none().h(px(1.0)).w_full().bg(palette.border))
                     .child(
                         div()
                             .flex_none()
                             .w_full()
+                            .p(px(12.0))
+                            .rounded(px(M3_CARD_RADIUS))
+                            .bg(palette.interactive)
+                            .border_1()
+                            .border_color(palette.border)
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
+                            .gap(px(6.0))
                             .when(!wip.designer.is_empty(), |d| d.child(kv_row("Designer", &wip.designer)))
                             .when_some(wip.source_song_id, |d, id| d.child(kv_row("Forked from", &format!("CHUNITHM #{id:04}"))))
                             .child(kv_row(
@@ -2855,14 +3151,31 @@ impl ChartBrowserDialog {
                             )),
                     )
                     .child(
-                        div().flex_none().w_full().child(
-                            Button::new("cb-wip-remove")
-                                .small()
-                                .ghost()
-                                .icon(IconName::Trash)
-                                .label(i18n::ui("Remove from WIP List", "WIPリストから外す"))
-                                .on_click(cx.listener(move |this, _, _, cx| this.remove_wip(&p_rm, cx))),
-                        ),
+                        div()
+                            .id("cb-wip-remove")
+                            .flex_none()
+                            .w_full()
+                            .h(px(34.0))
+                            .px(px(14.0))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .type_meta()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(palette.text_secondary)
+                            .hover(|s| s.bg(palette.hover).text_color(palette.text))
+                            .on_click(cx.listener(move |this, _, _, cx| this.remove_wip(&p_rm, cx)))
+                            .child(
+                                svg()
+                                    .path(IconName::Trash.path())
+                                    .size(px(size::ICON_SM))
+                                    .flex_none()
+                                    .text_color(palette.text_secondary),
+                            )
+                            .child(i18n::ui("Remove from WIP List", "WIPリストから外す")),
                     )
             }
             Some(SelectedItem::Local(path)) => {
@@ -2920,9 +3233,14 @@ impl ChartBrowserDialog {
                         div()
                             .flex_none()
                             .w_full()
+                            .p(px(12.0))
+                            .rounded(px(M3_HERO_RADIUS))
+                            .bg(palette.interactive)
+                            .border_1()
+                            .border_color(palette.border)
                             .flex()
                             .items_start()
-                            .gap(px(10.0))
+                            .gap(px(12.0))
                             .child(inspector_cover(jacket, &ext.to_ascii_uppercase(), ext_badge_color(&ext)))
                             .child(
                                 div()
@@ -2930,8 +3248,15 @@ impl ChartBrowserDialog {
                                     .min_w_0()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(3.0))
-                                    .child(div().type_section().text_color(palette.text).truncate().child(title))
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .type_section()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(palette.text)
+                                            .truncate()
+                                            .child(title),
+                                    )
                                     .when(!artist.is_empty(), |d| {
                                         d.child(div().type_meta().text_color(palette.text_secondary).truncate().child(artist))
                                     })
@@ -2941,7 +3266,7 @@ impl ChartBrowserDialog {
                                             .flex()
                                             .items_center()
                                             .flex_wrap()
-                                            .gap(px(4.0))
+                                            .gap(px(5.0))
                                             .child(meta_chip(ext.to_ascii_uppercase()))
                                             .when(!level.is_empty(), |d| {
                                                 d.child(meta_chip(format!("{diff} {level}").trim().to_owned()))
@@ -2951,16 +3276,16 @@ impl ChartBrowserDialog {
                             ),
                     )
                     .child(
-                        div().flex_none().w_full().child(
-                            Button::new("cb-loc-open")
-                                .primary()
-                                .large()
-                                .icon(IconName::Play)
-                                .label(i18n::ui("Open in Editor", "エディタで開く"))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_local_chart(open_path.clone(), window, cx);
-                                })),
-                        ),
+                        m3_filled_pill_btn(
+                            "cb-loc-open",
+                            Some(IconName::Play),
+                            i18n::ui("Open in Editor", "エディタで開く"),
+                            px(40.0),
+                        )
+                        .w_full()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_local_chart(open_path.clone(), window, cx);
+                        })),
                     )
                     .child(
                         div()
@@ -2970,50 +3295,57 @@ impl ChartBrowserDialog {
                             .items_center()
                             .gap(px(6.0))
                             .child(
-                                Button::new("cb-loc-copy-wip")
-                                    .small()
-                                    .flex_1()
-                                    .icon(IconName::Copy)
-                                    .label(i18n::ui("Copy to WIP", "WIPに複製"))
-                                    .tooltip("Save a fresh editable .mgxc copy in WIP Charts")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.copy_local_to_wip(&p_copy, window, cx);
-                                    })),
+                                m3_tonal_pill_btn(
+                                    "cb-loc-copy-wip",
+                                    Some(IconName::Copy),
+                                    i18n::ui("Copy to WIP", "WIPに複製"),
+                                    false,
+                                    px(36.0),
+                                )
+                                .flex_1()
+                                .tooltip(|_, cx| {
+                                    crate::chrome::hint("Save a fresh editable .mgxc copy in WIP Charts", cx)
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.copy_local_to_wip(&p_copy, window, cx);
+                                })),
                             )
                             .child(
-                                Button::new("cb-loc-fav")
-                                    .small()
-                                    .selected(is_fav)
-                                    .label(if is_fav { "★" } else { "☆" })
+                                m3_fav_circle_btn("cb-loc-fav", is_fav, px(36.0))
+                                    .tooltip(|_, cx| crate::chrome::hint("Toggle Favorite", cx))
                                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_local_favorite(&p_fav, cx))),
                             )
                             .child(
-                                Button::new("cb-loc-rev")
-                                    .small()
-                                    .icon(IconName::ExternalLink)
-                                    .tooltip("Reveal file")
+                                m3_icon_circle_btn("cb-loc-rev", IconName::ExternalLink, px(36.0))
+                                    .tooltip(|_, cx| crate::chrome::hint("Reveal file", cx))
                                     .on_click(move |_, _, _| reveal_in_file_manager(&reveal_path)),
                             ),
                     )
                     .when(!is_wip, |d| {
                         d.child(
-                            div().flex_none().w_full().child(
-                                Button::new("cb-loc-track-wip")
-                                    .small()
-                                    .icon(IconName::Pencil)
-                                    .label(i18n::ui("Track in WIP Charts", "このままWIPに登録"))
-                                    .on_click(cx.listener(move |this, _, _, cx| this.track_local_in_wip(&p_track, cx))),
-                            ),
+                            m3_tonal_pill_btn(
+                                "cb-loc-track-wip",
+                                Some(IconName::Pencil),
+                                i18n::ui("Track in WIP Charts", "このままWIPに登録"),
+                                false,
+                                px(34.0),
+                            )
+                            .w_full()
+                            .on_click(cx.listener(move |this, _, _, cx| this.track_local_in_wip(&p_track, cx))),
                         )
                     })
-                    .child(div().flex_none().h(px(1.0)).w_full().bg(palette.border))
                     .child(
                         div()
                             .flex_none()
                             .w_full()
+                            .p(px(12.0))
+                            .rounded(px(M3_CARD_RADIUS))
+                            .bg(palette.interactive)
+                            .border_1()
+                            .border_color(palette.border)
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
+                            .gap(px(6.0))
                             .when(!designer.is_empty(), |d| d.child(kv_row("Designer", &designer)))
                             .when(!folder.is_empty(), |d| d.child(kv_row("Folder", &folder)))
                             .when(size_bytes > 0, |d| d.child(kv_row("Size", &format_size(size_bytes))))
@@ -3036,37 +3368,69 @@ impl ChartBrowserDialog {
                     .w_full()
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
-                    .child(div().type_section().text_color(palette.text).child(i18n::ui("Chart Workspace", "譜面ワークスペース")))
+                    .gap(px(12.0))
                     .child(
                         div()
-                            .type_meta()
-                            .text_color(palette.text_muted)
-                            .child(i18n::ui(
-                                "Select any chart to inspect its details, preview BGM, or fork it into WIP Charts.",
-                                "譜面を選択すると詳細・BGM試聴・WIP複製が表示されます。",
-                            )),
+                            .px(px(2.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .type_section()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(palette.text)
+                                    .child(i18n::ui("Chart Workspace", "譜面ワークスペース")),
+                            )
+                            .child(
+                                div()
+                                    .type_meta()
+                                    .text_color(palette.text_secondary)
+                                    .child(i18n::ui(
+                                        "Select any chart to inspect its details, preview BGM, or fork it into WIP Charts.",
+                                        "譜面を選択すると詳細・BGM試聴・WIP複製が表示されます。",
+                                    )),
+                            ),
                     )
-                    .child(div().h(px(1.0)).w_full().bg(palette.border))
-                    .child(kv_row("CHUNITHM Songs", &cat_count.to_string()))
-                    .child(kv_row("WIP Charts", &self.library.wip_charts.len().to_string()))
-                    .child(kv_row("Favorites", &fav_count.to_string()))
-                    .child(kv_row("Local Charts", &self.local_charts.len().to_string())),
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(12.0))
+                            .rounded(px(M3_CARD_RADIUS))
+                            .bg(palette.interactive)
+                            .border_1()
+                            .border_color(palette.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(kv_row("CHUNITHM Songs", &cat_count.to_string()))
+                            .child(kv_row("WIP Charts", &self.library.wip_charts.len().to_string()))
+                            .child(kv_row("Favorites", &fav_count.to_string()))
+                            .child(kv_row("Local Charts", &self.local_charts.len().to_string())),
+                    ),
             )
             .child(
                 div()
                     .flex_none()
                     .w_full()
-                    .p(px(8.0))
-                    .rounded(px(radius::CONTROL))
+                    .p(px(12.0))
+                    .rounded(px(M3_CARD_RADIUS))
                     .bg(palette.interactive)
+                    .border_1()
+                    .border_color(palette.border)
                     .flex()
                     .flex_col()
-                    .gap(px(3.0))
-                    .child(div().type_caption().text_color(palette.text_muted).child("SHORTCUTS"))
-                    .child(div().type_caption().text_color(palette.text_secondary).child("↑ / ↓  Move selection"))
-                    .child(div().type_caption().text_color(palette.text_secondary).child("Enter / Double-click  Open"))
-                    .child(div().type_caption().text_color(palette.text_secondary).child("Ctrl+Shift+O  Toggle browser")),
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .type_caption()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(palette.text_muted)
+                            .child("SHORTCUTS"),
+                    )
+                    .child(shortcut_row("↑ / ↓", "Move selection"))
+                    .child(shortcut_row("Enter", "Open selected"))
+                    .child(shortcut_row("Ctrl+Shift+O", "Toggle browser")),
             )
     }
 }
@@ -3078,7 +3442,7 @@ impl Focusable for ChartBrowserDialog {
 }
 
 impl Render for ChartBrowserDialog {
-    #[expect(clippy::too_many_lines, reason = "top-level 3-pane workspace modal with search bar and status footer")]
+    #[expect(clippy::too_many_lines, reason = "top-level M3 Expressive 3-pane workspace modal with pill search bar and connected sort group")]
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ui();
         let matched = self.rows.len();
@@ -3108,8 +3472,8 @@ impl Render for ChartBrowserDialog {
                     });
                 }
             })
-            .compact_trigger("Sort", current, false)
-            .menu_min_w(px(140.0))
+            .connected_left("Sort", current)
+            .menu_min_w(px(148.0))
         } else {
             let opts = CatalogSortField::options(is_recent);
             let active_field = if is_recent { self.recent_sort } else { self.catalog_sort };
@@ -3136,8 +3500,8 @@ impl Render for ChartBrowserDialog {
                     }
                 },
             )
-            .compact_trigger("Sort", current, false)
-            .menu_min_w(px(140.0))
+            .connected_left("Sort", current)
+            .menu_min_w(px(148.0))
         };
 
         div()
@@ -3147,7 +3511,7 @@ impl Render for ChartBrowserDialog {
             .min_h_0()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(12.0))
             .child(
                 div()
                     .flex_1()
@@ -3157,7 +3521,7 @@ impl Render for ChartBrowserDialog {
                     .flex()
                     .flex_row()
                     .items_stretch()
-                    .gap(px(12.0))
+                    .gap(px(14.0))
                     .child(self.render_sidebar(cx))
                     .child(
                         div()
@@ -3166,93 +3530,102 @@ impl Render for ChartBrowserDialog {
                             .min_h_0()
                             .flex()
                             .flex_col()
-                            .gap(px(8.0))
+                            .gap(px(10.0))
                             .child(
                                 div()
                                     .w_full()
                                     .min_w_0()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
-                                    .child(div().flex_1().min_w_0().child(Input::new(&self.search)))
-                                    .when(!self.query.is_empty(), |d| {
-                                        d.child(
-                                            Button::new("cb-clear-q")
-                                                .small()
-                                                .icon(IconName::X)
-                                                .tooltip("Clear search")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.query.clear();
-                                                    this.search.update(cx, |s, cx| s.set_value("", window, cx));
-                                                    this.rebuild_rows(cx);
-                                                    cx.notify();
-                                                })),
-                                        )
-                                    })
-                                    .child(div().flex_none().child(sort_dropdown))
+                                    .gap(px(8.0))
+                                    // M3 Expressive Stadium Search Bar
+                                    .child(
+                                        div().flex_1().min_w_0().child(
+                                            Input::new(&self.search)
+                                                .cleanable(true)
+                                                .h(px(38.0))
+                                                .px(px(16.0))
+                                                .rounded_full()
+                                                .bg(palette.interactive)
+                                                .border_1()
+                                                .border_color(palette.border_strong),
+                                        ),
+                                    )
+                                    // M3 Expressive Connected Split Button Group (Sort Field + Direction)
                                     .child(
                                         div()
-                                            .id("cb-sort-dir")
                                             .flex_none()
-                                            .h(px(28.0))
-                                            .px(px(9.0))
-                                            .rounded(px(radius::CONTROL))
-                                            .bg(palette.interactive)
-                                            .border_1()
-                                            .border_color(palette.border_strong)
                                             .flex()
                                             .items_center()
-                                            .gap(px(4.0))
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(palette.hover))
-                                            .tooltip(move |_, cx| {
-                                                crate::chrome::hint(
-                                                    if sort_dir == SortDirection::Asc {
-                                                        "Ascending — click to switch to Descending"
-                                                    } else {
-                                                        "Descending — click to switch to Ascending"
-                                                    },
-                                                    cx,
-                                                )
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if use_local_sort {
-                                                    this.local_sort_dir = this.local_sort_dir.toggle();
-                                                } else if is_recent {
-                                                    this.recent_sort_dir = this.recent_sort_dir.toggle();
-                                                } else {
-                                                    this.catalog_sort_dir = this.catalog_sort_dir.toggle();
-                                                }
-                                                this.rebuild_rows(cx);
-                                                cx.notify();
-                                            }))
-                                            .child(
-                                                svg()
-                                                    .path(sort_dir.icon().path())
-                                                    .size(px(13.0))
-                                                    .text_color(palette.text_secondary),
-                                            )
+                                            .gap(px(2.0))
+                                            .child(sort_dropdown)
                                             .child(
                                                 div()
-                                                    .type_caption()
-                                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(palette.text)
-                                                    .whitespace_nowrap()
-                                                    .child(sort_dir.label()),
+                                                    .id("cb-sort-dir")
+                                                    .flex_none()
+                                                    .h(px(36.0))
+                                                    .px(px(12.0))
+                                                    .rounded_l(px(6.0))
+                                                    .rounded_r_full()
+                                                    .bg(palette.interactive)
+                                                    .border_1()
+                                                    .border_color(palette.border_strong)
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(palette.hover))
+                                                    .tooltip(move |_, cx| {
+                                                        crate::chrome::hint(
+                                                            if sort_dir == SortDirection::Asc {
+                                                                "Ascending — click to switch to Descending"
+                                                            } else {
+                                                                "Descending — click to switch to Ascending"
+                                                            },
+                                                            cx,
+                                                        )
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if use_local_sort {
+                                                            this.local_sort_dir = this.local_sort_dir.toggle();
+                                                        } else if is_recent {
+                                                            this.recent_sort_dir = this.recent_sort_dir.toggle();
+                                                        } else {
+                                                            this.catalog_sort_dir = this.catalog_sort_dir.toggle();
+                                                        }
+                                                        this.rebuild_rows(cx);
+                                                        cx.notify();
+                                                    }))
+                                                    .child(
+                                                        svg()
+                                                            .path(sort_dir.icon().path())
+                                                            .size(px(14.0))
+                                                            .text_color(palette.text_secondary),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .type_meta()
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(palette.text)
+                                                            .whitespace_nowrap()
+                                                            .child(sort_dir.label()),
+                                                    ),
                                             ),
                                     )
+                                    // Tonal stadium item count pill
                                     .child(
                                         div()
                                             .flex_none()
-                                            .h(px(28.0))
-                                            .px(px(9.0))
-                                            .rounded(px(radius::CONTROL))
+                                            .h(px(36.0))
+                                            .px(px(13.0))
+                                            .rounded_full()
                                             .bg(palette.raised)
                                             .border_1()
                                             .border_color(palette.border)
                                             .flex()
                                             .items_center()
                                             .type_caption()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
                                             .tabular()
                                             .whitespace_nowrap()
                                             .text_color(palette.text_secondary)
@@ -3272,13 +3645,18 @@ impl Render for ChartBrowserDialog {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(12.0))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
+                            .px(px(4.0))
                             .type_caption()
-                            .text_color(if self.status_notice.is_some() { palette.accent } else { palette.text_muted })
+                            .text_color(if self.status_notice.is_some() {
+                                palette.accent_hover
+                            } else {
+                                palette.text_muted
+                            })
                             .truncate()
                             .child(self.status_notice.clone().unwrap_or_else(|| {
                                 if self.scanning_local {
@@ -3289,21 +3667,262 @@ impl Render for ChartBrowserDialog {
                             })),
                     )
                     .child(
-                        Button::new("cb-close")
-                            .action()
-                            .label(i18n::ui("Close", "閉じる"))
+                        m3_tonal_pill_btn("cb-close", None, i18n::ui("Close", "閉じる"), false, px(36.0))
+                            .px(px(22.0))
                             .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
                     ),
             )
     }
 }
 
-fn selection_bar(selected: bool, accent: gpui::Hsla) -> gpui::Div {
+fn m3_tonal_hover(base: gpui::Hsla) -> gpui::Hsla {
+    let delta = if base.l < 0.5 { 0.035 } else { -0.035 };
+    gpui::Hsla { l: (base.l + delta).clamp(0.0, 1.0), ..base }
+}
+
+fn m3_filled_pill_btn(
+    id: impl Into<gpui::ElementId>,
+    icon: Option<IconName>,
+    label: impl Into<gpui::SharedString>,
+    height: gpui::Pixels,
+) -> gpui::Stateful<gpui::Div> {
+    let palette = ui();
     div()
-        .w(px(3.0))
-        .h_full()
+        .id(id)
         .flex_none()
-        .bg(if selected { accent } else { gpui::transparent_black() })
+        .h(height)
+        .px(px(16.0))
+        .rounded_full()
+        .bg(palette.accent)
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(7.0))
+        .cursor_pointer()
+        .hover(|s| s.bg(palette.accent_hover))
+        .active(|s| s.bg(palette.accent_pressed))
+        .when_some(icon, |d, ic| {
+            d.child(svg().path(ic.path()).size(px(size::ICON_SM)).flex_none().text_color(palette.on_accent))
+        })
+        .child(
+            div()
+                .type_meta()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(palette.on_accent)
+                .whitespace_nowrap()
+                .child(label.into()),
+        )
+}
+
+fn m3_tonal_pill_btn(
+    id: impl Into<gpui::ElementId>,
+    icon: Option<IconName>,
+    label: impl Into<gpui::SharedString>,
+    active: bool,
+    height: gpui::Pixels,
+) -> gpui::Stateful<gpui::Div> {
+    let palette = ui();
+    div()
+        .id(id)
+        .flex_none()
+        .h(height)
+        .px(px(14.0))
+        .rounded_full()
+        .bg(if active { palette.accent } else { palette.interactive })
+        .border_1()
+        .border_color(if active { gpui::transparent_black() } else { palette.border_strong })
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(7.0))
+        .cursor_pointer()
+        .hover(move |s| {
+            if active {
+                s.bg(palette.accent_hover)
+            } else {
+                s.bg(palette.hover)
+            }
+        })
+        .active(move |s| {
+            if active {
+                s.bg(palette.accent_pressed)
+            } else {
+                s.bg(palette.pressed)
+            }
+        })
+        .when_some(icon, |d, ic| {
+            d.child(
+                svg()
+                    .path(ic.path())
+                    .size(px(size::ICON_SM))
+                    .flex_none()
+                    .text_color(if active { palette.on_accent } else { palette.text_secondary }),
+            )
+        })
+        .child(
+            div()
+                .type_meta()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(if active { palette.on_accent } else { palette.text })
+                .whitespace_nowrap()
+                .child(label.into()),
+        )
+}
+
+fn m3_icon_circle_btn(
+    id: impl Into<gpui::ElementId>,
+    icon: IconName,
+    diameter: gpui::Pixels,
+) -> gpui::Stateful<gpui::Div> {
+    let palette = ui();
+    div()
+        .id(id)
+        .flex_none()
+        .size(diameter)
+        .rounded_full()
+        .bg(palette.interactive)
+        .border_1()
+        .border_color(palette.border_strong)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|s| s.bg(palette.hover))
+        .active(|s| s.bg(palette.pressed))
+        .child(svg().path(icon.path()).size(px(size::ICON_SM)).text_color(palette.text_secondary))
+}
+
+fn m3_fav_circle_btn(
+    id: impl Into<gpui::ElementId>,
+    is_fav: bool,
+    diameter: gpui::Pixels,
+) -> gpui::Stateful<gpui::Div> {
+    let palette = ui();
+    let gold: gpui::Hsla = rgb(0xff_cf33).into();
+    div()
+        .id(id)
+        .flex_none()
+        .size(diameter)
+        .rounded_full()
+        .bg(if is_fav { gpui::Hsla { a: 0.16, ..gold } } else { palette.interactive })
+        .border_1()
+        .border_color(if is_fav { gpui::Hsla { a: 0.52, ..gold } } else { palette.border_strong })
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_sm()
+        .text_color(if is_fav { gold } else { palette.text_secondary })
+        .hover(move |s| {
+            if is_fav {
+                s.bg(gpui::Hsla { a: 0.24, ..gold })
+            } else {
+                s.bg(palette.hover).text_color(palette.text)
+            }
+        })
+        .child(if is_fav { "★" } else { "☆" })
+}
+
+fn m3_filter_chip(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<gpui::SharedString>,
+    active: bool,
+    dot_color: Option<u32>,
+) -> gpui::Stateful<gpui::Div> {
+    let palette = ui();
+    let active_bg = palette.focus;
+    let active_hover = m3_tonal_hover(palette.focus);
+    div()
+        .id(id)
+        .h(px(30.0))
+        .px(px(12.0))
+        .rounded_full()
+        .border_1()
+        .border_color(if active { gpui::transparent_black() } else { palette.border_strong })
+        .bg(if active { active_bg } else { palette.interactive })
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .cursor_pointer()
+        .type_caption()
+        .font_weight(if active { gpui::FontWeight::SEMIBOLD } else { gpui::FontWeight::MEDIUM })
+        .text_color(if active { palette.text } else { palette.text_secondary })
+        .hover(move |s| {
+            if active {
+                s.bg(active_hover)
+            } else {
+                s.bg(palette.hover).text_color(palette.text)
+            }
+        })
+        .when(active, |d| {
+            d.child(svg().path(IconName::Check.path()).size(px(13.0)).flex_none().text_color(palette.text))
+        })
+        .when(!active, |d| {
+            d.when_some(dot_color, |d, color| {
+                d.child(div().size(px(7.0)).rounded_full().flex_none().bg(rgb(color)))
+            })
+        })
+        .child(label.into())
+}
+
+fn m3_action_chip(
+    id: impl Into<gpui::ElementId>,
+    icon: IconName,
+    label: Option<&'static str>,
+    disabled: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let palette = ui();
+    let has_label = label.is_some();
+    div()
+        .id(id)
+        .h(px(30.0))
+        .when(has_label, |d| d.px(px(12.0)))
+        .when(!has_label, |d| d.w(px(30.0)))
+        .rounded_full()
+        .bg(palette.interactive)
+        .border_1()
+        .border_color(palette.border_strong)
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .when(disabled, |d| d.opacity(0.45))
+        .when(!disabled, |d| d.cursor_pointer().hover(|s| s.bg(palette.hover)))
+        .child(svg().path(icon.path()).size(px(13.0)).flex_none().text_color(palette.text_secondary))
+        .when_some(label, |d, text| {
+            d.child(
+                div()
+                    .type_caption()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(palette.text)
+                    .whitespace_nowrap()
+                    .child(text),
+            )
+        })
+}
+
+fn shortcut_row(keys: &str, action: &str) -> gpui::Div {
+    let palette = ui();
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            div()
+                .px(px(7.0))
+                .py(px(1.0))
+                .rounded_full()
+                .bg(palette.focus)
+                .border_1()
+                .border_color(palette.border)
+                .type_caption()
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(palette.text)
+                .child(keys.to_owned()),
+        )
+        .child(div().type_caption().text_color(palette.text_secondary).child(action.to_owned()))
 }
 
 fn favorite_star(id: impl Into<gpui::ElementId>, is_fav: bool) -> gpui::Stateful<gpui::Div> {
@@ -3311,9 +3930,9 @@ fn favorite_star(id: impl Into<gpui::ElementId>, is_fav: bool) -> gpui::Stateful
     div()
         .id(id)
         .flex_none()
-        .w(px(22.0))
-        .h(px(22.0))
-        .rounded(px(4.0))
+        .w(px(28.0))
+        .h(px(28.0))
+        .rounded_full()
         .flex()
         .items_center()
         .justify_center()
@@ -3328,10 +3947,10 @@ fn dropdown_dot_row(label: &str, tint: Option<u32>) -> gpui::AnyElement {
     div()
         .flex()
         .items_center()
-        .gap(px(7.0))
+        .gap(px(8.0))
         .min_w_0()
         .when_some(tint, |d, color| {
-            d.child(div().w(px(8.0)).h(px(8.0)).rounded(px(4.0)).flex_none().bg(rgb(color)))
+            d.child(div().w(px(8.0)).h(px(8.0)).rounded_full().flex_none().bg(rgb(color)))
         })
         .child(div().truncate().child(label.to_owned()))
         .into_any_element()
@@ -3351,7 +3970,7 @@ fn diff_pill_button(
         .flex_none()
         .when_some(fixed_w, |d, w| d.w(px(w)))
         .h(px(DIFF_PILL_H))
-        .rounded(px(4.0))
+        .rounded_full()
         .bg(bg)
         .border_1()
         .border_color(border)
@@ -3378,10 +3997,10 @@ fn row_thumb(jacket: Option<Arc<RenderImage>>, fallback: &str, fallback_color: u
         .flex_none()
         .w(px(JACKET_ROW_PX))
         .h(px(JACKET_ROW_PX))
-        .rounded(px(radius::CONTROL))
+        .rounded(px(M3_INNER_RADIUS))
         .overflow_hidden()
         .border_1()
-        .border_color(palette.border)
+        .border_color(palette.border_strong)
         .bg(palette.interactive)
         .flex()
         .items_center()
@@ -3406,11 +4025,11 @@ fn inspector_cover(jacket: Option<Arc<RenderImage>>, badge: &str, badge_color: u
         .flex_none()
         .w(px(JACKET_INSPECTOR_PX))
         .h(px(JACKET_INSPECTOR_PX))
-        .rounded(px(radius::CARD))
+        .rounded(px(14.0))
         .overflow_hidden()
         .border_1()
         .border_color(palette.border_strong)
-        .bg(palette.interactive)
+        .bg(palette.raised)
         .flex()
         .items_center()
         .justify_center();
@@ -3431,13 +4050,14 @@ fn inspector_cover(jacket: Option<Arc<RenderImage>>, badge: &str, badge_color: u
 fn meta_chip(text: impl Into<gpui::SharedString>) -> gpui::Div {
     let palette = ui();
     div()
-        .px(px(6.0))
-        .py(px(1.0))
-        .rounded(px(4.0))
-        .bg(palette.interactive)
+        .px(px(8.0))
+        .py(px(2.0))
+        .rounded_full()
+        .bg(palette.raised)
         .border_1()
         .border_color(palette.border)
         .type_caption()
+        .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(palette.text_secondary)
         .child(text.into())
 }
@@ -4249,12 +4869,30 @@ impl Shell {
     }
 }
 
-fn filter_catalog_songs(music: &[MusicEntry], query: &str, diff_filter: Option<Difficulty>) -> Vec<usize> {
+fn is_worlds_end_diff_label(diff: &str) -> bool {
+    let trimmed = diff.trim();
+    trimmed.eq_ignore_ascii_case("WE")
+        || trimmed.eq_ignore_ascii_case("WORLD'S END")
+        || trimmed.eq_ignore_ascii_case("WORLDS END")
+}
+
+fn filter_catalog_songs(
+    music: &[MusicEntry],
+    query: &str,
+    diff_filter: Option<Difficulty>,
+    hide_worlds_end: bool,
+) -> Vec<usize> {
     let q = query.trim().to_ascii_lowercase();
     let mut out = Vec::new();
     for (idx, song) in music.iter().enumerate() {
+        if hide_worlds_end && !song.fumens.iter().any(|f| f.difficulty != Difficulty::WorldsEnd) {
+            continue;
+        }
         if let Some(df) = diff_filter
-            && !song.fumens.iter().any(|f| f.difficulty == df)
+            && !song
+                .fumens
+                .iter()
+                .any(|f| f.difficulty == df && (!hide_worlds_end || f.difficulty != Difficulty::WorldsEnd))
         {
             continue;
         }
@@ -4384,13 +5022,38 @@ mod tests {
                     c2s_path: c2s_path.clone(),
                 }],
             },
+            MusicEntry {
+                id: "music8001".into(),
+                num_id: 8001,
+                title: "World's End Chaos".into(),
+                sort_name: "WORLDSENDCHAOS".into(),
+                artist: "SEGA".into(),
+                genre: "VARIETY".into(),
+                stage_num_id: 1,
+                cue_id: 8001,
+                jacket_path: None,
+                we_tag: "狂".into(),
+                star_dif_type: 9,
+                fumens: vec![FumenEntry {
+                    difficulty: Difficulty::WorldsEnd,
+                    level_text: "5".into(),
+                    chart_constant: 0.0,
+                    c2s_path: c2s_path.clone(),
+                }],
+            },
         ];
 
-        assert_eq!(filter_catalog_songs(&songs, "", None), vec![0, 1]);
-        assert_eq!(filter_catalog_songs(&songs, "nora2r", None), vec![0]);
-        assert_eq!(filter_catalog_songs(&songs, "42", None), vec![1]);
-        assert_eq!(filter_catalog_songs(&songs, "", Some(Difficulty::Master)), vec![0]);
-        assert_eq!(filter_catalog_songs(&songs, "BBKK", Some(Difficulty::Expert)), Vec::<usize>::new());
+        assert_eq!(filter_catalog_songs(&songs, "", None, false), vec![0, 1, 2]);
+        assert_eq!(filter_catalog_songs(&songs, "", None, true), vec![0, 1]);
+        assert_eq!(filter_catalog_songs(&songs, "", Some(Difficulty::WorldsEnd), false), vec![2]);
+        assert_eq!(filter_catalog_songs(&songs, "", Some(Difficulty::WorldsEnd), true), Vec::<usize>::new());
+        assert_eq!(filter_catalog_songs(&songs, "nora2r", None, false), vec![0]);
+        assert_eq!(filter_catalog_songs(&songs, "42", None, true), vec![1]);
+        assert_eq!(filter_catalog_songs(&songs, "", Some(Difficulty::Master), true), vec![0]);
+        assert_eq!(filter_catalog_songs(&songs, "BBKK", Some(Difficulty::Expert), false), Vec::<usize>::new());
+        assert!(is_worlds_end_diff_label("WE"));
+        assert!(is_worlds_end_diff_label("world's end"));
+        assert!(!is_worlds_end_diff_label("MAS"));
 
         let (chart, _stage) = load_chunithm_chart_entry(&songs[0], &songs[0].fumens[0], "").unwrap();
         assert_eq!(chart.meta.title, "B.B.K.K.B.K.K.");
@@ -4441,9 +5104,11 @@ mod tests {
             updated_unix: 1_700_000_000,
             pinned: true,
         });
+        lib.hide_worlds_end = true;
         lib.save_to(&json_path).unwrap();
 
         let loaded = ChartBrowserLibrary::load_from(&json_path);
+        assert!(loaded.hide_worlds_end);
         assert_eq!(loaded.local_dirs, vec!["/charts/custom"]);
         assert!(loaded.is_local_favorite("/charts/custom/test.mgxc"));
         assert_eq!(loaded.local_recent, vec!["/charts/custom/test.mgxc"]);
@@ -4508,14 +5173,37 @@ mod tests {
     }
 
     #[test]
-    fn level_range_filter_matches_expected_constants() {
-        assert!(LevelRange::Lv1To10.matches(10.9));
-        assert!(!LevelRange::Lv1To10.matches(11.0));
-        assert!(LevelRange::Lv11To12Plus.matches(12.7));
-        assert!(LevelRange::Lv13To13Plus.matches(13.5));
-        assert!(LevelRange::Lv14To14Plus.matches(14.9));
-        assert!(LevelRange::Lv15Plus.matches(15.0));
-        assert!(!LevelRange::Lv15Plus.matches(14.9));
+    fn level_bucket_filter_matches_individual_levels() {
+        let lv10 = LevelBucket { major: 10, plus: false };
+        let lv10_plus = LevelBucket { major: 10, plus: true };
+        let lv13_plus = LevelBucket { major: 13, plus: true };
+        let lv14 = LevelBucket { major: 14, plus: false };
+        let lv14_plus = LevelBucket { major: 14, plus: true };
+        let lv15 = LevelBucket { major: 15, plus: false };
+        let lv15_plus = LevelBucket { major: 15, plus: true };
+
+        assert_eq!(LevelBucket::from_constant(0.0), None);
+        assert!(lv10.matches(10.0));
+        assert!(lv10.matches(10.4));
+        assert!(!lv10.matches(10.5));
+        assert!(lv10_plus.matches(10.5));
+        assert!(lv10_plus.matches(10.9));
+        assert!(!lv10_plus.matches(11.0));
+        assert!(lv13_plus.matches(13.5));
+        assert!(!lv14.matches(14.5));
+        assert!(lv14_plus.matches(14.5));
+        assert!(lv14_plus.matches(14.9));
+        assert!(lv15.matches(15.0));
+        assert!(!lv15.matches(15.5));
+        assert!(lv15_plus.matches(15.5));
+
+        assert_eq!(lv10.label(), "10");
+        assert_eq!(lv14_plus.label(), "14+");
+        assert!(lv10 < lv10_plus);
+        assert!(lv10_plus < lv13_plus);
+        assert!(lv14 < lv14_plus);
+        assert!(lv14_plus < lv15);
+        assert!(lv15 < lv15_plus);
     }
 
     #[test]

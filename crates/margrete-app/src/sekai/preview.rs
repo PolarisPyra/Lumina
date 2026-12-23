@@ -24,7 +24,10 @@ pub(crate) fn paint(
     let sk = skin::current();
     let aspect = w / h;
     let shapes = frame::build(scene, time, Options { aspect, speed });
-    let mut data = MeshData { vertices: Vec::with_capacity((shapes.len() + 1) * 6), draws: Vec::new() };
+    let mut data = MeshData {
+        vertices: Vec::with_capacity((shapes.len() + 1) * 6),
+        ..MeshData::default()
+    };
     let mut draw = |corners: [[f32; 4]; 4], color, sprite: Option<&skin::Sprite>, uv: [[f32; 2]; 4], blend: MeshBlend| {
         let texture = sprite.map(skin::Sprite::texture);
         let Ok(first) = u32::try_from(data.vertices.len()) else { return };

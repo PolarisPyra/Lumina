@@ -45,6 +45,20 @@ impl TimelineTrack {
     }
 }
 
+/// Axis orientation for AIR-CRUSH (`ALD`) trace ribbons (`chusanApp.exe:0x01c75f60`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AirCrushAxis {
+    /// Horizontal `±X` ribbon (`DEF`, `0x00c41a5c`).
+    #[default]
+    Default,
+    /// Vertical `±Y` ribbon (`AxisY`, `0x00c41b85`).
+    AxisY,
+    /// Depth-aligned `±Z` ribbon with `3.0x` half-width (`AxisZ`, `0x00c41ae6`).
+    AxisZ,
+    /// Thin camera-facing trace ribbon (`Trace`, `0x00c41629`, `hw = 0.5` cabinet units).
+    Trace,
+}
+
 /// Kind of a compiled single/head/node note.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayNoteKind {
@@ -64,7 +78,7 @@ pub enum PlayNoteKind {
     },
     AirHold { inverted: bool },
     AirSlide { inverted: bool },
-    AirCrush { color: u8, head_judged: bool },
+    AirCrush { color: u8, head_judged: bool, axis: AirCrushAxis },
 }
 
 /// A point along a long note's path (HOLD, SLIDE, AIR-HOLD, AIR-SLIDE, AIR-CRUSH).
@@ -132,6 +146,10 @@ pub struct CompiledNote {
     pub note_speed: f64,
     /// `true` when an ExTAP is overlaid on a HOLD/SLIDE head (`Jg === 1`).
     pub ex_head: bool,
+    /// ExTAP background direction for `HXD`/`SXD`/`SXC` heads (`Direction::Up` when not Ex).
+    pub ex_dir: Direction,
+    /// `true` for SLIDE chains tagged `NCL` (no center guide line, `chusanApp.exe:0x01236ac9`).
+    pub no_line: bool,
     /// Visual + interpolation path for long notes (`HOLD`, `SLIDE`, `AIR-HOLD`, `AIR-SLIDE`, `AIR-CRUSH`).
     pub path: Vec<PathNode>,
     /// Judged ticks/relays/tails/actions belonging to this long note (sorted by `time`).
@@ -155,10 +173,15 @@ pub struct CompiledChart {
     /// Monotonic prefix maximum of `notes[0..=i].end_time` for O(log N) visibility/active-window culling.
     pub prefix_max_end_time: Vec<f64>,
     pub bar_lines: Vec<BarLine>,
+    /// Chronological metronome click times in seconds (`Fumen::createClick`,
+    /// `chusanApp.exe:0x0122a6b0`, generated from `CLK_DEF` + `MET` beats + explicit `CLK`).
+    pub metronome_times: Vec<f64>,
     /// Total judged combo count (`Zu.kr`).
     pub total_notes: usize,
     /// Whether `difficulty < 2` (BASIC/ADVANCED -> `tapEasy` windows).
     pub easy_tap: bool,
+    /// Exact end time (seconds) of the last note in the chart, including decorative `ALD` tails.
+    pub last_note_end_time: f64,
     /// Chart duration in seconds (last note end time + 2s).
     pub end_time: f64,
     /// `true` when the chart uses non-unit scroll speeds (`TIL`) or note speed mods (`SPDMOD`),
@@ -206,10 +229,9 @@ impl CompiledChart {
 
         // Collect all top-level notes and attached children (AIR, AIR-HOLD, AIR-SLIDE, etc.).
         for note in &chart.notes {
-            max_tick = max_tick.max(note.tick.0);
-            for c in &note.children {
-                max_tick = max_tick.max(c.tick.0);
-            }
+            note.walk(&mut |n| {
+                max_tick = max_tick.max(n.tick.0);
+            });
             compile_note_tree(
                 chart,
                 note,
@@ -242,15 +264,83 @@ impl CompiledChart {
             })
             .sum();
 
-        let end_time = notes.iter().map(|n| n.end_time).fold(0.0_f64, f64::max) + 2.0;
+        let last_note_end_time = notes.iter().map(|n| n.end_time).fold(0.0_f64, f64::max);
+        let end_time = last_note_end_time + 2.0;
 
         // Generate measure bar lines across the chart.
-        let last_bar = chart.events.bar_at(Tick(max_tick)) + 4;
-        let mut bar_lines = Vec::with_capacity(usize::try_from(last_bar.max(0)).unwrap_or(0) + 1);
-        for bar in 0..=last_bar.max(16) {
-            let tick = chart.events.bar_tick(bar).0;
-            bar_lines.push(BarLine { tick, time: chart.events.seconds_at(Tick(tick)) });
+        // For CHUNITHM `.c2s` charts, follow `chusanApp.exe:0x0122992c` directly so `MET ... 0`
+        // barline suppression and arbitrary fixed-grid MET resets match 1:1.
+        let bar_lines = if chart.events.c2s_met_events.is_empty() {
+            let last_bar = chart.events.bar_at(Tick(max_tick)) + 4;
+            let mut lines = Vec::with_capacity(usize::try_from(last_bar.max(0)).unwrap_or(0) + 1);
+            for bar in 0..=last_bar.max(16) {
+                let tick = chart.events.bar_tick(bar).0;
+                lines.push(BarLine { tick, time: chart.events.seconds_at(Tick(tick)) });
+            }
+            lines
+        } else {
+            let end_tick_for_bars = chart.events.tick_at_seconds(end_time).0.max(max_tick) + 1920 * 4;
+            let mut lines = Vec::new();
+            let mets = &chart.events.c2s_met_events;
+            for (idx, &(met_tick, num, den)) in mets.iter().enumerate() {
+                let start_t = met_tick.0.max(0);
+                let limit_t = mets.get(idx + 1).map_or(end_tick_for_bars, |&(next_t, _, _)| next_t.0);
+                lines.push(BarLine { tick: start_t, time: chart.events.seconds_at(Tick(start_t)) });
+                if num > 0 && den > 0 {
+                    let step = ((i64::from(1920) * i64::from(num)) / i64::from(den)).max(1) as i32;
+                    let mut t = start_t.saturating_add(step);
+                    while t < limit_t {
+                        lines.push(BarLine { tick: t, time: chart.events.seconds_at(Tick(t)) });
+                        t = t.saturating_add(step);
+                    }
+                }
+            }
+            lines
+        };
+
+        // Generate CHUNITHM metronome clicks (`Fumen::createClick`, `chusanApp.exe:0x0122a6b0`):
+        // every beat in the `MET` beat grid strictly before `CLK_DEF - 2/384 bar` (for standard
+        // `CLK_DEF 384` in 4/4, beats 0..4 of bar 0 = 4 ticks), plus explicit `CLK` records.
+        let mut metronome_ticks: Vec<i32> = Vec::new();
+        if let Some(clk_def) = chart.events.c2s_clk_def_ticks
+            && clk_def > 0
+        {
+            const EPS_TICKS: i32 = 10; // 2 / 384 of a 1920-tick bar (`chusanApp.exe:0x0122a744`)
+            let mets = &chart.events.c2s_met_events;
+            if mets.is_empty() {
+                let mut t = 0_i32;
+                while t + EPS_TICKS < clk_def {
+                    metronome_ticks.push(t);
+                    t = t.saturating_add(480);
+                }
+            } else {
+                for (idx, &(met_tick, num, den)) in mets.iter().enumerate() {
+                    let start_t = met_tick.0.max(0);
+                    if start_t + EPS_TICKS >= clk_def {
+                        break;
+                    }
+                    let next_met = mets.get(idx + 1).map_or(clk_def, |&(nt, _, _)| nt.0);
+                    let limit_t = next_met.min(clk_def);
+                    if num > 0 && den > 0 {
+                        let beat_step = (1920 / den).max(1);
+                        let mut t = start_t;
+                        while t + EPS_TICKS < limit_t {
+                            metronome_ticks.push(t);
+                            t = t.saturating_add(beat_step);
+                        }
+                    }
+                }
+            }
         }
+        for &clk in &chart.events.c2s_clk_ticks {
+            metronome_ticks.push(clk.0.max(0));
+        }
+        metronome_ticks.sort_unstable();
+        metronome_ticks.dedup();
+        let metronome_times: Vec<f64> = metronome_ticks
+            .into_iter()
+            .map(|t| chart.events.seconds_at(Tick(t)))
+            .collect();
 
         let has_scroll_mods = !chart.events.scroll_speeds.is_empty() || !chart.events.note_speeds.is_empty();
         let default_timeline = chart.meta.main_timeline;
@@ -281,8 +371,10 @@ impl CompiledChart {
             notes,
             prefix_max_end_time,
             bar_lines,
+            metronome_times,
             total_notes,
             easy_tap,
+            last_note_end_time,
             end_time,
             has_scroll_mods,
             has_damage,
@@ -418,28 +510,49 @@ fn mirror_direction(dir: Direction, mirror: bool) -> Direction {
 }
 
 fn bpm_at(events: &Events, tick: Tick) -> f64 {
-    events.bpm_changes.iter().rev().find(|b| b.tick <= tick).map_or(DEFAULT_BPM, |b| b.bpm)
+    let idx = events.bpm_changes.partition_point(|b| b.tick <= tick);
+    if idx == 0 { DEFAULT_BPM } else { events.bpm_changes[idx - 1].bpm }
 }
 
-/// UMIGURI's BPM-based combo tick interval in ticks (`h(bpm)` at `game_pretty.js` lines 11470–11472).
-fn combo_step_ticks(bpm: f64, rules: Rules) -> i32 {
+/// Exact `chusanApp.exe:0x01235500`: tutorial sustain ticks are suppressed ONLY strictly
+/// inside a zero-speed `SFL` interval (`start < tick < end`), never at the start boundary.
+fn is_strictly_stopped_for_tutorial(events: &Events, timeline: i32, tick: i32) -> bool {
+    let mut speed = 1.0;
+    let mut start_tick = i32::MIN;
+    for change in events.scroll_speeds.iter().filter(|c| c.timeline == timeline) {
+        if tick < change.tick.0 {
+            break;
+        }
+        speed = change.speed;
+        start_tick = change.tick.0;
+    }
+    speed == 0.0 && tick > start_tick
+}
+
+/// Exact `chusanApp.exe:0x01234160` `ProgJudge` step in 384-tick resolution.
+fn progjudge_step_384(bpm: f64, progjudge_bpm: f64) -> i32 {
+    let mut s = 384_i32;
+    let mut b = bpm.max(1e-6);
+    let thresh = progjudge_bpm.max(1e-6) * 4.0;
+    while thresh > b && s > 1 {
+        b += b;
+        s >>= 1;
+    }
+    s.max(1)
+}
+
+/// Combo tick interval in model (1920/bar) ticks.
+fn combo_step_ticks(bpm: f64, progjudge_bpm: f64, rules: Rules) -> i32 {
     if matches!(rules, Rules::Legacy) {
         return 480;
     }
-    let divs = if bpm < 60.0 {
-        32
-    } else if bpm < 120.0 {
-        16
-    } else if bpm < 240.0 {
-        8
-    } else if bpm < 480.0 {
-        4
-    } else if bpm < 960.0 {
-        2
-    } else {
-        1
-    };
-    (1920 / divs).max(1)
+    progjudge_step_384(bpm, progjudge_bpm) * 5
+}
+
+/// Exact `chusanApp.exe:0x0122d6cd..0x0122d79e` `PROGJUDGE_AER` cutoff margin in 1920-tick units.
+fn aer_margin_ticks(bpm: f64, progjudge_bpm: f64, progjudge_aer: f64) -> i32 {
+    let step_384 = progjudge_step_384(bpm, progjudge_bpm);
+    (f64::from(step_384) * progjudge_aer).floor() as i32 * 5
 }
 
 #[expect(clippy::too_many_arguments, reason = "recursive chart note compiler")]
@@ -475,6 +588,8 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
                 timeline: note.timeline,
                 note_speed: spd,
                 ex_head: false,
+                ex_dir: Direction::Up,
+                no_line: false,
                 path: Vec::new(),
                 ticks: Vec::new(),
                 end_time: time,
@@ -497,6 +612,8 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
                 timeline: note.timeline,
                 note_speed: spd,
                 ex_head: false,
+                ex_dir: Direction::Up,
+                no_line: false,
                 path: Vec::new(),
                 ticks: Vec::new(),
                 end_time: time,
@@ -519,6 +636,8 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
                 timeline: note.timeline,
                 note_speed: spd,
                 ex_head: false,
+                ex_dir: Direction::Up,
+                no_line: false,
                 path: Vec::new(),
                 ticks: Vec::new(),
                 end_time: time,
@@ -541,6 +660,8 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
                 timeline: note.timeline,
                 note_speed: spd,
                 ex_head: false,
+                ex_dir: Direction::Up,
+                no_line: false,
                 path: Vec::new(),
                 ticks: Vec::new(),
                 end_time: time,
@@ -576,6 +697,8 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
                 timeline: note.timeline,
                 note_speed: spd,
                 ex_head: false,
+                ex_dir: Direction::Up,
+                no_line: false,
                 path: Vec::new(),
                 ticks: Vec::new(),
                 end_time: time,
@@ -590,6 +713,7 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
             }
             let is_slide = note.kind == NoteKind::Slide;
             let ex_head = note.ex_attr == ExAttr::ExJudge;
+            let no_line = is_slide && note.variation == margrete_model::CRUSH_COLOUR_NONE;
 
             // Separate same-kind chain nodes from attached AIR/etc. children.
             let mut chain: Vec<&Note> = vec![note];
@@ -662,13 +786,20 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
                         left_pts.push([end_lane, 1.0]);
                         right_pts.push([end_lane + end_width, 1.0]);
                         let steps = (span / 30).max(2);
+                        let clamp_field = !chart.meta.extended_field;
                         for s in 1..steps {
                             let t = f64::from(s) / f64::from(steps);
                             let l = eval_bezier_2d(&left_pts, t);
                             let r = eval_bezier_2d(&right_pts, t);
                             let tick = n.tick.0 + ((f64::from(span) * l[1]).round() as i32);
-                            let i_lane = l[0];
-                            let i_width = (r[0] - l[0]).max(0.25);
+                            let (i_lane, i_width) = if clamp_field {
+                                let max_lane = f64::from(FIELD_LANES);
+                                let left = l[0].clamp(0.0, max_lane - 0.25);
+                                let right = r[0].clamp(left + 0.25, max_lane);
+                                (left, right - left)
+                            } else {
+                                (l[0], (r[0] - l[0]).max(0.25))
+                            };
                             path.push(PathNode {
                                 tick,
                                 time: chart.events.seconds_at(Tick(tick)),
@@ -690,45 +821,90 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
 
             let end_tick = path.last().map_or(note.tick.0, |p| p.tick);
             let end_time = path.last().map_or(time, |p| p.time);
+            let end_has_air_child = path.last().is_some_and(|p| p.has_air_child);
+            let pj_bpm = chart.meta.progjudge_bpm;
+            let pj_aer = chart.meta.progjudge_aer;
 
-            // Generate internal sustain combo ticks + relay/tail ticks.
-            let mut ticks = Vec::new();
-            let mut cur_tick = note.tick.0;
-            loop {
-                let bpm = bpm_at(&chart.events, Tick(cur_tick));
-                let step = combo_step_ticks(bpm, rules);
-                cur_tick += step;
-                if cur_tick >= end_tick {
-                    break;
+            // Exact `chusanApp.exe:0x0122b8c3` / `0x0122c303` (`ProgJudge`) tick generation:
+            // - Segment 0 starts at `start + step(bpm_at(start))`.
+            // - On a `Step` relay (`SLD`/`SXD`), emit `SlideRelay` and reset `cur = seg_start + step(...)`.
+            // - On a `Control`/`CurveControl` vertex (`SLC`/`SXC`), keep `cur` running without resetting.
+            // - Final node emits `GroundTail`.
+            // - If an Air is attached to the end (`0x0122d572..0x0122d7b7`), drop all ticks in
+            //   `TUTORIAL` mode or any tick with `tick + floor(step_384 * aer) * 5 >= end_tick`.
+            let mut raw_ticks: Vec<(i32, LongTick)> = Vec::new();
+            let anchors: Vec<&Note> = chain.iter().copied().filter(|n| n.long_attr != LongAttr::CurveControl).collect();
+            if anchors.len() >= 2 {
+                let mut cur_tick = anchors[0].tick.0 + combo_step_ticks(bpm_at(&chart.events, anchors[0].tick), pj_bpm, rules);
+                for seg_idx in 0..anchors.len() - 1 {
+                    let seg_start = anchors[seg_idx];
+                    let seg_end = anchors[seg_idx + 1];
+                    if seg_idx > 0 && seg_start.long_attr == LongAttr::Step {
+                        let r_time = chart.events.seconds_at(seg_start.tick);
+                        raw_ticks.push((
+                            seg_start.tick.0,
+                            LongTick {
+                                time: r_time,
+                                lane: f64::from(mirror_lane(seg_start.x, seg_start.width, mirror)),
+                                width: f64::from(seg_start.width.clamp(1, FIELD_LANES)),
+                                height: 0,
+                                timeline: seg_start.timeline,
+                                note_speed: note_speed_at(seg_start.timeline, seg_start.tick),
+                                kind: LongTickKind::SlideRelay,
+                            },
+                        ));
+                        cur_tick = seg_start.tick.0 + combo_step_ticks(bpm_at(&chart.events, seg_start.tick), pj_bpm, rules);
+                    }
+                    while cur_tick < seg_end.tick.0 {
+                        let tutorial_stopped =
+                            chart.meta.tutorial && is_strictly_stopped_for_tutorial(&chart.events, note.timeline, cur_tick);
+                        if !tutorial_stopped {
+                            let t_sec = chart.events.seconds_at(Tick(cur_tick));
+                            if let Some((sl, sw, _)) = CompiledChart::sample_long_at(&path, t_sec) {
+                                raw_ticks.push((
+                                    cur_tick,
+                                    LongTick {
+                                        time: t_sec,
+                                        lane: sl,
+                                        width: sw,
+                                        height: 0,
+                                        timeline: note.timeline,
+                                        note_speed: note_speed_at(note.timeline, Tick(cur_tick)),
+                                        kind: LongTickKind::SustainTick,
+                                    },
+                                ));
+                            }
+                        }
+                        let step = combo_step_ticks(bpm_at(&chart.events, Tick(cur_tick)), pj_bpm, rules);
+                        cur_tick += step;
+                    }
                 }
-                let t_sec = chart.events.seconds_at(Tick(cur_tick));
-                // Avoid duplicating a tick that lands right on a relay node.
-                if relay_nodes.iter().any(|r| (r.tick - cur_tick).abs() <= 2) {
-                    continue;
+                if let Some(end_node) = anchors.last() {
+                    raw_ticks.push((
+                        end_node.tick.0,
+                        LongTick {
+                            time: chart.events.seconds_at(end_node.tick),
+                            lane: f64::from(mirror_lane(end_node.x, end_node.width, mirror)),
+                            width: f64::from(end_node.width.clamp(1, FIELD_LANES)),
+                            height: 0,
+                            timeline: end_node.timeline,
+                            note_speed: note_speed_at(end_node.timeline, end_node.tick),
+                            kind: LongTickKind::GroundTail,
+                        },
+                    ));
                 }
-                if let Some((sl, sw, _)) = CompiledChart::sample_long_at(&path, t_sec) {
-                    ticks.push(LongTick {
-                        time: t_sec,
-                        lane: sl,
-                        width: sw,
-                        height: 0,
-                        timeline: note.timeline,
-                        note_speed: note_speed_at(note.timeline, Tick(cur_tick)),
-                        kind: LongTickKind::SustainTick,
+            }
+            if end_has_air_child {
+                if chart.meta.tutorial {
+                    raw_ticks.clear();
+                } else if pj_aer >= 0.0 {
+                    raw_ticks.retain(|&(tk, _)| {
+                        let margin = aer_margin_ticks(bpm_at(&chart.events, Tick(tk)), pj_bpm, pj_aer);
+                        tk + margin < end_tick
                     });
                 }
             }
-            for r in &relay_nodes {
-                ticks.push(LongTick {
-                    time: r.time,
-                    lane: r.lane,
-                    width: r.width,
-                    height: 0,
-                    timeline: r.timeline,
-                    note_speed: r.note_speed,
-                    kind: if r.is_end { LongTickKind::GroundTail } else { LongTickKind::SlideRelay },
-                });
-            }
+            let mut ticks: Vec<LongTick> = raw_ticks.into_iter().map(|(_, lt)| lt).collect();
             ticks.sort_by(|a, b| a.time.total_cmp(&b.time));
 
             let id = *next_id;
@@ -744,6 +920,8 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
                 timeline: note.timeline,
                 note_speed: spd,
                 ex_head,
+                ex_dir: if ex_head { mirror_direction(note.direction, mirror) } else { Direction::Up },
+                no_line,
                 path,
                 ticks,
                 end_time,
@@ -838,13 +1016,20 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
                         right_pts.push([end_lane + end_width, 1.0]);
                         ctrl_heights.push(f64::from(default_air_long_height(next_anchor.height)));
                         let steps = (span / 30).max(2);
+                        let clamp_field = !chart.meta.extended_field;
                         for s in 1..steps {
                             let t = f64::from(s) / f64::from(steps);
                             let l = eval_bezier_2d(&left_pts, t);
                             let r = eval_bezier_2d(&right_pts, t);
                             let tick = n.tick.0 + ((f64::from(span) * l[1]).round() as i32);
-                            let i_lane = l[0];
-                            let i_width = (r[0] - l[0]).max(0.25);
+                            let (i_lane, i_width) = if clamp_field {
+                                let max_lane = f64::from(FIELD_LANES);
+                                let left = l[0].clamp(0.0, max_lane - 0.25);
+                                let right = r[0].clamp(left + 0.25, max_lane);
+                                (left, right - left)
+                            } else {
+                                (l[0], (r[0] - l[0]).max(0.25))
+                            };
                             let i_height = eval_bezier_1d(&ctrl_heights, t).round() as i32;
                             path.push(PathNode {
                                 tick,
@@ -867,49 +1052,97 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
 
             let end_tick = path.last().map_or(note.tick.0, |p| p.tick);
             let end_time = path.last().map_or(time, |p| p.time);
+            let end_no_action = path.last().is_some_and(|p| p.hidden_tail);
+            let pj_bpm = chart.meta.progjudge_bpm;
+            let pj_aer = chart.meta.progjudge_aer;
 
-            let mut ticks = Vec::new();
-            let mut cur_tick = note.tick.0;
-            let mut skipped_first = false;
-            loop {
-                let bpm = bpm_at(&chart.events, Tick(cur_tick));
-                let step = combo_step_ticks(bpm, rules);
-                cur_tick += step;
-                if cur_tick >= end_tick {
-                    break;
+            // Exact `chusanApp.exe:0x0122c9f1` / `0x0122d065` (`ProgJudge`) for AirHold/AirSlide:
+            // - Segment 0 starts with `skip_first = true`, `cur = seg0_start + step(bpm_at(seg0_start))`.
+            // - On a `Step` action node (`AHD`/`ASD`), emit `AirAction`, reset `cur = seg_start + step(...)`,
+            //   and reset `skip_first = true`.
+            // - On a `Control`/`CurveControl` node (`AHX`/`ASC`/`ASX`), keep `cur` and `skip_first` running.
+            // - Tutorial charts drop sustain ticks where scroll speed is `0.0` (`0x012354b0`).
+            // - Final `End` emits `AirActionEnd`; `EndNoAction` omits it and applies `PROGJUDGE_AER` cutoff.
+            let mut raw_ticks: Vec<(i32, LongTick)> = Vec::new();
+            let anchors: Vec<&Note> = chain.iter().copied().filter(|n| n.long_attr != LongAttr::CurveControl).collect();
+            if anchors.len() >= 2 {
+                let mut cur_tick = anchors[0].tick.0 + combo_step_ticks(bpm_at(&chart.events, anchors[0].tick), pj_bpm, rules);
+                let mut skip_first = true;
+                for seg_idx in 0..anchors.len() - 1 {
+                    let seg_start = anchors[seg_idx];
+                    let seg_end = anchors[seg_idx + 1];
+                    if seg_idx > 0 && seg_start.long_attr == LongAttr::Step {
+                        let a_time = chart.events.seconds_at(seg_start.tick);
+                        raw_ticks.push((
+                            seg_start.tick.0,
+                            LongTick {
+                                time: a_time,
+                                lane: f64::from(mirror_lane(seg_start.x, seg_start.width, mirror)),
+                                width: f64::from(seg_start.width.clamp(1, FIELD_LANES)),
+                                height: default_air_long_height(seg_start.height),
+                                timeline: seg_start.timeline,
+                                note_speed: note_speed_at(seg_start.timeline, seg_start.tick),
+                                kind: LongTickKind::AirAction,
+                            },
+                        ));
+                        cur_tick = seg_start.tick.0 + combo_step_ticks(bpm_at(&chart.events, seg_start.tick), pj_bpm, rules);
+                        skip_first = true;
+                    }
+                    while cur_tick < seg_end.tick.0 {
+                        if !skip_first {
+                            let tutorial_stopped = chart.meta.tutorial
+                                && is_strictly_stopped_for_tutorial(&chart.events, note.timeline, cur_tick);
+                            if !tutorial_stopped {
+                                let t_sec = chart.events.seconds_at(Tick(cur_tick));
+                                if let Some((sl, sw, sh)) = CompiledChart::sample_long_at(&path, t_sec) {
+                                    raw_ticks.push((
+                                        cur_tick,
+                                        LongTick {
+                                            time: t_sec,
+                                            lane: sl,
+                                            width: sw,
+                                            height: sh.round() as i32,
+                                            timeline: note.timeline,
+                                            note_speed: note_speed_at(note.timeline, Tick(cur_tick)),
+                                            kind: LongTickKind::SustainTick,
+                                        },
+                                    ));
+                                }
+                            }
+                        }
+                        skip_first = false;
+                        let step = combo_step_ticks(bpm_at(&chart.events, Tick(cur_tick)), pj_bpm, rules);
+                        cur_tick += step;
+                    }
                 }
-                if !skipped_first {
-                    // UMIGURI skips the first `c0` tick after AIR-HOLD/AIR-SLIDE head (`Jg === 1`).
-                    skipped_first = true;
-                    continue;
-                }
-                if action_nodes.iter().any(|a| (a.tick - cur_tick).abs() <= 2) {
-                    continue;
-                }
-                let t_sec = chart.events.seconds_at(Tick(cur_tick));
-                if let Some((sl, sw, sh)) = CompiledChart::sample_long_at(&path, t_sec) {
-                    ticks.push(LongTick {
-                        time: t_sec,
-                        lane: sl,
-                        width: sw,
-                        height: sh.round() as i32,
-                        timeline: note.timeline,
-                        note_speed: note_speed_at(note.timeline, Tick(cur_tick)),
-                        kind: LongTickKind::SustainTick,
-                    });
+                if let Some(end_node) = anchors.last()
+                    && end_node.long_attr == LongAttr::End
+                {
+                    raw_ticks.push((
+                        end_node.tick.0,
+                        LongTick {
+                            time: chart.events.seconds_at(end_node.tick),
+                            lane: f64::from(mirror_lane(end_node.x, end_node.width, mirror)),
+                            width: f64::from(end_node.width.clamp(1, FIELD_LANES)),
+                            height: default_air_long_height(end_node.height),
+                            timeline: end_node.timeline,
+                            note_speed: note_speed_at(end_node.timeline, end_node.tick),
+                            kind: LongTickKind::AirActionEnd,
+                        },
+                    ));
                 }
             }
-            for a in &action_nodes {
-                ticks.push(LongTick {
-                    time: a.time,
-                    lane: a.lane,
-                    width: a.width,
-                    height: a.height,
-                    timeline: a.timeline,
-                    note_speed: a.note_speed,
-                    kind: if a.is_end { LongTickKind::AirActionEnd } else { LongTickKind::AirAction },
+            if end_no_action && pj_aer >= 0.0 {
+                // Matches `chusanApp.exe:0x0122d01c` / `0x0122d813`: `PROGJUDGE_AER` cutoff only
+                // removes `SustainTick`s before the `AHX`/`ASC`/`ASX` tail, never `AirAction`s.
+                raw_ticks.retain(|&(tk, ref lt)| {
+                    lt.kind != LongTickKind::SustainTick || {
+                        let margin = aer_margin_ticks(bpm_at(&chart.events, Tick(tk)), pj_bpm, pj_aer);
+                        tk + margin < end_tick
+                    }
                 });
             }
+            let mut ticks: Vec<LongTick> = raw_ticks.into_iter().map(|(_, lt)| lt).collect();
             ticks.sort_by(|a, b| a.time.total_cmp(&b.time));
 
             let id = *next_id;
@@ -929,6 +1162,8 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
                 timeline: note.timeline,
                 note_speed: spd,
                 ex_head: false,
+                ex_dir: Direction::Up,
+                no_line: false,
                 path,
                 ticks,
                 end_time,
@@ -989,11 +1224,17 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
                 }
             }
 
+            let axis = match note.ex_attr {
+                ExAttr::AxisY => AirCrushAxis::AxisY,
+                ExAttr::AxisZ => AirCrushAxis::AxisZ,
+                ExAttr::Trace => AirCrushAxis::Trace,
+                _ => AirCrushAxis::Default,
+            };
             let id = *next_id;
             *next_id += 1;
             out.push(CompiledNote {
                 id,
-                kind: PlayNoteKind::AirCrush { color: note.variation, head_judged },
+                kind: PlayNoteKind::AirCrush { color: note.variation, head_judged, axis },
                 tick: note.tick.0,
                 time,
                 lane,
@@ -1002,6 +1243,8 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
                 timeline: note.timeline,
                 note_speed: spd,
                 ex_head: false,
+                ex_dir: Direction::Up,
+                no_line: false,
                 path,
                 ticks,
                 end_time,

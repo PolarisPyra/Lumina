@@ -40,6 +40,8 @@ const SHADE_TEXTURED_LINEAR: u32 = 2u;
 const SHADE_FIELD_LINE: u32 = 3u;
 const SHADE_HLINE: u32 = 4u;
 const SHADE_TEXTURED_DUAL_MULTIPLY: u32 = 5u;
+const SHADE_TEXTURED_DUAL_LUMA_MASK: u32 = 6u;
+const SHADE_TEXTURED_DUAL_TINT_LUMA_MASK: u32 = 7u;
 
 struct MeshVarying {
     @builtin(position) position: vec4<f32>,
@@ -190,6 +192,20 @@ fn fs_mesh(in: MeshVarying) -> @location(0) vec4<f32> {
             let texel1 = textureSampleLevel(t_mesh1, s_mesh1, in.uv1, lod1);
             let m = clamp(in.color, vec4<f32>(0.0), vec4<f32>(2.5, 2.5, 2.5, 2.0));
             color = min(texel0 * texel1 * m, vec4<f32>(1.0));
+        }
+        case SHADE_TEXTURED_DUAL_LUMA_MASK: {
+            let texel0 = textureSampleLevel(t_mesh, s_mesh, in.uv, lod);
+            let texel1 = textureSampleLevel(t_mesh1, s_mesh1, in.uv1, lod1);
+            let luma = dot(texel1.rgb, vec3<f32>(0.299, 0.587, 0.114));
+            let m = clamp(in.color, vec4<f32>(0.0), vec4<f32>(2.5, 2.5, 2.5, 2.0));
+            color = min(vec4<f32>(texel0.rgb, texel0.a * luma) * m, vec4<f32>(1.0));
+        }
+        case SHADE_TEXTURED_DUAL_TINT_LUMA_MASK: {
+            let texel0 = textureSampleLevel(t_mesh, s_mesh, in.uv, lod);
+            let texel1 = textureSampleLevel(t_mesh1, s_mesh1, in.uv1, lod1);
+            let luma = dot(texel1.rgb, vec3<f32>(0.299, 0.587, 0.114));
+            let m = clamp(in.color, vec4<f32>(0.0), vec4<f32>(2.5, 2.5, 2.5, 2.0));
+            color = min(vec4<f32>(texel0.rgb * texel1.rgb, texel0.a * luma) * m, vec4<f32>(1.0));
         }
         case SHADE_FIELD_LINE: {
             color = shade_field_line(in, local);

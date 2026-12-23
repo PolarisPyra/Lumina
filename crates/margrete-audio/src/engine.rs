@@ -15,10 +15,16 @@ use std::fs::File;
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use rodio::{ChannelCount, Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, SampleRate, Source};
+
+use crate::chunithm_acf::{
+    AcfReact, CAT_BGM, CAT_MUSIC, CAT_SE, CAT_VOICE, ChunithmAcf, ChunithmMixConfig, DEFAULT_VOLUME_STEPS,
+    TAP_SE_VARIANT_COUNT,
+};
+use crate::chunithm_se::{eval_aisac_gain_for_cue, eval_playback_gain_for_cue};
 
 /// Margrete's tap sound, `data/tap.wav` (CC BY 3.0, see `assets/margrete/License.txt`).
 const TAP_WAV: &[u8] = include_bytes!("../assets/margrete/tap.wav");
@@ -38,13 +44,16 @@ pub struct Volumes {
     pub metronome: f32,
 }
 
-/// UMIGURI gameplay sound effects (loaded from embedded real UMIGURI WAV samples).
+/// UMIGURI gameplay sound effects (loaded from embedded real UMIGURI WAV samples) plus
+/// CHUNITHM celebration, SystemVoice, and result fanfare cues (loaded from `chu.acb` and
+/// `systemvoice0001.acb`/`awb` when present).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UmiguriSe {
     Guide,
     Tap,
     ExTap,
     Flick,
+    HoldStep,
     SlideStep,
     Air,
     AirDown,
@@ -54,16 +63,52 @@ pub enum UmiguriSe {
     Attack,
     Miss,
     Damage,
+    Metronome,
+    SkillIn,
+    ResultFullCombo,
+    ResultPerfect,
+    SystemTransition,
+    ResultSuccess,
+    ResultFailed,
+    ResultScore,
+    ResultRankS,
+    ResultRankSPlus,
+    ResultRankSS,
+    ResultRankSSPlus,
+    ResultRankSSS,
+    ResultRankSSSPlus,
+    ResultDetail,
+    ResultRatingEffect,
+    ResultRatingEffectRainbow,
+    ResultWindow,
+    VoiceFullCombo,
+    VoiceAllJustice,
+    VoiceNewRecord,
+    VoiceRankD,
+    VoiceRankC,
+    VoiceRankB,
+    VoiceRankBB,
+    VoiceRankBBB,
+    VoiceRankA,
+    VoiceRankAA,
+    VoiceRankAAA,
+    VoiceRankS,
+    VoiceRankSPlus,
+    VoiceRankSS,
+    VoiceRankSSPlus,
+    VoiceRankSSS,
+    VoiceRankSSSPlus,
 }
 
 impl UmiguriSe {
-    pub(crate) const COUNT: usize = 13;
+    pub const COUNT: usize = 49;
 
-    const ALL: [Self; Self::COUNT] = [
+    pub const ALL: [Self; Self::COUNT] = [
         Self::Guide,
         Self::Tap,
         Self::ExTap,
         Self::Flick,
+        Self::HoldStep,
         Self::SlideStep,
         Self::Air,
         Self::AirDown,
@@ -73,6 +118,41 @@ impl UmiguriSe {
         Self::Attack,
         Self::Miss,
         Self::Damage,
+        Self::Metronome,
+        Self::SkillIn,
+        Self::ResultFullCombo,
+        Self::ResultPerfect,
+        Self::SystemTransition,
+        Self::ResultSuccess,
+        Self::ResultFailed,
+        Self::ResultScore,
+        Self::ResultRankS,
+        Self::ResultRankSPlus,
+        Self::ResultRankSS,
+        Self::ResultRankSSPlus,
+        Self::ResultRankSSS,
+        Self::ResultRankSSSPlus,
+        Self::ResultDetail,
+        Self::ResultRatingEffect,
+        Self::ResultRatingEffectRainbow,
+        Self::ResultWindow,
+        Self::VoiceFullCombo,
+        Self::VoiceAllJustice,
+        Self::VoiceNewRecord,
+        Self::VoiceRankD,
+        Self::VoiceRankC,
+        Self::VoiceRankB,
+        Self::VoiceRankBB,
+        Self::VoiceRankBBB,
+        Self::VoiceRankA,
+        Self::VoiceRankAA,
+        Self::VoiceRankAAA,
+        Self::VoiceRankS,
+        Self::VoiceRankSPlus,
+        Self::VoiceRankSS,
+        Self::VoiceRankSSPlus,
+        Self::VoiceRankSSS,
+        Self::VoiceRankSSSPlus,
     ];
 
     #[must_use]
@@ -80,20 +160,38 @@ impl UmiguriSe {
         self as usize
     }
 
-    const fn embedded_wav(self) -> &'static [u8] {
+    #[cfg(test)]
+    const fn is_gameplay_se(self) -> bool {
+        self.index() < 15
+    }
+
+    /// Whether `self` is a CHUNITHM in-game `CAT_SE_GAME` cue (`Guide..=SkillIn`) that plays
+    /// underneath chart BGM and needs reference headroom scaling relative to Result/Voice cues.
+    #[must_use]
+    pub const fn is_chunithm_gameplay_se(self) -> bool {
+        self.index() <= Self::SkillIn.index()
+    }
+
+    pub(crate) const fn is_system_voice(self) -> bool {
+        self.index() >= Self::VoiceFullCombo.index()
+    }
+
+    const fn embedded_wav(self) -> Option<&'static [u8]> {
         match self {
-            Self::Guide => include_bytes!("../assets/umiguri_se/Guide.wav"),
-            Self::Tap => include_bytes!("../assets/umiguri_se/Tap_default.wav"),
-            Self::ExTap => include_bytes!("../assets/umiguri_se/ExTap.wav"),
-            Self::Flick => include_bytes!("../assets/umiguri_se/Flick.wav"),
-            Self::SlideStep => include_bytes!("../assets/umiguri_se/SlideStep.wav"),
-            Self::Air => include_bytes!("../assets/umiguri_se/Air.wav"),
-            Self::AirDown => include_bytes!("../assets/umiguri_se/AirDown.wav"),
-            Self::AirHold | Self::AirAction => include_bytes!("../assets/umiguri_se/AirAction.wav"),
-            Self::AirCrush => include_bytes!("../assets/umiguri_se/AirCrush.wav"),
-            Self::Attack => include_bytes!("../assets/umiguri_se/Attack.wav"),
-            Self::Miss => include_bytes!("../assets/umiguri_se/Miss.wav"),
-            Self::Damage => include_bytes!("../assets/umiguri_se/Damage.wav"),
+            Self::Guide => Some(include_bytes!("../assets/umiguri_se/Guide.wav")),
+            Self::Tap => Some(include_bytes!("../assets/umiguri_se/Tap_default.wav")),
+            Self::ExTap => Some(include_bytes!("../assets/umiguri_se/ExTap.wav")),
+            Self::Flick => Some(include_bytes!("../assets/umiguri_se/Flick.wav")),
+            Self::HoldStep | Self::SlideStep => Some(include_bytes!("../assets/umiguri_se/SlideStep.wav")),
+            Self::Air => Some(include_bytes!("../assets/umiguri_se/Air.wav")),
+            Self::AirDown => Some(include_bytes!("../assets/umiguri_se/AirDown.wav")),
+            Self::AirHold | Self::AirAction => Some(include_bytes!("../assets/umiguri_se/AirAction.wav")),
+            Self::AirCrush => Some(include_bytes!("../assets/umiguri_se/AirCrush.wav")),
+            Self::Attack => Some(include_bytes!("../assets/umiguri_se/Attack.wav")),
+            Self::Miss => Some(include_bytes!("../assets/umiguri_se/Miss.wav")),
+            Self::Damage => Some(include_bytes!("../assets/umiguri_se/Damage.wav")),
+            Self::Metronome => Some(METRONOME_WAV),
+            _ => None,
         }
     }
 }
@@ -105,25 +203,307 @@ struct LoadedMusic {
     player: Option<Player>,
 }
 
-/// Polyphonic voice pool per CHUNITHM SE kind so rapid streams never clip or cut off tails.
-const CHU_SE_POLY: usize = 4;
-
-struct ChunithmSePool {
-    voices: [Voice; CHU_SE_POLY],
-    next: std::sync::atomic::AtomicUsize,
-    monophonic: bool,
+/// One installed CHUNITHM SE voice backed by a [`BankVoice`] slot in [`VoiceBankSource`].
+/// Polyphony up to [`BANK_VOICE_POLYPHONY`] (or capped by `chu.acf` `Op 73` / `chu.acb` `Op 79`)
+/// is handled directly inside [`BankVoice`].
+struct ChunithmSeSlot {
+    voice: Voice,
+    duration_ms: u32,
 }
 
-impl ChunithmSePool {
+impl ChunithmSeSlot {
     fn trigger(&self, gain: f32) {
-        let idx = if self.monophonic {
-            0
-        } else {
-            self.next.fetch_add(1, Ordering::Relaxed) % CHU_SE_POLY
-        };
-        let voice = &self.voices[idx];
-        voice.set_volume(gain);
-        voice.restart();
+        self.voice.set_volume(gain);
+        self.voice.restart();
+    }
+}
+
+/// Lock-free trigger slot for one destination category (`CAT_BGM` or `CAT_SE`) driven by
+/// `chu.acf` `ReactTable` automatic category ducking rules.
+#[derive(Debug)]
+struct AtomicDuckSlot {
+    trigger_seq: AtomicU64,
+    clear_seq: AtomicU64,
+    level_bits: AtomicU32,
+    dec_ms: AtomicU32,
+    hold_ms: AtomicU32,
+    inc_ms: AtomicU32,
+}
+
+impl AtomicDuckSlot {
+    fn new() -> Self {
+        Self {
+            trigger_seq: AtomicU64::new(0),
+            clear_seq: AtomicU64::new(0),
+            level_bits: AtomicU32::new(1.0_f32.to_bits()),
+            dec_ms: AtomicU32::new(0),
+            hold_ms: AtomicU32::new(0),
+            inc_ms: AtomicU32::new(0),
+        }
+    }
+
+    fn trigger(&self, level: f32, dec_ms: u32, hold_ms: u32, inc_ms: u32) {
+        self.level_bits.store(level.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        self.dec_ms.store(dec_ms, Ordering::Relaxed);
+        self.hold_ms.store(hold_ms, Ordering::Relaxed);
+        self.inc_ms.store(inc_ms, Ordering::Relaxed);
+        self.trigger_seq.fetch_add(1, Ordering::Release);
+    }
+
+    fn clear(&self) {
+        self.clear_seq.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Shared lock-free ducking bus for `CAT_BGM`/`CAT_MUSIC` and `CAT_SE` destination categories.
+#[derive(Debug)]
+struct DuckingBus {
+    bgm: Arc<AtomicDuckSlot>,
+    se: Arc<AtomicDuckSlot>,
+}
+
+impl DuckingBus {
+    fn new() -> Self {
+        Self { bgm: Arc::new(AtomicDuckSlot::new()), se: Arc::new(AtomicDuckSlot::new()) }
+    }
+
+    fn trigger_react(&self, react: &AcfReact, cue_duration_ms: u32) {
+        let hold_ms = if react.hold_type == 1 { u32::from(react.hold_ms) } else { cue_duration_ms };
+        match react.dest_category {
+            CAT_BGM | CAT_MUSIC => {
+                self.bgm.trigger(react.level, u32::from(react.decrement_ms), hold_ms, u32::from(react.increment_ms));
+            }
+            CAT_SE => {
+                self.se.trigger(react.level, u32::from(react.decrement_ms), hold_ms, u32::from(react.increment_ms));
+            }
+            _ => {}
+        }
+    }
+
+    fn clear_all(&self) {
+        self.bgm.clear();
+        self.se.clear();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DuckPhase {
+    Idle,
+    Attack,
+    Hold,
+    Release,
+}
+
+/// Sample-accurate per-frame envelope follower for an [`AtomicDuckSlot`] on the audio thread.
+struct DuckEnvelope {
+    slot: Arc<AtomicDuckSlot>,
+    last_trigger: u64,
+    last_clear: u64,
+    current_gain: f32,
+    target_level: f32,
+    dec_step: f32,
+    inc_step: f32,
+    hold_frames: u64,
+    phase: DuckPhase,
+}
+
+impl DuckEnvelope {
+    fn new(slot: Arc<AtomicDuckSlot>) -> Self {
+        let last_trigger = slot.trigger_seq.load(Ordering::Acquire);
+        let last_clear = slot.clear_seq.load(Ordering::Acquire);
+        Self {
+            slot,
+            last_trigger,
+            last_clear,
+            current_gain: 1.0,
+            target_level: 1.0,
+            dec_step: 0.0,
+            inc_step: 1.0,
+            hold_frames: 0,
+            phase: DuckPhase::Idle,
+        }
+    }
+
+    #[inline]
+    fn next_frame(&mut self, sample_rate: u32) -> f32 {
+        let clear_now = self.slot.clear_seq.load(Ordering::Acquire);
+        if clear_now != self.last_clear {
+            self.last_clear = clear_now;
+            self.last_trigger = self.slot.trigger_seq.load(Ordering::Acquire);
+            self.current_gain = 1.0;
+            self.target_level = 1.0;
+            self.hold_frames = 0;
+            self.phase = DuckPhase::Idle;
+        }
+        let trig_now = self.slot.trigger_seq.load(Ordering::Acquire);
+        if trig_now != self.last_trigger {
+            self.last_trigger = trig_now;
+            let level = f32::from_bits(self.slot.level_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+            let dec_ms = self.slot.dec_ms.load(Ordering::Relaxed);
+            let hold_ms = self.slot.hold_ms.load(Ordering::Relaxed);
+            let inc_ms = self.slot.inc_ms.load(Ordering::Relaxed);
+            let sr = u64::from(sample_rate.max(1));
+            let dec_frames = (u64::from(dec_ms) * sr) / 1000;
+            let hold_frames = (u64::from(hold_ms) * sr) / 1000;
+            let inc_frames = (u64::from(inc_ms) * sr) / 1000;
+
+            self.target_level = level;
+            self.hold_frames = hold_frames;
+            #[expect(clippy::cast_precision_loss, reason = "ducking ramp is <= a few seconds")]
+            {
+                self.inc_step = if inc_frames == 0 { 1.0 } else { (1.0 - level).max(0.0) / inc_frames as f32 };
+                if dec_frames == 0 || self.current_gain <= level {
+                    self.current_gain = self.current_gain.min(level);
+                    self.dec_step = 0.0;
+                    self.phase = DuckPhase::Hold;
+                } else {
+                    self.dec_step = (level - self.current_gain) / dec_frames as f32;
+                    self.phase = DuckPhase::Attack;
+                }
+            }
+        }
+        match self.phase {
+            DuckPhase::Idle => 1.0,
+            DuckPhase::Attack => {
+                self.current_gain += self.dec_step;
+                if self.current_gain <= self.target_level {
+                    self.current_gain = self.target_level;
+                    self.phase = DuckPhase::Hold;
+                }
+                self.current_gain
+            }
+            DuckPhase::Hold => {
+                if self.hold_frames > 0 {
+                    self.hold_frames -= 1;
+                } else {
+                    self.phase = DuckPhase::Release;
+                }
+                self.current_gain
+            }
+            DuckPhase::Release => {
+                self.current_gain += self.inc_step;
+                if self.current_gain >= 1.0 {
+                    self.current_gain = 1.0;
+                    self.phase = DuckPhase::Idle;
+                }
+                self.current_gain
+            }
+        }
+    }
+}
+
+/// Source wrapper that applies a sample-accurate [`DuckEnvelope`] to any rodio [`Source`] (used
+/// for chart BGM and looping Result BGM so `ReactTable` rules duck BGM smoothly).
+struct DuckedSource<S> {
+    inner: S,
+    envelope: DuckEnvelope,
+    channels: usize,
+    sample_rate: u32,
+    ch_idx: usize,
+    frame_gain: f32,
+}
+
+impl<S: Source<Item = f32>> DuckedSource<S> {
+    fn new(inner: S, slot: Arc<AtomicDuckSlot>) -> Self {
+        let channels = usize::from(inner.channels().get()).max(1);
+        let sample_rate = inner.sample_rate().get().max(1);
+        Self {
+            inner,
+            envelope: DuckEnvelope::new(slot),
+            channels,
+            sample_rate,
+            ch_idx: 0,
+            frame_gain: 1.0,
+        }
+    }
+}
+
+impl<S: Source<Item = f32>> Iterator for DuckedSource<S> {
+    type Item = f32;
+
+    #[inline]
+    fn next(&mut self) -> Option<f32> {
+        let s = self.inner.next()?;
+        if self.ch_idx == 0 {
+            self.frame_gain = self.envelope.next_frame(self.sample_rate);
+        }
+        self.ch_idx += 1;
+        if self.ch_idx >= self.channels {
+            self.ch_idx = 0;
+        }
+        Some(s * self.frame_gain)
+    }
+}
+
+impl<S: Source<Item = f32>> Source for DuckedSource<S> {
+    fn current_span_len(&self) -> Option<usize> {
+        self.inner.current_span_len()
+    }
+
+    fn channels(&self) -> ChannelCount {
+        self.inner.channels()
+    }
+
+    fn sample_rate(&self) -> SampleRate {
+        self.inner.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+}
+
+/// Decoded looping Result BGM (`CHU_BGM_RESULT` from `chu.acb`/`chu.awb`) ready to stream.
+struct ResultBgmData {
+    samples: Arc<[f32]>,
+    channels: ChannelCount,
+    rate: SampleRate,
+    loop_start_frame: usize,
+    loop_end_frame: usize,
+}
+
+/// Endless sample-accurate looping PCM source for CHUNITHM Result BGM (`HCA` `loop` chunk).
+struct LoopingBgmSource {
+    samples: Arc<[f32]>,
+    channels: ChannelCount,
+    rate: SampleRate,
+    loop_start_sample: usize,
+    loop_end_sample: usize,
+    at: usize,
+}
+
+impl Iterator for LoopingBgmSource {
+    type Item = f32;
+
+    #[inline]
+    fn next(&mut self) -> Option<f32> {
+        if self.loop_end_sample == 0 {
+            return None;
+        }
+        if self.at >= self.loop_end_sample {
+            self.at = self.loop_start_sample.min(self.loop_end_sample.saturating_sub(1));
+        }
+        let s = *self.samples.get(self.at)?;
+        self.at += 1;
+        Some(s)
+    }
+}
+
+impl Source for LoopingBgmSource {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> ChannelCount {
+        self.channels
+    }
+
+    fn sample_rate(&self) -> SampleRate {
+        self.rate
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        None
     }
 }
 
@@ -137,9 +517,31 @@ pub struct Engine {
     metronome_accent: Option<Voice>,
     /// Synthesized voices for UMIGURI gameplay sound effects.
     umiguri_se: [Option<Voice>; UmiguriSe::COUNT],
-    chunithm_se: [Option<ChunithmSePool>; UmiguriSe::COUNT],
+    chunithm_se: [Option<ChunithmSeSlot>; UmiguriSe::COUNT],
+    /// All 10 `Options_Tap_Inst` variants (`A..=J`) for `se_touch_tap_jcritical_action`.
+    chunithm_tap_variants: [Option<ChunithmSeSlot>; TAP_SE_VARIANT_COUNT],
+    /// All 10 `Options_Tap_Inst` variants (`A..=J`) for `se_touch_tap_attack_action`.
+    chunithm_attack_variants: [Option<ChunithmSeSlot>; TAP_SE_VARIANT_COUNT],
+    /// Parsed `chu.acf` configuration (AISAC curves, category cue limits, and `ReactTable` ducking).
+    chunithm_acf: Option<ChunithmAcf>,
+    /// `PlayOption*Sound*TableRecord.bin` AISAC control step table (`0..=10`).
+    chunithm_volume_steps: [f32; 11],
+    /// Per-cue `Op 65` ACF category IDs attached to each CHUNITHM cue.
+    chunithm_cue_categories: [Vec<u32>; UmiguriSe::COUNT],
+    /// Active CHUNITHM SE mix settings (AISAC volumes and `Options_Tap_Inst` selector).
+    chunithm_mix: ChunithmMixConfig,
+    /// Shared lock-free ducking bus implementing `chu.acf` `ReactTable` rules.
+    ducking: DuckingBus,
     chunithm_se_dir: Option<PathBuf>,
+    /// Shared controls for all active [`VoiceBankSource`] mixers so pause/stop immediately freezes
+    /// or silences in-flight gameplay/scene sound effects and voices.
+    se_banks: Vec<Arc<VoiceBankControl>>,
+    result_bgm: Option<ResultBgmData>,
+    result_bgm_player: Option<Player>,
     music: Option<LoadedMusic>,
+    /// Whether `play_music()` has been triggered for the currently prepared music player (so
+    /// resuming from a pre-roll pause keeps the BGM paused until its scheduled start time).
+    music_started: AtomicBool,
     music_volume: f32,
 }
 
@@ -175,14 +577,14 @@ impl Engine {
             output.log_on_drop(false);
             output
         });
-        let bank_starts = Arc::new(AtomicU64::new(0));
+        let bank_control = Arc::new(VoiceBankControl::new());
         let mut bank_voices: Vec<BankVoice> = Vec::new();
         let mut attach = |mut voice: Voice| {
             output.is_some().then(|| {
                 voice.state = Arc::new(VoiceState {
                     starts: AtomicU64::new(0),
                     volume: AtomicU32::new(voice.state.volume.load(Ordering::Relaxed)),
-                    bank_starts: Some(Arc::clone(&bank_starts)),
+                    bank: Some(Arc::clone(&bank_control)),
                 });
                 bank_voices.push(BankVoice::from_voice(&voice));
                 voice
@@ -205,14 +607,22 @@ impl Engine {
             (None, None)
         };
         let umiguri_se = if output.is_some() {
-            UmiguriSe::ALL.map(|kind| attach(load_umiguri_se_voice_shared(kind, tap.as_ref(), 0.0)))
+            UmiguriSe::ALL
+                .map(|kind| load_umiguri_se_voice_shared(kind, tap.as_ref(), 0.0).and_then(&mut attach))
         } else {
             [const { None }; UmiguriSe::COUNT]
         };
+        let mut se_banks = Vec::new();
+        let ducking = DuckingBus::new();
         if let Some(output) = output.as_ref()
             && !bank_voices.is_empty()
         {
-            output.mixer().add(VoiceBankSource::new(bank_voices, bank_starts));
+            output.mixer().add(VoiceBankSource::new(
+                bank_voices,
+                Arc::clone(&bank_control),
+                Some(Arc::clone(&ducking.se)),
+            ));
+            se_banks.push(bank_control);
         }
         Self {
             output,
@@ -221,8 +631,19 @@ impl Engine {
             metronome_accent,
             umiguri_se,
             chunithm_se: [const { None }; UmiguriSe::COUNT],
+            chunithm_tap_variants: [const { None }; TAP_SE_VARIANT_COUNT],
+            chunithm_attack_variants: [const { None }; TAP_SE_VARIANT_COUNT],
+            chunithm_acf: None,
+            chunithm_volume_steps: DEFAULT_VOLUME_STEPS,
+            chunithm_cue_categories: std::array::from_fn(|_| Vec::new()),
+            chunithm_mix: ChunithmMixConfig::default(),
+            ducking,
             chunithm_se_dir: None,
+            se_banks,
+            result_bgm: None,
+            result_bgm_player: None,
             music: None,
+            music_started: AtomicBool::new(false),
             music_volume: volumes.music,
         }
     }
@@ -248,6 +669,40 @@ impl Engine {
         if let Some(player) = self.music.as_ref().and_then(|music| music.player.as_ref()) {
             player.set_volume(volumes.music);
         }
+        if let Some(player) = self.result_bgm_player.as_ref() {
+            player.set_volume(volumes.music);
+        }
+    }
+
+    /// Plays the tap sound as a one-shot preview (audible even while gameplay playback is paused).
+    pub fn preview_tap(&self) {
+        if let Some(tap) = &self.tap {
+            self.play_one_shot(tap);
+        }
+    }
+
+    /// Plays the metronome sound as a one-shot preview (audible even while gameplay playback is paused).
+    pub fn preview_metronome(&self, accent: bool) {
+        let voice =
+            if accent { self.metronome_accent.as_ref().or(self.metronome.as_ref()) } else { self.metronome.as_ref() };
+        if let Some(voice) = voice {
+            self.play_one_shot(voice);
+        }
+    }
+
+    fn play_one_shot(&self, voice: &Voice) {
+        let Some(output) = &self.output else { return };
+        let volume = f32::from_bits(voice.state.volume.load(Ordering::Relaxed));
+        if volume <= 0.0 || voice.samples.is_empty() {
+            return;
+        }
+        output.mixer().add(OneShotVoiceSource {
+            samples: Arc::clone(&voice.samples),
+            channels: voice.channels,
+            rate: voice.rate,
+            volume,
+            at: 0,
+        });
     }
 
     /// Plays the tap sound from its start.
@@ -288,6 +743,103 @@ impl Engine {
         self.chunithm_se_dir.as_deref() == Some(dir)
     }
 
+    /// Updates live CHUNITHM AISAC SE volume steps and `Options_Tap_Inst` Tap SE selector.
+    pub fn set_chunithm_mix(&mut self, mix: ChunithmMixConfig) {
+        self.chunithm_mix = mix;
+    }
+
+    /// Evaluates the retail CRI AtomEx AISAC volume multiplier (`0.0..=1.55`) for `kind` under
+    /// the current [`ChunithmMixConfig`], using `chu.acf`'s `GraphTable` curves when loaded.
+    #[must_use]
+    pub fn eval_chunithm_se_gain(&self, kind: UmiguriSe) -> f32 {
+        eval_aisac_gain_for_cue(
+            self.chunithm_acf.as_ref(),
+            &self.chunithm_cue_categories[kind.index()],
+            kind,
+            self.chunithm_mix,
+            &self.chunithm_volume_steps,
+        )
+    }
+
+    /// Evaluates the runtime playback gain multiplier for `kind` under the current
+    /// [`ChunithmMixConfig`]. Static `Phone_1pass` (Ch 4/5 Rear Speaker headphone) bus/category
+    /// attenuation is baked directly from `chu.acf` + `chu.acb` at decode time, so this returns
+    /// the authentic CRI AtomEx AISAC volume curve (`0.0` at step 0, `1.00` at default step 5,
+    /// `1.55` at step 10).
+    #[must_use]
+    pub fn eval_chunithm_playback_gain(&self, kind: UmiguriSe) -> f32 {
+        eval_playback_gain_for_cue(
+            self.chunithm_acf.as_ref(),
+            &self.chunithm_cue_categories[kind.index()],
+            kind,
+            self.chunithm_mix,
+            &self.chunithm_volume_steps,
+        )
+    }
+
+    /// Plays a one-shot preview of a CHUNITHM `Options_Tap_Inst` Tap SE variant (`0..=9`),
+    /// audible even while gameplay playback is paused. Never falls back to Margrete/UMIGURI audio.
+    pub fn preview_chunithm_tap_se(&self, variant: u8, master_gain: f32) {
+        let Some(output) = &self.output else { return };
+        let idx = usize::from(variant).min(TAP_SE_VARIANT_COUNT - 1);
+        let Some(slot) = self.chunithm_tap_variants[idx]
+            .as_ref()
+            .or(self.chunithm_se[UmiguriSe::Tap.index()].as_ref())
+        else {
+            return;
+        };
+        let gain = master_gain * self.eval_chunithm_playback_gain(UmiguriSe::Tap);
+        if gain <= 0.0 || slot.voice.samples.is_empty() {
+            return;
+        }
+        output.mixer().add(OneShotVoiceSource {
+            samples: Arc::clone(&slot.voice.samples),
+            channels: slot.voice.channels,
+            rate: slot.voice.rate,
+            volume: gain,
+            at: 0,
+        });
+    }
+
+    /// Plays a one-shot preview of any decoded CHUNITHM SE cue directly from `chu.acb`, audible
+    /// even while gameplay playback is paused. Never falls back to Margrete/UMIGURI audio.
+    pub fn preview_chunithm_se(&self, kind: UmiguriSe, master_gain: f32) -> bool {
+        let Some(output) = &self.output else { return false };
+        let tap_idx = usize::from(self.chunithm_mix.tap_se_kind).min(TAP_SE_VARIANT_COUNT - 1);
+        let slot = match kind {
+            UmiguriSe::Tap => self.chunithm_tap_variants[tap_idx]
+                .as_ref()
+                .or(self.chunithm_se[kind.index()].as_ref()),
+            UmiguriSe::Attack => self.chunithm_attack_variants[tap_idx]
+                .as_ref()
+                .or(self.chunithm_se[kind.index()].as_ref()),
+            _ => self.chunithm_se[kind.index()].as_ref(),
+        };
+        let Some(slot) = slot else {
+            return false;
+        };
+        let gain = master_gain * self.eval_chunithm_playback_gain(kind);
+        if gain <= 0.0 || slot.voice.samples.is_empty() {
+            return true;
+        }
+        output.mixer().add(OneShotVoiceSource {
+            samples: Arc::clone(&slot.voice.samples),
+            channels: slot.voice.channels,
+            rate: slot.voice.rate,
+            volume: gain,
+            at: 0,
+        });
+        true
+    }
+
+    /// Triggers any `chu.acf` `ReactTable` ducking rules whose source category equals `src_category`.
+    pub fn trigger_react_category(&self, src_category: u32, duration_ms: u32) {
+        let Some(acf) = self.chunithm_acf.as_ref() else { return };
+        for react in acf.reacts_for_src(src_category) {
+            self.ducking.trigger_react(react, duration_ms);
+        }
+    }
+
     /// # Panics
     ///
     /// Never panics in practice: `channels.max(1)` and `sample_rate.max(1)` are guaranteed non-zero.
@@ -295,51 +847,168 @@ impl Engine {
         let Some(output) = self.output.as_ref() else {
             return;
         };
-        let bank_starts = Arc::new(AtomicU64::new(0));
-        let mut bank_voices: Vec<BankVoice> = Vec::with_capacity(UmiguriSe::COUNT * CHU_SE_POLY);
-        let mut slots: [Option<ChunithmSePool>; UmiguriSe::COUNT] = [const { None }; UmiguriSe::COUNT];
+        // Silence any previously installed CHUNITHM bank before adding the new one.
+        for ctrl in self.se_banks.iter().skip(1) {
+            ctrl.stop_all();
+        }
+        self.ducking.clear_all();
+        let bank_control = Arc::new(VoiceBankControl::new());
+        if let Some(first) = self.se_banks.first() {
+            bank_control.paused.store(first.paused.load(Ordering::Acquire), Ordering::Release);
+        }
+        let mut bank_voices: Vec<BankVoice> = Vec::with_capacity(UmiguriSe::COUNT + TAP_SE_VARIANT_COUNT * 2);
+        let acf = bank.acf;
+        let volume_steps = bank.sound_tables.as_ref().map_or(DEFAULT_VOLUME_STEPS, |t| t.volume_steps);
+        let cue_categories = bank.cue_categories;
+        let cue_limits = bank.cue_limits;
+
+        let make_slot = |dec: crate::chunithm_se::DecodedSe,
+                         max_polyphony: usize,
+                         ducked_by_se: bool,
+                         bank_voices: &mut Vec<BankVoice>|
+         -> ChunithmSeSlot {
+            let ch = dec.channels.max(1);
+            let sr = dec.sample_rate.max(1);
+            let frames = dec.samples.len() / usize::from(ch);
+            let duration_ms = u32::try_from((frames as u64 * 1000) / u64::from(sr)).unwrap_or(u32::MAX);
+            let voice = Voice {
+                samples: dec.samples.into(),
+                channels: NonZero::new(ch).expect("non-zero channel count"),
+                rate: NonZero::new(sr).expect("non-zero sample rate"),
+                state: Arc::new(VoiceState {
+                    starts: AtomicU64::new(0),
+                    volume: AtomicU32::new(0.0_f32.to_bits()),
+                    bank: Some(Arc::clone(&bank_control)),
+                }),
+            };
+            bank_voices.push(BankVoice::from_voice_with_opts(&voice, max_polyphony, ducked_by_se));
+            ChunithmSeSlot { voice, duration_ms }
+        };
+
+        let mut slots: [Option<ChunithmSeSlot>; UmiguriSe::COUNT] = [const { None }; UmiguriSe::COUNT];
         for ((slot, kind), dec) in slots.iter_mut().zip(UmiguriSe::ALL).zip(bank.voices) {
             if let Some(dec) = dec {
-                // `chusanApp.exe:0x00aaab90` (`FixSE_Airhold_Jcritical` slot 18) & `chu.acb`
-                // `se_air_cut_break` (`Op 79 = 1` Cue Limit = 1): choke previous crush tail on retrigger.
-                let monophonic = kind == UmiguriSe::AirCrush;
-                let samples: Arc<[f32]> = dec.samples.into();
-                let channels = NonZero::new(dec.channels.max(1)).expect("non-zero channel count");
-                let rate = NonZero::new(dec.sample_rate.max(1)).expect("non-zero sample rate");
-                let voices = std::array::from_fn(|_| {
-                    let voice = Voice {
-                        samples: Arc::clone(&samples),
-                        channels,
-                        rate,
-                        state: Arc::new(VoiceState {
-                            starts: AtomicU64::new(0),
-                            volume: AtomicU32::new(0.0_f32.to_bits()),
-                            bank_starts: Some(Arc::clone(&bank_starts)),
-                        }),
-                    };
-                    bank_voices.push(BankVoice::from_voice_ex(&voice, monophonic));
-                    voice
-                });
-                *slot = Some(ChunithmSePool {
-                    voices,
-                    next: std::sync::atomic::AtomicUsize::new(0),
-                    monophonic,
-                });
+                let cats = &cue_categories[kind.index()];
+                let acf_limit = acf.as_ref().and_then(|a| a.category_cue_limit(cats));
+                let combined_limit = cue_limits[kind.index()].into_iter().chain(acf_limit).min();
+                let max_polyphony = if kind == UmiguriSe::AirCrush || kind.is_system_voice() {
+                    1
+                } else {
+                    combined_limit.map_or(BANK_VOICE_POLYPHONY, |l| usize::from(l).clamp(1, BANK_VOICE_POLYPHONY))
+                };
+                // `CAT_SE` cues are ducked by `ReactTable[2]` (`Voice -> SE 0.90`); `CAT_VOICE` cues are not.
+                let ducked_by_se = !kind.is_system_voice() && !cats.contains(&CAT_VOICE);
+                *slot = Some(make_slot(dec, max_polyphony, ducked_by_se, &mut bank_voices));
             }
         }
+
+        let tap_limit = acf
+            .as_ref()
+            .and_then(|a| a.category_cue_limit(&cue_categories[UmiguriSe::Tap.index()]))
+            .map_or(BANK_VOICE_POLYPHONY, |l| usize::from(l).clamp(1, BANK_VOICE_POLYPHONY));
+        let mut tap_variants: [Option<ChunithmSeSlot>; TAP_SE_VARIANT_COUNT] = [const { None }; TAP_SE_VARIANT_COUNT];
+        for (slot, dec) in tap_variants.iter_mut().zip(bank.tap_variants) {
+            if let Some(dec) = dec {
+                *slot = Some(make_slot(dec, tap_limit, true, &mut bank_voices));
+            }
+        }
+        let mut attack_variants: [Option<ChunithmSeSlot>; TAP_SE_VARIANT_COUNT] =
+            [const { None }; TAP_SE_VARIANT_COUNT];
+        for (slot, dec) in attack_variants.iter_mut().zip(bank.attack_variants) {
+            if let Some(dec) = dec {
+                *slot = Some(make_slot(dec, tap_limit, true, &mut bank_voices));
+            }
+        }
+
         if !bank_voices.is_empty() {
-            output.mixer().add(VoiceBankSource::new(bank_voices, bank_starts));
+            output.mixer().add(VoiceBankSource::new(
+                bank_voices,
+                Arc::clone(&bank_control),
+                Some(Arc::clone(&self.ducking.se)),
+            ));
+            self.se_banks.push(bank_control);
         }
         self.chunithm_se = slots;
+        self.chunithm_tap_variants = tap_variants;
+        self.chunithm_attack_variants = attack_variants;
+        self.chunithm_acf = acf;
+        self.chunithm_volume_steps = volume_steps;
+        self.chunithm_cue_categories = cue_categories;
         self.chunithm_se_dir = Some(bank.source_dir);
+        self.stop_result_bgm();
+        self.result_bgm = bank.result_bgm.map(|bgm| {
+            let channels = NonZero::new(bgm.channels.max(1)).expect("non-zero channel count");
+            let rate = NonZero::new(bgm.sample_rate.max(1)).expect("non-zero sample rate");
+            ResultBgmData {
+                samples: bgm.samples.into(),
+                channels,
+                rate,
+                loop_start_frame: bgm.loop_start_frame,
+                loop_end_frame: bgm.loop_end_frame,
+            }
+        });
+    }
+
+    /// Starts looping the CHUNITHM Result screen BGM (`CHU_BGM_RESULT`) if loaded and not already playing.
+    pub fn play_result_bgm(&mut self) {
+        if self.result_bgm_player.is_some() {
+            return;
+        }
+        let (Some(output), Some(bgm)) = (&self.output, &self.result_bgm) else {
+            return;
+        };
+        let ch = usize::from(bgm.channels.get());
+        let total_frames = bgm.samples.len() / ch;
+        let loop_end_frame = bgm.loop_end_frame.min(total_frames);
+        if loop_end_frame == 0 {
+            return;
+        }
+        let loop_start_frame = bgm.loop_start_frame.min(loop_end_frame.saturating_sub(1));
+        let source = LoopingBgmSource {
+            samples: Arc::clone(&bgm.samples),
+            channels: bgm.channels,
+            rate: bgm.rate,
+            loop_start_sample: loop_start_frame * ch,
+            loop_end_sample: loop_end_frame * ch,
+            at: 0,
+        };
+        let player = Player::connect_new(output.mixer());
+        player.set_volume(self.music_volume);
+        player.append(DuckedSource::new(source, Arc::clone(&self.ducking.bgm)));
+        player.play();
+        self.result_bgm_player = Some(player);
+    }
+
+    /// Stops the looping CHUNITHM Result screen BGM if playing.
+    pub fn stop_result_bgm(&mut self) {
+        if let Some(player) = self.result_bgm_player.take() {
+            player.stop();
+        }
     }
 
     pub fn play_chunithm_se(&self, kind: UmiguriSe, gain: f32) -> bool {
         if gain <= 0.0 {
             return true;
         }
-        if let Some(pool) = &self.chunithm_se[kind.index()] {
-            pool.trigger(gain);
+        let tap_idx = usize::from(self.chunithm_mix.tap_se_kind).min(TAP_SE_VARIANT_COUNT - 1);
+        let slot = match kind {
+            UmiguriSe::Tap => self.chunithm_tap_variants[tap_idx]
+                .as_ref()
+                .or(self.chunithm_se[kind.index()].as_ref()),
+            UmiguriSe::Attack => self.chunithm_attack_variants[tap_idx]
+                .as_ref()
+                .or(self.chunithm_se[kind.index()].as_ref()),
+            _ => self.chunithm_se[kind.index()].as_ref(),
+        };
+        if let Some(slot) = slot {
+            slot.trigger(gain);
+            if let Some(acf) = self.chunithm_acf.as_ref() {
+                for &cat_id in &self.chunithm_cue_categories[kind.index()] {
+                    for react in acf.reacts_for_src(cat_id) {
+                        self.ducking.trigger_react(react, slot.duration_ms);
+                    }
+                }
+            }
             return true;
         }
         false
@@ -373,6 +1042,7 @@ impl Engine {
     ///
     /// A speed of 0 plays at the normal rate, as a BASS frequency of 0 does.
     pub fn prepare_music(&mut self, position: f64, speed: f32) {
+        self.music_started.store(false, Ordering::Release);
         let (Some(output), Some(music)) = (&self.output, &mut self.music) else { return };
         let Some(mut decoder) = open(&music.path) else { return };
         // A position BASS cannot set leaves the stream at its start; so does a failed seek.
@@ -384,22 +1054,66 @@ impl Engine {
         player.pause();
         player.set_volume(self.music_volume);
         player.set_speed(if speed == 0.0 { 1.0 } else { speed });
-        player.append(decoder);
+        player.append(DuckedSource::new(decoder, Arc::clone(&self.ducking.bgm)));
         music.player = Some(player);
     }
 
     /// Starts the prepared music.
     pub fn play_music(&self) {
+        self.music_started.store(true, Ordering::Release);
         if let Some(player) = self.music.as_ref().and_then(|music| music.player.as_ref()) {
             player.play();
         }
     }
 
-    /// Stops the music.
+    /// Freezes all active playback audio (music, looping Result BGM, and in-flight sound effects /
+    /// SystemVoice cues) at their exact sample cursors without discarding them.
+    pub fn pause_playback(&self) {
+        if let Some(player) = self.music.as_ref().and_then(|music| music.player.as_ref()) {
+            player.pause();
+        }
+        if let Some(player) = self.result_bgm_player.as_ref() {
+            player.pause();
+        }
+        for bank in &self.se_banks {
+            bank.set_paused(true);
+        }
+    }
+
+    /// Resumes playback audio previously frozen with [`Engine::pause_playback`].
+    ///
+    /// Music only resumes if [`Engine::play_music`] had already started it (so pausing during a
+    /// pre-roll intro never starts the track early).
+    pub fn resume_playback(&self) {
+        for bank in &self.se_banks {
+            bank.set_paused(false);
+        }
+        if self.music_started.load(Ordering::Acquire)
+            && let Some(player) = self.music.as_ref().and_then(|music| music.player.as_ref())
+        {
+            player.play();
+        }
+        if let Some(player) = self.result_bgm_player.as_ref() {
+            player.play();
+        }
+    }
+
+    /// Immediately silences all in-flight sound effects and clears any paused state on SE banks.
+    pub fn stop_all_se(&self) {
+        for bank in &self.se_banks {
+            bank.stop_all();
+        }
+        self.ducking.clear_all();
+    }
+
+    /// Stops the music (including any looping Result BGM and in-flight SE voices).
     pub fn stop_music(&mut self) {
+        self.music_started.store(false, Ordering::Release);
         if let Some(player) = self.music.as_mut().and_then(|music| music.player.take()) {
             player.stop();
         }
+        self.stop_result_bgm();
+        self.stop_all_se();
     }
 }
 
@@ -422,6 +1136,71 @@ fn music_length(path: &Path) -> Option<f64> {
     Some(samples / channels / rate)
 }
 
+/// Shared lock-free control block for a [`VoiceBankSource`].
+#[derive(Debug)]
+struct VoiceBankControl {
+    starts: AtomicU64,
+    paused: AtomicBool,
+    stop_gen: AtomicU64,
+}
+
+impl VoiceBankControl {
+    fn new() -> Self {
+        Self {
+            starts: AtomicU64::new(0),
+            paused: AtomicBool::new(false),
+            stop_gen: AtomicU64::new(0),
+        }
+    }
+
+    fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+    }
+
+    fn stop_all(&self) {
+        self.stop_gen.fetch_add(1, Ordering::Release);
+        self.paused.store(false, Ordering::Release);
+    }
+}
+
+/// Finite one-shot PCM source used for Preferences audio previews so testing tap/metronome works
+/// even while gameplay SE banks are frozen mid-pause.
+struct OneShotVoiceSource {
+    samples: Arc<[f32]>,
+    channels: ChannelCount,
+    rate: SampleRate,
+    volume: f32,
+    at: usize,
+}
+
+impl Iterator for OneShotVoiceSource {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        let &sample = self.samples.get(self.at)?;
+        self.at += 1;
+        Some(sample * self.volume)
+    }
+}
+
+impl Source for OneShotVoiceSource {
+    fn current_span_len(&self) -> Option<usize> {
+        Some(self.samples.len().saturating_sub(self.at))
+    }
+
+    fn channels(&self) -> ChannelCount {
+        self.channels
+    }
+
+    fn sample_rate(&self) -> SampleRate {
+        self.rate
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
+}
+
 /// What a [`Voice`] and its source share.
 #[derive(Debug)]
 struct VoiceState {
@@ -429,8 +1208,8 @@ struct VoiceState {
     starts: AtomicU64,
     /// The volume, as the bits of an `f32`.
     volume: AtomicU32,
-    /// Optional shared bank counter incremented on restart so [`VoiceBankSource`] can sleep when idle.
-    bank_starts: Option<Arc<AtomicU64>>,
+    /// Optional shared bank control incremented on restart so [`VoiceBankSource`] can sleep when idle.
+    bank: Option<Arc<VoiceBankControl>>,
 }
 
 /// A sound that plays from its start each time it is started, cutting itself off.
@@ -452,7 +1231,7 @@ impl Voice {
             state: Arc::new(VoiceState {
                 starts: AtomicU64::new(0),
                 volume: AtomicU32::new(volume.to_bits()),
-                bank_starts: None,
+                bank: None,
             }),
         }
     }
@@ -460,26 +1239,34 @@ impl Voice {
     /// Decodes an in-memory WAV byte slice (such as an embedded UMIGURI hitsound).
     /// Returns `None` if the WAV cannot be decoded or is a near-silent placeholder stub.
     fn from_wav_bytes(bytes: &'static [u8], volume: f32) -> Option<Self> {
+        Self::from_wav_bytes_peak(bytes, volume, None)
+    }
+
+    /// Decodes an in-memory WAV byte slice and optionally normalizes its peak magnitude to `target_peak`.
+    fn from_wav_bytes_peak(bytes: &'static [u8], volume: f32, target_peak: Option<f32>) -> Option<Self> {
         let decoder = Decoder::try_from(std::io::Cursor::new(bytes)).ok()?;
         let (channels, rate) = (decoder.channels(), decoder.sample_rate());
-        let samples: Arc<[f32]> = decoder.collect();
+        let mut samples: Vec<f32> = decoder.collect();
         let peak = samples.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
         if peak <= 0.01 {
             return None;
         }
+        if let Some(target) = target_peak {
+            normalize_peak(&mut samples, target);
+        }
         let state = Arc::new(VoiceState {
             starts: AtomicU64::new(0),
             volume: AtomicU32::new(volume.to_bits()),
-            bank_starts: None,
+            bank: None,
         });
-        Some(Self { samples, channels, rate, state })
+        Some(Self { samples: samples.into(), channels, rate, state })
     }
 
     fn from_pcm(samples: Vec<f32>, channels: u16, rate: u32, volume: f32) -> Self {
         let state = Arc::new(VoiceState {
             starts: AtomicU64::new(0),
             volume: AtomicU32::new(volume.to_bits()),
-            bank_starts: None,
+            bank: None,
         });
         Self {
             samples: samples.into(),
@@ -510,8 +1297,8 @@ impl Voice {
 
     fn restart(&self) {
         self.state.starts.fetch_add(1, Ordering::Relaxed);
-        if let Some(bank) = &self.state.bank_starts {
-            bank.fetch_add(1, Ordering::Release);
+        if let Some(bank) = &self.state.bank {
+            bank.starts.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -522,6 +1309,9 @@ impl Voice {
 
 /// One voice pre-converted to interleaved stereo at [`SYNTH_RATE`] inside [`VoiceBankSource`].
 const BANK_VOICE_POLYPHONY: usize = 6;
+/// Monophonic retrigger fade-out tail (~3 ms at [`SYNTH_RATE`]), matching offline export choking
+/// so dense AirCrush ladders retrigger cleanly without hard-cut clicks.
+const MONO_FADE_FRAMES: u16 = 132;
 
 struct BankVoice {
     stereo: Box<[f32]>,
@@ -529,16 +1319,87 @@ struct BankVoice {
     starts: u64,
     cursors: [usize; BANK_VOICE_POLYPHONY],
     vols: [f32; BANK_VOICE_POLYPHONY],
+    fade_cursor: usize,
+    fade_vol: f32,
+    fade_rem: u16,
     next_slot: usize,
-    monophonic: bool,
+    max_polyphony: usize,
+    ducked_by_se: bool,
 }
 
 impl BankVoice {
     fn from_voice(voice: &Voice) -> Self {
-        Self::from_voice_ex(voice, false)
+        Self::from_voice_with_opts(voice, BANK_VOICE_POLYPHONY, true)
     }
 
-    fn from_voice_ex(voice: &Voice, monophonic: bool) -> Self {
+    fn reset(&mut self) {
+        self.cursors = [self.stereo.len(); BANK_VOICE_POLYPHONY];
+        self.fade_cursor = self.stereo.len();
+        self.fade_rem = 0;
+        self.starts = self.state.starts.load(Ordering::Relaxed);
+    }
+
+    fn trigger(&mut self, vol: f32) {
+        if self.max_polyphony <= 1 {
+            if self.cursors[0] + 1 < self.stereo.len() {
+                self.fade_cursor = self.cursors[0];
+                self.fade_vol = self.vols[0];
+                self.fade_rem = MONO_FADE_FRAMES;
+            }
+            self.cursors = [self.stereo.len(); BANK_VOICE_POLYPHONY];
+            self.cursors[0] = 0;
+            self.vols[0] = vol;
+            self.next_slot = 0;
+            return;
+        }
+        if let Some(slot) = self.cursors[..self.max_polyphony].iter().position(|&c| c < 1100) {
+            self.cursors[slot] = 0;
+            self.vols[slot] = self.vols[slot].max(vol);
+            return;
+        }
+        let active_count = self.cursors[..self.max_polyphony].iter().filter(|&&c| c + 1 < self.stereo.len()).count();
+        let slot = self.next_slot % self.max_polyphony;
+        self.cursors[slot] = 0;
+        self.vols[slot] = if active_count > 0 { vol * 0.7 } else { vol };
+        self.next_slot = (slot + 1) % self.max_polyphony;
+    }
+
+    #[inline]
+    fn mix_frame(&mut self, duck: f32) -> (f32, f32, bool) {
+        let len = self.stereo.len();
+        let mut l = 0.0_f32;
+        let mut r = 0.0_f32;
+        let mut any_active = false;
+        for slot in 0..self.max_polyphony {
+            let at = self.cursors[slot];
+            if at + 1 < len {
+                let vol = self.vols[slot] * duck;
+                l += self.stereo[at] * vol;
+                r += self.stereo[at + 1] * vol;
+                let next_at = at + 2;
+                self.cursors[slot] = next_at;
+                if next_at + 1 < len {
+                    any_active = true;
+                }
+            }
+        }
+        if self.fade_rem > 0 && self.fade_cursor + 1 < len {
+            let env = f32::from(self.fade_rem) / f32::from(MONO_FADE_FRAMES);
+            let fvol = self.fade_vol * env * duck;
+            l += self.stereo[self.fade_cursor] * fvol;
+            r += self.stereo[self.fade_cursor + 1] * fvol;
+            self.fade_cursor += 2;
+            self.fade_rem -= 1;
+            if self.fade_rem > 0 && self.fade_cursor + 1 < len {
+                any_active = true;
+            }
+        } else if self.fade_rem > 0 {
+            self.fade_rem = 0;
+        }
+        (l, r, any_active)
+    }
+
+    fn from_voice_with_opts(voice: &Voice, max_polyphony: usize, ducked_by_se: bool) -> Self {
         let src_ch = usize::from(voice.channels.get()).max(1);
         let src_rate = voice.rate.get();
         let src_frames = voice.samples.len() / src_ch;
@@ -590,24 +1451,39 @@ impl BankVoice {
             starts: voice.state.starts.load(Ordering::Relaxed),
             cursors: [len; BANK_VOICE_POLYPHONY],
             vols: [0.0; BANK_VOICE_POLYPHONY],
+            fade_cursor: len,
+            fade_vol: 0.0,
+            fade_rem: 0,
             next_slot: 0,
-            monophonic,
+            max_polyphony: max_polyphony.clamp(1, BANK_VOICE_POLYPHONY),
+            ducked_by_se,
         }
     }
 }
 
 struct VoiceBankSource {
     voices: Vec<BankVoice>,
-    bank_starts: Arc<AtomicU64>,
+    control: Arc<VoiceBankControl>,
+    se_duck: Option<DuckEnvelope>,
     last_bank_starts: u64,
-    active_mask: u64,
+    last_stop_gen: u64,
+    active_mask: u128,
     pending_r: Option<f32>,
 }
 
 impl VoiceBankSource {
-    fn new(voices: Vec<BankVoice>, bank_starts: Arc<AtomicU64>) -> Self {
-        let last_bank_starts = bank_starts.load(Ordering::Acquire);
-        Self { voices, bank_starts, last_bank_starts, active_mask: 0, pending_r: None }
+    fn new(voices: Vec<BankVoice>, control: Arc<VoiceBankControl>, se_duck_slot: Option<Arc<AtomicDuckSlot>>) -> Self {
+        let last_bank_starts = control.starts.load(Ordering::Acquire);
+        let last_stop_gen = control.stop_gen.load(Ordering::Acquire);
+        Self {
+            voices,
+            control,
+            se_duck: se_duck_slot.map(DuckEnvelope::new),
+            last_bank_starts,
+            last_stop_gen,
+            active_mask: 0,
+            pending_r: None,
+        }
     }
 }
 
@@ -626,41 +1502,42 @@ impl Iterator for VoiceBankSource {
 
     #[inline]
     fn next(&mut self) -> Option<f32> {
-        if let Some(r) = self.pending_r.take() {
-            return Some(r);
+        let stop_now = self.control.stop_gen.load(Ordering::Acquire);
+        if stop_now != self.last_stop_gen {
+            self.last_stop_gen = stop_now;
+            self.active_mask = 0;
+            self.last_bank_starts = self.control.starts.load(Ordering::Acquire);
+            for v in &mut self.voices {
+                v.reset();
+            }
+            if self.pending_r.is_some() {
+                self.pending_r = Some(0.0);
+            }
         }
-        let bank_now = self.bank_starts.load(Ordering::Acquire);
+        let paused = self.control.paused.load(Ordering::Acquire);
+        if let Some(r) = self.pending_r.take() {
+            return Some(if paused { 0.0 } else { r });
+        }
+        if paused {
+            self.pending_r = Some(0.0);
+            return Some(0.0);
+        }
+        let bank_now = self.control.starts.load(Ordering::Acquire);
         if bank_now != self.last_bank_starts {
             self.last_bank_starts = bank_now;
             for (i, v) in self.voices.iter_mut().enumerate() {
                 let s = v.state.starts.load(Ordering::Relaxed);
                 if s != v.starts {
                     v.starts = s;
-                    if v.stereo.len() >= 2 && i < 64 {
+                    if v.stereo.len() >= 2 && i < 128 {
                         let vol = f32::from_bits(v.state.volume.load(Ordering::Relaxed));
-                        if v.monophonic {
-                            v.cursors = [v.stereo.len(); BANK_VOICE_POLYPHONY];
-                            v.cursors[0] = 0;
-                            v.vols[0] = vol;
-                            v.next_slot = 0;
-                        } else {
-                            let recent = v.cursors.iter().position(|&c| c < 1100);
-                            if let Some(slot) = recent {
-                                v.cursors[slot] = 0;
-                                v.vols[slot] = v.vols[slot].max(vol);
-                            } else {
-                                let active_count = v.cursors.iter().filter(|&&c| c + 1 < v.stereo.len()).count();
-                                let slot = v.next_slot;
-                                v.cursors[slot] = 0;
-                                v.vols[slot] = if active_count > 0 { vol * 0.7 } else { vol };
-                                v.next_slot = (slot + 1) % BANK_VOICE_POLYPHONY;
-                            }
-                        }
-                        self.active_mask |= 1u64 << i;
+                        v.trigger(vol);
+                        self.active_mask |= 1u128 << i;
                     }
                 }
             }
         }
+        let se_duck_gain = self.se_duck.as_mut().map_or(1.0, |env| env.next_frame(SYNTH_RATE));
         if self.active_mask == 0 {
             self.pending_r = Some(0.0);
             return Some(0.0);
@@ -672,23 +1549,12 @@ impl Iterator for VoiceBankSource {
             let i = mask.trailing_zeros() as usize;
             mask &= mask - 1;
             let v = &mut self.voices[i];
-            let len = v.stereo.len();
-            let mut any_active = false;
-            for slot in 0..BANK_VOICE_POLYPHONY {
-                let at = v.cursors[slot];
-                if at + 1 < len {
-                    let vol = v.vols[slot];
-                    l += v.stereo[at] * vol;
-                    r += v.stereo[at + 1] * vol;
-                    let next_at = at + 2;
-                    v.cursors[slot] = next_at;
-                    if next_at + 1 < len {
-                        any_active = true;
-                    }
-                }
-            }
+            let duck = if v.ducked_by_se { se_duck_gain } else { 1.0 };
+            let (vl, vr, any_active) = v.mix_frame(duck);
+            l += vl;
+            r += vr;
             if !any_active {
-                self.active_mask &= !(1u64 << i);
+                self.active_mask &= !(1u128 << i);
             }
         }
         self.pending_r = Some(soft_clip(r));
@@ -849,37 +1715,43 @@ fn synthesize_metronome(accent: bool) -> Vec<f32> {
 /// Loads a UMIGURI gameplay SE voice from its embedded WAV, falling back to a shared copy of the
 /// editor's `tap` voice for AIR sound effects (avoiding redundant `tap.wav` decodes) or synthesis
 /// when the shipped WAV is a silent placeholder stub (e.g. `ExTap.wav` in UMIGURI NEXT).
-fn load_umiguri_se_voice_shared(kind: UmiguriSe, shared_tap: Option<&Voice>, volume: f32) -> Voice {
-    if let Some(voice) = Voice::from_wav_bytes(kind.embedded_wav(), volume) {
-        return voice;
+/// Returns `None` for CHUNITHM-only celebration/result cues that have no embedded fallback.
+fn load_umiguri_se_voice_shared(kind: UmiguriSe, shared_tap: Option<&Voice>, volume: f32) -> Option<Voice> {
+    let wav = kind.embedded_wav()?;
+    let target_peak = (kind == UmiguriSe::Guide).then_some(0.48);
+    if let Some(voice) = Voice::from_wav_bytes_peak(wav, volume, target_peak) {
+        return Some(voice);
     }
-    if matches!(
-        kind,
-        UmiguriSe::Air | UmiguriSe::AirDown | UmiguriSe::AirHold | UmiguriSe::AirAction | UmiguriSe::AirCrush
-    ) {
+    if kind == UmiguriSe::AirCrush {
+        let mut synth = synthesize_umiguri_se(kind);
+        normalize_peak(&mut synth, 0.45);
+        return Some(Voice::from_mono(synth, SYNTH_RATE, volume));
+    }
+    if matches!(kind, UmiguriSe::Air | UmiguriSe::AirDown | UmiguriSe::AirHold | UmiguriSe::AirAction) {
         if let Some(tap) = shared_tap {
-            return tap.clone_shared(volume);
+            return Some(tap.clone_shared(volume));
         }
         if let Some(voice) = Voice::from_wav_bytes(TAP_WAV, volume) {
-            return voice;
+            return Some(voice);
         }
-        return Voice::from_mono(synthesize_tap(), SYNTH_RATE, volume);
+        return Some(Voice::from_mono(synthesize_tap(), SYNTH_RATE, volume));
     }
-    Voice::from_mono(synthesize_umiguri_se(kind), SYNTH_RATE, volume)
+    Some(Voice::from_mono(synthesize_umiguri_se(kind), SYNTH_RATE, volume))
 }
 
 #[cfg(test)]
-fn load_umiguri_se_voice(kind: UmiguriSe, volume: f32) -> Voice {
+fn load_umiguri_se_voice(kind: UmiguriSe, volume: f32) -> Option<Voice> {
     load_umiguri_se_voice_shared(kind, None, volume)
 }
 
 /// Synthesizes a distinct, crisp UMIGURI gameplay SE waveform at [`SYNTH_RATE`].
 fn synthesize_umiguri_se(kind: UmiguriSe) -> Vec<f32> {
     let duration_ms = match kind {
-        UmiguriSe::Guide | UmiguriSe::SlideStep => 30,
+        UmiguriSe::Guide | UmiguriSe::HoldStep | UmiguriSe::SlideStep | UmiguriSe::Metronome => 30,
         UmiguriSe::Tap | UmiguriSe::Attack | UmiguriSe::Miss => 55,
         UmiguriSe::Flick | UmiguriSe::Air | UmiguriSe::AirDown | UmiguriSe::Damage => 80,
         UmiguriSe::ExTap | UmiguriSe::AirHold | UmiguriSe::AirAction | UmiguriSe::AirCrush => 110,
+        _ => 1,
     };
     let len = (SYNTH_RATE as usize * duration_ms) / 1000;
     #[expect(clippy::cast_precision_loss, reason = "44100 fits exactly in f32")]
@@ -902,6 +1774,7 @@ fn synthesize_umiguri_se(kind: UmiguriSe) -> Vec<f32> {
 
         let raw = match kind {
             UmiguriSe::Guide => (TAU * 1850.0 * t).sin() * (-t / 0.006).exp(),
+            UmiguriSe::Metronome => (TAU * 1400.0 * t).sin() * (-t / 0.008).exp(),
             UmiguriSe::Tap => (TAU * 1600.0 * t).sin() * (-t / 0.010).exp(),
             UmiguriSe::ExTap => {
                 let chime =
@@ -913,7 +1786,7 @@ fn synthesize_umiguri_se(kind: UmiguriSe) -> Vec<f32> {
                 phase += TAU * freq / sr;
                 phase.sin() * (-t / 0.022).exp() * 0.6 + noise * (-t / 0.018).exp() * 0.35
             }
-            UmiguriSe::SlideStep => {
+            UmiguriSe::HoldStep | UmiguriSe::SlideStep => {
                 ((TAU * 2200.0 * t).sin() * 0.6 + (TAU * 3300.0 * t).sin() * 0.4) * (-t / 0.007).exp()
             }
             UmiguriSe::Air | UmiguriSe::AirDown => {
@@ -932,6 +1805,7 @@ fn synthesize_umiguri_se(kind: UmiguriSe) -> Vec<f32> {
                 let buzz = (TAU * 180.0 * t).sin().signum() * 0.45 + (TAU * 265.0 * t).sin() * 0.35;
                 buzz * (-t / 0.026).exp()
             }
+            _ => 0.0,
         };
         samples.push(raw * attack * tail);
     }
@@ -996,9 +1870,12 @@ pub fn decode_audio_stereo_f32(path: &Path, dst_rate: u32) -> Result<Vec<f32>, S
 }
 
 /// Decodes a built-in UMIGURI sound effect into stereo interleaved `f32` PCM at `dst_rate`.
+/// Returns an empty buffer for CHUNITHM-only celebration/result cues that have no embedded fallback.
 #[must_use]
 pub fn decode_umiguri_se_stereo(kind: UmiguriSe, dst_rate: u32) -> Vec<f32> {
-    let voice = load_umiguri_se_voice_shared(kind, None, 1.0);
+    let Some(voice) = load_umiguri_se_voice_shared(kind, None, 1.0) else {
+        return Vec::new();
+    };
     resample_to_stereo(&voice.samples, voice.channels.get(), voice.rate.get(), dst_rate)
 }
 
@@ -1066,7 +1943,10 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, AtomicU64};
 
-    use super::{SYNTH_RATE, Voice, VoiceState, synthesize_metronome, synthesize_tap};
+    use super::{
+        AtomicDuckSlot, BankVoice, DuckedSource, LoopingBgmSource, SYNTH_RATE, Voice, VoiceBankControl,
+        VoiceBankSource, VoiceState, synthesize_metronome, synthesize_tap,
+    };
 
     fn voice(samples: &[f32], channels: u16) -> Voice {
         Voice {
@@ -1076,9 +1956,95 @@ mod tests {
             state: Arc::new(VoiceState {
                 starts: AtomicU64::new(0),
                 volume: AtomicU32::new(1.0_f32.to_bits()),
-                bank_starts: None,
+                bank: None,
             }),
         }
+    }
+
+    #[test]
+    fn react_ducking_envelopes_duck_and_recover_smoothly() {
+        let slot = Arc::new(AtomicDuckSlot::new());
+        let rate = NonZero::new(1000).expect("1kHz for 1 frame = 1 ms");
+        let bgm = LoopingBgmSource {
+            samples: vec![1.0_f32; 2000].into(),
+            channels: NonZero::new(2).expect("stereo"),
+            rate,
+            loop_start_sample: 0,
+            loop_end_sample: 2000,
+            at: 0,
+        };
+        let mut ducked = DuckedSource::new(bgm, Arc::clone(&slot));
+
+        // Idle: unity gain (1.0).
+        assert!((ducked.next().unwrap() - 1.0).abs() < 1e-5);
+        assert!((ducked.next().unwrap() - 1.0).abs() < 1e-5);
+
+        // ReactTable[1]: Voice -> BGM (level=0.80, dec=20ms, hold=50ms, inc=100ms).
+        slot.trigger(0.80, 20, 50, 100);
+        // After 10 frames (10 ms), halfway through attack (~0.90).
+        let mut last_l = 1.0;
+        for _ in 0..10 {
+            last_l = ducked.next().unwrap();
+            let r = ducked.next().unwrap();
+            assert!((last_l - r).abs() < 1e-6);
+        }
+        assert!((last_l - 0.90).abs() < 0.02, "mid-attack gain {last_l}");
+
+        // After 25 frames total (into hold), at target level 0.80.
+        for _ in 0..15 {
+            last_l = ducked.next().unwrap();
+            let _ = ducked.next().unwrap();
+        }
+        assert!((last_l - 0.80).abs() < 1e-4, "held duck gain {last_l}");
+
+        // After hold + release (200 more frames), back to unity 1.0.
+        for _ in 0..200 {
+            last_l = ducked.next().unwrap();
+            let _ = ducked.next().unwrap();
+        }
+        assert!((last_l - 1.0).abs() < 1e-4, "recovered gain {last_l}");
+
+        // ReactTable[3]: Ducking_Count -> BGM (level=0.65, dec=0ms, hold=150ms, inc=100ms).
+        slot.trigger(0.65, 0, 150, 100);
+        last_l = ducked.next().unwrap();
+        let _ = ducked.next().unwrap();
+        assert!((last_l - 0.65).abs() < 1e-4, "instant 0ms attack duck gain {last_l}");
+    }
+
+    #[test]
+    fn voice_bank_pauses_freezes_cursor_and_stops_cleanly() {
+        let control = Arc::new(VoiceBankControl::new());
+        let v = Voice {
+            samples: vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6].into(),
+            channels: NonZero::new(2).expect("stereo"),
+            rate: NonZero::new(SYNTH_RATE).expect("44.1kHz"),
+            state: Arc::new(VoiceState {
+                starts: AtomicU64::new(0),
+                volume: AtomicU32::new(1.0_f32.to_bits()),
+                bank: Some(Arc::clone(&control)),
+            }),
+        };
+        let mut src = VoiceBankSource::new(vec![BankVoice::from_voice(&v)], Arc::clone(&control), None);
+        v.restart();
+
+        // First stereo frame plays normally.
+        assert_eq!(src.next(), Some(0.1));
+        assert_eq!(src.next(), Some(0.2));
+
+        // Pausing outputs exact silence and does NOT advance the sample cursor.
+        control.set_paused(true);
+        let paused_samples: Vec<f32> = src.by_ref().take(6).collect();
+        assert_eq!(paused_samples, [0.0; 6]);
+
+        // Unpausing resumes cleanly from the exact next stereo frame with L/R alignment intact.
+        control.set_paused(false);
+        assert_eq!(src.next(), Some(0.3));
+        assert_eq!(src.next(), Some(0.4));
+
+        // Stopping immediately silences remaining samples.
+        control.stop_all();
+        assert_eq!(src.next(), Some(0.0));
+        assert_eq!(src.next(), Some(0.0));
     }
 
     #[test]
@@ -1171,10 +2137,14 @@ mod tests {
     #[test]
     fn embedded_umiguri_wav_samples_decode() {
         for kind in super::UmiguriSe::ALL {
-            let voice = super::load_umiguri_se_voice(kind, 0.5);
-            assert!(!voice.samples.is_empty(), "{kind:?} has samples");
-            let peak = voice.samples.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
-            assert!(peak > 0.1, "{kind:?} has audible signal (peak {peak})");
+            if kind.is_gameplay_se() {
+                let voice = super::load_umiguri_se_voice(kind, 0.5).expect("gameplay SE has embedded voice");
+                assert!(!voice.samples.is_empty(), "{kind:?} has samples");
+                let peak = voice.samples.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+                assert!(peak > 0.1, "{kind:?} has audible signal (peak {peak})");
+            } else {
+                assert!(super::load_umiguri_se_voice(kind, 0.5).is_none(), "{kind:?} is CHUNITHM-only");
+            }
         }
         // Verify real non-stub UMIGURI WAVs decode directly without fallback.
         for kind in [
@@ -1184,7 +2154,59 @@ mod tests {
             super::UmiguriSe::Miss,
             super::UmiguriSe::Damage,
         ] {
-            assert!(Voice::from_wav_bytes(kind.embedded_wav(), 0.5).is_some(), "{kind:?} decodes directly from WAV");
+            let wav = kind.embedded_wav().expect("embedded WAV present");
+            assert!(Voice::from_wav_bytes(wav, 0.5).is_some(), "{kind:?} decodes directly from WAV");
         }
+        // AirCrush must not fall back to loud full-scale TAP_WAV, and Guide must be attenuated.
+        let guide = super::load_umiguri_se_voice(super::UmiguriSe::Guide, 1.0).expect("guide");
+        let guide_peak = guide.samples.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+        assert!((guide_peak - 0.48).abs() < 1e-2, "expected attenuated Guide peak ~0.48, got {guide_peak}");
+        let crush = super::load_umiguri_se_voice(super::UmiguriSe::AirCrush, 1.0).expect("air crush");
+        let crush_peak = crush.samples.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+        assert!((crush_peak - 0.45).abs() < 1e-2, "expected synthesized AirCrush peak ~0.45, got {crush_peak}");
+    }
+
+    #[test]
+    fn monophonic_retrigger_crossfades_previous_tail_without_hard_cut() {
+        let ctrl = Arc::new(VoiceBankControl::new());
+        // Waveform starts at 0.0 for the first 4 frames, then holds at 1.0 for 500 frames.
+        let mut samples = vec![0.0_f32; 4];
+        samples.resize(504, 1.0);
+        let voice = Voice {
+            samples: samples.into(),
+            channels: NonZero::new(1).expect("mono"),
+            rate: NonZero::new(SYNTH_RATE).expect("44.1kHz"),
+            state: Arc::new(VoiceState {
+                starts: AtomicU64::new(0),
+                volume: AtomicU32::new(0.5_f32.to_bits()),
+                bank: Some(Arc::clone(&ctrl)),
+            }),
+        };
+        let mut bank = VoiceBankSource::new(vec![BankVoice::from_voice_with_opts(&voice, 1, false)], ctrl, None);
+
+        voice.restart();
+        // Advance 20 stereo frames into the steady 1.0 plateau (output = 0.5).
+        let mut last_l = 0.0_f32;
+        for _ in 0..20 {
+            last_l = bank.next().expect("L");
+            let _r = bank.next().expect("R");
+        }
+        assert!((last_l - 0.5).abs() < 1e-5, "expected steady 0.5 before retrigger, got {last_l}");
+
+        // Retrigger while active: the new attack starts at 0.0, so without the fade tail
+        // the very next frame would hard-cut from 0.5 to 0.0.
+        voice.restart();
+        let after_l = bank.next().expect("L after retrigger");
+        let _after_r = bank.next().expect("R after retrigger");
+        assert!(
+            (after_l - 0.5).abs() < 1e-5,
+            "expected smooth fade tail continuity (~0.5) on retrigger, got {after_l}"
+        );
+        // After 132 frames the fade tail is fully gone and only the new voice (0.5) remains.
+        for _ in 0..140 {
+            last_l = bank.next().expect("L");
+            let _r = bank.next().expect("R");
+        }
+        assert!((last_l - 0.5).abs() < 1e-5, "expected fade tail finished (~0.5), got {last_l}");
     }
 }

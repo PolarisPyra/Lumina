@@ -12,6 +12,7 @@ use crate::FormatError;
 
 #[derive(Debug, Clone)]
 struct RawSlideSeg {
+    file_order: usize,
     start_tick: i32,
     end_tick: i32,
     x0: i32,
@@ -34,7 +35,10 @@ struct RawAirSlideSeg {
     w1: i32,
     h1: i32,
     parent: Option<NoteKind>,
-    parent_is_air_slide: bool,
+    /// When the parent token is `ASD` (`Some(false)`) or `ASC`/`ASX` (`Some(true)`), matches
+    /// `chusanApp.exe:0x01237ac8`: only chains onto an open AirSlide whose previous segment has
+    /// the matching `no_end_action` flag.
+    parent_air_slide_no_action: Option<bool>,
     no_end_action: bool,
     invert: bool,
     color: u8,
@@ -54,6 +58,7 @@ struct RawAirCrushSeg {
     h1: i32,
     interval: i32,
     color: u8,
+    axis: ExAttr,
 }
 
 #[derive(Debug, Clone)]
@@ -97,9 +102,11 @@ pub fn parse(text: &str) -> Result<Chart, FormatError> {
     chart.events.time_signatures.clear();
     chart.events.bpm_changes.clear();
     let mut resolution: i32 = 384;
+    let mut clk_def: i32 = 384;
     let mut def_bpm: f64 = DEFAULT_BPM;
     let mut def_met: (i32, i32) = (4, 4);
     let mut met_changes: Vec<(i32, i32, i32, i32)> = Vec::new();
+    let mut clk_events: Vec<(i32, i32)> = Vec::new();
     let mut recognized_lines = 0usize;
 
     // First pass: header + meter events so we can map (bar, tick) -> absolute Tick accurately.
@@ -110,8 +117,20 @@ pub fn parse(text: &str) -> Result<Chart, FormatError> {
         }
         let cols: Vec<&str> = line.split('\t').collect();
         match cols[0] {
-            "VERSION" | "MUSIC" | "SEQUENCEID" | "CLK_DEF" => {
+            "VERSION" | "MUSIC" | "SEQUENCEID" => {
                 recognized_lines += 1;
+            }
+            "CLK_DEF" if cols.len() >= 2 => {
+                recognized_lines += 1;
+                if let Ok(v) = cols[1].trim().parse::<i32>() {
+                    clk_def = v.max(0);
+                }
+            }
+            "CLK" if cols.len() >= 3 => {
+                recognized_lines += 1;
+                if let (Ok(bar), Ok(tick)) = (cols[1].trim().parse::<i32>(), cols[2].trim().parse::<i32>()) {
+                    clk_events.push((bar, tick));
+                }
             }
             "DIFFICULT" if cols.len() >= 2 => {
                 recognized_lines += 1;
@@ -174,16 +193,31 @@ pub fn parse(text: &str) -> Result<Chart, FormatError> {
                 recognized_lines += 1;
                 chart.meta.tutorial = cols[1].trim() != "0";
             }
+            "PROGJUDGE_BPM" if cols.len() >= 2 => {
+                recognized_lines += 1;
+                if let Ok(v) = cols[1].trim().parse::<f64>()
+                    && v > 0.0
+                {
+                    chart.meta.progjudge_bpm = v;
+                }
+            }
+            "PROGJUDGE_AER" if cols.len() >= 2 => {
+                recognized_lines += 1;
+                if let Ok(v) = cols[1].trim().parse::<f64>() {
+                    chart.meta.progjudge_aer = v;
+                }
+            }
             "MET" if cols.len() >= 5 => {
                 recognized_lines += 1;
                 // CHUNITHM .c2s stores MET as <bar> <tick> <denominator> <numerator> on a fixed 4/4 grid.
+                // Preserve `num == 0` / `den == 0` records for exact barline suppression (`0x0122992c`).
                 if let (Ok(bar), Ok(tick), Ok(den), Ok(num)) = (
                     cols[1].trim().parse::<i32>(),
                     cols[2].trim().parse::<i32>(),
                     cols[3].trim().parse::<i32>(),
                     cols[4].trim().parse::<i32>(),
-                ) && num > 0
-                    && den > 0
+                ) && num >= 0
+                    && den >= 0
                 {
                     met_changes.push((bar, tick, num, den));
                 }
@@ -209,10 +243,41 @@ pub fn parse(text: &str) -> Result<Chart, FormatError> {
         ((c2s_ticks * i64::from(TICKS_PER_BEAT * 4)) / i64::from(resolution)) as i32
     };
 
-    // Convert fixed-grid MET events into sorted musical-bar TimeSignatures so bar lines align
-    // with each MET position without distorting fixed-grid note or BPM timestamps.
+    // Preserve raw fixed-grid MET events (including `num == 0` / `den == 0` barline suppression)
+    // for exact CHUNITHM barline generation (`chusanApp.exe:0x0122992c`).
+    let mut raw_met_by_tick: Vec<(i32, i32, i32)> = met_changes
+        .iter()
+        .map(|&(bar, tick, num, den)| (bar_to_tick(bar, tick).max(0), num, den))
+        .collect();
+    raw_met_by_tick.sort_by_key(|&(tick, _, _)| tick);
+    let mut dedup_raw_met: Vec<(i32, i32, i32)> = Vec::new();
+    for (tick, num, den) in raw_met_by_tick {
+        if let Some(last) = dedup_raw_met.last_mut()
+            && last.0 == tick
+        {
+            *last = (tick, num, den);
+        } else {
+            dedup_raw_met.push((tick, num, den));
+        }
+    }
+    if dedup_raw_met.first().is_none_or(|&(tick, _, _)| tick != 0) {
+        dedup_raw_met.insert(0, (0, def_met.0, def_met.1));
+    }
+    chart.events.c2s_met_events = dedup_raw_met
+        .iter()
+        .map(|&(tick, num, den)| (Tick(tick), num, den))
+        .collect();
+    chart.events.c2s_clk_def_ticks = Some(scale_c2s_ticks(clk_def));
+    chart.events.c2s_clk_ticks = clk_events
+        .into_iter()
+        .map(|(bar, tick)| Tick(bar_to_tick(bar, tick).max(0)))
+        .collect();
+
+    // Convert non-zero fixed-grid MET events into sorted musical-bar TimeSignatures for the editor
+    // so bar lines align with each MET position without dividing by zero on suppressed ranges.
     let mut met_by_tick: Vec<(i32, i32, i32)> = met_changes
         .into_iter()
+        .filter(|&(_, _, num, den)| num > 0 && den > 0)
         .map(|(bar, tick, num, den)| (bar_to_tick(bar, tick).max(0), num, den))
         .collect();
     met_by_tick.sort_by_key(|&(tick, _, _)| tick);
@@ -261,7 +326,7 @@ pub fn parse(text: &str) -> Result<Chart, FormatError> {
         cur_den = den;
     }
 
-    let mut ground_notes: Vec<Note> = Vec::new();
+    let mut ground_notes_ordered: Vec<(usize, Note)> = Vec::new();
     let mut slide_segs: Vec<RawSlideSeg> = Vec::new();
     let mut air_notes: Vec<RawAirNote> = Vec::new();
     let mut air_holds: Vec<RawAirHold> = Vec::new();
@@ -271,7 +336,7 @@ pub fn parse(text: &str) -> Result<Chart, FormatError> {
     let mut sfl_events: Vec<(i32, i32, i32, f64)> = Vec::new();
 
     // Second pass: events and notes.
-    for raw_line in text.lines() {
+    for (file_order, raw_line) in text.lines().enumerate() {
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
@@ -365,13 +430,13 @@ pub fn parse(text: &str) -> Result<Chart, FormatError> {
             "CLK" if cols.len() >= 3 => {
                 if let (Ok(bar), Ok(t)) = (cols[1].trim().parse::<i32>(), cols[2].trim().parse::<i32>()) {
                     let tick = Tick(bar_to_tick(bar, t));
-                    ground_notes.push(Note::new(NoteKind::Click, LongAttr::None, tick, 0, 16));
+                    ground_notes_ordered.push((file_order, Note::new(NoteKind::Click, LongAttr::None, tick, 0, 16)));
                 }
             }
             "TAP" if cols.len() >= 5 => {
                 if let (Ok(bar), Ok(t), Ok(x), Ok(w)) = parse_4i(&cols[1..5]) {
                     let (x, w) = clamp_c2s_pos(x, w);
-                    ground_notes.push(Note::new(NoteKind::Tap, LongAttr::None, Tick(bar_to_tick(bar, t)), x, w));
+                    ground_notes_ordered.push((file_order, Note::new(NoteKind::Tap, LongAttr::None, Tick(bar_to_tick(bar, t)), x, w)));
                 }
             }
             "CHR" if cols.len() >= 6 => {
@@ -379,7 +444,7 @@ pub fn parse(text: &str) -> Result<Chart, FormatError> {
                     let (x, w) = clamp_c2s_pos(x, w);
                     let mut note = Note::new(NoteKind::ExTap, LongAttr::None, Tick(bar_to_tick(bar, t)), x, w);
                     note.direction = parse_ex_dir(cols[5].trim());
-                    ground_notes.push(note);
+                    ground_notes_ordered.push((file_order, note));
                 }
             }
             "FLK" if cols.len() >= 6 => {
@@ -391,13 +456,13 @@ pub fn parse(text: &str) -> Result<Chart, FormatError> {
                         "R" => Direction::Right,
                         _ => Direction::Auto,
                     };
-                    ground_notes.push(note);
+                    ground_notes_ordered.push((file_order, note));
                 }
             }
             "MNE" if cols.len() >= 5 => {
                 if let (Ok(bar), Ok(t), Ok(x), Ok(w)) = parse_4i(&cols[1..5]) {
                     let (x, w) = clamp_c2s_pos(x, w);
-                    ground_notes.push(Note::new(NoteKind::Damage, LongAttr::None, Tick(bar_to_tick(bar, t)), x, w));
+                    ground_notes_ordered.push((file_order, Note::new(NoteKind::Damage, LongAttr::None, Tick(bar_to_tick(bar, t)), x, w)));
                 }
             }
             "HLD" | "HXD" if cols.len() >= 6 => {
@@ -418,7 +483,7 @@ pub fn parse(text: &str) -> Result<Chart, FormatError> {
                     }
                     let end_note = Note::new(NoteKind::Hold, LongAttr::End, Tick(end), x, w);
                     begin.children.push(end_note);
-                    ground_notes.push(begin);
+                    ground_notes_ordered.push((file_order, begin));
                 }
             }
             "SLD" | "SLC" | "SXD" | "SXC" if cols.len() >= 7 => {
@@ -435,12 +500,13 @@ pub fn parse(text: &str) -> Result<Chart, FormatError> {
                     let (x0, w0) = clamp_c2s_pos(x0, w0);
                     let (x1, w1) = clamp_c2s_pos(x1, w1);
                     let start = bar_to_tick(bar, t);
-                    let end = start + scale_c2s_ticks(dur).max(1);
+                    let end = start + scale_c2s_ticks(dur).max(0);
                     let is_curve = matches!(cols[0], "SLC" | "SXC");
                     let is_ex = matches!(cols[0], "SXD" | "SXC");
                     let no_line = cols.get(8).is_some_and(|s| s.trim() == "NCL");
                     let ex_dir = is_ex.then(|| cols.get(9).map_or(Direction::Up, |s| parse_ex_dir(s.trim())));
                     slide_segs.push(RawSlideSeg {
+                        file_order,
                         start_tick: start,
                         end_tick: end,
                         x0,
@@ -487,7 +553,7 @@ pub fn parse(text: &str) -> Result<Chart, FormatError> {
                 ) {
                     let (x, w) = clamp_c2s_pos(x, w);
                     let start = bar_to_tick(bar, t);
-                    let end = start + scale_c2s_ticks(dur).max(1);
+                    let end = start + scale_c2s_ticks(dur).max(0);
                     let parent_tok = cols[5].trim();
                     let parent_is_air_hold = matches!(parent_tok, "AHD" | "AHX");
                     let parent = parse_parent_kind(parent_tok);
@@ -521,9 +587,13 @@ pub fn parse(text: &str) -> Result<Chart, FormatError> {
                     let (x0, w0) = clamp_c2s_pos(x0, w0);
                     let (x1, w1) = clamp_c2s_pos(x1, w1);
                     let start = bar_to_tick(bar, t);
-                    let end = start + scale_c2s_ticks(dur).max(1);
+                    let end = start + scale_c2s_ticks(dur).max(0);
                     let parent_tok = cols[5].trim();
-                    let parent_is_air_slide = matches!(parent_tok, "ASD" | "ASC" | "ASX");
+                    let parent_air_slide_no_action = match parent_tok {
+                        "ASD" => Some(false),
+                        "ASC" | "ASX" => Some(true),
+                        _ => None,
+                    };
                     let parent = parse_parent_kind(parent_tok);
                     let color_tok = cols.get(11).map_or("DEF", |s| s.trim());
                     let color = parse_color_code(color_tok);
@@ -538,7 +608,7 @@ pub fn parse(text: &str) -> Result<Chart, FormatError> {
                         w1,
                         h1: c2s_height(h1),
                         parent,
-                        parent_is_air_slide,
+                        parent_air_slide_no_action,
                         no_end_action: matches!(cols[0], "ASC" | "ASX"),
                         invert,
                         color,
@@ -561,8 +631,9 @@ pub fn parse(text: &str) -> Result<Chart, FormatError> {
                     let (x0, w0) = clamp_c2s_pos(x0, w0);
                     let (x1, w1) = clamp_c2s_pos(x1, w1);
                     let start = bar_to_tick(bar, t);
-                    let end = start + scale_c2s_ticks(dur).max(1);
+                    let end = start + scale_c2s_ticks(dur).max(0);
                     let color = cols.get(11).map_or(0, |s| parse_color_code(s.trim()));
+                    let axis = cols.get(12).map_or(ExAttr::None, |s| parse_ald_axis(s.trim()));
                     air_crush_segs.push(RawAirCrushSeg {
                         start_tick: start,
                         end_tick: end,
@@ -574,6 +645,7 @@ pub fn parse(text: &str) -> Result<Chart, FormatError> {
                         h1: c2s_height(h1),
                         interval: scale_c2s_ticks(interval),
                         color,
+                        axis,
                     });
                 }
             }
@@ -657,18 +729,44 @@ pub fn parse(text: &str) -> Result<Chart, FormatError> {
         }
     }
 
-    // Chain SLIDE segments into NoteKind::Slide trees.
+    // Chain SLIDE segments into NoteKind::Slide trees and restore exact `chusanApp.exe`
+    // `notes[]` file order (where slides live at their first segment's file position).
     let slides = build_slides(slide_segs);
-    ground_notes.extend(slides);
+    ground_notes_ordered.extend(slides);
+    ground_notes_ordered.sort_by_key(|(order, _)| *order);
+    let mut ground_notes: Vec<Note> = ground_notes_ordered.into_iter().map(|(_, n)| n).collect();
+
+    // Map each ground note's attachment point `(tick, x, w, kind)` to its `notes[]` indices so
+    // `build_air_holds` / `build_air_slides` resolve converging chains in exact `chusanApp.exe`
+    // parent-note index order (`0x01237a55`).
+    let mut parent_slot_orders: HashMap<(i32, i32, i32, NoteKind), Vec<usize>> = HashMap::new();
+    for (note_idx, g) in ground_notes.iter().enumerate() {
+        if matches!(g.kind, NoteKind::Hold | NoteKind::Slide) {
+            if let Some(end) = g.children.iter().find(|c| c.long_attr == LongAttr::End) {
+                parent_slot_orders.entry((end.tick.0, end.x, end.width, g.kind)).or_default().push(note_idx);
+            }
+        } else {
+            parent_slot_orders.entry((g.tick.0, g.x, g.width, g.kind)).or_default().push(note_idx);
+        }
+    }
 
     // Build AIR-HOLDs and AIR-SLIDEs (respecting parent-gated chaining from `chusanApp.exe`).
-    let mut air_longs: Vec<(i32, i32, i32, Option<NoteKind>, Note)> = build_air_holds(air_holds);
-    air_longs.extend(build_air_slides(air_slide_segs));
+    let mut air_longs: Vec<(i32, i32, i32, Option<NoteKind>, Note)> =
+        build_air_holds(air_holds, &mut parent_slot_orders);
+    air_longs.extend(build_air_slides(air_slide_segs, &mut parent_slot_orders));
 
     // Build AIR-CRUSH trees (root notes).
     let air_crushes = build_air_crushes(air_crush_segs);
 
     // Attach AIR arrows + AIR-HOLD/AIR-SLIDE onto matching ground notes (or Hold/Slide ends).
+    // Matches `chusanApp.exe:0x01237460`, `0x01237680`, `0x01237930` (`ScoreReader.cpp`):
+    // - `AIR` records attach to the first ground note (or Hold/Slide END, never BEGIN) without an
+    //   existing Air (`0x01235550`).
+    // - `AHD`/`ASD` with a ground-note parent ALSO attach to the first matching ground note without
+    //   an existing Air (synthesizing their own `Air(Up)` wrapper) rather than merging onto a
+    //   separate `AIR` record when multiple notes share `(tick, x, w)` (e.g. converging slides).
+    // - Only if no free matching ground note exists (synthetic `.c2s` with both `AIR` and `AHD` on
+    //   one ground note) do we fall back to attaching onto an existing `Air` arrow.
     let mut air_by_key: AttachedNoteMap = HashMap::new();
     for a in air_notes {
         let mut note = Note::new(NoteKind::Air, LongAttr::None, Tick(a.tick), a.x, a.w);
@@ -679,35 +777,18 @@ pub fn parse(text: &str) -> Result<Chart, FormatError> {
         air_by_key.entry((a.tick, a.x, a.w)).or_default().push((a.parent, note));
     }
 
-    // Attach AirHold/AirSlide onto matching Air arrow first if present (matching parent kind
-    // first, then falling back to any arrow at the same position). When an AirHold/AirSlide has
-    // a ground-note parent (`TAP`/`CHR`/`FLK`/`MNE`/`HLD`/`SLD`) without an explicit `AIR` record
-    // (common in older `.c2s` charts like `0436_03.c2s`), synthesize an `AIR` (`Direction::Up`)
-    // wrapper so the arrow is attached; standalone `NONE` AirHold/AirSlide notes remain bare.
+    let mut ground_air_longs: AttachedNoteMap = HashMap::new();
     let mut standalone_air_longs: Vec<Note> = Vec::new();
     for (tick, x, w, parent, long_note) in air_longs {
-        let attached = air_by_key.get_mut(&(tick, x, w)).and_then(|arrows| {
-            let exact = parent.and_then(|pk| {
-                arrows.iter().position(|(ap, an)| *ap == Some(pk) && an.children.is_empty())
-            });
-            let idx = exact.or_else(|| arrows.iter().position(|(_, an)| an.children.is_empty()));
-            idx.map(|i| &mut arrows[i].1)
-        });
-        if let Some(arrow) = attached {
-            arrow.children.push(long_note);
-        } else if parent.is_some() {
-            let mut air = Note::new(NoteKind::Air, LongAttr::None, Tick(tick), x, w);
-            air.direction = Direction::Up;
-            air.children.push(long_note);
-            air_by_key.entry((tick, x, w)).or_default().push((parent, air));
+        if parent.is_some() {
+            ground_air_longs.entry((tick, x, w)).or_default().push((parent, long_note));
         } else {
             standalone_air_longs.push(long_note);
         }
     }
 
-    // Pass 1: strict parent-kind match (`cols[5]` matches `TAP`/`CHR`/`FLK`/`MNE`/`HLD`/`SLD`).
+    // Pass 1: attach explicit `AIR` records (strict parent-kind match, Hold/Slide END only).
     for g in &mut ground_notes {
-        attach_air_to_note(g, g.kind, true, &mut air_by_key);
         if matches!(g.kind, NoteKind::Hold | NoteKind::Slide) {
             let parent_kind = g.kind;
             for child in &mut g.children {
@@ -715,17 +796,52 @@ pub fn parse(text: &str) -> Result<Chart, FormatError> {
                     attach_air_to_note(child, parent_kind, true, &mut air_by_key);
                 }
             }
+        } else {
+            attach_air_to_note(g, g.kind, true, &mut air_by_key);
         }
     }
-    // Pass 2: fallback for untyped (`NONE`/missing) Air attachments.
+    // Pass 2: attach `AHD`/`ASD` with ground-note parent to free ground notes (or Hold/Slide END),
+    // synthesizing their implicit `Air(Up)` wrapper.
     for g in &mut ground_notes {
-        attach_air_to_note(g, g.kind, false, &mut air_by_key);
         if matches!(g.kind, NoteKind::Hold | NoteKind::Slide) {
             let parent_kind = g.kind;
             for child in &mut g.children {
                 if child.long_attr == LongAttr::End {
-                    attach_air_to_note(child, parent_kind, false, &mut air_by_key);
+                    attach_air_long_to_note(child, parent_kind, true, &mut ground_air_longs);
                 }
+            }
+        } else {
+            attach_air_long_to_note(g, g.kind, true, &mut ground_air_longs);
+        }
+    }
+    // Pass 3: fallback for any remaining `AHD`/`ASD` whose `(tick, x, w)` only had a ground note
+    // that already received an explicit `AIR` (e.g. synthetic charts with both `AIR` and `AHD`).
+    if !ground_air_longs.is_empty() {
+        for g in &mut ground_notes {
+            if matches!(g.kind, NoteKind::Hold | NoteKind::Slide) {
+                let parent_kind = g.kind;
+                for child in &mut g.children {
+                    if child.long_attr == LongAttr::End {
+                        attach_air_long_to_existing_air(child, parent_kind, &mut ground_air_longs);
+                    }
+                }
+            } else {
+                attach_air_long_to_existing_air(g, g.kind, &mut ground_air_longs);
+            }
+        }
+    }
+    // Pass 4: fallback for untyped (`NONE`/missing) `AIR` attachments.
+    if !air_by_key.is_empty() {
+        for g in &mut ground_notes {
+            if matches!(g.kind, NoteKind::Hold | NoteKind::Slide) {
+                let parent_kind = g.kind;
+                for child in &mut g.children {
+                    if child.long_attr == LongAttr::End {
+                        attach_air_to_note(child, parent_kind, false, &mut air_by_key);
+                    }
+                }
+            } else {
+                attach_air_to_note(g, g.kind, false, &mut air_by_key);
             }
         }
     }
@@ -733,6 +849,17 @@ pub fn parse(text: &str) -> Result<Chart, FormatError> {
     // Any remaining unattached Air notes and standalone `NONE` AirHold/AirSlide become roots.
     for (_, list) in air_by_key {
         ground_notes.extend(list.into_iter().map(|(_, n)| n));
+    }
+    for (_, list) in ground_air_longs {
+        for (_, long_note) in list {
+            let mut air = Note::new(NoteKind::Air, LongAttr::None, long_note.tick, long_note.x, long_note.width);
+            air.direction = Direction::Up;
+            if long_note.ex_attr == ExAttr::Invert {
+                air.ex_attr = ExAttr::Invert;
+            }
+            air.children.push(long_note);
+            ground_notes.push(air);
+        }
     }
     ground_notes.extend(standalone_air_longs);
     ground_notes.extend(air_crushes);
@@ -813,6 +940,40 @@ fn attach_air_to_note(
     }
 }
 
+fn attach_air_long_to_note(
+    note: &mut Note,
+    note_kind: NoteKind,
+    strict: bool,
+    air_longs: &mut AttachedNoteMap,
+) {
+    let key = (note.tick.0, note.x, note.width);
+    let has_air = note.children.iter().any(|c| c.kind == NoteKind::Air);
+    if !has_air
+        && let Some(long_note) = take_matching_entry(air_longs, key, note_kind, strict)
+    {
+        let mut air = Note::new(NoteKind::Air, LongAttr::None, note.tick, note.x, note.width);
+        air.direction = Direction::Up;
+        if long_note.ex_attr == ExAttr::Invert {
+            air.ex_attr = ExAttr::Invert;
+        }
+        air.children.push(long_note);
+        note.children.push(air);
+    }
+}
+
+fn attach_air_long_to_existing_air(
+    note: &mut Note,
+    note_kind: NoteKind,
+    air_longs: &mut AttachedNoteMap,
+) {
+    let key = (note.tick.0, note.x, note.width);
+    if let Some(air) = note.children.iter_mut().find(|c| c.kind == NoteKind::Air && c.children.is_empty())
+        && let Some(long_note) = take_matching_entry(air_longs, key, note_kind, true)
+    {
+        air.children.push(long_note);
+    }
+}
+
 fn apply_soflan_areas(note: &mut Note, areas: &[SoflanArea]) {
     let t = note.tick.0;
     let x_end = note.x + note.width;
@@ -827,21 +988,61 @@ fn apply_soflan_areas(note: &mut Note, areas: &[SoflanArea]) {
     }
 }
 
-fn build_slides(mut segs: Vec<RawSlideSeg>) -> Vec<Note> {
-    segs.sort_by_key(|s| (s.start_tick, s.x0, s.w0));
+fn pop_lowest_chain<K: Eq + std::hash::Hash>(
+    index: &mut HashMap<K, Vec<usize>>,
+    key: &K,
+) -> Option<usize> {
+    let bucket = index.get_mut(key)?;
+    let (pos, &min_idx) = bucket.iter().enumerate().min_by_key(|&(_, &idx)| idx)?;
+    bucket.swap_remove(pos);
+    if bucket.is_empty() {
+        index.remove(key);
+    }
+    Some(min_idx)
+}
+
+fn pop_lowest_prioritized_chain<K: Eq + std::hash::Hash>(
+    index: &mut HashMap<K, Vec<(usize, usize)>>,
+    key: &K,
+) -> Option<(usize, usize)> {
+    let bucket = index.get_mut(key)?;
+    let (pos, &best) = bucket.iter().enumerate().min_by_key(|&(_, &pair)| pair)?;
+    bucket.swap_remove(pos);
+    if bucket.is_empty() {
+        index.remove(key);
+    }
+    Some(best)
+}
+
+fn take_parent_order(
+    parent_slots: &mut HashMap<(i32, i32, i32, NoteKind), Vec<usize>>,
+    tick: i32,
+    x: i32,
+    w: i32,
+    parent: Option<NoteKind>,
+) -> usize {
+    let Some(kind) = parent else {
+        return usize::MAX;
+    };
+    pop_lowest_chain(parent_slots, &(tick, x, w, kind)).unwrap_or(usize::MAX)
+}
+
+fn build_slides(segs: Vec<RawSlideSeg>) -> Vec<(usize, Note)> {
+    // Matches `chusanApp.exe:0x01236ac9`: process segments in file order and scan `notes` from
+    // index `0`, attaching to the lowest-index open chain whose tail matches `(tick, x, w, no_line)`.
     let mut chains: Vec<Vec<RawSlideSeg>> = Vec::new();
-    let mut end_index: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::new();
+    let mut end_index: HashMap<(i32, i32, i32, bool), Vec<usize>> = HashMap::new();
 
     for seg in segs {
-        let key = (seg.start_tick, seg.x0, seg.w0);
-        let attached = end_index.get_mut(&key).and_then(Vec::pop);
+        let key = (seg.start_tick, seg.x0, seg.w0, seg.no_line);
+        let attached = pop_lowest_chain(&mut end_index, &key);
         if let Some(chain_idx) = attached {
-            let end_key = (seg.end_tick, seg.x1, seg.w1);
+            let end_key = (seg.end_tick, seg.x1, seg.w1, seg.no_line);
             chains[chain_idx].push(seg);
             end_index.entry(end_key).or_default().push(chain_idx);
         } else {
             let chain_idx = chains.len();
-            let end_key = (seg.end_tick, seg.x1, seg.w1);
+            let end_key = (seg.end_tick, seg.x1, seg.w1, seg.no_line);
             chains.push(vec![seg]);
             end_index.entry(end_key).or_default().push(chain_idx);
         }
@@ -850,6 +1051,7 @@ fn build_slides(mut segs: Vec<RawSlideSeg>) -> Vec<Note> {
     let mut out = Vec::with_capacity(chains.len());
     for chain in chains {
         let first = &chain[0];
+        let file_order = first.file_order;
         let mut begin = Note::new(NoteKind::Slide, LongAttr::Begin, Tick(first.start_tick), first.x0, first.w0);
         if let Some(dir) = first.ex_dir {
             begin.ex_attr = ExAttr::ExJudge;
@@ -872,35 +1074,40 @@ fn build_slides(mut segs: Vec<RawSlideSeg>) -> Vec<Note> {
             };
             begin.children.push(Note::new(NoteKind::Slide, attr, Tick(seg.end_tick), seg.x1, seg.w1));
         }
-        out.push(begin);
+        out.push((file_order, begin));
     }
     out
 }
 
-fn build_air_holds(mut segs: Vec<RawAirHold>) -> Vec<(i32, i32, i32, Option<NoteKind>, Note)> {
+fn build_air_holds(
+    segs: Vec<RawAirHold>,
+    parent_slots: &mut HashMap<(i32, i32, i32, NoteKind), Vec<usize>>,
+) -> Vec<(i32, i32, i32, Option<NoteKind>, Note)> {
     // Matches `chusanApp.exe:0x012375d9..0x012377e1`:
-    // - Only segments whose parent token is `AHD`/`AHX` chain onto a previous AirHold end.
+    // - Process in file order and attach to the lowest parent-note-order chain when parent is
+    //   `AHD`/`AHX` (`0x12376cb`: `AHX` skips emitting an interior AirAction but still extends).
     // - An interior joint gets `Step` if the preceding segment was `AHD`, or `Control` if `AHX`.
     // - The tail gets `End` if `AHD`, or `EndNoAction` if `AHX`.
-    segs.sort_by_key(|s| (s.start_tick, s.parent_is_air_hold, s.x, s.w));
     let mut chains: Vec<Vec<RawAirHold>> = Vec::new();
-    let mut end_index: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::new();
+    let mut end_index: HashMap<(i32, i32, i32), Vec<(usize, usize)>> = HashMap::new();
 
     for seg in segs {
         let attached = if seg.parent_is_air_hold {
-            end_index.get_mut(&(seg.start_tick, seg.x, seg.w)).and_then(Vec::pop)
+            pop_lowest_prioritized_chain(&mut end_index, &(seg.start_tick, seg.x, seg.w))
         } else {
             None
         };
         let end_key = (seg.end_tick, seg.x, seg.w);
-        if let Some(chain_idx) = attached {
+        let (prio, chain_idx) = if let Some((prio, chain_idx)) = attached {
             chains[chain_idx].push(seg);
-            end_index.entry(end_key).or_default().push(chain_idx);
+            (prio, chain_idx)
         } else {
+            let prio = take_parent_order(parent_slots, seg.start_tick, seg.x, seg.w, seg.parent);
             let chain_idx = chains.len();
             chains.push(vec![seg]);
-            end_index.entry(end_key).or_default().push(chain_idx);
-        }
+            (prio, chain_idx)
+        };
+        end_index.entry(end_key).or_default().push((prio, chain_idx));
     }
 
     let mut out = Vec::with_capacity(chains.len());
@@ -929,28 +1136,33 @@ fn build_air_holds(mut segs: Vec<RawAirHold>) -> Vec<(i32, i32, i32, Option<Note
     out
 }
 
-fn build_air_slides(mut segs: Vec<RawAirSlideSeg>) -> Vec<(i32, i32, i32, Option<NoteKind>, Note)> {
-    // Matches `chusanApp.exe:0x012378fa..0x01237914`: only segments with parent `ASD`/`ASC`/`ASX`
-    // chain onto an existing AirSlide; ground-parent records always start a new AirSlide.
-    segs.sort_by_key(|s| (s.start_tick, s.parent_is_air_slide, s.x0, s.w0, s.h0));
+type AirSlideKey = (i32, i32, i32, i32, bool);
+
+fn build_air_slides(
+    segs: Vec<RawAirSlideSeg>,
+    parent_slots: &mut HashMap<(i32, i32, i32, NoteKind), Vec<usize>>,
+) -> Vec<(i32, i32, i32, Option<NoteKind>, Note)> {
+    // Matches `chusanApp.exe:0x012378fa..0x01237ad0`: process in file order and attach to the
+    // lowest parent-note-order chain when parent is `ASD`/`ASC`/`ASX` AND the chain's last segment
+    // has the matching `no_end_action` flag (`0x1237ac8`); ground-parent records start a new chain.
     let mut chains: Vec<Vec<RawAirSlideSeg>> = Vec::new();
-    let mut end_index: HashMap<(i32, i32, i32, i32), Vec<usize>> = HashMap::new();
+    let mut end_index: HashMap<AirSlideKey, Vec<(usize, usize)>> = HashMap::new();
 
     for seg in segs {
-        let attached = if seg.parent_is_air_slide {
-            end_index.get_mut(&(seg.start_tick, seg.x0, seg.w0, seg.h0)).and_then(Vec::pop)
-        } else {
-            None
-        };
-        let end_key = (seg.end_tick, seg.x1, seg.w1, seg.h1);
-        if let Some(chain_idx) = attached {
+        let attached = seg.parent_air_slide_no_action.and_then(|parent_no_action| {
+            pop_lowest_prioritized_chain(&mut end_index, &(seg.start_tick, seg.x0, seg.w0, seg.h0, parent_no_action))
+        });
+        let end_key = (seg.end_tick, seg.x1, seg.w1, seg.h1, seg.no_end_action);
+        let (prio, chain_idx) = if let Some((prio, chain_idx)) = attached {
             chains[chain_idx].push(seg);
-            end_index.entry(end_key).or_default().push(chain_idx);
+            (prio, chain_idx)
         } else {
+            let prio = take_parent_order(parent_slots, seg.start_tick, seg.x0, seg.w0, seg.parent);
             let chain_idx = chains.len();
             chains.push(vec![seg]);
-            end_index.entry(end_key).or_default().push(chain_idx);
-        }
+            (prio, chain_idx)
+        };
+        end_index.entry(end_key).or_default().push((prio, chain_idx));
     }
 
     let mut out = Vec::with_capacity(chains.len());
@@ -982,23 +1194,22 @@ fn build_air_slides(mut segs: Vec<RawAirSlideSeg>) -> Vec<(i32, i32, i32, Option
     out
 }
 
-type AirCrushKey = (i32, i32, i32, i32, i32, u8);
+type AirCrushKey = (i32, i32, i32, i32, i32, u8, ExAttr);
 
-fn build_air_crushes(mut segs: Vec<RawAirCrushSeg>) -> Vec<Note> {
-    segs.sort_by_key(|s| (s.start_tick, s.x0, s.w0, s.h0, s.interval));
+fn build_air_crushes(segs: Vec<RawAirCrushSeg>) -> Vec<Note> {
     let mut chains: Vec<Vec<RawAirCrushSeg>> = Vec::new();
     let mut end_index: HashMap<AirCrushKey, Vec<usize>> = HashMap::new();
 
     for seg in segs {
-        let key = (seg.start_tick, seg.x0, seg.w0, seg.h0, seg.interval, seg.color);
-        let attached = end_index.get_mut(&key).and_then(Vec::pop);
+        let key = (seg.start_tick, seg.x0, seg.w0, seg.h0, seg.interval, seg.color, seg.axis);
+        let attached = pop_lowest_chain(&mut end_index, &key);
         if let Some(chain_idx) = attached {
-            let end_key = (seg.end_tick, seg.x1, seg.w1, seg.h1, seg.interval, seg.color);
+            let end_key = (seg.end_tick, seg.x1, seg.w1, seg.h1, seg.interval, seg.color, seg.axis);
             chains[chain_idx].push(seg);
             end_index.entry(end_key).or_default().push(chain_idx);
         } else {
             let chain_idx = chains.len();
-            let end_key = (seg.end_tick, seg.x1, seg.w1, seg.h1, seg.interval, seg.color);
+            let end_key = (seg.end_tick, seg.x1, seg.w1, seg.h1, seg.interval, seg.color, seg.axis);
             chains.push(vec![seg]);
             end_index.entry(end_key).or_default().push(chain_idx);
         }
@@ -1010,6 +1221,7 @@ fn build_air_crushes(mut segs: Vec<RawAirCrushSeg>) -> Vec<Note> {
         let mut begin = Note::new(NoteKind::AirCrush, LongAttr::Begin, Tick(first.start_tick), first.x0, first.w0);
         begin.height = first.h0;
         begin.variation = first.color;
+        begin.ex_attr = first.axis;
         begin.crush_interval = first.interval;
         let len = chain.len();
         for (i, seg) in chain.iter().enumerate() {
@@ -1053,6 +1265,24 @@ fn parse_ex_dir(code: &str) -> Direction {
         "RC" => Direction::RotateRight,
         "BS" => Direction::InOut,
         _ => Direction::Up,
+    }
+}
+
+fn parse_ald_axis(code: &str) -> ExAttr {
+    match code {
+        "AxisY" => ExAttr::AxisY,
+        "AxisZ" => ExAttr::AxisZ,
+        "Trace" => ExAttr::Trace,
+        _ => ExAttr::None,
+    }
+}
+
+fn c2s_ald_axis_str(axis: ExAttr) -> &'static str {
+    match axis {
+        ExAttr::AxisY => "AxisY",
+        ExAttr::AxisZ => "AxisZ",
+        ExAttr::Trace => "Trace",
+        _ => "DEF",
     }
 }
 
@@ -1241,21 +1471,27 @@ pub fn write(chart: &Chart) -> String {
     };
 
     let write_air_child = |out: &mut String, child: &Note, parent_op: &str| {
-        let (m, t) = tick_to_c2s_pos(child.tick.0);
-        let (op, is_down) = match child.direction {
-            Direction::Down => ("ADW", true),
-            Direction::Left | Direction::UpLeft => ("AUL", false),
-            Direction::Right | Direction::UpRight => ("AUR", false),
-            Direction::DownLeft => ("ADL", true),
-            Direction::DownRight => ("ADR", true),
-            _ => ("AIR", false),
-        };
-        let color = if child.ex_attr == ExAttr::Invert {
-            if is_down { "GRN" } else { "PNK" }
-        } else {
-            "DEF"
-        };
-        let _ = writeln!(out, "{op}\t{m}\t{t}\t{}\t{}\t{parent_op}\t{color}", child.x, child.width);
+        let has_air_long = child
+            .children
+            .iter()
+            .any(|s| matches!(s.kind, NoteKind::AirHold | NoteKind::AirSlide));
+        if !has_air_long || child.direction != Direction::Up {
+            let (m, t) = tick_to_c2s_pos(child.tick.0);
+            let (op, is_down) = match child.direction {
+                Direction::Down => ("ADW", true),
+                Direction::Left | Direction::UpLeft => ("AUL", false),
+                Direction::Right | Direction::UpRight => ("AUR", false),
+                Direction::DownLeft => ("ADL", true),
+                Direction::DownRight => ("ADR", true),
+                _ => ("AIR", false),
+            };
+            let color = if child.ex_attr == ExAttr::Invert {
+                if is_down { "GRN" } else { "PNK" }
+            } else {
+                "DEF"
+            };
+            let _ = writeln!(out, "{op}\t{m}\t{t}\t{}\t{}\t{parent_op}\t{color}", child.x, child.width);
+        }
         for sub in &child.children {
             write_air_long(out, sub, parent_op);
         }
@@ -1305,6 +1541,7 @@ pub fn write(chart: &Chart) -> String {
                 let mut prev_tick = note.tick.0;
                 let mut prev_x = note.x;
                 let mut prev_w = note.width;
+                let line_col = if note.variation == CRUSH_COLOUR_NONE { "\tNCL" } else { "" };
                 for ch in &note.children {
                     if ch.kind != NoteKind::Slide {
                         write_attached_airs(&mut out, std::slice::from_ref(ch), "SLD");
@@ -1317,7 +1554,7 @@ pub fn write(chart: &Chart) -> String {
                     } else {
                         "SLD"
                     };
-                    let _ = writeln!(out, "{op}\t{sm}\t{st}\t{prev_x}\t{prev_w}\t{len}\t{}\t{}", ch.x, ch.width);
+                    let _ = writeln!(out, "{op}\t{sm}\t{st}\t{prev_x}\t{prev_w}\t{len}\t{}\t{}{line_col}", ch.x, ch.width);
                     write_attached_airs(&mut out, &ch.children, op);
                     prev_tick = ch.tick.0;
                     prev_x = ch.x;
@@ -1342,10 +1579,11 @@ pub fn write(chart: &Chart) -> String {
                     let h1 = f64::from(ch.height) / 16.0;
                     let _ = writeln!(
                         out,
-                        "ALD\t{sm}\t{st}\t{prev_x}\t{prev_w}\t{interval}\t{prev_h:.2}\t{len}\t{}\t{}\t{h1:.2}\t{}",
+                        "ALD\t{sm}\t{st}\t{prev_x}\t{prev_w}\t{interval}\t{prev_h:.2}\t{len}\t{}\t{}\t{h1:.2}\t{}\t{}",
                         ch.x,
                         ch.width,
-                        c2s_color_str(note.variation)
+                        c2s_color_str(note.variation),
+                        c2s_ald_axis_str(note.ex_attr)
                     );
                     prev_tick = ch.tick.0;
                     prev_x = ch.x;

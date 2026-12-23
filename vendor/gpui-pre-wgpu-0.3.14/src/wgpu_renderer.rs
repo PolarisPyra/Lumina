@@ -4,8 +4,9 @@ use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use collections::FxHashMap;
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, MeshMip, MeshShade, MeshTexture,
+    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, MeshCommand, MeshMip, MeshShade, MeshTexture,
     MeshVertex, MeshWrap, PaintMesh, PaintedPath, PrimitiveBatch, ScaledPixels, Scene, Size,
+    SvoBoneGpu, SvoCameraGpu, SvoCullMode, SvoLightsGpu, SvoMesh, SvoTexSlot, SvoVertexGpu,
     get_gamma_correction_ratios, quad_depth, quad_depth_scale,
 };
 use log::warn;
@@ -48,8 +49,14 @@ const SUBPIXEL_SHADERS: &str = concat!(
 
 /// Retained-mesh shader (margrete mesh patch). Its own module, the same for every backend.
 const MESH_SHADER: &str = include_str!("mesh.wgsl");
+/// GPU-resident SEGA TeaGFX `.svo` 3D mesh shader.
+const SVO_SHADER: &str = include_str!("svo.wgsl");
 
 const _: () = assert!(std::mem::size_of::<MeshVertex>() == 80);
+const _: () = assert!(std::mem::size_of::<SvoVertexGpu>() == 92);
+const _: () = assert!(std::mem::size_of::<SvoCameraGpu>() == 128);
+const _: () = assert!(std::mem::size_of::<SvoLightsGpu>() == 384);
+const _: () = assert!(std::mem::size_of::<SvoBoneGpu>() == 48);
 
 fn least_common_multiple(left: u64, right: u64) -> u64 {
     let mut first = left;
@@ -125,8 +132,39 @@ struct MeshParams {
     mode: [u32; 4],
 }
 
+/// Per-draw uniforms of `svo.wgsl`, bound at a dynamic offset (320 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SvoDrawParams {
+    bounds: [f32; 4],
+    viewport: [f32; 4],
+    model: [[f32; 4]; 4],
+    uv0_xform: [f32; 4],
+    uv1_xform: [f32; 4],
+    diffuse_color: [f32; 4],
+    specular_shininess: [f32; 4],
+    emissive_rim: [f32; 4],
+    mat_ambient_normal: [f32; 4],
+    fresnel: [f32; 4],
+    alpha_clip_fog: [f32; 4],
+    post_grade_tint: [f32; 4],
+    post_grade_adj: [f32; 4],
+    edge_alpha_sb: [f32; 4],
+    indices: [u32; 4],
+    flags: [u32; 4],
+    blend_info: [u32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<SvoDrawParams>() == 320);
+
 /// Filtering and wrap modes of a mesh sampler: linear or nearest, then `u` and `v` wrap.
 type MeshSamplerKey = (bool, MeshWrap, MeshWrap);
+
+/// Wrap modes and max mip LOD of a linear `.svo` sampler.
+type SvoSamplerKey = (MeshWrap, MeshWrap, u8);
+
+/// Six-slot texture+sampler bind-group cache key for `.svo` draws.
+type SvoTexPackKey = [(Option<u64>, SvoSamplerKey); 6];
 
 /// A mesh texture resident on the GPU.
 struct MeshTextureEntry {
@@ -146,6 +184,14 @@ struct CachedMeshBuffer {
     buffer: wgpu::Buffer,
 }
 
+/// GPU-resident static vertex and index buffers cached for an [`SvoMesh`].
+struct CachedSvoMesh {
+    owner: std::sync::Weak<SvoMesh>,
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    index_count: u32,
+}
+
 /// GPU state for [`PrimitiveBatch::Meshes`]: textures, samplers, and the per-frame buffers.
 #[derive(Default)]
 struct MeshResources {
@@ -159,19 +205,39 @@ struct MeshResources {
     cached_buffers: FxHashMap<usize, CachedMeshBuffer>,
     /// One [`MeshParams`] per draw at aligned offsets, and the bind group reading one of them.
     params_buffer: Option<(wgpu::Buffer, wgpu::BindGroup)>,
+    /// Static GPU `.svo` submesh buffers keyed by [`SvoMesh::id`].
+    svo_meshes: FxHashMap<u64, CachedSvoMesh>,
+    /// Per-frame GPU storage buffers for `.svo` cameras, lights, and skinning bones.
+    svo_cameras_buffer: Option<wgpu::Buffer>,
+    svo_lights_buffer: Option<wgpu::Buffer>,
+    svo_bones_buffer: Option<wgpu::Buffer>,
+    svo_frame_bind_group: Option<wgpu::BindGroup>,
+    /// One [`SvoDrawParams`] per `.svo` draw at aligned offsets, and its dynamic-offset bind group.
+    svo_params_buffer: Option<(wgpu::Buffer, wgpu::BindGroup)>,
+    svo_samplers: FxHashMap<SvoSamplerKey, wgpu::Sampler>,
+    svo_tex_packs: FxHashMap<SvoTexPackKey, wgpu::BindGroup>,
 }
 
-/// One recorded mesh draw.
-struct MeshCall {
-    additive: bool,
-    multiply: bool,
-    subtract: bool,
-    depth_test: bool,
-    depth_write: bool,
-    params_offset: u32,
-    texture: wgpu::BindGroup,
-    texture1: wgpu::BindGroup,
-    vertices: Range<u32>,
+/// Lookup key for a texture+sampler bind group (`None` = 1x1 white texture).
+type MeshTextureBindKey = (Option<u64>, MeshSamplerKey);
+
+/// One recorded mesh draw (dynamic clip-space triangles or GPU-resident TeaGFX `.svo` mesh).
+enum MeshCall {
+    Tri {
+        pipeline_id: u8,
+        depth_test: bool,
+        params_offset: u32,
+        texture: MeshTextureBindKey,
+        texture1: MeshTextureBindKey,
+        vertices: Range<u32>,
+    },
+    Svo {
+        pipeline_id: u8,
+        depth_test: bool,
+        params_offset: u32,
+        mesh_id: u64,
+        tex_pack: SvoTexPackKey,
+    },
 }
 
 /// One scene mesh: its scissor rectangle (`x, y, width, height`), optional cached GPU buffer key,
@@ -307,6 +373,9 @@ struct WgpuPipelines {
     mesh_additive: wgpu::RenderPipeline,
     mesh_multiply: wgpu::RenderPipeline,
     mesh_subtract: wgpu::RenderPipeline,
+    /// GPU-resident TeaGFX `.svo` pipelines: `discard_idx * 15 + cull_idx * 5 + blend_idx`
+    /// (2 discard modes x 3 cull x 5 blend/depth).
+    svo: Option<[wgpu::RenderPipeline; 30]>,
     opaque_quads: wgpu::RenderPipeline,
     shadows: wgpu::RenderPipeline,
     path_tiles: wgpu::RenderPipeline,
@@ -361,6 +430,12 @@ struct WgpuBindGroupLayouts {
     surfaces: wgpu::BindGroupLayout,
     /// One [`MeshParams`] uniform at a dynamic offset.
     mesh_params: wgpu::BindGroupLayout,
+    /// Three storage buffers (`svo_cameras`, `svo_lights`, `svo_bones`) for `.svo` draws.
+    svo_frame: Option<wgpu::BindGroupLayout>,
+    /// One [`SvoDrawParams`] uniform at a dynamic offset.
+    svo_params: wgpu::BindGroupLayout,
+    /// Six `(texture, sampler)` pairs for `.svo` draws (`@group(2)`).
+    svo_tex_pack: wgpu::BindGroupLayout,
 }
 
 /// Shared GPU context reference, used to coordinate device recovery across multiple windows.
@@ -876,6 +951,71 @@ impl WgpuRendererCore {
             }],
         });
 
+        let svo_frame = if uses_webgl_instance_data {
+            None
+        } else {
+            let ro_storage = |binding: u32, visibility: wgpu::ShaderStages| {
+                wgpu::BindGroupLayoutEntry {
+                    binding,
+                    visibility,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }
+            };
+            Some(device.create_bind_group_layout(
+                &wgpu::BindGroupLayoutDescriptor {
+                    label: Some("svo_frame_layout"),
+                    entries: &[
+                        ro_storage(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                        ro_storage(1, wgpu::ShaderStages::FRAGMENT),
+                        ro_storage(2, wgpu::ShaderStages::VERTEX),
+                    ],
+                },
+            ))
+        };
+
+        let svo_params = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("svo_params_layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: NonZeroU64::new(std::mem::size_of::<SvoDrawParams>() as u64),
+                },
+                count: None,
+            }],
+        });
+
+        let mut svo_tex_entries = Vec::with_capacity(12);
+        for slot in 0..6u32 {
+            svo_tex_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: slot * 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            });
+            svo_tex_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: slot * 2 + 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            });
+        }
+        let svo_tex_pack = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("svo_tex_pack_layout"),
+            entries: &svo_tex_entries,
+        });
+
         WgpuBindGroupLayouts {
             globals,
             instances,
@@ -883,6 +1023,9 @@ impl WgpuRendererCore {
             texture,
             surfaces,
             mesh_params,
+            svo_frame,
+            svo_params,
+            svo_tex_pack,
         }
     }
 
@@ -1328,6 +1471,144 @@ impl WgpuRendererCore {
             false,
         );
 
+        let svo = layouts.svo_frame.as_ref().map(|svo_frame_layout| {
+            let svo_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("gpui_svo_shader"),
+                source: wgpu::ShaderSource::Wgsl(SVO_SHADER.into()),
+            });
+            let svo_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("svo_layout"),
+                bind_group_layouts: &[
+                    Some(svo_frame_layout),
+                    Some(&layouts.svo_params),
+                    Some(&layouts.svo_tex_pack),
+                ],
+                immediate_size: 0,
+            });
+            let svo_attributes = wgpu::vertex_attr_array![
+                0 => Float32x3,
+                1 => Float32x3,
+                2 => Float32x4,
+                3 => Float32x2,
+                4 => Float32x2,
+                5 => Float32x4,
+                6 => Float32x4,
+                7 => Uint8x4,
+            ];
+            let blend_configs: [(
+                &str,
+                wgpu::BlendFactor,
+                wgpu::BlendFactor,
+                wgpu::BlendOperation,
+                bool,
+            ); 5] = [
+                (
+                    "sub",
+                    wgpu::BlendFactor::SrcAlpha,
+                    wgpu::BlendFactor::One,
+                    wgpu::BlendOperation::ReverseSubtract,
+                    false,
+                ),
+                (
+                    "mul",
+                    wgpu::BlendFactor::Dst,
+                    wgpu::BlendFactor::Zero,
+                    wgpu::BlendOperation::Add,
+                    false,
+                ),
+                (
+                    "add",
+                    wgpu::BlendFactor::SrcAlpha,
+                    wgpu::BlendFactor::One,
+                    wgpu::BlendOperation::Add,
+                    false,
+                ),
+                (
+                    "alpha_dw",
+                    wgpu::BlendFactor::SrcAlpha,
+                    wgpu::BlendFactor::OneMinusSrcAlpha,
+                    wgpu::BlendOperation::Add,
+                    true,
+                ),
+                (
+                    "alpha",
+                    wgpu::BlendFactor::SrcAlpha,
+                    wgpu::BlendFactor::OneMinusSrcAlpha,
+                    wgpu::BlendOperation::Add,
+                    false,
+                ),
+            ];
+            let cull_configs: [(&str, Option<wgpu::Face>); 3] = [
+                ("nocull", None),
+                ("cullback", Some(wgpu::Face::Back)),
+                ("cullfront", Some(wgpu::Face::Front)),
+            ];
+            std::array::from_fn(|idx| {
+                let uses_discard = idx >= 15;
+                let sub = idx % 15;
+                let (cull_name, cull_mode) = cull_configs[sub / 5];
+                let (blend_name, src_factor, dst_factor, operation, depth_write) =
+                    blend_configs[sub % 5];
+                let (fs_entry, disc_name) = if uses_discard {
+                    ("fs_svo_discard", "clip")
+                } else {
+                    ("fs_svo_nodiscard", "ez")
+                };
+                let label = format!("svo_{disc_name}_{cull_name}_{blend_name}");
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(&label),
+                    layout: Some(&svo_layout),
+                    vertex: wgpu::VertexState {
+                        module: &svo_module,
+                        entry_point: Some("vs_svo"),
+                        buffers: &[Some(wgpu::VertexBufferLayout {
+                            array_stride: std::mem::size_of::<SvoVertexGpu>() as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &svo_attributes,
+                        })],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &svo_module,
+                        entry_point: Some(fs_entry),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: surface_format,
+                            blend: Some(wgpu::BlendState {
+                                color: wgpu::BlendComponent {
+                                    src_factor,
+                                    dst_factor,
+                                    operation,
+                                },
+                                alpha: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::Zero,
+                                    dst_factor: wgpu::BlendFactor::One,
+                                    operation: wgpu::BlendOperation::Add,
+                                },
+                            }),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        front_face: wgpu::FrontFace::Ccw,
+                        cull_mode,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT,
+                        depth_write_enabled: Some(depth_write),
+                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            })
+        });
+
         WgpuPipelines {
             quads,
             invert_quads,
@@ -1336,6 +1617,7 @@ impl WgpuRendererCore {
             mesh_additive,
             mesh_multiply,
             mesh_subtract,
+            svo,
             opaque_quads,
             shadows,
             path_tiles,
@@ -2092,7 +2374,10 @@ impl WgpuRendererCore {
         let mut missing: Vec<&Arc<MeshTexture>> = Vec::new();
         for mesh in &scene.meshes {
             for draw in &mesh.data.draws {
-                for texture in [draw.texture.as_ref(), draw.texture1.as_ref()].into_iter().flatten() {
+                for texture in [draw.texture.as_ref(), draw.texture1.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
                     if !meshes.textures.contains_key(&texture.id())
                         && !missing.iter().any(|other| other.id() == texture.id())
                     {
@@ -2100,12 +2385,43 @@ impl WgpuRendererCore {
                     }
                 }
             }
+            for draw in &mesh.data.svo_draws {
+                for slot in [
+                    &draw.tex_base,
+                    &draw.tex_multi0,
+                    &draw.tex_normal,
+                    &draw.tex_specular,
+                    &draw.tex_env,
+                    &draw.tex_incand,
+                ] {
+                    if let Some(texture) = slot.texture.as_ref()
+                        && !meshes.textures.contains_key(&texture.id())
+                        && !missing.iter().any(|other| other.id() == texture.id())
+                    {
+                        missing.push(texture);
+                    }
+                }
+            }
+        }
+        let mut evicted_textures = false;
+        meshes.textures.retain(|_, entry| {
+            let keep = entry.owner.strong_count() > 0;
+            if !keep {
+                evicted_textures = true;
+            }
+            keep
+        });
+        if evicted_textures {
+            meshes.svo_tex_packs.retain(|key, _| {
+                key.iter()
+                    .all(|(tex_id, _)| tex_id.is_none_or(|id| meshes.textures.contains_key(&id)))
+            });
         }
         meshes
-            .textures
+            .cached_buffers
             .retain(|_, entry| entry.owner.strong_count() > 0);
         meshes
-            .cached_buffers
+            .svo_meshes
             .retain(|_, entry| entry.owner.strong_count() > 0);
 
         let mut frame = MeshFrame::default();
@@ -2132,26 +2448,41 @@ impl WgpuRendererCore {
         }
 
         let viewport = [size.width.0 as f32, size.height.0 as f32, 0.0, 0.0];
-        let params_stride = (std::mem::size_of::<MeshParams>() as u64)
-            .next_multiple_of(u64::from(device.limits().min_uniform_buffer_offset_alignment));
+        let ubo_align = u64::from(device.limits().min_uniform_buffer_offset_alignment);
+        let params_stride = (std::mem::size_of::<MeshParams>() as u64).next_multiple_of(ubo_align);
+        let svo_params_stride =
+            (std::mem::size_of::<SvoDrawParams>() as u64).next_multiple_of(ubo_align);
         let vertex_stride = std::mem::size_of::<MeshVertex>() as u64;
         let max_buffer_size = device.limits().max_buffer_size;
+        let svo_supported = resources.pipelines.svo.is_some();
+
         let mut params = Vec::new();
+        let mut svo_params = Vec::new();
+        let mut svo_cameras: Vec<SvoCameraGpu> = Vec::new();
+        let mut svo_lights: Vec<SvoLightsGpu> = Vec::new();
+        let mut svo_bones: Vec<SvoBoneGpu> = Vec::new();
         let mut vertex_count: u32 = 0;
         let mut vertex_bases = Vec::with_capacity(scene.meshes.len());
+
+        let address_mode = |w: MeshWrap| match w {
+            MeshWrap::Clamp => wgpu::AddressMode::ClampToEdge,
+            MeshWrap::Repeat => wgpu::AddressMode::Repeat,
+            MeshWrap::Mirror => wgpu::AddressMode::MirrorRepeat,
+        };
+
         for mesh in &scene.meshes {
             let first_call = frame.calls.len();
             let data = &mesh.data;
             let scissor = mesh_scissor(mesh, size);
             let mesh_vertices = u32::try_from(data.vertices.len()).unwrap_or(u32::MAX);
             let mesh_bytes = u64::from(mesh_vertices) * vertex_stride;
-            let can_cache = mesh_vertices >= 2048
-                && Arc::strong_count(data) >= 2
-                && mesh_bytes <= max_buffer_size;
+            let has_tri = !data.draws.is_empty() && mesh_vertices > 0;
+            let has_svo = svo_supported && !data.svo_draws.is_empty();
+            let can_cache =
+                has_tri && data.cacheable && mesh_vertices >= 256 && mesh_bytes <= max_buffer_size;
             let Some(scissor) = scissor.filter(|_| {
-                !data.draws.is_empty()
-                    && mesh_vertices > 0
-                    && (can_cache || vertex_count.checked_add(mesh_vertices).is_some())
+                (has_tri || has_svo)
+                    && (!has_tri || can_cache || vertex_count.checked_add(mesh_vertices).is_some())
             }) else {
                 frame.meshes.push(MeshPlan {
                     scissor: [0; 4],
@@ -2161,7 +2492,10 @@ impl WgpuRendererCore {
                 vertex_bases.push(None);
                 continue;
             };
-            let (base, cached_buffer) = if can_cache {
+            let (base, cached_buffer) = if !has_tri {
+                vertex_bases.push(None);
+                (0u32, None)
+            } else if can_cache {
                 let ptr_key = Arc::as_ptr(data) as usize;
                 meshes.cached_buffers.entry(ptr_key).or_insert_with(|| {
                     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2186,62 +2520,86 @@ impl WgpuRendererCore {
                 vertex_bases.push(Some(base));
                 (base, None)
             };
+
+            let (cam_base, light_base, bone_base) = if has_svo {
+                let cb = svo_cameras.len() as u32;
+                let lb = svo_lights.len() as u32;
+                let bb = svo_bones.len() as u32;
+                svo_cameras.extend_from_slice(&data.svo_cameras);
+                svo_lights.extend_from_slice(&data.svo_lights);
+                svo_bones.extend_from_slice(&data.svo_bones);
+                (cb, lb, bb)
+            } else {
+                (0, 0, 0)
+            };
+
             let bounds = [
                 mesh.bounds.origin.x.0,
                 mesh.bounds.origin.y.0,
                 mesh.bounds.size.width.0,
                 mesh.bounds.size.height.0,
             ];
-            for draw in &data.draws {
+
+            let mut emit_cmd = |cmd: MeshCommand| match cmd {
+                MeshCommand::Tri(draw_idx) => {
+                let Some(draw) = data.draws.get(draw_idx as usize) else {
+                    return;
+                };
                 if draw.count == 0 || draw.first.saturating_add(draw.count) > mesh_vertices {
-                    continue;
+                    return;
                 }
                 let linear = matches!(
                     draw.shade,
-                    MeshShade::TexturedLinear | MeshShade::TexturedDualMultiply | MeshShade::FieldLine
+                    MeshShade::TexturedLinear
+                        | MeshShade::TexturedDualMultiply
+                        | MeshShade::TexturedDualLumaMask
+                        | MeshShade::TexturedDualTintLumaMask
+                        | MeshShade::FieldLine
                 );
-                let mut bind_mesh_tex = |tex_opt: Option<&Arc<MeshTexture>>, wrap: [MeshWrap; 2], max_lod: u32| -> Option<([f32; 4], wgpu::BindGroup)> {
-                    let entry = match tex_opt {
-                        Some(texture) => meshes.textures.get_mut(&texture.id())?,
-                        None => meshes.white.as_mut()?,
-                    };
-                    let tex_info = if tex_opt.is_some() {
-                        let clamped_lod = max_lod.min(entry.levels - 1);
-                        [entry.width as f32, entry.height as f32, clamped_lod as f32, 0.0]
-                    } else {
-                        [1.0, 1.0, 0.0, 0.0]
-                    };
-                    let key = (linear, wrap[0], wrap[1]);
-                    let sampler = meshes.samplers.entry(key).or_insert_with(|| {
-                        let address_mode = |w: MeshWrap| match w {
-                            MeshWrap::Clamp => wgpu::AddressMode::ClampToEdge,
-                            MeshWrap::Repeat => wgpu::AddressMode::Repeat,
-                            MeshWrap::Mirror => wgpu::AddressMode::MirrorRepeat,
+                let mut bind_mesh_tex =
+                    |tex_opt: Option<&Arc<MeshTexture>>,
+                     wrap: [MeshWrap; 2],
+                     max_lod: u32|
+                     -> Option<([f32; 4], MeshTextureBindKey)> {
+                        let tex_id = tex_opt.map(|t| t.id());
+                        let entry = match tex_id {
+                            Some(id) => meshes.textures.get_mut(&id)?,
+                            None => meshes.white.as_mut()?,
                         };
-                        let filter = if linear {
-                            wgpu::FilterMode::Linear
+                        let tex_info = if tex_id.is_some() {
+                            let clamped_lod = max_lod.min(entry.levels - 1);
+                            [
+                                entry.width as f32,
+                                entry.height as f32,
+                                clamped_lod as f32,
+                                0.0,
+                            ]
                         } else {
-                            wgpu::FilterMode::Nearest
+                            [1.0, 1.0, 0.0, 0.0]
                         };
-                        device.create_sampler(&wgpu::SamplerDescriptor {
-                            label: Some("mesh_sampler"),
-                            address_mode_u: address_mode(wrap[0]),
-                            address_mode_v: address_mode(wrap[1]),
-                            address_mode_w: wgpu::AddressMode::ClampToEdge,
-                            mag_filter: filter,
-                            min_filter: filter,
-                            mipmap_filter: if linear {
-                                wgpu::MipmapFilterMode::Linear
+                        let key = (linear, wrap[0], wrap[1]);
+                        let sampler = meshes.samplers.entry(key).or_insert_with(|| {
+                            let filter = if linear {
+                                wgpu::FilterMode::Linear
                             } else {
-                                wgpu::MipmapFilterMode::Nearest
-                            },
-                            ..Default::default()
-                        })
-                    });
-                    let bind_group = entry
-                        .bind_groups
-                        .entry(key)
-                        .or_insert_with(|| {
+                                wgpu::FilterMode::Nearest
+                            };
+                            device.create_sampler(&wgpu::SamplerDescriptor {
+                                label: Some("mesh_sampler"),
+                                address_mode_u: address_mode(wrap[0]),
+                                address_mode_v: address_mode(wrap[1]),
+                                address_mode_w: wgpu::AddressMode::ClampToEdge,
+                                mag_filter: filter,
+                                min_filter: filter,
+                                mipmap_filter: if linear {
+                                    wgpu::MipmapFilterMode::Linear
+                                } else {
+                                    wgpu::MipmapFilterMode::Nearest
+                                },
+                                ..Default::default()
+                            })
+                        });
+                        entry.bind_groups.entry(key).or_insert_with(|| {
                             device.create_bind_group(&wgpu::BindGroupDescriptor {
                                 label: Some("mesh_texture_bind_group"),
                                 layout: &resources.bind_group_layouts.texture,
@@ -2256,15 +2614,18 @@ impl WgpuRendererCore {
                                     },
                                 ],
                             })
-                        })
-                        .clone();
-                    Some((tex_info, bind_group))
+                        });
+                        Some((tex_info, (tex_id, key)))
+                    };
+                let Some((tex, texture)) =
+                    bind_mesh_tex(draw.texture.as_ref(), draw.wrap, draw.max_lod)
+                else {
+                    return;
                 };
-                let Some((tex, texture)) = bind_mesh_tex(draw.texture.as_ref(), draw.wrap, draw.max_lod) else {
-                    continue;
-                };
-                let Some((tex1, texture1)) = bind_mesh_tex(draw.texture1.as_ref(), draw.wrap1, draw.max_lod1) else {
-                    continue;
+                let Some((tex1, texture1)) =
+                    bind_mesh_tex(draw.texture1.as_ref(), draw.wrap1, draw.max_lod1)
+                else {
+                    return;
                 };
                 let shade = match draw.shade {
                     MeshShade::Solid => 0,
@@ -2273,32 +2634,260 @@ impl WgpuRendererCore {
                     MeshShade::FieldLine => 3,
                     MeshShade::HLine => 4,
                     MeshShade::TexturedDualMultiply => 5,
+                    MeshShade::TexturedDualLumaMask => 6,
+                    MeshShade::TexturedDualTintLumaMask => 7,
                 };
                 let depth_test = draw.blend.uses_depth() && !draw.cover;
                 let depth_write = draw.blend.writes_depth() && !draw.cover;
                 let multiply = draw.blend.is_multiply() && !draw.cover;
+                let additive = draw.blend.is_additive() && !draw.cover;
+                let subtract = draw.blend.is_subtract() && !draw.cover;
+                let pipeline_id = if subtract {
+                    0
+                } else if multiply {
+                    1
+                } else if additive {
+                    2
+                } else if depth_write {
+                    3
+                } else {
+                    4
+                };
                 let params_offset = params.len() as u64;
                 params.extend_from_slice(bytemuck::bytes_of(&MeshParams {
                     bounds,
                     viewport,
                     tex,
                     tex1,
-                    mode: [shade, u32::from(draw.cover), u32::from(depth_test), u32::from(multiply)],
+                    mode: [
+                        shade,
+                        u32::from(draw.cover),
+                        u32::from(depth_test),
+                        u32::from(multiply),
+                    ],
                 }));
                 params.resize((params_offset + params_stride) as usize, 0);
                 let start = base + draw.first;
-                frame.calls.push(MeshCall {
-                    additive: draw.blend.is_additive() && !draw.cover,
-                    multiply,
-                    subtract: draw.blend.is_subtract() && !draw.cover,
+                frame.calls.push(MeshCall::Tri {
+                    pipeline_id,
                     depth_test,
-                    depth_write,
                     params_offset: params_offset as u32,
                     texture,
                     texture1,
                     vertices: start..start + draw.count,
                 });
+                }
+                MeshCommand::Svo(draw_idx) => {
+                if !has_svo {
+                    return;
+                }
+                let Some(draw) = data.svo_draws.get(draw_idx as usize) else {
+                    return;
+                };
+                if draw.mesh.vertices.is_empty() || draw.mesh.indices.is_empty() {
+                    return;
+                }
+                if (draw.camera_idx as usize) >= data.svo_cameras.len()
+                    || (draw.lights_idx as usize) >= data.svo_lights.len()
+                {
+                    return;
+                }
+                if draw.bone_count > 0
+                    && (draw.bone_offset as usize)
+                        .saturating_add(draw.bone_count as usize)
+                        > data.svo_bones.len()
+                {
+                    return;
+                }
+                let mesh_id = draw.mesh.id();
+                meshes.svo_meshes.entry(mesh_id).or_insert_with(|| {
+                    let vbytes = unsafe { Self::instance_bytes(&draw.mesh.vertices) };
+                    let ibytes = bytemuck::cast_slice(&draw.mesh.indices);
+                    let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("svo_vertex_buffer"),
+                        size: (vbytes.len() as u64).max(64),
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    let index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("svo_index_buffer"),
+                        size: (ibytes.len() as u64).max(16),
+                        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    queue.write_buffer(&vertex_buffer, 0, vbytes);
+                    queue.write_buffer(&index_buffer, 0, ibytes);
+                    CachedSvoMesh {
+                        owner: Arc::downgrade(&draw.mesh),
+                        vertex_buffer,
+                        index_buffer,
+                        index_count: draw.mesh.indices.len() as u32,
+                    }
+                });
+
+                let slots: [&SvoTexSlot; 6] = [
+                    &draw.tex_base,
+                    &draw.tex_multi0,
+                    &draw.tex_normal,
+                    &draw.tex_specular,
+                    &draw.tex_env,
+                    &draw.tex_incand,
+                ];
+                let mut pack_key: SvoTexPackKey = [(None, (MeshWrap::Repeat, MeshWrap::Repeat, 0)); 6];
+                for (i, slot) in slots.iter().enumerate() {
+                    let (tex_id, max_lod) = match slot.texture.as_ref() {
+                        Some(tex) => {
+                            if let Some(entry) = meshes.textures.get(&tex.id()) {
+                                (
+                                    Some(tex.id()),
+                                    slot.max_lod.min(entry.levels.saturating_sub(1)).min(255) as u8,
+                                )
+                            } else {
+                                (None, 0)
+                            }
+                        }
+                        None => (None, 0),
+                    };
+                    let skey = (slot.wrap[0], slot.wrap[1], max_lod);
+                    meshes.svo_samplers.entry(skey).or_insert_with(|| {
+                        device.create_sampler(&wgpu::SamplerDescriptor {
+                            label: Some("svo_sampler"),
+                            address_mode_u: address_mode(skey.0),
+                            address_mode_v: address_mode(skey.1),
+                            address_mode_w: wgpu::AddressMode::ClampToEdge,
+                            mag_filter: wgpu::FilterMode::Linear,
+                            min_filter: wgpu::FilterMode::Linear,
+                            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                            lod_min_clamp: 0.0,
+                            lod_max_clamp: f32::from(skey.2),
+                            ..Default::default()
+                        })
+                    });
+                    pack_key[i] = (tex_id, skey);
+                }
+
+                if !meshes.svo_tex_packs.contains_key(&pack_key) {
+                    let Some(white) = meshes.white.as_ref() else {
+                        return;
+                    };
+                    let mut entries: SmallVec<[wgpu::BindGroupEntry<'_>; 12]> = SmallVec::new();
+                    for (slot_idx, (tex_id, skey)) in pack_key.iter().enumerate() {
+                        let view = match tex_id {
+                            Some(id) => match meshes.textures.get(id) {
+                                Some(e) => &e.view,
+                                None => &white.view,
+                            },
+                            None => &white.view,
+                        };
+                        let Some(sampler) = meshes.svo_samplers.get(skey) else {
+                            return;
+                        };
+                        entries.push(wgpu::BindGroupEntry {
+                            binding: (slot_idx * 2) as u32,
+                            resource: wgpu::BindingResource::TextureView(view),
+                        });
+                        entries.push(wgpu::BindGroupEntry {
+                            binding: (slot_idx * 2 + 1) as u32,
+                            resource: wgpu::BindingResource::Sampler(sampler),
+                        });
+                    }
+                    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("svo_tex_pack_bind_group"),
+                        layout: &resources.bind_group_layouts.svo_tex_pack,
+                        entries: &entries,
+                    });
+                    meshes.svo_tex_packs.insert(pack_key, bg);
+                }
+
+                let depth_test = draw.blend.uses_depth();
+                let depth_write = draw.blend.writes_depth();
+                let multiply = draw.blend.is_multiply();
+                let additive = draw.blend.is_additive();
+                let subtract = draw.blend.is_subtract();
+                let blend_idx = if subtract {
+                    0u8
+                } else if multiply {
+                    1
+                } else if additive {
+                    2
+                } else if depth_write {
+                    3
+                } else {
+                    4
+                };
+                let cull_idx = match draw.cull {
+                    SvoCullMode::None => 0u8,
+                    SvoCullMode::Back => 1,
+                    SvoCullMode::Front => 2,
+                };
+                let discard_idx =
+                    u8::from(draw.alpha_clip_fog[0] >= 0.0 || draw.alpha_clip_fog[2] > 0.5);
+                let pipeline_id = discard_idx * 15 + cull_idx * 5 + blend_idx;
+                let packed_layer_blend = u32::from(draw.layer_blend_fn)
+                    | (u32::from(draw.layer_blend_src) << 8)
+                    | (u32::from(draw.layer_blend_dst) << 16);
+
+                let params_offset = svo_params.len() as u64;
+                svo_params.extend_from_slice(bytemuck::bytes_of(&SvoDrawParams {
+                    bounds,
+                    viewport,
+                    model: draw.model,
+                    uv0_xform: draw.uv0_xform,
+                    uv1_xform: draw.uv1_xform,
+                    diffuse_color: draw.diffuse_color,
+                    specular_shininess: draw.specular_shininess,
+                    emissive_rim: draw.emissive_rim,
+                    mat_ambient_normal: draw.mat_ambient_normal,
+                    fresnel: draw.fresnel,
+                    alpha_clip_fog: draw.alpha_clip_fog,
+                    post_grade_tint: draw.post_grade_tint,
+                    post_grade_adj: draw.post_grade_adj,
+                    edge_alpha_sb: draw.edge_alpha_sb,
+                    indices: [
+                        cam_base + draw.camera_idx,
+                        light_base + draw.lights_idx,
+                        bone_base + draw.bone_offset,
+                        draw.bone_count,
+                    ],
+                    flags: [
+                        draw.flags,
+                        draw.lighting_model,
+                        packed_layer_blend,
+                        draw.light_mask,
+                    ],
+                    blend_info: [
+                        u32::from(depth_test),
+                        u32::from(additive),
+                        u32::from(multiply),
+                        draw.bloom_lift.to_bits(),
+                    ],
+                }));
+                svo_params.resize((params_offset + svo_params_stride) as usize, 0);
+                frame.calls.push(MeshCall::Svo {
+                    pipeline_id,
+                    depth_test,
+                    params_offset: params_offset as u32,
+                    mesh_id,
+                    tex_pack: pack_key,
+                });
+                }
+            };
+
+            if data.commands.is_empty()
+                || data.commands.len() < data.draws.len() + data.svo_draws.len()
+            {
+                for i in 0..data.draws.len() {
+                    emit_cmd(MeshCommand::Tri(i as u32));
+                }
+                for i in 0..data.svo_draws.len() {
+                    emit_cmd(MeshCommand::Svo(i as u32));
+                }
+            } else {
+                for &cmd in &data.commands {
+                    emit_cmd(cmd);
+                }
             }
+
             frame.meshes.push(MeshPlan {
                 scissor,
                 cached_buffer,
@@ -2311,7 +2900,11 @@ impl WgpuRendererCore {
 
         let vertex_bytes = u64::from(vertex_count) * vertex_stride;
         let params_bytes = params.len() as u64;
-        if vertex_bytes > max_buffer_size || params_bytes > u64::from(u32::MAX) {
+        let svo_params_bytes = svo_params.len() as u64;
+        if vertex_bytes > max_buffer_size
+            || params_bytes > u64::from(u32::MAX)
+            || svo_params_bytes > u64::from(u32::MAX)
+        {
             log::error!(
                 "meshes too large: {vertex_count} vertices, {} draws",
                 frame.calls.len()
@@ -2332,10 +2925,11 @@ impl WgpuRendererCore {
                 mapped_at_creation: false,
             }));
         }
-        if meshes
-            .params_buffer
-            .as_ref()
-            .is_none_or(|(buffer, _)| buffer.size() < params_bytes)
+        if params_bytes > 0
+            && meshes
+                .params_buffer
+                .as_ref()
+                .is_none_or(|(buffer, _)| buffer.size() < params_bytes)
         {
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("mesh_params_buffer"),
@@ -2357,7 +2951,9 @@ impl WgpuRendererCore {
             });
             meshes.params_buffer = Some((buffer, bind_group));
         }
-        if let Some(vertex_buffer) = &meshes.vertex_buffer {
+        if vertex_bytes > 0
+            && let Some(vertex_buffer) = &meshes.vertex_buffer
+        {
             for (mesh, base) in scene.meshes.iter().zip(vertex_bases) {
                 if let Some(base) = base {
                     // SAFETY: `MeshVertex` is `repr(C)` and made of `f32`s only, so it has no
@@ -2367,14 +2963,139 @@ impl WgpuRendererCore {
                 }
             }
         }
-        if let Some((params_buffer, _)) = &meshes.params_buffer {
+        if params_bytes > 0
+            && let Some((params_buffer, _)) = &meshes.params_buffer
+        {
             queue.write_buffer(params_buffer, 0, &params);
+        }
+
+        if svo_params_bytes > 0
+            && let Some(svo_frame_layout) = &resources.bind_group_layouts.svo_frame
+        {
+            if svo_cameras.is_empty() {
+                svo_cameras.push(SvoCameraGpu::default());
+            }
+            if svo_lights.is_empty() {
+                svo_lights.push(SvoLightsGpu::default());
+            }
+            if svo_bones.is_empty() {
+                svo_bones.push(SvoBoneGpu::default());
+            }
+            let cam_bytes = std::mem::size_of_val(svo_cameras.as_slice()) as u64;
+            let light_bytes = std::mem::size_of_val(svo_lights.as_slice()) as u64;
+            let bone_bytes = std::mem::size_of_val(svo_bones.as_slice()) as u64;
+            let mut rebuild_frame_bg = meshes.svo_frame_bind_group.is_none();
+
+            if meshes
+                .svo_cameras_buffer
+                .as_ref()
+                .is_none_or(|b| b.size() < cam_bytes)
+            {
+                meshes.svo_cameras_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("svo_cameras_buffer"),
+                    size: cam_bytes.next_power_of_two().max(4 * 1024),
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                rebuild_frame_bg = true;
+            }
+            if meshes
+                .svo_lights_buffer
+                .as_ref()
+                .is_none_or(|b| b.size() < light_bytes)
+            {
+                meshes.svo_lights_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("svo_lights_buffer"),
+                    size: light_bytes.next_power_of_two().max(4 * 1024),
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                rebuild_frame_bg = true;
+            }
+            if meshes
+                .svo_bones_buffer
+                .as_ref()
+                .is_none_or(|b| b.size() < bone_bytes)
+            {
+                meshes.svo_bones_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("svo_bones_buffer"),
+                    size: bone_bytes.next_power_of_two().max(16 * 1024),
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                rebuild_frame_bg = true;
+            }
+            if rebuild_frame_bg
+                && let (Some(cb), Some(lb), Some(bb)) = (
+                    &meshes.svo_cameras_buffer,
+                    &meshes.svo_lights_buffer,
+                    &meshes.svo_bones_buffer,
+                )
+            {
+                meshes.svo_frame_bind_group =
+                    Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("svo_frame_bind_group"),
+                        layout: svo_frame_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: cb.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: lb.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: bb.as_entire_binding(),
+                            },
+                        ],
+                    }));
+            }
+            if let Some(cb) = &meshes.svo_cameras_buffer {
+                queue.write_buffer(cb, 0, unsafe { Self::instance_bytes(&svo_cameras) });
+            }
+            if let Some(lb) = &meshes.svo_lights_buffer {
+                queue.write_buffer(lb, 0, unsafe { Self::instance_bytes(&svo_lights) });
+            }
+            if let Some(bb) = &meshes.svo_bones_buffer {
+                queue.write_buffer(bb, 0, unsafe { Self::instance_bytes(&svo_bones) });
+            }
+
+            if meshes
+                .svo_params_buffer
+                .as_ref()
+                .is_none_or(|(buffer, _)| buffer.size() < svo_params_bytes)
+            {
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("svo_params_buffer"),
+                    size: capacity(svo_params_bytes),
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("svo_params_bind_group"),
+                    layout: &resources.bind_group_layouts.svo_params,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &buffer,
+                            offset: 0,
+                            size: NonZeroU64::new(std::mem::size_of::<SvoDrawParams>() as u64),
+                        }),
+                    }],
+                });
+                meshes.svo_params_buffer = Some((buffer, bind_group));
+            }
+            if let Some((svo_params_buffer, _)) = &meshes.svo_params_buffer {
+                queue.write_buffer(svo_params_buffer, 0, &svo_params);
+            }
         }
         frame
     }
 
     /// Draws the scene meshes in `range`, each clipped to its scissor rectangle, then restores
-    /// the full-target scissor for the batches that follow.
+    /// the full-target scissor and `@group(0)` globals bind group for the batches that follow.
     fn draw_meshes(
         &self,
         frame: &MeshFrame,
@@ -2385,62 +3106,192 @@ impl WgpuRendererCore {
         pass: &mut wgpu::RenderPass<'_>,
     ) {
         let resources = self.resources();
-        let (Some((_, params_bind_group)), Some(plans)) = (
-            &resources.meshes.params_buffer,
-            frame.meshes.get(range),
-        ) else {
+        let Some(plans) = frame.meshes.get(range) else {
             return;
         };
+        let tri_params_bg = resources.meshes.params_buffer.as_ref().map(|(_, bg)| bg);
         let dynamic_vb = resources.meshes.vertex_buffer.as_ref();
+        let svo_pipelines = resources.pipelines.svo.as_ref();
+        let svo_frame_bg = resources.meshes.svo_frame_bind_group.as_ref();
+        let svo_params_bg = resources
+            .meshes
+            .svo_params_buffer
+            .as_ref()
+            .map(|(_, bg)| bg);
+
         let vw = size.width.0 as f32;
         let vh = size.height.0 as f32;
         let mut scissored = false;
         let mut depth_viewport = false;
-        let mut bound_buf: Option<Option<usize>> = None;
+        let mut group0_is_svo = false;
+
+        #[derive(PartialEq, Eq)]
+        enum BoundVb {
+            None,
+            TriDynamic,
+            TriCached(usize),
+            Svo(u64),
+        }
+        #[derive(PartialEq, Eq)]
+        enum BoundPipeline {
+            None,
+            Tri(u8),
+            Svo(u8),
+        }
+
+        let mut bound_vb = BoundVb::None;
+        let mut bound_pipeline = BoundPipeline::None;
+        let mut bound_tex0: Option<MeshTextureBindKey> = None;
+        let mut bound_tex1: Option<MeshTextureBindKey> = None;
+        let mut bound_svo_tex: Option<SvoTexPackKey> = None;
+
+        let lookup_tex = |(tex_id, sampler_key): MeshTextureBindKey| -> Option<&wgpu::BindGroup> {
+            let entry = match tex_id {
+                Some(id) => resources.meshes.textures.get(&id)?,
+                None => resources.meshes.white.as_ref()?,
+            };
+            entry.bind_groups.get(&sampler_key)
+        };
+
         for plan in plans {
             if plan.calls.is_empty() {
                 continue;
-            }
-            if bound_buf != Some(plan.cached_buffer) {
-                let vb = match plan.cached_buffer {
-                    Some(key) => resources.meshes.cached_buffers.get(&key).map(|c| &c.buffer),
-                    None => dynamic_vb,
-                };
-                let Some(vb) = vb else {
-                    continue;
-                };
-                pass.set_vertex_buffer(0, vb.slice(..));
-                bound_buf = Some(plan.cached_buffer);
             }
             let [x, y, width, height] = plan.scissor;
             pass.set_scissor_rect(x, y, width, height);
             scissored = true;
             for call in &frame.calls[plan.calls.clone()] {
-                if call.depth_test != depth_viewport {
-                    depth_viewport = call.depth_test;
-                    if depth_viewport {
-                        pass.set_viewport(0.0, 0.0, vw, vh, prev_depth, batch_depth);
-                    } else {
-                        pass.set_viewport(0.0, 0.0, vw, vh, batch_depth, batch_depth);
+                match call {
+                    MeshCall::Tri {
+                        pipeline_id,
+                        depth_test,
+                        params_offset,
+                        texture,
+                        texture1,
+                        vertices,
+                    } => {
+                        let Some(params_bind_group) = tri_params_bg else {
+                            continue;
+                        };
+                        let desired_vb = match plan.cached_buffer {
+                            Some(key) => BoundVb::TriCached(key),
+                            None => BoundVb::TriDynamic,
+                        };
+                        if bound_vb != desired_vb {
+                            let vb = match plan.cached_buffer {
+                                Some(key) => {
+                                    resources.meshes.cached_buffers.get(&key).map(|c| &c.buffer)
+                                }
+                                None => dynamic_vb,
+                            };
+                            let Some(vb) = vb else {
+                                continue;
+                            };
+                            pass.set_vertex_buffer(0, vb.slice(..));
+                            bound_vb = desired_vb;
+                        }
+                        if *depth_test != depth_viewport {
+                            depth_viewport = *depth_test;
+                            if depth_viewport {
+                                pass.set_viewport(0.0, 0.0, vw, vh, prev_depth, batch_depth);
+                            } else {
+                                pass.set_viewport(0.0, 0.0, vw, vh, batch_depth, batch_depth);
+                            }
+                        }
+                        if group0_is_svo {
+                            pass.set_bind_group(0, &resources.globals_bind_group, &[]);
+                            group0_is_svo = false;
+                        }
+                        if bound_pipeline != BoundPipeline::Tri(*pipeline_id) {
+                            let pipeline = match pipeline_id {
+                                0 => &resources.pipelines.mesh_subtract,
+                                1 => &resources.pipelines.mesh_multiply,
+                                2 => &resources.pipelines.mesh_additive,
+                                3 => &resources.pipelines.mesh_alpha_depth_write,
+                                _ => &resources.pipelines.mesh_alpha,
+                            };
+                            pass.set_pipeline(pipeline);
+                            bound_pipeline = BoundPipeline::Tri(*pipeline_id);
+                        }
+                        pass.set_bind_group(1, params_bind_group, &[*params_offset]);
+                        if bound_tex0 != Some(*texture) {
+                            let Some(bg) = lookup_tex(*texture) else {
+                                continue;
+                            };
+                            pass.set_bind_group(2, bg, &[]);
+                            bound_tex0 = Some(*texture);
+                            bound_svo_tex = None;
+                        }
+                        if bound_tex1 != Some(*texture1) {
+                            let Some(bg) = lookup_tex(*texture1) else {
+                                continue;
+                            };
+                            pass.set_bind_group(3, bg, &[]);
+                            bound_tex1 = Some(*texture1);
+                        }
+                        pass.draw(vertices.clone(), 0..1);
+                    }
+                    MeshCall::Svo {
+                        pipeline_id,
+                        depth_test,
+                        params_offset,
+                        mesh_id,
+                        tex_pack,
+                    } => {
+                        let (
+                            Some(pipelines),
+                            Some(frame_bg),
+                            Some(params_bg),
+                            Some(cached_mesh),
+                            Some(tex_bg),
+                        ) = (
+                            svo_pipelines,
+                            svo_frame_bg,
+                            svo_params_bg,
+                            resources.meshes.svo_meshes.get(mesh_id),
+                            resources.meshes.svo_tex_packs.get(tex_pack),
+                        )
+                        else {
+                            continue;
+                        };
+                        if *depth_test != depth_viewport {
+                            depth_viewport = *depth_test;
+                            if depth_viewport {
+                                pass.set_viewport(0.0, 0.0, vw, vh, prev_depth, batch_depth);
+                            } else {
+                                pass.set_viewport(0.0, 0.0, vw, vh, batch_depth, batch_depth);
+                            }
+                        }
+                        if !group0_is_svo {
+                            pass.set_bind_group(0, frame_bg, &[]);
+                            group0_is_svo = true;
+                        }
+                        if bound_vb != BoundVb::Svo(*mesh_id) {
+                            pass.set_vertex_buffer(0, cached_mesh.vertex_buffer.slice(..));
+                            pass.set_index_buffer(
+                                cached_mesh.index_buffer.slice(..),
+                                wgpu::IndexFormat::Uint32,
+                            );
+                            bound_vb = BoundVb::Svo(*mesh_id);
+                        }
+                        if bound_pipeline != BoundPipeline::Svo(*pipeline_id) {
+                            pass.set_pipeline(&pipelines[*pipeline_id as usize]);
+                            bound_pipeline = BoundPipeline::Svo(*pipeline_id);
+                        }
+                        pass.set_bind_group(1, params_bg, &[*params_offset]);
+                        if bound_svo_tex != Some(*tex_pack) {
+                            pass.set_bind_group(2, tex_bg, &[]);
+                            bound_svo_tex = Some(*tex_pack);
+                            bound_tex0 = None;
+                            bound_tex1 = None;
+                        }
+                        pass.draw_indexed(0..cached_mesh.index_count, 0, 0..1);
                     }
                 }
-                let pipeline = if call.subtract {
-                    &resources.pipelines.mesh_subtract
-                } else if call.multiply {
-                    &resources.pipelines.mesh_multiply
-                } else if call.additive {
-                    &resources.pipelines.mesh_additive
-                } else if call.depth_write {
-                    &resources.pipelines.mesh_alpha_depth_write
-                } else {
-                    &resources.pipelines.mesh_alpha
-                };
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(1, params_bind_group, &[call.params_offset]);
-                pass.set_bind_group(2, &call.texture, &[]);
-                pass.set_bind_group(3, &call.texture1, &[]);
-                pass.draw(call.vertices.clone(), 0..1);
             }
+        }
+        if group0_is_svo {
+            pass.set_bind_group(0, &resources.globals_bind_group, &[]);
         }
         if depth_viewport {
             pass.set_viewport(0.0, 0.0, vw, vh, batch_depth, batch_depth);

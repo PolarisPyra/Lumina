@@ -18,10 +18,12 @@ use std::io::Read;
 
 use flate2::read::GzDecoder;
 
-pub use afnc::{AfncScene, NoteFieldStyle};
+pub use afnc::{AfncScene, NoteFieldStyle, StageEffectUseList, StageStaticSplit};
 pub use player::{
-    paint_air_float_scene, paint_notefield_scene, paint_stage_scene, paint_svo_model_at, paint_vfx_instance,
-    paint_vfx_instance_filtered, paint_vfx_instance_on_lane, paint_vfx_instance_seeded, paint_vfx_instance_tagged,
+    IR_HEIGHT_TABLE, ir_sensor_bar_flags, paint_air_float_scene, paint_counter_scene,
+    paint_notefield_scene, paint_stage_scene, paint_stage_scene_dynamic, paint_stage_scene_static,
+    paint_svo_model_at, paint_vfx_instance, paint_vfx_instance_filtered,
+    paint_vfx_instance_on_lane, paint_vfx_instance_seeded, paint_vfx_instance_tagged,
 };
 
 /// Decompresses gzip-compressed bytes bundled in `assets/scene_pack/`.

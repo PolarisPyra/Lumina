@@ -55,12 +55,31 @@ pub enum TextSlotAlign {
     Right,
 }
 
-/// Vertical text alignment emitted for a [`SurfRideTextSlot`] (from SurfRide `pivot_type / 3`).
+/// Vertical text alignment emitted for a [`SurfRideTextSlot`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextSlotVAlign {
     Top,
     Middle,
     Bottom,
+}
+
+/// Decodes H/V alignment from SurfRide `TEXT` tag 120 (`flags`), verified in `chusanApp.exe`
+/// (`SrTextCast`: `0xad7080..0xad7344`):
+/// - bits `0x0c`: `0` Left, `4` Center, `8` Right
+/// - bits `0x30`: `0` Top, `0x10` Middle, `0x20` Bottom
+#[inline]
+const fn decode_text_flags(flags: u32) -> (TextSlotAlign, TextSlotVAlign) {
+    let align = match flags & 0x0c {
+        4 => TextSlotAlign::Center,
+        8 => TextSlotAlign::Right,
+        _ => TextSlotAlign::Left,
+    };
+    let valign = match flags & 0x30 {
+        0x10 => TextSlotVAlign::Middle,
+        0x20 => TextSlotVAlign::Bottom,
+        _ => TextSlotVAlign::Top,
+    };
+    (align, valign)
 }
 
 /// One resolved screen-space text slot produced by a SurfRide `TEXT` or text-placeholder `CIMG`.
@@ -73,7 +92,14 @@ pub struct SurfRideTextSlot {
     pub color: [f32; 4],
     pub align: TextSlotAlign,
     pub valign: TextSlotVAlign,
+    /// Nominal point size from `SrdProject::fonts[TEXT.font_index]` (e.g. `14.0`, `18.0`, `24.0`, `32.0`, `60.0`).
+    pub font_point_size: Option<f32>,
+    /// `TEXT.scale.x` multiplier from the SurfRide `TEXT` chunk.
+    pub font_scale_x: f32,
+    /// `TEXT.scale.y` multiplier from the SurfRide `TEXT` chunk.
     pub font_scale: f32,
+    /// World cast scale mapped to framebuffer pixels (`[rw / local_w, rh / local_h]`).
+    pub cast_scale: [f32; 2],
     pub font_param: Option<SrdFontParam>,
     /// `true` when already rendered directly into the framebuffer using authentic SEGA `.rfz` fonts.
     pub rendered_by_rfo: bool,
@@ -93,6 +119,9 @@ pub struct SurfRideOverrides<'a> {
     pub texts: HashMap<String, String>,
     pub ref_anims: HashMap<String, (String, f32)>,
     pub ref_overlay_anims: HashMap<String, (String, f32)>,
+    /// Additional stacked animations applied in order on a `CRFD` reference cast
+    /// (matching `chusanApp.exe:0xbb9910` concurrent animation slots).
+    pub ref_extra_anims: HashMap<String, Vec<(String, f32)>>,
     pub pos_offset: HashMap<String, [f32; 2]>,
     /// Optional per-reference-cast scoped overrides (keyed by parent `CRFD` cast name).
     pub scoped_visible: HashMap<(String, String), bool>,
@@ -130,6 +159,26 @@ pub trait SurfRideTextureResolver {
     ) -> Option<GpuTexture> {
         self.resolve_masked_crop(tex0, crop0, tex1, crop1, additive)
     }
+
+    /// Returns whether `crop` within `tex_name` contains any pixel with `alpha < 250`,
+    /// used by the GPU dual-textured masked quad shader to pick alpha vs luminance masking.
+    fn resolve_crop_has_alpha(&self, _tex_name: &str, _crop: [f32; 4]) -> Option<bool> {
+        None
+    }
+}
+
+#[inline]
+fn get_scoped<'m, V>(map: &'m HashMap<(String, String), V>, scope: &str, name: &str) -> Option<&'m V> {
+    if map.is_empty() {
+        return None;
+    }
+    if let Some(v) = map.iter().find_map(|((s, n), v)| (s == scope && n == name).then_some(v)) {
+        return Some(v);
+    }
+    if let Some((_, tail)) = scope.rsplit_once('/') {
+        return map.iter().find_map(|((s, n), v)| (s == tail && n == name).then_some(v));
+    }
+    None
 }
 
 /// Key identifying a pre-baked dual-crop (`crop0` + `crop1`) composite texture.
@@ -368,12 +417,46 @@ impl Mat4 {
             self.0[3][0] * v[0] + self.0[3][1] * v[1] + self.0[3][2] * v[2] + self.0[3][3] * v[3],
         ]
     }
+
+    /// Computes the inverse of an affine 4x4 matrix (assuming bottom row `[0, 0, 0, 1]`).
+    fn inverse_affine(self) -> Option<Self> {
+        let m = self.0;
+        let c00 = m[1][1] * m[2][2] - m[1][2] * m[2][1];
+        let c01 = m[1][2] * m[2][0] - m[1][0] * m[2][2];
+        let c02 = m[1][0] * m[2][1] - m[1][1] * m[2][0];
+        let det = m[0][0] * c00 + m[0][1] * c01 + m[0][2] * c02;
+        if det.abs() < 1e-8 {
+            return None;
+        }
+        let inv_det = 1.0 / det;
+        let i00 = c00 * inv_det;
+        let i01 = (m[0][2] * m[2][1] - m[0][1] * m[2][2]) * inv_det;
+        let i02 = (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * inv_det;
+        let i10 = c01 * inv_det;
+        let i11 = (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * inv_det;
+        let i12 = (m[0][2] * m[1][0] - m[0][0] * m[1][2]) * inv_det;
+        let i20 = c02 * inv_det;
+        let i21 = (m[0][1] * m[2][0] - m[0][0] * m[2][1]) * inv_det;
+        let i22 = (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * inv_det;
+        let tx = -(i00 * m[0][3] + i01 * m[1][3] + i02 * m[2][3]);
+        let ty = -(i10 * m[0][3] + i11 * m[1][3] + i12 * m[2][3]);
+        let tz = -(i20 * m[0][3] + i21 * m[1][3] + i22 * m[2][3]);
+        Some(Self([
+            [i00, i01, i02, tx],
+            [i10, i11, i12, ty],
+            [i20, i21, i22, tz],
+            [0.0, 0.0, 0.0, 1.0],
+        ]))
+    }
 }
 
 /// Active 3D projection context for a `LAYR` with `is_3d() == true`.
 #[derive(Debug, Clone, Copy)]
 struct Camera3D {
     view_proj: Mat4,
+    /// Inverse of the camera view's 3x3 rotation (`scene + 0x88` in `chusanApp.exe`), used for
+    /// 3D billboard casts (`NODE` flag `0x10000`).
+    inv_view_rot: Mat4,
     viewport: [f32; 4],
     /// Additional 2D screen offset/scale when a 3D layer is embedded inside a 2D `CRFD` parent.
     offset_px: [f32; 2],
@@ -423,8 +506,15 @@ impl Camera3D {
             [-fwd[0], -fwd[1], -fwd[2], dot(fwd, cam.eye)],
             [0.0, 0.0, 0.0, 1.0],
         ]);
+        let inv_view_rot = Mat4([
+            [right[0], cam_up[0], -fwd[0], 0.0],
+            [right[1], cam_up[1], -fwd[1], 0.0],
+            [right[2], cam_up[2], -fwd[2], 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ]);
         Self {
             view_proj: proj.mul(view),
+            inv_view_rot,
             viewport,
             offset_px: [0.0, 0.0],
             scale_2d: [1.0, 1.0],
@@ -451,7 +541,7 @@ impl Camera3D {
 /// Active transform state for either a 2D or 3D SurfRide cast hierarchy.
 #[derive(Debug, Clone, Copy)]
 enum WorldTransform {
-    D2(Mat2D),
+    D2 { mat: Mat2D, root_scale: [f32; 2] },
     D3 { mat: Mat4, cam: Camera3D },
 }
 
@@ -461,8 +551,8 @@ impl WorldTransform {
     /// In 3D (`+Y` up), `ly` is negated (`-ly`) so top-of-cast (`ly = -pivot_y`) maps to `+pivot_y`.
     fn project_local(&self, lx: f32, ly: f32) -> Option<[f32; 3]> {
         match *self {
-            Self::D2(m) => {
-                let p = m.transform_pt(lx, ly);
+            Self::D2 { mat, .. } => {
+                let p = mat.transform_pt(lx, ly);
                 Some([p[0], p[1], 1.0])
             }
             Self::D3 { mat, cam } => {
@@ -509,6 +599,7 @@ impl MaskRegion {
 struct ClipPolyVert {
     pos: [f32; 2],
     uv: [f32; 2],
+    uv1: [f32; 2],
     color: [f32; 4],
 }
 
@@ -560,6 +651,7 @@ fn lerp_clip_vert(a: ClipPolyVert, b: ClipPolyVert, t: f32) -> ClipPolyVert {
     ClipPolyVert {
         pos: [a.pos[0] * s + b.pos[0] * t, a.pos[1] * s + b.pos[1] * t],
         uv: [a.uv[0] * s + b.uv[0] * t, a.uv[1] * s + b.uv[1] * t],
+        uv1: [a.uv1[0] * s + b.uv1[0] * t, a.uv1[1] * s + b.uv1[1] * t],
         color: std::array::from_fn(|i| a.color[i] * s + b.color[i] * t),
     }
 }
@@ -594,6 +686,7 @@ fn emit_textured_quad(
         let subj: [ClipPolyVert; 4] = std::array::from_fn(|i| ClipPolyVert {
             pos: [pts3[i][0], pts3[i][1]],
             uv: uvs[i],
+            uv1: [0.0, 0.0],
             color: colors[i],
         });
         for mq in &mask.quads {
@@ -615,6 +708,78 @@ fn emit_textured_quad(
     }
 }
 
+/// Emits a GPU dual-textured (`crop0` + `crop1`) masked quad directly without CPU texture baking.
+#[expect(clippy::too_many_arguments, reason = "dual-textured quad submission")]
+fn emit_dual_textured_quad(
+    fb: &mut Framebuffer,
+    pts3: [[f32; 3]; 4],
+    is_3d: bool,
+    tex0: &GpuTexture,
+    c0: [f32; 4],
+    tex1: &GpuTexture,
+    c1: [f32; 4],
+    fill_x: f32,
+    colors: [[f32; 4]; 4],
+    blend: BlendMode,
+    shade: gpui::MeshShade,
+    flip_x: bool,
+    flip_y: bool,
+    mask: &MaskRegion,
+) {
+    let crop_uvs = |tex: &GpuTexture, rect: [f32; 4]| -> Option<[[f32; 2]; 4]> {
+        let tw = tex.width.max(1) as f32;
+        let th = tex.height.max(1) as f32;
+        let sx = rect[0].clamp(0.0, tw);
+        let sy = rect[1].clamp(0.0, th);
+        let sw = (rect[2] - rect[0]).max(0.0) * fill_x;
+        let sh = (rect[3] - rect[1]).max(0.0);
+        if sw <= 0.0 || sh <= 0.0 {
+            return None;
+        }
+        // Inset by 0.5 texels inside the crop bounds so bilinear sampling never bleeds across
+        // neighboring atlas tiles (matches `sample_crop_bilinear` clamping).
+        let (x_lo, x_hi) = if sw > 1.0 {
+            ((sx + 0.5) / tw, (sx + sw - 0.5) / tw)
+        } else {
+            let c = (sx + sw * 0.5) / tw;
+            (c, c)
+        };
+        let (y_lo, y_hi) = if sh > 1.0 {
+            ((sy + 0.5) / th, (sy + sh - 0.5) / th)
+        } else {
+            let c = (sy + sh * 0.5) / th;
+            (c, c)
+        };
+        let (u0, u1) = if flip_x { (x_hi, x_lo) } else { (x_lo, x_hi) };
+        let (v0, v1) = if flip_y { (y_hi, y_lo) } else { (y_lo, y_hi) };
+        Some([[u0, v0], [u1, v0], [u1, v1], [u0, v1]])
+    };
+    let (Some(uv0), Some(uv1)) = (crop_uvs(tex0, c0), crop_uvs(tex1, c1)) else {
+        return;
+    };
+    if mask.active {
+        if mask.quads.is_empty() {
+            return;
+        }
+        let subj: [ClipPolyVert; 4] = std::array::from_fn(|i| ClipPolyVert {
+            pos: [pts3[i][0], pts3[i][1]],
+            uv: uv0[i],
+            uv1: uv1[i],
+            color: colors[i],
+        });
+        for mq in &mask.quads {
+            let clipped = clip_poly_against_quad(&subj, mq);
+            if clipped.len() >= 3 {
+                let verts: Vec<crate::raster::DualMaskedVertex> =
+                    clipped.into_iter().map(|v| (v.pos, v.uv, v.uv1, v.color)).collect();
+                fb.blit_2d_poly_dual_masked(&verts, tex0, tex1, blend, shade);
+            }
+        }
+        return;
+    }
+    fb.blit_2d_quad_dual_masked(pts3, is_3d, tex0, uv0, tex1, uv1, colors, blend, shade);
+}
+
 /// Emits a solid quad onto `fb`, respecting optional stencil masks.
 fn emit_solid_quad(
     fb: &mut Framebuffer,
@@ -630,6 +795,7 @@ fn emit_solid_quad(
         let subj: [ClipPolyVert; 4] = std::array::from_fn(|i| ClipPolyVert {
             pos: [pts3[i][0], pts3[i][1]],
             uv: [0.0, 0.0],
+            uv1: [0.0, 0.0],
             color: colors[i],
         });
         for mq in &mask.quads {
@@ -910,14 +1076,15 @@ fn collect_mask_layer_quads(
     if !has_geom {
         return MaskRegion::default();
     }
-    let evals = build_evals(layer, anim, frame, None, scope, overrides);
+    let anims: Vec<(&SrdAnimation, f32)> = anim.into_iter().map(|a| (a, frame)).collect();
+    let evals = build_evals(layer, &anims, scope, overrides);
     let mut region = MaskRegion { active: true, quads: Vec::new() };
     let mut cur = 0i32;
     let mut guard = 0usize;
     while cur >= 0 && (cur as usize) < layer.casts.len() && guard < layer.casts.len() {
         guard += 1;
         let idx = cur as usize;
-        walk_mask_cast(layer, &evals, idx, root_xform, true, &mut region);
+        walk_mask_cast(layer, &evals, idx, root_xform, true, None, &mut region);
         cur = layer.casts[idx].next_sibling;
     }
     region
@@ -929,6 +1096,7 @@ fn walk_mask_cast(
     idx: usize,
     parent_xform: WorldTransform,
     parent_visible: bool,
+    parent_slice: Option<(&SrdSliceData, &EvalCast)>,
     out: &mut MaskRegion,
 ) {
     let cast = &layer.casts[idx];
@@ -938,7 +1106,10 @@ fn walk_mask_cast(
     } else {
         ev.visible
     };
-    let world_xform = compose_world_transform(parent_xform, ev);
+    let slice_off = parent_slice
+        .and_then(|(sl, pev)| slice_cell_center(sl, pev, cast.attach_slice_idx, parent_xform.is_3d()))
+        .unwrap_or([0.0, 0.0]);
+    let world_xform = compose_world_transform(parent_xform, cast, ev, slice_off);
 
     if world_visible {
         let dims = match &cast.data {
@@ -982,12 +1153,16 @@ fn walk_mask_cast(
         }
     }
 
+    let next_slice = match &cast.data {
+        SrdCastData::Slice(sl) => Some((sl, ev)),
+        _ => None,
+    };
     let mut child = cast.first_child;
     let mut guard = 0usize;
     while child >= 0 && (child as usize) < layer.casts.len() && guard < layer.casts.len() {
         guard += 1;
         let cidx = child as usize;
-        walk_mask_cast(layer, evals, cidx, world_xform, world_visible, out);
+        walk_mask_cast(layer, evals, cidx, world_xform, world_visible, next_slice, out);
         child = layer.casts[cidx].next_sibling;
     }
 }
@@ -1006,26 +1181,82 @@ fn root_transform_for_layer(
     } else {
         let scale_x = viewport[2] / scene_size[0].max(1.0);
         let scale_y = viewport[3] / scene_size[1].max(1.0);
-        WorldTransform::D2(Mat2D {
-            a: scale_x,
-            b: 0.0,
-            c: 0.0,
-            d: scale_y,
-            tx: viewport[0],
-            ty: viewport[1],
-        })
+        WorldTransform::D2 {
+            mat: Mat2D {
+                a: scale_x,
+                b: 0.0,
+                c: 0.0,
+                d: scale_y,
+                tx: viewport[0],
+                ty: viewport[1],
+            },
+            root_scale: [scale_x, scale_y],
+        }
     }
 }
 
-fn compose_world_transform(parent: WorldTransform, ev: &EvalCast) -> WorldTransform {
+fn compose_world_transform(
+    parent: WorldTransform,
+    cast: &SrdCast,
+    ev: &EvalCast,
+    slice_offset: [f32; 2],
+) -> WorldTransform {
+    let pos = [ev.pos[0] + slice_offset[0], ev.pos[1] + slice_offset[1], ev.pos[2]];
+    let rot_mode = cast.rot_inherit_mode();
     match parent {
-        WorldTransform::D2(pm) => {
-            let local = Mat2D::from_trs(ev.pos[0], ev.pos[1], -ev.rot[2], ev.scale[0], ev.scale[1]);
-            WorldTransform::D2(pm.mul(local))
+        WorldTransform::D2 { mat: pm, root_scale } => {
+            let local = Mat2D::from_trs(pos[0], pos[1], -ev.rot[2], ev.scale[0], ev.scale[1]);
+            let mut world = pm.mul(local);
+            if rot_mode != 0 {
+                // `chusanApp.exe` `SrLayer::CombineMatrix:0xacf4cc..0xacf5d8`:
+                // Cancel parent rotation/scale while preserving child's world translation `(tx, ty)`.
+                // In virtual space `inv(P_scene) * (P_scene * L) = L`; re-apply viewport `root_scale`
+                // and optionally parent column scale lengths when bit 24 (`0x1000000`) is set.
+                let (saved_tx, saved_ty) = (world.tx, world.ty);
+                let (mut sx, mut sy) = (root_scale[0], root_scale[1]);
+                if cast.preserve_parent_scale() {
+                    let rx = root_scale[0].max(1e-6);
+                    let ry = root_scale[1].max(1e-6);
+                    let psx = (pm.a / rx).hypot(pm.b / ry);
+                    let psy = (pm.c / rx).hypot(pm.d / ry);
+                    sx *= psx;
+                    sy *= psy;
+                }
+                world = Mat2D {
+                    a: sx * local.a,
+                    b: sy * local.b,
+                    c: sx * local.c,
+                    d: sy * local.d,
+                    tx: saved_tx,
+                    ty: saved_ty,
+                };
+            }
+            WorldTransform::D2 { mat: world, root_scale }
         }
-        WorldTransform::D3 { mat, cam } => {
-            let local = Mat4::from_trs(ev.pos, ev.rot, ev.scale);
-            WorldTransform::D3 { mat: mat.mul(local), cam }
+        WorldTransform::D3 { mat: pm, cam } => {
+            let local = Mat4::from_trs(pos, ev.rot, ev.scale);
+            let mut world = pm.mul(local);
+            if rot_mode != 0 {
+                // `chusanApp.exe` `SrLayer::CombineMatrix:0xacf5da..0xacf664`:
+                let (tx, ty, tz) = (world.0[0][3], world.0[1][3], world.0[2][3]);
+                match rot_mode {
+                    2 => {
+                        if let Some(inv_p) = pm.inverse_affine() {
+                            world = world.mul(inv_p);
+                        }
+                    }
+                    3..=5 => {}
+                    _ => {
+                        // Mode 1 (and default 6/7): camera-facing 3D billboard (`0x90701`).
+                        // `inv(P) * (P * L) = L`, then `inv_view_rot * L`.
+                        world = cam.inv_view_rot.mul(local);
+                    }
+                }
+                world.0[0][3] = tx;
+                world.0[1][3] = ty;
+                world.0[2][3] = tz;
+            }
+            WorldTransform::D3 { mat: world, cam }
         }
     }
 }
@@ -1076,26 +1307,53 @@ pub fn render_layer_with_overlay(
     overrides: &SurfRideOverrides<'_>,
     text_slots: &mut Vec<SurfRideTextSlot>,
 ) {
-    let (anim, eff_frame) = resolve_chained_anim(layer, anim_name, frame);
-    let overlay = overlay_anim.and_then(|(oname, oframe)| {
-        let (oa, of) = resolve_chained_anim(layer, Some(oname), oframe);
-        oa.map(|a| (a, of))
-    });
+    let mut stack: Vec<(&str, f32)> = Vec::with_capacity(2);
+    if let Some(an) = anim_name {
+        stack.push((an, frame));
+    }
+    if let Some((oname, oframe)) = overlay_anim {
+        stack.push((oname, oframe));
+    }
+    render_layer_stacked(fb, project, scene_size, layer, &stack, viewport, resolver, overrides, text_slots);
+}
+
+/// Renders one SurfRide layer evaluating an ordered stack of concurrent animations
+/// (`chusanApp.exe:0xbb9910`), where later animations override tracks touched by earlier ones.
+#[expect(clippy::too_many_arguments, reason = "SurfRide render context with stacked animations")]
+pub fn render_layer_stacked(
+    fb: &mut Framebuffer,
+    project: &SrdProject,
+    scene_size: [f32; 2],
+    layer: &SrdLayer,
+    anims: &[(&str, f32)],
+    viewport: [f32; 4],
+    resolver: &dyn SurfRideTextureResolver,
+    overrides: &SurfRideOverrides<'_>,
+    text_slots: &mut Vec<SurfRideTextSlot>,
+) {
+    let mut resolved: Vec<(&SrdAnimation, f32)> = Vec::with_capacity(anims.len());
+    for &(aname, aframe) in anims {
+        let (a, f) = resolve_chained_anim(layer, Some(aname), aframe);
+        if let Some(anim) = a {
+            resolved.push((anim, f));
+        }
+    }
 
     let scene_info = find_scene_for_layer(project, layer);
     let cam = scene_info.map_or_else(SrdCamera::default, |(sc, _)| sc.active_camera());
     let root_xform = root_transform_for_layer(layer, cam, scene_size, viewport);
 
     // Automatically evaluate any scene stencil mask layers (`LAYR` tag 35 bitset) targeting this layer.
+    let primary_req = anims.first().copied();
     let mut mask = MaskRegion::default();
     if !overrides.disable_masks
         && let Some((scene, layer_idx)) = scene_info
     {
         for mask_idx in scene.mask_layers_for(layer_idx) {
             let mlayer = &scene.layers[mask_idx];
-            let (manim, mframe) = anim_name
-                .and_then(|n| {
-                    let (a, f) = resolve_chained_anim(mlayer, Some(n), frame);
+            let (manim, mframe) = primary_req
+                .and_then(|(n, fr)| {
+                    let (a, f) = resolve_chained_anim(mlayer, Some(n), fr);
                     a.map(|anim| (Some(anim), f))
                 })
                 .unwrap_or_else(|| (mlayer.animations.first(), 0.0));
@@ -1114,9 +1372,7 @@ pub fn render_layer_with_overlay(
         scene_size,
         viewport,
         layer,
-        anim,
-        eff_frame,
-        overlay,
+        &resolved,
         root_xform,
         [1.0; 4],
         [0.0; 4],
@@ -1208,9 +1464,7 @@ fn apply_anim_tracks(layer: &SrdLayer, evals: &mut [EvalCast], anim: &SrdAnimati
 
 fn build_evals(
     layer: &SrdLayer,
-    anim: Option<&SrdAnimation>,
-    frame: f32,
-    overlay_anim: Option<(&SrdAnimation, f32)>,
+    anims: &[(&SrdAnimation, f32)],
     scope: Option<&str>,
     overrides: &SurfRideOverrides<'_>,
 ) -> Vec<EvalCast> {
@@ -1235,24 +1489,21 @@ fn build_evals(
         })
         .collect();
 
-    if let Some(anim) = anim {
+    for &(anim, frame) in anims {
         apply_anim_tracks(layer, &mut evals, anim, frame);
-    }
-    if let Some((ov_anim, ov_frame)) = overlay_anim {
-        apply_anim_tracks(layer, &mut evals, ov_anim, ov_frame);
     }
 
     for (ci, cast) in layer.casts.iter().enumerate() {
         let ev = &mut evals[ci];
         if let Some(sc) = scope {
-            if let Some(&v) = overrides.scoped_visible.get(&(sc.to_owned(), cast.name.clone())) {
+            if let Some(&v) = get_scoped(&overrides.scoped_visible, sc, &cast.name) {
                 ev.visible = v;
             }
-            if let Some(&c) = overrides.scoped_crop_idx0.get(&(sc.to_owned(), cast.name.clone())) {
+            if let Some(&c) = get_scoped(&overrides.scoped_crop_idx0, sc, &cast.name) {
                 ev.crop_idx0 = Some(c);
                 ev.crop_lerp0 = None;
             }
-            if let Some(&col) = overrides.scoped_color.get(&(sc.to_owned(), cast.name.clone())) {
+            if let Some(&col) = get_scoped(&overrides.scoped_color, sc, &cast.name) {
                 ev.color = col;
             }
         }
@@ -1289,9 +1540,7 @@ fn render_layer_inner(
     scene_size: [f32; 2],
     viewport: [f32; 4],
     layer: &SrdLayer,
-    anim: Option<&SrdAnimation>,
-    frame: f32,
-    overlay_anim: Option<(&SrdAnimation, f32)>,
+    anims: &[(&SrdAnimation, f32)],
     parent_xform: WorldTransform,
     parent_color: [f32; 4],
     parent_illum: [f32; 4],
@@ -1307,7 +1556,7 @@ fn render_layer_inner(
         return;
     }
 
-    let evals = build_evals(layer, anim, frame, overlay_anim, scope, overrides);
+    let evals = build_evals(layer, anims, scope, overrides);
     let mut sibling_mask = mask.clone();
 
     let mut cur = 0i32;
@@ -1327,6 +1576,11 @@ fn render_layer_inner(
             parent_color,
             parent_illum,
             parent_visible,
+            None,
+            None,
+            None,
+            None,
+            None,
             &mut sibling_mask,
             scope,
             None,
@@ -1352,6 +1606,11 @@ fn walk_cast(
     parent_color: [f32; 4],
     parent_illum: [f32; 4],
     parent_visible: bool,
+    parent_crop0: Option<i32>,
+    parent_crop_lerp0: Option<(i32, i32, f32)>,
+    parent_crop1: Option<i32>,
+    parent_crop_lerp1: Option<(i32, i32, f32)>,
+    parent_slice: Option<(&SrdSliceData, &EvalCast)>,
     sibling_mask: &mut MaskRegion,
     scope: Option<&str>,
     parent_name: Option<&str>,
@@ -1375,23 +1634,39 @@ fn walk_cast(
         ev.color.map(|c| c.clamp(0.0, 1.0))
     };
 
+    // Verified in `chusanApp.exe` (`SrLayer::CombineMatrix:0xacf697 -> 0x602b80`):
+    // saturating RGBA addition when `NODE` bit 19 (`0x80000`) is set.
     let world_illum = if cast.inherits_illum_color() {
-        [
-            (parent_illum[0] + ev.illum_color[0] * ev.illum_color[3]).clamp(0.0, 1.0),
-            (parent_illum[1] + ev.illum_color[1] * ev.illum_color[3]).clamp(0.0, 1.0),
-            (parent_illum[2] + ev.illum_color[2] * ev.illum_color[3]).clamp(0.0, 1.0),
-            parent_illum[3].max(ev.illum_color[3]).clamp(0.0, 1.0),
-        ]
+        std::array::from_fn(|i| (parent_illum[i] + ev.illum_color[i]).clamp(0.0, 1.0))
     } else {
-        [
-            (ev.illum_color[0] * ev.illum_color[3]).clamp(0.0, 1.0),
-            (ev.illum_color[1] * ev.illum_color[3]).clamp(0.0, 1.0),
-            (ev.illum_color[2] * ev.illum_color[3]).clamp(0.0, 1.0),
-            ev.illum_color[3].clamp(0.0, 1.0),
-        ]
+        ev.illum_color.map(|c| c.clamp(0.0, 1.0))
     };
 
-    let world_xform = compose_world_transform(parent_xform, ev);
+    // Verified in `chusanApp.exe` (`SrLayer::CombineMatrix:0xacf6c9` / `0xacf6e1`):
+    // `NODE` bit 20 (`0x100000`) inherits parent's crop index 0; bit 21 (`0x200000`) inherits crop index 1.
+    let (eff_crop0, eff_crop_lerp0) = if cast.inherits_crop0() && parent_crop0.is_some() {
+        (parent_crop0, parent_crop_lerp0)
+    } else {
+        let own = ev.crop_idx0.or(match &cast.data {
+            SrdCastData::Image(img) => Some(img.crop_idx0),
+            _ => None,
+        });
+        (own, ev.crop_lerp0)
+    };
+    let (eff_crop1, eff_crop_lerp1) = if cast.inherits_crop1() && parent_crop1.is_some() {
+        (parent_crop1, parent_crop_lerp1)
+    } else {
+        let own = ev.crop_idx1.or(match &cast.data {
+            SrdCastData::Image(img) => Some(img.crop_idx1),
+            _ => None,
+        });
+        (own, ev.crop_lerp1)
+    };
+
+    let slice_off = parent_slice
+        .and_then(|(sl, pev)| slice_cell_center(sl, pev, cast.attach_slice_idx, parent_xform.is_3d()))
+        .unwrap_or([0.0, 0.0]);
+    let world_xform = compose_world_transform(parent_xform, cast, ev, slice_off);
 
     if world_visible && world_color[3] > 0.001 && cast.is_display_enabled() {
         match &cast.data {
@@ -1402,6 +1677,10 @@ fn walk_cast(
                     project,
                     cast,
                     ev,
+                    eff_crop0,
+                    eff_crop_lerp0,
+                    eff_crop1,
+                    eff_crop_lerp1,
                     img,
                     world_xform,
                     world_color,
@@ -1482,13 +1761,27 @@ fn walk_cast(
                             }
                         }
                     } else {
-                        let sub_overlay = overrides.ref_overlay_anims.get(&cast.name).and_then(|(an, fr)| {
+                        let mut sub_anims: Vec<(&SrdAnimation, f32)> = Vec::with_capacity(4);
+                        if let Some(a) = sub_anim {
+                            sub_anims.push((a, sub_frame));
+                        }
+                        if let Some((an, fr)) = overrides.ref_overlay_anims.get(&cast.name) {
                             let (oa, of) = resolve_chained_anim(sub_layer, Some(an.as_str()), *fr);
-                            oa.map(|a| (a, of))
-                        });
+                            if let Some(a) = oa {
+                                sub_anims.push((a, of));
+                            }
+                        }
+                        if let Some(extras) = overrides.ref_extra_anims.get(&cast.name) {
+                            for (an, fr) in extras {
+                                let (ea, ef) = resolve_chained_anim(sub_layer, Some(an.as_str()), *fr);
+                                if let Some(a) = ea {
+                                    sub_anims.push((a, ef));
+                                }
+                            }
+                        }
                         let sub_scene_size = [sub_scene.width, sub_scene.height];
                         let sub_xform = match (world_xform, sub_layer.is_3d()) {
-                            (WorldTransform::D2(m2), true) => {
+                            (WorldTransform::D2 { mat: m2, .. }, true) => {
                                 // Transition from 2D parent into a 3D referenced layer.
                                 let mut cam = Camera3D::from_srd(sub_scene.active_camera(), sub_scene_size, viewport);
                                 let cx = viewport[0] + viewport[2] * 0.5;
@@ -1510,25 +1803,28 @@ fn walk_cast(
                                 ]);
                                 let sx = viewport[2] / sub_scene_size[0].max(1.0);
                                 let sy = viewport[3] / sub_scene_size[1].max(1.0);
-                                WorldTransform::D2(Mat2D { a: sx, b: 0.0, c: 0.0, d: sy, tx: p[0], ty: p[1] })
+                                WorldTransform::D2 {
+                                    mat: Mat2D { a: sx, b: 0.0, c: 0.0, d: sy, tx: p[0], ty: p[1] },
+                                    root_scale: [sx, sy],
+                                }
                             }
                             (x, _) => x,
                         };
+                        let compound_scope = parent_name.map(|pn| format!("{pn}/{}", cast.name));
+                        let sub_scope = compound_scope.as_deref().unwrap_or(cast.name.as_str());
                         render_layer_inner(
                             fb,
                             tp,
                             sub_scene_size,
                             viewport,
                             sub_layer,
-                            sub_anim,
-                            sub_frame,
-                            sub_overlay,
+                            &sub_anims,
                             sub_xform,
                             world_color,
                             world_illum,
                             world_visible,
                             sibling_mask,
-                            Some(cast.name.as_str()),
+                            Some(sub_scope),
                             resolver,
                             overrides,
                             text_slots,
@@ -1547,20 +1843,28 @@ fn walk_cast(
                     && let Some(p) = world_xform.project_local(0.0, 0.0)
                 {
                     let (sx, sy) = match world_xform {
-                        WorldTransform::D2(m) => (m.a.abs(), m.d.abs()),
+                        WorldTransform::D2 { mat: m, .. } => (m.a.abs(), m.d.abs()),
                         WorldTransform::D3 { .. } => (
                             viewport[2] / scene_size[0].max(1.0),
                             viewport[3] / scene_size[1].max(1.0),
                         ),
                     };
+                    let (align, valign) = decode_text_flags(txt.flags);
+                    let font_point_size = usize::try_from(txt.font_index)
+                        .ok()
+                        .and_then(|i| project.fonts.get(i))
+                        .and_then(super::model::SrdFont::point_size);
                     text_slots.push(SurfRideTextSlot {
                         cast_name: cast.name.clone(),
                         text,
                         rect: [p[0], p[1], 320.0 * sx, 24.0 * sy],
                         color: world_color,
-                        align: TextSlotAlign::Left,
-                        valign: TextSlotVAlign::Middle,
-                        font_scale: txt.scale[1].max(0.5) * sy,
+                        align,
+                        valign,
+                        font_point_size,
+                        font_scale_x: txt.scale[0].max(0.1),
+                        font_scale: txt.scale[1].max(0.1),
+                        cast_scale: [sx, sy],
                         font_param: cast.font_param,
                         rendered_by_rfo: false,
                     });
@@ -1570,6 +1874,10 @@ fn walk_cast(
     }
 
     // Recurse into children with a fresh child-scoped mask initialized from the inherited mask.
+    let next_slice = match &cast.data {
+        SrdCastData::Slice(sl) => Some((sl, ev)),
+        _ => None,
+    };
     let mut child_mask = sibling_mask.clone();
     let mut child = cast.first_child;
     let mut guard = 0usize;
@@ -1588,6 +1896,11 @@ fn walk_cast(
             world_color,
             world_illum,
             world_visible,
+            eff_crop0,
+            eff_crop_lerp0,
+            eff_crop1,
+            eff_crop_lerp1,
+            next_slice,
             &mut child_mask,
             scope,
             Some(cast.name.as_str()),
@@ -1606,6 +1919,10 @@ fn draw_image_cast(
     project: &SrdProject,
     cast: &SrdCast,
     ev: &EvalCast,
+    eff_crop0: Option<i32>,
+    eff_crop_lerp0: Option<(i32, i32, f32)>,
+    eff_crop1: Option<i32>,
+    eff_crop_lerp1: Option<(i32, i32, f32)>,
     img: &SrdImageData,
     world_xform: WorldTransform,
     world_color: [f32; 4],
@@ -1651,22 +1968,33 @@ fn draw_image_cast(
             let ry0 = tl[1].min(br[1]);
             let rw = (br[0] - tl[0]).abs();
             let rh = (br[1] - tl[1]).abs();
-            // SurfRide encodes text box alignment in `CIMG.pivot_type` (0..=8 = 3x3 anchor grid:
-            // `0..2` Top, `3..5` Middle, `6..8` Bottom; `% 3`: `0` Left, `1` Center, `2` Right).
-            // `TEXT` tag 121 is the font preset index, NOT horizontal alignment (e.g. `T_player_name`
-            // has `pivot_type = 6` [Bottom-Left] and `tag 121 = 2` [32pt]).
-            let (align, valign) = match img.pivot_type {
-                0 => (TextSlotAlign::Left, TextSlotVAlign::Top),
-                1 => (TextSlotAlign::Center, TextSlotVAlign::Top),
-                2 => (TextSlotAlign::Right, TextSlotVAlign::Top),
-                4 => (TextSlotAlign::Center, TextSlotVAlign::Middle),
-                5 => (TextSlotAlign::Right, TextSlotVAlign::Middle),
-                6 => (TextSlotAlign::Left, TextSlotVAlign::Bottom),
-                7 => (TextSlotAlign::Center, TextSlotVAlign::Bottom),
-                8 => (TextSlotAlign::Right, TextSlotVAlign::Bottom),
-                _ => (TextSlotAlign::Left, TextSlotVAlign::Middle),
+            // Decode H/V alignment directly from `TEXT.flags` (tag 120) matching `chusanApp.exe`
+            // `SrTextCast` (`0xad7080..0xad7344`), falling back to `CIMG.pivot_type` only when
+            // no `TEXT` sub-chunk is attached.
+            let (align, valign) = if let Some(t) = img.text.as_ref() {
+                decode_text_flags(t.flags)
+            } else {
+                match img.pivot_type {
+                    0 => (TextSlotAlign::Left, TextSlotVAlign::Top),
+                    1 => (TextSlotAlign::Center, TextSlotVAlign::Top),
+                    2 => (TextSlotAlign::Right, TextSlotVAlign::Top),
+                    4 => (TextSlotAlign::Center, TextSlotVAlign::Middle),
+                    5 => (TextSlotAlign::Right, TextSlotVAlign::Middle),
+                    6 => (TextSlotAlign::Left, TextSlotVAlign::Bottom),
+                    7 => (TextSlotAlign::Center, TextSlotVAlign::Bottom),
+                    8 => (TextSlotAlign::Right, TextSlotVAlign::Bottom),
+                    _ => (TextSlotAlign::Left, TextSlotVAlign::Middle),
+                }
             };
-            let font_scale = img.text.as_ref().map_or(1.0, |t| t.scale[1].max(0.5));
+            let font_point_size = img
+                .text
+                .as_ref()
+                .and_then(|t| usize::try_from(t.font_index).ok())
+                .and_then(|i| project.fonts.get(i))
+                .and_then(super::model::SrdFont::point_size);
+            let font_scale_x = img.text.as_ref().map_or(1.0, |t| t.scale[0].max(0.1));
+            let font_scale = img.text.as_ref().map_or(1.0, |t| t.scale[1].max(0.1));
+            let cast_scale = [rw / w.max(1.0), rh / h.max(1.0)];
             text_slots.push(SurfRideTextSlot {
                 cast_name: cast.name.clone(),
                 text,
@@ -1674,7 +2002,10 @@ fn draw_image_cast(
                 color: world_color,
                 align,
                 valign,
+                font_point_size,
+                font_scale_x,
                 font_scale,
+                cast_scale,
                 font_param: cast.font_param,
                 rendered_by_rfo: false,
             });
@@ -1715,7 +2046,7 @@ fn draw_image_cast(
     // Resolve optional secondary mask/combine crop (`crops1`), supporting continuous UV crop lerp.
     let mut active_c1: Option<(&str, [f32; 4])> = None;
     if !img.crops1.is_empty() {
-        if let Some((i0, i1, t)) = ev.crop_lerp1 {
+        if let Some((i0, i1, t)) = eff_crop_lerp1 {
             if let (Ok(u0), Ok(u1)) = (usize::try_from(i0), usize::try_from(i1))
                 && let (Some(&r0), Some(&r1)) = (img.crops1.get(u0), img.crops1.get(u1))
             {
@@ -1725,7 +2056,7 @@ fn draw_image_cast(
                 active_c1 = resolve_lerped_crop(project, r0, r1, t);
             }
         } else {
-            let c1i = ev.crop_idx1.unwrap_or(img.crop_idx1);
+            let c1i = eff_crop1.unwrap_or(img.crop_idx1);
             if c1i >= 0
                 && let Some(c1_ref) = img.crops1.get(c1i as usize)
             {
@@ -1737,8 +2068,7 @@ fn draw_image_cast(
         }
     }
 
-    let illum_active = world_illum[3] > 0.005
-        && (world_illum[0] + world_illum[1] + world_illum[2]) > 0.005;
+    let illum_active = (world_illum[0] + world_illum[1] + world_illum[2]) > 0.005;
     let illum_col = [
         (world_illum[0] * ext_mul[0]).clamp(0.0, 1.0),
         (world_illum[1] * ext_mul[1]).clamp(0.0, 1.0),
@@ -1748,10 +2078,10 @@ fn draw_image_cast(
 
     // 1. Check scoped or global runtime texture override (Frame, Nameplate, Trophy, Character, Skill, Jacket).
     let tex_override = scope
-        .and_then(|sc| overrides.scoped_textures.get(&(sc.to_owned(), cast.name.clone())))
+        .and_then(|sc| get_scoped(&overrides.scoped_textures, sc, &cast.name))
         .or_else(|| overrides.textures.get(&cast.name));
     if let Some(ov) = tex_override {
-        let crop_idx = ev.crop_idx0.unwrap_or(img.crop_idx0);
+        let crop_idx = eff_crop0.unwrap_or(img.crop_idx0);
         let (sx, sy, sw, sh) = ov
             .src
             .or_else(|| placeholder_crop_on(project, img, crop_idx, ov.tex))
@@ -1781,7 +2111,7 @@ fn draw_image_cast(
     }
 
     let max_c0 = img.crops0.len().saturating_sub(1) as i32;
-    let resolved_c0 = if let Some((i0, i1, t)) = ev.crop_lerp0 {
+    let resolved_c0 = if let Some((i0, i1, t)) = eff_crop_lerp0 {
         let r0 = img.crops0[i0.clamp(0, max_c0) as usize];
         let r1 = img.crops0[i1.clamp(0, max_c0) as usize];
         if r0.tex_idx < 0 || r0.crop_idx < 0 {
@@ -1790,7 +2120,7 @@ fn draw_image_cast(
         }
         resolve_lerped_crop(project, r0, r1, t)
     } else {
-        let ci = ev.crop_idx0.unwrap_or(img.crop_idx0).clamp(0, max_c0) as usize;
+        let ci = eff_crop0.unwrap_or(img.crop_idx0).clamp(0, max_c0) as usize;
         let crop_ref = img.crops0[ci];
         if crop_ref.tex_idx < 0 || crop_ref.crop_idx < 0 {
             emit_solid_quad(fb, pts, colors, blend, mask);
@@ -1799,34 +2129,98 @@ fn draw_image_cast(
         project.resolve_crop(crop_ref)
     };
     if let Some((tex_name, c0_rect)) = resolved_c0 {
-        if let Some((t1_name, c1_rect)) = active_c1
-            && let Some(masked) = resolver.resolve_masked_crop_mode(
+        if let Some((t1_name, c1_rect)) = active_c1 {
+            if let (Some(tex0), Some(tex1)) =
+                (resolver.resolve_texture(tex_name), resolver.resolve_texture(t1_name))
+            {
+                let additive = blend == BlendMode::Additive;
+                let shade = match img.crop1_blend {
+                    2 => gpui::MeshShade::TexturedDualMultiply,
+                    3 => {
+                        let has_alpha = resolver.resolve_crop_has_alpha(t1_name, c1_rect).unwrap_or(true);
+                        if has_alpha {
+                            gpui::MeshShade::TexturedDualMultiply
+                        } else {
+                            gpui::MeshShade::TexturedDualTintLumaMask
+                        }
+                    }
+                    _ => {
+                        let has_alpha =
+                            additive || resolver.resolve_crop_has_alpha(t1_name, c1_rect).unwrap_or(true);
+                        if has_alpha {
+                            gpui::MeshShade::TexturedDualMultiply
+                        } else {
+                            gpui::MeshShade::TexturedDualLumaMask
+                        }
+                    }
+                };
+                emit_dual_textured_quad(
+                    fb,
+                    pts,
+                    is_3d,
+                    tex0,
+                    c0_rect,
+                    tex1,
+                    c1_rect,
+                    fill_x,
+                    colors,
+                    blend,
+                    shade,
+                    flip_x,
+                    flip_y,
+                    mask,
+                );
+                if illum_active {
+                    let illum_shade = match img.crop1_blend {
+                        3 => shade,
+                        _ => gpui::MeshShade::TexturedDualMultiply,
+                    };
+                    emit_dual_textured_quad(
+                        fb,
+                        pts,
+                        is_3d,
+                        tex0,
+                        c0_rect,
+                        tex1,
+                        c1_rect,
+                        fill_x,
+                        [illum_col; 4],
+                        BlendMode::Additive,
+                        illum_shade,
+                        flip_x,
+                        flip_y,
+                        mask,
+                    );
+                }
+                return;
+            }
+            if let Some(masked) = resolver.resolve_masked_crop_mode(
                 tex_name,
                 c0_rect,
                 t1_name,
                 c1_rect,
                 blend == BlendMode::Additive,
                 img.crop1_blend,
-            )
-        {
-            let sw = masked.width as f32 * fill_x;
-            let sh = masked.height as f32;
-            emit_textured_quad(fb, pts, is_3d, &masked, (0.0, 0.0, sw, sh), colors, blend, flip_x, flip_y, mask);
-            if illum_active {
-                emit_textured_quad(
-                    fb,
-                    pts,
-                    is_3d,
-                    &masked,
-                    (0.0, 0.0, sw, sh),
-                    [illum_col; 4],
-                    BlendMode::Additive,
-                    flip_x,
-                    flip_y,
-                    mask,
-                );
+            ) {
+                let sw = masked.width as f32 * fill_x;
+                let sh = masked.height as f32;
+                emit_textured_quad(fb, pts, is_3d, &masked, (0.0, 0.0, sw, sh), colors, blend, flip_x, flip_y, mask);
+                if illum_active {
+                    emit_textured_quad(
+                        fb,
+                        pts,
+                        is_3d,
+                        &masked,
+                        (0.0, 0.0, sw, sh),
+                        [illum_col; 4],
+                        BlendMode::Additive,
+                        flip_x,
+                        flip_y,
+                        mask,
+                    );
+                }
+                return;
             }
-            return;
         }
         if let Some(tex) = resolver.resolve_texture(tex_name) {
             let [cx0, cy0, cx1, cy1] = c0_rect;
@@ -1889,26 +2283,10 @@ fn placeholder_crop_on(
     Some((x0 / pw * tw, y0 / ph * th, (x1 - x0) / pw * tw, (y1 - y0) / ph * th))
 }
 
-#[expect(clippy::too_many_arguments, reason = "SurfRide CSLI draw parameters")]
-fn draw_slice_cast(
-    fb: &mut Framebuffer,
-    project: &SrdProject,
-    cast: &SrdCast,
-    ev: &EvalCast,
-    sl: &SrdSliceData,
-    world_xform: WorldTransform,
-    world_color: [f32; 4],
-    world_illum: [f32; 4],
-    mask: &MaskRegion,
-    resolver: &dyn SurfRideTextureResolver,
-) {
-    let w = ev.width_override.unwrap_or(sl.width);
-    let h = ev.height_override.unwrap_or(sl.height);
+/// Computes `CSLI` column widths and row heights for `(w, h)`.
+fn compute_slice_grid(sl: &SrdSliceData, w: f32, h: f32) -> (usize, usize, [f32; 3], [f32; 3]) {
     let hc = usize::from(sl.h_count).clamp(1, 3);
     let vc = usize::from(sl.v_count).clamp(1, 3);
-    if w <= 0.0 || h <= 0.0 || sl.cells.len() < hc * vc {
-        return;
-    }
 
     let mut col_w = [0.0f32; 3];
     let mut fixed_w_sum = 0.0f32;
@@ -1962,6 +2340,53 @@ fn draw_slice_cast(
         }
     }
 
+    (hc, vc, col_w, row_h)
+}
+
+/// Computes the local offset of `CSLI` slice cell `cell_idx`'s center relative to the parent's pivot
+/// (`chusanApp.exe:0xacf1a0..0xacf305`).
+fn slice_cell_center(sl: &SrdSliceData, ev: &EvalCast, cell_idx: i32, is_3d: bool) -> Option<[f32; 2]> {
+    let idx = usize::try_from(cell_idx).ok()?;
+    let w = ev.width_override.unwrap_or(sl.width);
+    let h = ev.height_override.unwrap_or(sl.height);
+    let hc = usize::from(sl.h_count).clamp(1, 3);
+    let vc = usize::from(sl.v_count).clamp(1, 3);
+    if w <= 0.0 || h <= 0.0 || sl.cells.len() < hc * vc || idx >= hc * vc {
+        return None;
+    }
+    let (hc, _vc, col_w, row_h) = compute_slice_grid(sl, w, h);
+    let cx = idx % hc;
+    let ry = idx / hc;
+    let x0 = -sl.pivot[0] + col_w[..cx].iter().sum::<f32>();
+    let y0 = -sl.pivot[1] + row_h[..ry].iter().sum::<f32>();
+    let cx_mid = x0 + col_w[cx] * 0.5;
+    let cy_mid = y0 + row_h[ry] * 0.5;
+    Some([cx_mid, if is_3d { -cy_mid } else { cy_mid }])
+}
+
+#[expect(clippy::too_many_arguments, reason = "SurfRide CSLI draw parameters")]
+fn draw_slice_cast(
+    fb: &mut Framebuffer,
+    project: &SrdProject,
+    cast: &SrdCast,
+    ev: &EvalCast,
+    sl: &SrdSliceData,
+    world_xform: WorldTransform,
+    world_color: [f32; 4],
+    world_illum: [f32; 4],
+    mask: &MaskRegion,
+    resolver: &dyn SurfRideTextureResolver,
+) {
+    let w = ev.width_override.unwrap_or(sl.width);
+    let h = ev.height_override.unwrap_or(sl.height);
+    let hc = usize::from(sl.h_count).clamp(1, 3);
+    let vc = usize::from(sl.v_count).clamp(1, 3);
+    if w <= 0.0 || h <= 0.0 || sl.cells.len() < hc * vc {
+        return;
+    }
+
+    let (hc, vc, col_w, row_h) = compute_slice_grid(sl, w, h);
+
     let Some((blend, ext_mul)) = resolve_blend_and_ext(sl.blend_mode(), cast.ext_param, &cast.name) else {
         return;
     };
@@ -1978,8 +2403,7 @@ fn draw_slice_cast(
             top + (bot - top) * v
         })
     };
-    let illum_active = world_illum[3] > 0.005
-        && (world_illum[0] + world_illum[1] + world_illum[2]) > 0.005;
+    let illum_active = (world_illum[0] + world_illum[1] + world_illum[2]) > 0.005;
     let illum_col = [
         (world_illum[0] * ext_mul[0]).clamp(0.0, 1.0),
         (world_illum[1] * ext_mul[1]).clamp(0.0, 1.0),
@@ -2069,8 +2493,8 @@ fn draw_number_cast(
         return;
     }
     let val = parent_name
-        .and_then(|pn| overrides.scoped_numbers.get(&(pn.to_owned(), cast.name.clone())).copied())
-        .or_else(|| scope.and_then(|sc| overrides.scoped_numbers.get(&(sc.to_owned(), cast.name.clone())).copied()))
+        .and_then(|pn| get_scoped(&overrides.scoped_numbers, pn, &cast.name).copied())
+        .or_else(|| scope.and_then(|sc| get_scoped(&overrides.scoped_numbers, sc, &cast.name).copied()))
         .or_else(|| overrides.numbers.get(&cast.name).copied())
         .unwrap_or_else(|| {
             if (num.num_flags & 0x18) != 0 && num.frac_digits > 0 {
@@ -2188,8 +2612,7 @@ fn draw_number_cast(
     let colors: [[f32; 4]; 4] = std::array::from_fn(|i| {
         std::array::from_fn(|ch| (world_color[ch] * vcols[i][ch] * ext_mul[ch]).clamp(0.0, 1.0))
     });
-    let illum_active = world_illum[3] > 0.005
-        && (world_illum[0] + world_illum[1] + world_illum[2]) > 0.005;
+    let illum_active = (world_illum[0] + world_illum[1] + world_illum[2]) > 0.005;
     let illum_col = [
         (world_illum[0] * ext_mul[0]).clamp(0.0, 1.0),
         (world_illum[1] * ext_mul[1]).clamp(0.0, 1.0),
@@ -2261,6 +2684,7 @@ mod tests {
         SrdCast {
             name: name.to_owned(),
             node_flags,
+            attach_slice_idx: -1,
             first_child: -1,
             next_sibling: -1,
             transform: SrdTransform { color, ..SrdTransform::default() },
@@ -2415,14 +2839,15 @@ mod tests {
         parent.transform.visible = false;
         parent.first_child = 1;
 
-        // Child 1 inherits color (0x100) only, NOT display (0x400), so it stays visible even when
-        // parent is hidden.
-        let mut child_keep_vis = make_solid_cast("keep_vis", 40.0, 40.0, [1.0, 1.0, 1.0, 1.0], 0x100);
+        // Child 1 is display-enabled (0x100) and inherits material color (0x200) only, NOT display (0x400),
+        // so it stays visible even when parent is hidden.
+        let mut child_keep_vis = make_solid_cast("keep_vis", 40.0, 40.0, [1.0, 1.0, 1.0, 1.0], 0x300);
         child_keep_vis.transform.pos = [30.0, 30.0, 0.0];
         child_keep_vis.next_sibling = 2;
 
-        // Child 2 inherits all (0x700), so parent's visible=false hides it.
-        let mut child_hide = make_solid_cast("hide_me", 40.0, 40.0, [1.0, 1.0, 1.0, 1.0], 0x700);
+        // Child 2 inherits display (0x400), material color (0x200), and illum (0x80000),
+        // so parent's visible=false hides it.
+        let mut child_hide = make_solid_cast("hide_me", 40.0, 40.0, [1.0, 1.0, 1.0, 1.0], 0x80700);
         child_hide.transform.pos = [130.0, 30.0, 0.0];
 
         let layer = SrdLayer {

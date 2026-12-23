@@ -350,6 +350,23 @@ impl SurfRideTextureResolver for SrdCorpusPreviewer {
         Some(baked)
     }
 
+    fn resolve_crop_has_alpha(&self, tex_name: &str, crop: [f32; 4]) -> Option<bool> {
+        let tex = self.cpu_textures.get(tex_name)?;
+        let x0 = (crop[0].floor().max(0.0) as u32).min(tex.width.saturating_sub(1));
+        let y0 = (crop[1].floor().max(0.0) as u32).min(tex.height.saturating_sub(1));
+        let x1 = (crop[2].ceil().max(0.0) as u32).min(tex.width);
+        let y1 = (crop[3].ceil().max(0.0) as u32).min(tex.height);
+        for y in y0..y1 {
+            let row = (y as usize) * (tex.width as usize);
+            for x in x0..x1 {
+                if tex.rgba[(row + x as usize) * 4 + 3] < 250 {
+                    return Some(true);
+                }
+            }
+        }
+        Some(false)
+    }
+
     fn resolve_project(&self, scene_name: &str) -> Option<&SrdProject> {
         if let Some(path) = self.scene_to_path.get(scene_name) {
             return self.projects.get(path);

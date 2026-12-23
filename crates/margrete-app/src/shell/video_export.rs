@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use margrete_audio::{
-    ChunithmSeBank, UmiguriSe, Volumes, decode_audio_stereo_f32, decode_umiguri_se_stereo, mix_stereo_at,
-    write_wav_stereo_i16,
+    ChunithmMixConfig, ChunithmSeBank, UmiguriSe, Volumes, decode_audio_stereo_f32, decode_umiguri_se_stereo,
+    mix_stereo_at, write_wav_stereo_i16,
 };
 use margrete_model::{Chart, Note, Tick};
 
@@ -152,12 +152,15 @@ fn last_note_tick(notes: &[Note]) -> i32 {
     notes.iter().map(|n| n.tick.0.max(last_note_tick(&n.children))).max().unwrap_or(0)
 }
 
-fn sound_event_to_se(ev: umiguri::SoundEvent, u: &umiguri::UmiguriSettings) -> (UmiguriSe, u8) {
-    match ev {
+fn sound_event_to_se(ev: umiguri::SoundEvent, u: &umiguri::UmiguriSettings) -> Option<(UmiguriSe, u8)> {
+    Some(match ev {
         umiguri::SoundEvent::Guide | umiguri::SoundEvent::JudgeAlert => (UmiguriSe::Guide, u.vol_guide),
+        umiguri::SoundEvent::Metronome => (UmiguriSe::Metronome, u.vol_guide),
+        umiguri::SoundEvent::SkillIn => (UmiguriSe::SkillIn, u.vol_skill),
         umiguri::SoundEvent::Tap => (UmiguriSe::Tap, u.vol_tap),
         umiguri::SoundEvent::ExTap => (UmiguriSe::ExTap, u.vol_extap),
         umiguri::SoundEvent::Flick => (UmiguriSe::Flick, u.vol_flick),
+        umiguri::SoundEvent::HoldStep => (UmiguriSe::HoldStep, u.vol_slide),
         umiguri::SoundEvent::SlideStep => (UmiguriSe::SlideStep, u.vol_slide),
         umiguri::SoundEvent::AirUp => (UmiguriSe::Air, u.vol_air),
         umiguri::SoundEvent::AirDown => (UmiguriSe::AirDown, u.vol_air),
@@ -167,33 +170,86 @@ fn sound_event_to_se(ev: umiguri::SoundEvent, u: &umiguri::UmiguriSettings) -> (
         umiguri::SoundEvent::Attack => (UmiguriSe::Attack, u.vol_tap),
         umiguri::SoundEvent::Miss => (UmiguriSe::Miss, u.vol_tap),
         umiguri::SoundEvent::Damage => (UmiguriSe::Damage, u.vol_tap),
-    }
+        umiguri::SoundEvent::ResultFullCombo => (UmiguriSe::ResultFullCombo, 10),
+        umiguri::SoundEvent::ResultPerfect => (UmiguriSe::ResultPerfect, 10),
+        umiguri::SoundEvent::SystemTransition => (UmiguriSe::SystemTransition, 10),
+        umiguri::SoundEvent::ResultSuccess => (UmiguriSe::ResultSuccess, 10),
+        umiguri::SoundEvent::ResultFailed => (UmiguriSe::ResultFailed, 10),
+        umiguri::SoundEvent::ResultScore => (UmiguriSe::ResultScore, 10),
+        umiguri::SoundEvent::ResultRankS => (UmiguriSe::ResultRankS, 10),
+        umiguri::SoundEvent::ResultRankSPlus => (UmiguriSe::ResultRankSPlus, 10),
+        umiguri::SoundEvent::ResultRankSS => (UmiguriSe::ResultRankSS, 10),
+        umiguri::SoundEvent::ResultRankSSPlus => (UmiguriSe::ResultRankSSPlus, 10),
+        umiguri::SoundEvent::ResultRankSSS => (UmiguriSe::ResultRankSSS, 10),
+        umiguri::SoundEvent::ResultRankSSSPlus => (UmiguriSe::ResultRankSSSPlus, 10),
+        umiguri::SoundEvent::ResultDetail => (UmiguriSe::ResultDetail, 10),
+        umiguri::SoundEvent::ResultRatingEffect => (UmiguriSe::ResultRatingEffect, 10),
+        umiguri::SoundEvent::ResultRatingEffectRainbow => (UmiguriSe::ResultRatingEffectRainbow, 10),
+        umiguri::SoundEvent::ResultWindow => (UmiguriSe::ResultWindow, 10),
+        umiguri::SoundEvent::VoiceFullCombo => (UmiguriSe::VoiceFullCombo, 10),
+        umiguri::SoundEvent::VoiceAllJustice => (UmiguriSe::VoiceAllJustice, 10),
+        umiguri::SoundEvent::VoiceNewRecord => (UmiguriSe::VoiceNewRecord, 10),
+        umiguri::SoundEvent::VoiceRank(rank) => (
+            match rank {
+                umiguri::Rank::D => UmiguriSe::VoiceRankD,
+                umiguri::Rank::C => UmiguriSe::VoiceRankC,
+                umiguri::Rank::B => UmiguriSe::VoiceRankB,
+                umiguri::Rank::BB => UmiguriSe::VoiceRankBB,
+                umiguri::Rank::BBB => UmiguriSe::VoiceRankBBB,
+                umiguri::Rank::A => UmiguriSe::VoiceRankA,
+                umiguri::Rank::AA => UmiguriSe::VoiceRankAA,
+                umiguri::Rank::AAA => UmiguriSe::VoiceRankAAA,
+                umiguri::Rank::S => UmiguriSe::VoiceRankS,
+                umiguri::Rank::SPlus => UmiguriSe::VoiceRankSPlus,
+                umiguri::Rank::SS => UmiguriSe::VoiceRankSS,
+                umiguri::Rank::SSPlus => UmiguriSe::VoiceRankSSPlus,
+                umiguri::Rank::SSS => UmiguriSe::VoiceRankSSS,
+                umiguri::Rank::SSSPlus => UmiguriSe::VoiceRankSSSPlus,
+            },
+            10,
+        ),
+        umiguri::SoundEvent::ResultBgmStart | umiguri::SoundEvent::ResultBgmStop => return None,
+    })
 }
 
-fn load_export_se_bank(settings: &umiguri::UmiguriSettings) -> [Vec<f32>; 13] {
-    let chu = (settings.skin_mode == umiguri::SkinMode::ChunithmData && !settings.chunithm_data_dir.is_empty())
+type ExportSeBank = (
+    [Vec<f32>; UmiguriSe::COUNT],
+    Option<[f32; UmiguriSe::COUNT]>,
+    [bool; UmiguriSe::COUNT],
+    Option<(Vec<f32>, usize, usize)>,
+);
+
+fn load_export_se_bank(settings: &umiguri::UmiguriSettings) -> ExportSeBank {
+    let mix = ChunithmMixConfig {
+        vol_guide: settings.vol_guide,
+        vol_tap: settings.vol_tap,
+        vol_extap: settings.vol_extap,
+        vol_slide: settings.vol_slide,
+        vol_air: settings.vol_air,
+        vol_flick: settings.vol_flick,
+        vol_skill: settings.vol_skill,
+        tap_se_kind: settings.tap_se_kind,
+    };
+    let use_chunithm = settings.skin_mode == umiguri::SkinMode::ChunithmData;
+    let chu = (use_chunithm && !settings.chunithm_data_dir.is_empty())
         .then(|| ChunithmSeBank::load(Path::new(&settings.chunithm_data_dir)))
         .flatten();
-    let all = [
-        UmiguriSe::Guide,
-        UmiguriSe::Tap,
-        UmiguriSe::ExTap,
-        UmiguriSe::Flick,
-        UmiguriSe::SlideStep,
-        UmiguriSe::Air,
-        UmiguriSe::AirDown,
-        UmiguriSe::AirHold,
-        UmiguriSe::AirAction,
-        UmiguriSe::AirCrush,
-        UmiguriSe::Attack,
-        UmiguriSe::Miss,
-        UmiguriSe::Damage,
-    ];
-    all.map(|kind| {
-        chu.as_ref()
-            .and_then(|bank| bank.stereo_pcm(kind, EXPORT_AUDIO_RATE))
-            .unwrap_or_else(|| decode_umiguri_se_stereo(kind, EXPORT_AUDIO_RATE))
-    })
+    let result_bgm = chu.as_ref().and_then(|bank| bank.result_bgm_pcm(EXPORT_AUDIO_RATE));
+    let aisac_gains = chu.as_ref().map(|bank| UmiguriSe::ALL.map(|kind| bank.eval_playback_gain(kind, &mix)));
+    let monophonic = UmiguriSe::ALL.map(|kind| {
+        chu.as_ref().map_or(kind == UmiguriSe::AirCrush, |bank| bank.is_monophonic(kind))
+    });
+    let se = UmiguriSe::ALL.map(|kind| {
+        if use_chunithm {
+            // Never fall back to UMIGURI or synthesized WAVs in CHUNITHM mode.
+            chu.as_ref()
+                .and_then(|bank| bank.stereo_pcm_for_mix(kind, &mix, EXPORT_AUDIO_RATE))
+                .unwrap_or_default()
+        } else {
+            decode_umiguri_se_stereo(kind, EXPORT_AUDIO_RATE)
+        }
+    });
+    (se, aisac_gains, monophonic, result_bgm)
 }
 
 /// Mixes a monophonic SE (choking any previous tail over a 3 ms fade-out on retrigger,
@@ -290,9 +346,9 @@ pub(crate) fn export_chart_video(params: &ExportParams, progress: &VideoExportPr
         }
     }
 
-    let se_bank = load_export_se_bank(settings);
-    let mut air_crush_mix = vec![0.0_f32; total_audio_frames * 2];
-    let mut air_crush_active_end = 0usize;
+    let (se_bank, aisac_gains, monophonic, result_bgm_pcm) = load_export_se_bank(settings);
+    let mut result_bgm_start_frame: Option<usize> = None;
+    let mut mono_mixes: [Option<(Vec<f32>, usize)>; UmiguriSe::COUNT] = [const { None }; UmiguriSe::COUNT];
     let mut audio_engine = umiguri::GameEngine::new(&compiled);
     audio_engine.seek(&compiled, start_secs);
     let input = umiguri::InputState::default();
@@ -306,33 +362,54 @@ pub(crate) fn export_chart_video(params: &ExportParams, progress: &VideoExportPr
             continue;
         }
         let sample_frame = ((t - start_secs).max(0.0) * f64::from(EXPORT_AUDIO_RATE)).round() as usize;
-        let mut played_mask = 0u32;
+        let mut played_mask = 0u64;
         for ev in events {
-            let (kind, vol) = sound_event_to_se(ev, settings);
-            let bit = 1u32 << kind.index();
+            if ev == umiguri::SoundEvent::ResultBgmStart && result_bgm_start_frame.is_none() {
+                result_bgm_start_frame = Some(sample_frame);
+                continue;
+            }
+            let Some((kind, vol)) = sound_event_to_se(ev, settings) else { continue };
+            let bit = 1u64 << kind.index();
             if (played_mask & bit) != 0 {
                 continue;
             }
             played_mask |= bit;
-            let gain = master_se * (f32::from(vol) / 10.0);
-            if kind == UmiguriSe::AirCrush {
-                mix_monophonic_at(
-                    &mut air_crush_mix,
-                    &mut air_crush_active_end,
-                    &se_bank[kind.index()],
-                    sample_frame,
-                    gain,
-                    EXPORT_AUDIO_RATE,
-                );
+            let src = &se_bank[kind.index()];
+            if src.is_empty() {
+                continue;
+            }
+            let gain = master_se
+                * aisac_gains.map_or_else(|| f32::from(vol) / 10.0, |g| g[kind.index()]);
+            if monophonic[kind.index()] {
+                let (buf, active_end) =
+                    mono_mixes[kind.index()].get_or_insert_with(|| (vec![0.0_f32; total_audio_frames * 2], 0));
+                mix_monophonic_at(buf, active_end, src, sample_frame, gain, EXPORT_AUDIO_RATE);
             } else {
-                mix_stereo_at(&mut audio_mix, &se_bank[kind.index()], sample_frame, gain);
+                mix_stereo_at(&mut audio_mix, src, sample_frame, gain);
             }
         }
     }
-    for (dst, src) in audio_mix.iter_mut().zip(&air_crush_mix) {
-        *dst += *src;
+    if let (Some(start_f), Some((bgm, loop_start, loop_end))) = (result_bgm_start_frame, result_bgm_pcm.as_ref())
+        && *loop_end > 0
+        && params.volumes.music > 0.0
+    {
+        let mut src_f = 0usize;
+        for dst_f in start_f..total_audio_frames {
+            if src_f >= *loop_end {
+                src_f = (*loop_start).min(loop_end.saturating_sub(1));
+            }
+            audio_mix[dst_f * 2] += bgm[src_f * 2] * params.volumes.music;
+            audio_mix[dst_f * 2 + 1] += bgm[src_f * 2 + 1] * params.volumes.music;
+            src_f += 1;
+        }
     }
-    drop(air_crush_mix);
+    for slot in &mut mono_mixes {
+        if let Some((buf, _)) = slot.take() {
+            for (dst, src) in audio_mix.iter_mut().zip(&buf) {
+                *dst += *src;
+            }
+        }
+    }
 
     if progress.is_cancelled() {
         return Err(ExportError::Cancelled);
