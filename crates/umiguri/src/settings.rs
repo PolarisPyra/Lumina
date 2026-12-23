@@ -681,7 +681,9 @@ pub struct UmiguriSettings {
     pub extap_effect_off: bool,
     /// Compact on-field counter option: uses `chu_count_{combo,score,border}_s.afb`.
     pub small_field_counter: bool,
-    /// Enable BGA movie playback (`A000/movie/*.enc`) behind the highway when available.
+    /// Non-arcade override: play a song's pre-song intro movie (`A000/movie/*.enc`) behind the highway
+    /// instead of its 3D stage. Off by default to match `chusanApp.exe` (which stops `CommonMovieObject`
+    /// in `GameSetup` before gameplay begins).
     pub bga_movie_enabled: bool,
     /// CHUNITHM Gauge set ID (`31` = 2-block clear, `32` = standard 3-block, `34` = 4-block/12-max).
     pub gauge_set_id: u32,
@@ -751,7 +753,7 @@ impl Default for UmiguriSettings {
             field_wall_id: "ddsFieldWall0001".to_owned(),
             extap_effect_off: false,
             small_field_counter: false,
-            bga_movie_enabled: true,
+            bga_movie_enabled: false,
             gauge_set_id: 32,
             avatar_wear_id: String::new(),
             avatar_head_id: String::new(),
@@ -1181,7 +1183,7 @@ mod tests {
             field_wall_id: "ddsFieldWall0002".to_owned(),
             extap_effect_off: true,
             small_field_counter: true,
-            bga_movie_enabled: false,
+            bga_movie_enabled: true,
             gauge_set_id: 34,
             avatar_wear_id: "avatarAccessory02100001".to_owned(),
             avatar_head_id: "avatarAccessory02200001".to_owned(),

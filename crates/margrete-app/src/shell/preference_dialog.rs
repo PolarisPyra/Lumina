@@ -1413,8 +1413,8 @@ impl PreferenceDialog {
                 .child(Self::switch_row(
                     "umi-scene-bga",
                     u.bga_movie_enabled,
-                    "BGA Movie Backdrop",
-                    Some("Play matching CHUNITHM USM BGA movies (A000/movie/*.enc) behind the highway."),
+                    "Intro Movie as Stage Backdrop (Non-Arcade)",
+                    Some("Override the 3D stage during gameplay with a song's pre-song intro movie (A000/movie/*.enc). Off by default to match the arcade."),
                     |this| this.draft.umiguri.bga_movie_enabled = !this.draft.umiguri.bga_movie_enabled,
                     cx,
                 ))

@@ -1169,6 +1169,40 @@ HLD\t1\t192\t8\t4\t192
     let frame_tex = bga_frame.expect("BGA movie must decode frames from MOVIE_Melodiniq.enc");
     assert_eq!((frame_tex.width, frame_tex.height), (640, 360));
 
+    // Verify Melodiniq gameplay defaults to its 3D stage (`stage000510`), NOT `MOVIE_Melodiniq.enc`:
+    // in `chusanApp.exe`, `PartyMovie` (`0xdf1e90`) stops `CommonMovieObject` in `GameSetup`
+    // (`0xdf20e1`) before `Play` begins.
+    if let Some(mel_chart) = load_c2s("music2999/2999_04.c2s") {
+        let mel_compiled = CompiledChart::compile(&mel_chart, false, true);
+        let mel_settings = chu_settings("stage000510");
+        assert!(
+            !mel_settings.bga_movie_enabled,
+            "bga_movie_enabled must default to false so Melodiniq renders stage000510"
+        );
+        let stage510 = pack.load_stage("stage000510").expect("stage000510 loads");
+        assert!(stage510.stage_vert_count > 0, "stage000510 must have 3D stage geometry");
+        let mut mel_eng = GameEngine::new(&mel_compiled);
+        mel_eng.seek(&mel_compiled, 12.0);
+        mel_eng.playing = true;
+        assert!(mel_eng.result_ready_age.is_none(), "must be in active gameplay, not result screen");
+        let img_stage_default = render_rgba(w, h, &mel_compiled, &meta, &mel_eng, &input, &mel_settings);
+        if let Ok(dump_path) = std::env::var("VERIFY_STAGE510_PNG") {
+            write_png(&dump_path, w, h, &img_stage_default);
+        }
+        // Comparing against a title with no matching `.enc` movie proves `stage000510` itself
+        // renders behind the highway without `MOVIE_Melodiniq.enc` composited over it.
+        let mut other_meta = meta.clone();
+        other_meta.title = "NoMovieTitle".to_string();
+        let img_stage_other_title = render_rgba(w, h, &mel_compiled, &other_meta, &mel_eng, &input, &mel_settings);
+        // Check the stage backdrop strip below the top HUD (y = 140..h): title text is only in the top header.
+        let row_start = (140 * w * 4) as usize;
+        assert_eq!(
+            img_stage_default[row_start..],
+            img_stage_other_title[row_start..],
+            "Melodiniq playback with default settings must render stage000510 without compositing MOVIE_Melodiniq.enc"
+        );
+    }
+
     if std::env::var_os("VERIFY_DUMP_PNG").is_some() {
         write_png(
             "/home/polaris/.gemini/antigravity-cli/brain/9df7b1cc-b2ff-486c-8244-9a7277ecaa01/scratch/verify_result_page1_detail.png",

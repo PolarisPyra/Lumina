@@ -566,6 +566,14 @@ pub(crate) fn draw_chunithm_tap_cap(
     true
 }
 
+/// Exact `chusanApp.exe` AIR arrow Y scale at Lumina's `16x` playfield scale:
+/// - Standalone `AirNote` (`0x00c5b573`) and `AirHoldNote` (`0x00c61073`): `1.0` (`16.0`).
+/// - `AirSlideNote` (`0x00c6515c..0x00c65185`): `height_to_y(h0) * 0.06420958` (`1 / 15.574`) with no clamp.
+fn chunithm_air_arrow_scale_y(height: i32) -> f32 {
+    let air_y = chu_air_height_to_y(if height > 0 { height } else { 80 }) as f32;
+    (air_y / 15.574).max(0.0)
+}
+
 /// Draws an authentic CHUNITHM 3D `.svo` Air arrow (`ntt_airup/airdw/airuptilt/airdwtilt_{01..16}.svo`)
 /// with `.uvc` animated glow.
 #[expect(clippy::too_many_arguments, reason = "3D air arrow placement parameters")]
@@ -582,6 +590,11 @@ pub(crate) fn draw_chunithm_air_arrow(
     inverted: bool,
     anim_time: f32,
 ) -> bool {
+    let sy = chunithm_air_arrow_scale_y(height);
+    if sy <= 1e-4 {
+        // `h0 <= 1.0` (`height <= 16`) produces `scale_y = 0` in `chusanApp.exe:0x00c6515c..0x00c65185`.
+        return true;
+    }
     let iw = (width.round() as usize).clamp(1, 16);
     let is_tilt = matches!(
         dir,
@@ -601,8 +614,6 @@ pub(crate) fn draw_chunithm_air_arrow(
     // `ntt_airuptilt` leans toward `+X` (right); mirror X for left-leaning arrows.
     let mirror_x = matches!(dir, Direction::Left | Direction::UpLeft | Direction::DownRight);
     let sx = chu_note_scale_x(width, base_width) * if mirror_x { -1.0 } else { 1.0 };
-    let air_y = chu_air_height_to_y(if height > 0 { height } else { 80 }) as f32;
-    let sy = (air_y / 15.574).clamp(8.0, 48.0);
     paint_svo_model_at(
         fb,
         svo,
@@ -2007,5 +2018,15 @@ mod tests {
         settings.chunithm_data_dir = "/home/polaris/Documents/Chunithm Mate Plus".into();
         settings.skip_entry_anim = true;
         assert_eq!(pre_chart_intro_secs(&settings), 0.0);
+    }
+
+    #[test]
+    fn chunithm_air_arrow_scale_y_matches_exe_without_clamping() {
+        assert!((chunithm_air_arrow_scale_y(0) - 16.0).abs() < 1e-4);
+        assert!((chunithm_air_arrow_scale_y(80) - 16.0).abs() < 1e-4);
+        assert_eq!(chunithm_air_arrow_scale_y(16), 0.0);
+        assert!((chunithm_air_arrow_scale_y(32) - 4.0).abs() < 1e-4);
+        assert!((chunithm_air_arrow_scale_y(238) - 55.5).abs() < 1e-3);
+        assert!((chunithm_air_arrow_scale_y(784) - 192.0).abs() < 1e-3);
     }
 }

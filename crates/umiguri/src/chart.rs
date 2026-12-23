@@ -677,10 +677,21 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
             let down = matches!(note.direction, Direction::Down | Direction::DownLeft | Direction::DownRight);
             let inverted = note.ex_attr == ExAttr::Invert;
             let dir = mirror_direction(note.direction, mirror);
-            let chains_air_long = note
+            let air_long_child = note
                 .children
                 .iter()
-                .any(|c| matches!(c.kind, NoteKind::AirHold | NoteKind::AirSlide) && c.long_attr == LongAttr::Begin);
+                .find(|c| matches!(c.kind, NoteKind::AirHold | NoteKind::AirSlide) && c.long_attr == LongAttr::Begin);
+            let chains_air_long = air_long_child.is_some();
+            // `AirSlideNote::setup` (`chusanApp.exe:0x00c6515c..0x00c65185`) scales the head
+            // `ntt_airup_NN` arrow from the child AirSlide's start height `h0`, while standalone
+            // `AirNote` (`0x00c5b573`) and `AirHoldNote` (`0x00c61073`) use standard height `80`.
+            let height = if note.height > 0 {
+                note.height
+            } else if let Some(child) = air_long_child {
+                default_air_long_height(child.height)
+            } else {
+                0
+            };
             let id = *next_id;
             *next_id += 1;
             out.push(CompiledNote {
@@ -696,7 +707,7 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
                 time,
                 lane,
                 width,
-                height: note.height,
+                height,
                 timeline: note.timeline,
                 note_speed: spd,
                 ex_head: false,
@@ -1434,5 +1445,29 @@ mod tests {
         assert_eq!(compiled.notes[0].lane, -16);
         assert!(matches!(compiled.notes[1].kind, PlayNoteKind::Air { dir: Direction::DownRight, .. }));
         assert!(matches!(compiled.notes[2].kind, PlayNoteKind::AirSlide { .. }));
+    }
+
+    #[test]
+    fn air_slide_head_height_propagates_to_parent_air() {
+        for (raw_h, expected_h) in [(16, 16), (32, 32), (0, 80), (238, 238), (784, 784)] {
+            let mut tap = Note::new(NoteKind::Tap, LongAttr::None, Tick(480), 4, 4);
+            let mut air = Note::new(NoteKind::Air, LongAttr::None, Tick(480), 4, 4);
+            let mut slide = Note::new(NoteKind::AirSlide, LongAttr::Begin, Tick(480), 4, 4);
+            slide.height = raw_h;
+            let mut end = Note::new(NoteKind::AirSlide, LongAttr::End, Tick(960), 8, 4);
+            end.height = 80;
+            slide.children.push(end);
+            air.children.push(slide);
+            tap.children.push(air);
+
+            let chart = Chart { notes: vec![tap], ..Chart::default() };
+            let compiled = CompiledChart::compile(&chart, false, true);
+            let compiled_air = compiled
+                .notes
+                .iter()
+                .find(|n| matches!(n.kind, PlayNoteKind::Air { .. }))
+                .expect("compiled Air");
+            assert_eq!(compiled_air.height, expected_h, "raw_h={raw_h}");
+        }
     }
 }

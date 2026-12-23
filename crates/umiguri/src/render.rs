@@ -227,8 +227,11 @@ pub fn render_3d_scene_with_text(
             } else {
                 crate::acroarts::paint_stage_scene(fb, &st.stage_scene, st_time, stage_motion);
             }
-            // Optional BGA movie backdrop (`A000/movie/*.enc` rendered through `CHU_UI_Common_movie_00.srd`)
-            // composited over the stage and behind the note highway during playback.
+            // Non-arcade opt-in: composite a pre-song intro movie (`A000/movie/*.enc` via
+            // `CHU_UI_Common_movie_00.srd`) over the 3D stage during playback. In `chusanApp.exe`,
+            // `PartyMovie` (`0xdf1e90`) plays `MOVIE_Melodiniq` (3998) / `MOVIE_Younithm` (3999)
+            // before `LoadMusic`, and `GameSetup_InitStart` (`0xdf20e1`) stops it (`setState(3)`)
+            // before gameplay starts, so `bga_movie_enabled` defaults to `false`.
             if settings.bga_movie_enabled
                 && engine.playing
                 && engine.current_time >= 0.0
@@ -2332,8 +2335,9 @@ fn paint_air_long_post(
     // - CHUNITHM AirHold (`0x00c5f4fe`) draws the standalone `ntt_ahline` SVO model at alpha `1.0`.
     // - CHUNITHM AirSlide (`JointAirSlide::update`, `0x00c40131..0x00c402bc`, `type == 8` Segment 0)
     //   prepends a vertical Layer 2 (`ntt_ahline*.dds`) quad of half-width `1.96` (`31.36` Lumina
-    //   units) from `y0` to the head height, using alpha `0xff` when unjudged/active and `0x80` when
-    //   missed (`0x00c40fb1`, `long_state == 3`).
+    //   units) from `y0 = 0.0` (ground; `NoteBase::offset_y` `+0xa0` is only ever non-zero under
+    //   unused `HeavenHoldNote`/`HHD`) to the head height, using alpha `0xff` when unjudged/active
+    //   and `0x80` when missed (`0x00c40fb1`, `long_state == 3`).
     // - In CHUNITHM (`JointAirSlide` `0x00c4076e`), near clip is `Z_cab = +50.0` (`CHU_PG_AIR_MIN`).
     let post_alpha = if is_chu_line && is_slide && long_state == 3 {
         128.0_f32 / 255.0
@@ -2349,9 +2353,12 @@ fn paint_air_long_post(
     };
     let pg = chart.note_progress(first.timeline, first.note_speed, visual_time, first.time, hi_div);
     if pg > post_min && pg <= wall_pg {
+        let y_top = if is_chu_line { chu_air_height_to_y(first.height) } else { air_height_to_y(first.height) } as f32;
+        if y_top <= 1e-4 {
+            return;
+        }
         let cx = lane_center_x(first.lane, first.width) as f32;
         let z = (-pg * z_span) as f32;
-        let y_top = if is_chu_line { chu_air_height_to_y(first.height) } else { air_height_to_y(first.height) } as f32;
         let z_top = if is_chu_line { z } else { z + slant_j(f64::from(y_top)) as f32 };
         let post = [
             Vertex::new([cx - line_hw, y_top, z_top], [0.0, 0.0]),
@@ -5854,5 +5861,20 @@ mod tests {
         let missed_alphas = render_stem(3);
         assert_eq!(missed_alphas.len(), 6);
         assert!(missed_alphas.iter().all(|&a| (a - 128.0 / 255.0).abs() < 1e-6));
+
+        // Floor-starting AirSlide (`h0 = 1.0`, `height = 16`, `y_top = 0.0`) must not emit a degenerate stem.
+        let mut floor_chart = Chart::new_default();
+        let mut floor_slide = Note::new(NoteKind::AirSlide, LongAttr::Begin, Tick(480), 4, 4);
+        floor_slide.height = 16;
+        let mut floor_end = Note::new(NoteKind::AirSlide, LongAttr::End, Tick(1440), 8, 4);
+        floor_end.height = 80;
+        floor_slide.children.push(floor_end);
+        floor_chart.notes.push(floor_slide);
+        let floor_compiled = CompiledChart::compile(&floor_chart, false, true);
+        let floor_note = &floor_compiled.notes[0];
+        let mut fb = Framebuffer::new(960, 540);
+        fb.set_chunithm_playfield_mode(true);
+        paint_air_long_post(&mut fb, assets, Some(&chu_pf), &floor_compiled, floor_note, 0, 0.25, 1.0, 1.0, 5120.0);
+        assert!(fb.mesh().vertices.is_empty(), "h0 = 1.0 AirSlide must skip zero-height stem quad");
     }
 }
