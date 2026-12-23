@@ -31,7 +31,7 @@ use umiguri::chunithm_fs::{ChunithmCatalog, FumenEntry, MusicEntry};
 
 use super::Shell;
 use super::panes::decode_jacket_texture;
-use crate::design::{DialogSpec, TypeScale as _, size, ui};
+use crate::design::{DialogSpec, TypeScale as _, radius, size, ui};
 use crate::i18n;
 use crate::icons::IconName;
 use crate::input::{Input, InputEvent, InputState};
@@ -48,11 +48,9 @@ const DIFF_GRID_W: f32 = DIFF_PILL_W * 5.0 + DIFF_PILL_GAP * 4.0;
 const JACKET_DECODE_PX: u32 = 160;
 const JACKET_ROW_PX: f32 = 42.0;
 const JACKET_INSPECTOR_PX: f32 = 84.0;
-const M3_PANEL_RADIUS: f32 = 22.0;
-const M3_HERO_RADIUS: f32 = 18.0;
-const M3_CARD_RADIUS: f32 = 16.0;
-const M3_FAB_RADIUS: f32 = 16.0;
-const M3_INNER_RADIUS: f32 = 12.0;
+/// Padding inside each of the three panels; with the panels' `radius::OVERLAY` it makes the
+/// `radius::CONTROL` corners of the rows and cards inside concentric.
+const PANEL_INSET: f32 = 8.0;
 const JACKET_BATCH_SIZE: usize = 16;
 const LOCAL_CHART_EXTS: &[&str] = &["mgxc", "c2s", "sus", "ugc", "usc", "scp", "mgcf"];
 const JACKET_EXTS: &[&str] = &["dds", "png", "jpg", "jpeg", "webp"];
@@ -101,11 +99,7 @@ impl LevelBucket {
     }
 
     fn label(self) -> String {
-        if self.plus {
-            format!("{}+", self.major)
-        } else {
-            self.major.to_string()
-        }
+        if self.plus { format!("{}+", self.major) } else { self.major.to_string() }
     }
 
     fn matches(self, constant: f64) -> bool {
@@ -202,15 +196,8 @@ enum LocalSortField {
 }
 
 impl LocalSortField {
-    const ALL: [Self; 7] = [
-        Self::Modified,
-        Self::Title,
-        Self::Artist,
-        Self::Designer,
-        Self::Level,
-        Self::Bpm,
-        Self::Format,
-    ];
+    const ALL: [Self; 7] =
+        [Self::Modified, Self::Title, Self::Artist, Self::Designer, Self::Level, Self::Bpm, Self::Format];
 
     const fn label(self, is_wip: bool) -> &'static str {
         match self {
@@ -323,13 +310,7 @@ impl ChartBrowserLibrary {
         let string_vec = |key: &str| -> Vec<String> {
             root.get(key)
                 .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .collect()
-                })
+                .map(|arr| arr.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned).collect())
                 .unwrap_or_default()
         };
         let wip_charts = root
@@ -487,7 +468,6 @@ enum SelectedItem {
 pub(super) struct ChartBrowserDialog {
     shell: WeakEntity<Shell>,
     data_dir: String,
-    current_chart_title: String,
     catalog: Option<Arc<ChunithmCatalog>>,
     genres: Vec<String>,
     levels: Vec<LevelBucket>,
@@ -532,11 +512,9 @@ pub(super) struct ChartBrowserDialog {
 }
 
 impl ChartBrowserDialog {
-    #[expect(clippy::too_many_arguments, clippy::too_many_lines, reason = "dialog constructor initializes Shell state snapshots and filters")]
     fn new(
         shell: WeakEntity<Shell>,
         data_dir: String,
-        current_chart_title: String,
         favorites: Vec<u32>,
         recent: Vec<u32>,
         legacy_local_dir: &str,
@@ -577,12 +555,7 @@ impl ChartBrowserDialog {
         } else {
             BrowserCollection::Catalog
         };
-        let search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(i18n::ui(
-                "Search title, artist, designer, genre, or ID...",
-                "曲名・アーティスト・譜面制作者・ジャンル・IDで検索...",
-            ))
-        });
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(i18n::ui("Search", "検索")));
         let search_sub = cx.subscribe(&search, |this, state, event, cx| {
             if matches!(event, InputEvent::Change) {
                 this.query = state.read(cx).value().to_string();
@@ -591,13 +564,10 @@ impl ChartBrowserDialog {
             }
         });
         let focus = cx.focus_handle();
-        let seed = now_unix()
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
+        let seed = now_unix().wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
         let mut dialog = Self {
             shell,
             data_dir,
-            current_chart_title,
             catalog,
             genres,
             levels,
@@ -858,13 +828,11 @@ impl ChartBrowserDialog {
             list.retain(|&idx| {
                 let song = &music[idx];
                 if let Some(df) = self.diff_filter {
-                    song.fumens
-                        .iter()
-                        .any(|f| f.difficulty == df && f.difficulty != Difficulty::WorldsEnd && level.matches(f.chart_constant))
+                    song.fumens.iter().any(|f| {
+                        f.difficulty == df && f.difficulty != Difficulty::WorldsEnd && level.matches(f.chart_constant)
+                    })
                 } else {
-                    song.fumens
-                        .iter()
-                        .any(|f| f.difficulty != Difficulty::WorldsEnd && level.matches(f.chart_constant))
+                    song.fumens.iter().any(|f| f.difficulty != Difficulty::WorldsEnd && level.matches(f.chart_constant))
                 }
             });
         }
@@ -916,13 +884,7 @@ impl ChartBrowserDialog {
     fn jacket_path_for_row(&self, row: &ListRow) -> Option<PathBuf> {
         match row {
             ListRow::Chunithm(idx) => self.catalog.as_ref()?.music.get(*idx)?.jacket_path.clone(),
-            ListRow::Wip(idx) => self
-                .library
-                .wip_charts
-                .get(*idx)?
-                .jacket_path
-                .as_ref()
-                .map(PathBuf::from),
+            ListRow::Wip(idx) => self.library.wip_charts.get(*idx)?.jacket_path.as_ref().map(PathBuf::from),
             ListRow::Local(idx) => self.local_charts.get(*idx)?.jacket_path.clone(),
             ListRow::PathFallback(_) => None,
         }
@@ -1236,7 +1198,13 @@ impl ChartBrowserDialog {
         let _ = window;
     }
 
-    fn fork_chunithm_to_wip(&mut self, song: &MusicEntry, fumen: &FumenEntry, window: &mut Window, cx: &mut Context<Self>) {
+    fn fork_chunithm_to_wip(
+        &mut self,
+        song: &MusicEntry,
+        fumen: &FumenEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match load_chunithm_chart_entry(song, fumen, &self.data_dir) {
             Ok((chart, _)) => {
                 let slug = format!("{}_{}", song.title, diff_short(fumen.difficulty));
@@ -1292,10 +1260,7 @@ impl ChartBrowserDialog {
         if self.rows.is_empty() {
             return;
         }
-        self.rng_state = self
-            .rng_state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
+        self.rng_state = self.rng_state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
         let idx = usize::try_from((self.rng_state >> 33) % u64::try_from(self.rows.len()).unwrap_or(1)).unwrap_or(0);
         if let Some(row) = self.rows.get(idx) {
             self.selected = self.selection_for_row(row);
@@ -1429,7 +1394,10 @@ impl ChartBrowserDialog {
         }
     }
 
-    #[expect(clippy::too_many_lines, reason = "sidebar holds M3 Expressive FAB, pill navigation drawer, quick actions, and active chart card")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sidebar holds M3 Expressive FAB, pill navigation drawer, quick actions, and active chart card"
+    )]
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ui();
         let cat_count = self.catalog.as_ref().map_or(0, |c| c.music.len());
@@ -1440,250 +1408,116 @@ impl ChartBrowserDialog {
         let random_disabled = self.rows.is_empty();
 
         let nav_items = [
-            (BrowserCollection::Catalog, IconName::Music, i18n::ui("CHUNITHM", "CHUNITHM"), cat_count),
-            (BrowserCollection::Wip, IconName::Pencil, i18n::ui("WIP Charts", "制作中 (WIP)"), wip_count),
+            (BrowserCollection::Catalog, IconName::Music, i18n::ui("Chunithm", "CHUNITHM"), cat_count),
+            (BrowserCollection::Wip, IconName::Pencil, i18n::ui("WIP", "制作中 (WIP)"), wip_count),
             (BrowserCollection::Favorites, IconName::Bookmark, i18n::ui("Favorites", "お気に入り"), fav_count),
-            (BrowserCollection::Local, IconName::FolderOpen, i18n::ui("Local Library", "ローカル"), local_count),
-            (BrowserCollection::Recent, IconName::RotateCw, i18n::ui("Recent", "最近開いた譜面"), recent_count),
+            (BrowserCollection::Local, IconName::FolderOpen, i18n::ui("Local", "ローカル"), local_count),
+            (BrowserCollection::Recent, IconName::RotateCw, i18n::ui("Recent", "最近"), recent_count),
         ];
+
+        let nav_row = |id: gpui::ElementId, icon: IconName, label: &'static str, active: bool| {
+            div()
+                .id(id)
+                .h(px(40.0))
+                .px(px(16.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .cursor_pointer()
+                .bg(if active { palette.accent_container } else { gpui::transparent_black() })
+                .hover(
+                    move |s| {
+                        if active { s.bg(m3_tonal_hover(palette.accent_container)) } else { s.bg(palette.hover) }
+                    },
+                )
+                .child(svg().path(icon.path()).size(px(size::ICON)).flex_none().text_color(if active {
+                    palette.text
+                } else {
+                    palette.text_secondary
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .type_body()
+                        .font_weight(if active { gpui::FontWeight::SEMIBOLD } else { gpui::FontWeight::MEDIUM })
+                        .text_color(if active { palette.text } else { palette.text_secondary })
+                        .truncate()
+                        .child(label),
+                )
+        };
 
         div()
             .w(px(SIDEBAR_WIDTH))
             .flex_none()
             .flex()
             .flex_col()
-            .justify_between()
             .min_h_0()
-            .p(px(12.0))
-            .gap(px(14.0))
-            .rounded(px(M3_PANEL_RADIUS))
+            .p(px(PANEL_INSET))
+            .gap(px(4.0))
+            .rounded(px(radius::OVERLAY))
             .bg(palette.raised)
-            .border_1()
-            .border_color(palette.border)
             .child(
                 div()
+                    .id("cb-save-wip")
+                    .flex_none()
+                    .h(px(48.0))
+                    .mb(px(8.0))
+                    .px(px(16.0))
+                    .rounded(px(radius::CONTROL))
+                    .bg(palette.accent)
                     .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    // M3 Expressive Extended FAB at top of Navigation Drawer
+                    .items_center()
+                    .gap(px(12.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(palette.accent_hover))
+                    .active(|s| s.bg(palette.accent_pressed))
+                    .on_click(cx.listener(|this, _, window, cx| this.save_current_as_wip(window, cx)))
                     .child(
-                        div()
-                            .id("cb-save-wip")
-                            .h(px(44.0))
-                            .w_full()
-                            .mb(px(8.0))
-                            .px(px(16.0))
-                            .rounded(px(M3_FAB_RADIUS))
-                            .bg(palette.accent)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(8.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(palette.accent_hover))
-                            .active(|s| s.bg(palette.accent_pressed))
-                            .on_click(cx.listener(|this, _, window, cx| this.save_current_as_wip(window, cx)))
-                            .child(
-                                svg()
-                                    .path(IconName::Save.path())
-                                    .size(px(size::ICON))
-                                    .flex_none()
-                                    .text_color(palette.on_accent),
-                            )
-                            .child(
-                                div()
-                                    .type_body()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(palette.on_accent)
-                                    .truncate()
-                                    .child(i18n::ui("Save as WIP", "WIP保存")),
-                            ),
+                        svg()
+                            .path(IconName::Save.path())
+                            .size(px(size::ICON))
+                            .flex_none()
+                            .text_color(palette.on_accent),
                     )
                     .child(
                         div()
-                            .px(px(12.0))
-                            .pb(px(4.0))
-                            .type_caption()
+                            .type_body()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(palette.text_muted)
-                            .child(i18n::ui("COLLECTIONS", "コレクション")),
-                    )
-                    .children(nav_items.into_iter().enumerate().map(|(idx, (col, icon, label, count))| {
-                        let active = self.collection == col;
-                        let active_bg = palette.accent_container;
-                        let active_hover = m3_tonal_hover(palette.accent_container);
-                        let active_badge_bg = palette.interactive;
-                        div()
-                            .id(("cb-nav", idx))
-                            .h(px(38.0))
-                            .px(px(12.0))
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .cursor_pointer()
-                            .bg(if active { active_bg } else { gpui::transparent_black() })
-                            .hover(move |s| if active { s.bg(active_hover) } else { s.bg(palette.hover) })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.collection = col;
-                                this.status_notice = None;
-                                this.rebuild_rows(cx);
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(10.0))
-                                    .min_w_0()
-                                    .child(
-                                        svg()
-                                            .path(icon.path())
-                                            .size(px(size::ICON))
-                                            .flex_none()
-                                            .text_color(if active { palette.text } else { palette.text_secondary }),
-                                    )
-                                    .child(
-                                        div()
-                                            .type_meta()
-                                            .font_weight(if active {
-                                                gpui::FontWeight::SEMIBOLD
-                                            } else {
-                                                gpui::FontWeight::MEDIUM
-                                            })
-                                            .text_color(if active { palette.text } else { palette.text_secondary })
-                                            .truncate()
-                                            .child(label),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .px(px(8.0))
-                                    .py(px(2.0))
-                                    .rounded_full()
-                                    .bg(if active { active_badge_bg } else { gpui::transparent_black() })
-                                    .type_caption()
-                                    .font_weight(if active {
-                                        gpui::FontWeight::SEMIBOLD
-                                    } else {
-                                        gpui::FontWeight::MEDIUM
-                                    })
-                                    .tabular()
-                                    .text_color(if active { palette.text } else { palette.text_muted })
-                                    .child(count.to_string()),
-                            )
-                    }))
-                    .child(div().my(px(8.0)).h(px(1.0)).w_full().bg(palette.border))
-                    .child(
-                        div()
-                            .px(px(12.0))
-                            .pb(px(4.0))
-                            .type_caption()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(palette.text_muted)
-                            .child(i18n::ui("QUICK ACTIONS", "クイック操作")),
-                    )
-                    .child(
-                        div()
-                            .id("cb-random")
-                            .h(px(36.0))
-                            .w_full()
-                            .px(px(14.0))
-                            .rounded_full()
-                            .bg(palette.interactive)
-                            .border_1()
-                            .border_color(palette.border)
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .when(random_disabled, |d| d.opacity(0.45))
-                            .when(!random_disabled, |d| {
-                                d.cursor_pointer()
-                                    .hover(|s| s.bg(palette.hover).border_color(palette.border_strong))
-                                    .active(|s| s.bg(palette.pressed))
-                                    .on_click(cx.listener(|this, _, _, cx| this.pick_random(cx)))
-                            })
-                            .child(
-                                svg()
-                                    .path(IconName::Sparkles.path())
-                                    .size(px(size::ICON_SM))
-                                    .flex_none()
-                                    .text_color(palette.accent_hover),
-                            )
-                            .child(
-                                div()
-                                    .type_meta()
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(palette.text)
-                                    .truncate()
-                                    .child(i18n::ui("Random Chart", "ランダム選択")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("cb-prefs-side")
-                            .h(px(34.0))
-                            .w_full()
-                            .px(px(14.0))
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(palette.hover))
-                            .active(|s| s.bg(palette.pressed))
-                            .on_click(cx.listener(|this, _, window, cx| this.open_preferences(window, cx)))
-                            .child(
-                                svg()
-                                    .path(IconName::Settings.path())
-                                    .size(px(size::ICON_SM))
-                                    .flex_none()
-                                    .text_color(palette.text_secondary),
-                            )
-                            .child(
-                                div()
-                                    .type_meta()
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(palette.text_secondary)
-                                    .truncate()
-                                    .child(i18n::ui("Game Folder...", "データフォルダ設定...")),
-                            ),
+                            .text_color(palette.on_accent)
+                            .truncate()
+                            .child(i18n::ui("Save as WIP", "WIP保存")),
                     ),
             )
-            .child(
-                div()
-                    .p(px(12.0))
-                    .rounded(px(M3_CARD_RADIUS))
-                    .bg(palette.interactive)
-                    .border_1()
-                    .border_color(palette.border)
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.0))
+            .children(nav_items.into_iter().enumerate().map(|(idx, (col, icon, label, count))| {
+                let active = self.collection == col;
+                nav_row(("cb-nav", idx).into(), icon, label, active)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.collection = col;
+                        this.status_notice = None;
+                        this.rebuild_rows(cx);
+                        cx.notify();
+                    }))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(div().size(px(7.0)).rounded_full().flex_none().bg(palette.accent_hover))
-                            .child(
-                                div()
-                                    .type_caption()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(palette.text_muted)
-                                    .child(i18n::ui("ACTIVE EDITOR", "編集中の譜面")),
-                            ),
-                    )
-                    .child(
-                        div()
+                            .flex_none()
                             .type_meta()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(palette.text)
-                            .truncate()
-                            .child(self.current_chart_title.clone()),
-                    ),
+                            .tabular()
+                            .text_color(if active { palette.text } else { palette.text_muted })
+                            .child(count.to_string()),
+                    )
+            }))
+            .child(div().flex_1())
+            .child(div().mx(px(16.0)).my(px(4.0)).h(px(1.0)).bg(palette.border))
+            .child(
+                nav_row("cb-random".into(), IconName::Sparkles, i18n::ui("Random", "ランダム"), false)
+                    .when(random_disabled, |d| d.opacity(0.45))
+                    .when(!random_disabled, |d| d.on_click(cx.listener(|this, _, _, cx| this.pick_random(cx)))),
+            )
+            .child(
+                nav_row("cb-prefs-side".into(), IconName::Settings, i18n::ui("Game folder", "データフォルダ"), false)
+                    .on_click(cx.listener(|this, _, window, cx| this.open_preferences(window, cx))),
             )
     }
 
@@ -1696,22 +1530,19 @@ impl ChartBrowserDialog {
         let entity = cx.entity().downgrade();
         let has_filters = self.has_active_filters();
 
-        let mut bar = div().w_full().min_w_0().flex().items_center().flex_wrap().gap(px(6.0));
+        let mut bar = div().w_full().min_w_0().flex().items_center().flex_wrap().gap(px(8.0));
 
         if matches!(self.collection, BrowserCollection::Favorites | BrowserCollection::Recent) {
             let sources = [
-                (SourceFilter::All, "All Sources"),
-                (SourceFilter::Chunithm, "CHUNITHM"),
+                (SourceFilter::All, "All sources"),
+                (SourceFilter::Chunithm, "Chunithm"),
                 (SourceFilter::Local, "Local & WIP"),
             ];
             let labels: Vec<gpui::SharedString> = sources.iter().map(|(_, l)| (*l).into()).collect();
-            let current = sources
-                .iter()
-                .find(|(s, _)| *s == self.source_filter)
-                .map_or("All Sources", |(_, l)| *l);
+            let current = sources.iter().find(|(s, _)| *s == self.source_filter).map_or("All sources", |(_, l)| *l);
             let value_short = match self.source_filter {
                 SourceFilter::All => "All",
-                SourceFilter::Chunithm => "CHUNITHM",
+                SourceFilter::Chunithm => "Chunithm",
                 SourceFilter::Local => "Local & WIP",
             };
             let entity = entity.clone();
@@ -1734,28 +1565,21 @@ impl ChartBrowserDialog {
 
         if show_catalog_filters {
             let diffs: [(Option<Difficulty>, &str, &str, Option<u32>); 7] = [
-                (None, "All Difficulties", "All", None),
+                (None, "All difficulties", "All", None),
                 (Some(Difficulty::Basic), "Basic (BAS)", "BAS", Some(diff_badge_color(Difficulty::Basic))),
                 (Some(Difficulty::Advanced), "Advanced (ADV)", "ADV", Some(diff_badge_color(Difficulty::Advanced))),
                 (Some(Difficulty::Expert), "Expert (EXP)", "EXP", Some(diff_badge_color(Difficulty::Expert))),
                 (Some(Difficulty::Master), "Master (MAS)", "MAS", Some(diff_badge_color(Difficulty::Master))),
                 (Some(Difficulty::Ultima), "Ultima (ULT)", "ULT", Some(diff_accent_color(Difficulty::Ultima))),
-                (
-                    Some(Difficulty::WorldsEnd),
-                    "World's End (WE)",
-                    "WE",
-                    Some(diff_badge_color(Difficulty::WorldsEnd)),
-                ),
+                (Some(Difficulty::WorldsEnd), "World's End (WE)", "WE", Some(diff_badge_color(Difficulty::WorldsEnd))),
             ];
             let diff_labels: Vec<gpui::SharedString> = diffs.iter().map(|(_, full, _, _)| (*full).into()).collect();
-            let diff_rows: Vec<gpui::AnyElement> = diffs
-                .iter()
-                .map(|(_, full, _, tint)| dropdown_dot_row(full, *tint))
-                .collect();
+            let diff_rows: Vec<gpui::AnyElement> =
+                diffs.iter().map(|(_, full, _, tint)| dropdown_dot_row(full, *tint)).collect();
             let current_diff = diffs
                 .iter()
                 .find(|(d, _, _, _)| *d == self.diff_filter)
-                .map_or(("All Difficulties", "All"), |(_, full, short, _)| (*full, *short));
+                .map_or(("All difficulties", "All"), |(_, full, short, _)| (*full, *short));
             let e_diff = entity.clone();
             bar = bar.child(
                 Select::dropdown("cb-dd-diff", diff_labels, current_diff.0, move |idx, _, cx| {
@@ -1783,9 +1607,9 @@ impl ChartBrowserDialog {
                 std::iter::once(None).chain(self.levels.iter().copied().map(Some)).collect();
             let level_labels: Vec<gpui::SharedString> = level_opts
                 .iter()
-                .map(|lv| lv.map_or_else(|| "All Levels".to_owned(), LevelBucket::label).into())
+                .map(|lv| lv.map_or_else(|| "All levels".to_owned(), LevelBucket::label).into())
                 .collect();
-            let current_level_full = self.level_filter.map_or_else(|| "All Levels".to_owned(), LevelBucket::label);
+            let current_level_full = self.level_filter.map_or_else(|| "All levels".to_owned(), LevelBucket::label);
             let current_level_short = self.level_filter.map_or_else(|| "All".to_owned(), LevelBucket::label);
             let e_lvl = entity.clone();
             bar = bar.child(
@@ -1808,11 +1632,9 @@ impl ChartBrowserDialog {
             if self.collection == BrowserCollection::Catalog && !self.genres.is_empty() {
                 let genre_opts: Vec<Option<String>> =
                     std::iter::once(None).chain(self.genres.iter().cloned().map(Some)).collect();
-                let genre_labels: Vec<gpui::SharedString> = genre_opts
-                    .iter()
-                    .map(|g| g.clone().unwrap_or_else(|| "All Genres".into()).into())
-                    .collect();
-                let current_genre_full = self.genre_filter.as_deref().unwrap_or("All Genres");
+                let genre_labels: Vec<gpui::SharedString> =
+                    genre_opts.iter().map(|g| g.clone().unwrap_or_else(|| "All genres".into()).into()).collect();
+                let current_genre_full = self.genre_filter.as_deref().unwrap_or("All genres");
                 let current_genre_short = self.genre_filter.as_deref().unwrap_or("All");
                 let e_genre = entity.clone();
                 bar = bar.child(
@@ -1835,7 +1657,7 @@ impl ChartBrowserDialog {
 
         if self.collection == BrowserCollection::Wip {
             let statuses: [(Option<WipStatus>, &str, Option<u32>); 5] = [
-                (None, "All Status", None),
+                (None, "Any status", None),
                 (Some(WipStatus::Draft), "Draft", Some(WipStatus::Draft.color())),
                 (Some(WipStatus::Charting), "Charting", Some(WipStatus::Charting.color())),
                 (Some(WipStatus::Playtest), "Playtest", Some(WipStatus::Playtest.color())),
@@ -1844,7 +1666,7 @@ impl ChartBrowserDialog {
             let status_labels: Vec<gpui::SharedString> = statuses.iter().map(|(_, l, _)| (*l).into()).collect();
             let status_rows: Vec<gpui::AnyElement> =
                 statuses.iter().map(|(_, l, tint)| dropdown_dot_row(l, *tint)).collect();
-            let current_st_full = self.wip_status_filter.map_or("All Status", WipStatus::label);
+            let current_st_full = self.wip_status_filter.map_or("Any status", WipStatus::label);
             let current_st_short = self.wip_status_filter.map_or("All", WipStatus::label);
             let e_st = entity.clone();
             bar = bar
@@ -1864,15 +1686,13 @@ impl ChartBrowserDialog {
                     .expressive_chip("Status", current_st_short, self.wip_status_filter.is_some())
                     .menu_min_w(px(156.0)),
                 )
-                .child(
-                    m3_filter_chip("cb-wip-pin", "Pinned Only", self.wip_pinned_only, None).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.wip_pinned_only = !this.wip_pinned_only;
-                            this.rebuild_rows(cx);
-                            cx.notify();
-                        },
-                    )),
-                );
+                .child(m3_filter_chip("cb-wip-pin", "Pinned", self.wip_pinned_only, None).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.wip_pinned_only = !this.wip_pinned_only;
+                        this.rebuild_rows(cx);
+                        cx.notify();
+                    },
+                )));
         }
 
         if self.collection == BrowserCollection::Local {
@@ -1883,56 +1703,44 @@ impl ChartBrowserDialog {
                 .map(|dir| {
                     dir.as_deref()
                         .map_or_else(
-                            || "All Folders".to_owned(),
-                            |d| {
-                                Path::new(d)
-                                    .file_name()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or(d)
-                                    .to_owned()
-                            },
+                            || "All folders".to_owned(),
+                            |d| Path::new(d).file_name().and_then(|s| s.to_str()).unwrap_or(d).to_owned(),
                         )
                         .into()
                 })
                 .collect();
-            let current_folder_full = self.local_folder_filter.as_deref().map_or("All Folders", |d| {
-                Path::new(d).file_name().and_then(|s| s.to_str()).unwrap_or(d)
-            });
-            let current_folder_short = self.local_folder_filter.as_deref().map_or("All", |d| {
-                Path::new(d).file_name().and_then(|s| s.to_str()).unwrap_or(d)
-            });
+            let current_folder_full = self
+                .local_folder_filter
+                .as_deref()
+                .map_or("All folders", |d| Path::new(d).file_name().and_then(|s| s.to_str()).unwrap_or(d));
+            let current_folder_short = self
+                .local_folder_filter
+                .as_deref()
+                .map_or("All", |d| Path::new(d).file_name().and_then(|s| s.to_str()).unwrap_or(d));
             let e_dir = entity.clone();
 
             let format_opts: Vec<Option<String>> =
                 std::iter::once(None).chain(LOCAL_CHART_EXTS.iter().map(|&e| Some(e.to_owned()))).collect();
             let format_labels: Vec<gpui::SharedString> = format_opts
                 .iter()
-                .map(|ext| {
-                    ext.as_deref()
-                        .map_or_else(|| "All Formats".to_owned(), str::to_ascii_uppercase)
-                        .into()
-                })
+                .map(|ext| ext.as_deref().map_or_else(|| "All formats".to_owned(), str::to_ascii_uppercase).into())
                 .collect();
-            let current_fmt_full = self
-                .local_format_filter
-                .as_deref()
-                .map_or_else(|| "All Formats".to_owned(), str::to_ascii_uppercase);
-            let current_fmt_short = self
-                .local_format_filter
-                .as_deref()
-                .map_or_else(|| "All".to_owned(), str::to_ascii_uppercase);
+            let current_fmt_full =
+                self.local_format_filter.as_deref().map_or_else(|| "All formats".to_owned(), str::to_ascii_uppercase);
+            let current_fmt_short =
+                self.local_format_filter.as_deref().map_or_else(|| "All".to_owned(), str::to_ascii_uppercase);
             let e_fmt = entity.clone();
             let selected_folder_to_remove = self.local_folder_filter.clone();
             let rescan_disabled = self.library.local_dirs.is_empty() || self.scanning_local;
 
             bar = bar
                 .child(
-                    m3_action_chip("cb-add-dir", IconName::Plus, Some(i18n::ui("Add Folder", "フォルダ追加")), false)
+                    m3_action_chip("cb-add-dir", IconName::Plus, Some(i18n::ui("Add folder", "フォルダ追加")), false)
                         .on_click(cx.listener(|this, _, window, cx| this.add_local_dir(window, cx))),
                 )
                 .child(
                     m3_action_chip("cb-rescan", IconName::RotateCw, None, rescan_disabled)
-                        .tooltip(|_, cx| crate::chrome::hint("Rescan local folders", cx))
+                        .tooltip(|_, cx| crate::chrome::hint("Rescan", cx))
                         .when(!rescan_disabled, |d| {
                             d.on_click(cx.listener(|this, _, _, cx| this.start_local_scan(cx)))
                         }),
@@ -1957,7 +1765,7 @@ impl ChartBrowserDialog {
                 .when_some(selected_folder_to_remove, |d, dir_remove| {
                     d.child(
                         m3_action_chip("cb-rm-dir", IconName::Trash, None, false)
-                            .tooltip(|_, cx| crate::chrome::hint("Remove selected folder from Local Library", cx))
+                            .tooltip(|_, cx| crate::chrome::hint("Remove folder", cx))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.remove_local_dir(&dir_remove, cx);
                             })),
@@ -1999,31 +1807,35 @@ impl ChartBrowserDialog {
             })),
         );
 
-        if has_filters {
-            bar = bar.child(div().flex_1()).child(
-                div()
-                    .id("cb-reset-filters")
-                    .h(px(30.0))
-                    .px(px(12.0))
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .cursor_pointer()
-                    .type_caption()
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(palette.text_secondary)
-                    .hover(|s| s.bg(palette.hover).text_color(palette.text))
-                    .on_click(cx.listener(|this, _, window, cx| this.clear_filters(window, cx)))
-                    .child(svg().path(IconName::X.path()).size(px(12.0)).text_color(palette.text_muted))
-                    .child("Reset"),
-            );
-        }
-
-        bar
+        bar.child(div().flex_1())
+            .when(has_filters, |d| {
+                d.child(
+                    div()
+                        .id("cb-reset-filters")
+                        .h(px(32.0))
+                        .px(px(12.0))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .cursor_pointer()
+                        .type_meta()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .hover(|s| s.bg(palette.hover).text_color(palette.text))
+                        .on_click(cx.listener(|this, _, window, cx| this.clear_filters(window, cx)))
+                        .child(
+                            svg().path(IconName::X.path()).size(px(size::ICON_SM)).text_color(palette.text_secondary),
+                        )
+                        .child(i18n::ui("Reset", "リセット")),
+                )
+            })
+            .child(div().flex_none().px(px(4.0)).type_meta().tabular().child(format!("{}", self.rows.len())))
     }
 
-    #[expect(clippy::too_many_lines, reason = "virtualized list renders M3 Expressive inset cards for CHUNITHM, WIP, and Local charts")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "virtualized list renders M3 Expressive inset cards for CHUNITHM, WIP, and Local charts"
+    )]
     fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ui();
         let count = self.rows.len();
@@ -2032,60 +1844,50 @@ impl ChartBrowserDialog {
             let (msg, cta): (&str, Option<(&str, BrowserCollection)>) = match self.collection {
                 BrowserCollection::Catalog if self.catalog.as_ref().is_none_or(|c| c.music.is_empty()) => (
                     i18n::ui(
-                        "Set your CHUNITHM game data directory in Preferences to browse all game songs.",
+                        "No game folder set",
                         "環境設定でCHUNITHMデータフォルダを設定すると、全譜面を閲覧できます。",
                     ),
-                    Some((i18n::ui("Open Preferences...", "環境設定を開く..."), BrowserCollection::Catalog)),
+                    Some((i18n::ui("Set game folder", "データフォルダを設定"), BrowserCollection::Catalog)),
                 ),
                 BrowserCollection::Wip if self.library.wip_charts.is_empty() => (
                     i18n::ui(
-                        "No WIP charts yet. Save your active chart as WIP, or fork any CHUNITHM/Local chart from the inspector.",
+                        "No WIP charts yet",
                         "WIP譜面はまだありません。編集中の譜面を保存するか、既存の譜面をWIPに複製してください。",
                     ),
-                    Some((i18n::ui("Save Current as WIP", "現在の譜面をWIP保存"), BrowserCollection::Wip)),
+                    Some((i18n::ui("Save as WIP", "WIP保存"), BrowserCollection::Wip)),
                 ),
                 BrowserCollection::Local if self.library.local_dirs.is_empty() => (
                     i18n::ui(
-                        "Add one or more folders to browse .mgxc, .c2s, .sus, .ugc, .usc, .scp, and .mgcf charts.",
+                        "No folders added",
                         "ローカル譜面フォルダを追加して .mgxc/.c2s/.sus/.ugc/.usc/.scp/.mgcf を閲覧できます。",
                     ),
-                    Some((i18n::ui("Add Folder...", "フォルダを追加..."), BrowserCollection::Local)),
+                    Some((i18n::ui("Add folder", "フォルダを追加"), BrowserCollection::Local)),
                 ),
-                BrowserCollection::Local if self.scanning_local => (
-                    i18n::ui("Scanning local folders and reading chart headers...", "ローカルフォルダをスキャン中..."),
-                    None,
-                ),
-                _ => (
-                    i18n::ui("No charts match the current filters.", "条件に一致する譜面がありません。"),
-                    None,
-                ),
+                BrowserCollection::Local if self.scanning_local => (i18n::ui("Scanning…", "スキャン中…"), None),
+                _ => (i18n::ui("No matching charts", "一致する譜面がありません"), None),
             };
             return div()
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .rounded(px(M3_PANEL_RADIUS))
+                .rounded(px(radius::OVERLAY))
                 .bg(palette.raised)
-                .border_1()
-                .border_color(palette.border)
                 .flex()
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .p(px(28.0))
-                .gap(px(14.0))
+                .p(px(24.0))
+                .gap(px(16.0))
                 .child(div().type_body().text_color(palette.text_secondary).child(msg))
                 .when_some(cta, |d, (label, kind)| {
-                    d.child(
-                        m3_filled_pill_btn("cb-empty-cta", None, label, px(38.0))
-                            .px(px(20.0))
-                            .on_click(cx.listener(move |this, _, window, cx| match kind {
-                                BrowserCollection::Catalog => this.open_preferences(window, cx),
-                                BrowserCollection::Wip => this.save_current_as_wip(window, cx),
-                                BrowserCollection::Local => this.add_local_dir(window, cx),
-                                _ => {}
-                            })),
-                    )
+                    d.child(m3_filled_pill_btn("cb-empty-cta", None, label, px(40.0)).px(px(24.0)).on_click(
+                        cx.listener(move |this, _, window, cx| match kind {
+                            BrowserCollection::Catalog => this.open_preferences(window, cx),
+                            BrowserCollection::Wip => this.save_current_as_wip(window, cx),
+                            BrowserCollection::Local => this.add_local_dir(window, cx),
+                            _ => {}
+                        }),
+                    ))
                 })
                 .into_any_element();
         }
@@ -2098,7 +1900,6 @@ impl ChartBrowserDialog {
                 let palette = ui();
                 let sel_bg = palette.accent_container;
                 let sel_hover_bg = m3_tonal_hover(palette.accent_container);
-                let sel_indicator = gpui::Hsla { a: 0.85, ..palette.text };
                 range
                     .map(|row_idx| {
                         let row = this.rows[row_idx].clone();
@@ -2125,10 +1926,7 @@ impl ChartBrowserDialog {
 
                                 // Align standard difficulties into 5 fixed columns (`BAS`, `ADV`, `EXP`, `MAS`, `ULT`)
                                 // so pills line up vertically across every row; World's End sits cleanly right-aligned.
-                                let is_we_only = song
-                                    .fumens
-                                    .iter()
-                                    .all(|f| f.difficulty == Difficulty::WorldsEnd);
+                                let is_we_only = song.fumens.iter().all(|f| f.difficulty == Difficulty::WorldsEnd);
                                 let diff_row = if is_we_only {
                                     let pills: Vec<_> = song
                                         .fumens
@@ -2142,12 +1940,19 @@ impl ChartBrowserDialog {
                                             } else {
                                                 format!("WE {} ★{}", song.we_tag, fumen.level_text)
                                             };
-                                            diff_pill_button(("cb-fumen", row_idx * 16 + fi), fumen.difficulty, label, None)
-                                                .px(px(10.0))
-                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                            diff_pill_button(
+                                                ("cb-fumen", row_idx * 16 + fi),
+                                                fumen.difficulty,
+                                                label,
+                                                None,
+                                            )
+                                            .px(px(10.0))
+                                            .on_click(cx.listener(
+                                                move |this, _, window, cx| {
                                                     cx.stop_propagation();
                                                     this.open_fumen(&s, &f, window, cx);
-                                                }))
+                                                },
+                                            ))
                                         })
                                         .collect();
                                     div()
@@ -2173,7 +1978,8 @@ impl ChartBrowserDialog {
                                             if let Some(fumen) = song.fumens.iter().find(|f| f.difficulty == target) {
                                                 let s = song.clone();
                                                 let f = fumen.clone();
-                                                let label = format!("{} {}", diff_short(fumen.difficulty), fumen.level_text);
+                                                let label =
+                                                    format!("{} {}", diff_short(fumen.difficulty), fumen.level_text);
                                                 diff_pill_button(
                                                     ("cb-fumen", row_idx * 16 + slot_idx),
                                                     fumen.difficulty,
@@ -2186,7 +1992,11 @@ impl ChartBrowserDialog {
                                                 }))
                                                 .into_any_element()
                                             } else {
-                                                div().flex_none().w(px(DIFF_PILL_W)).h(px(DIFF_PILL_H)).into_any_element()
+                                                div()
+                                                    .flex_none()
+                                                    .w(px(DIFF_PILL_W))
+                                                    .h(px(DIFF_PILL_H))
+                                                    .into_any_element()
                                             }
                                         })
                                         .collect();
@@ -2202,40 +2012,26 @@ impl ChartBrowserDialog {
                                 div()
                                     .w_full()
                                     .h(px(ROW_HEIGHT))
-                                    .px(px(6.0))
-                                    .py(px(3.0))
+                                    .px(px(PANEL_INSET))
+                                    .py(px(2.0))
                                     .child(
                                         div()
                                             .id(("cb-row", row_idx))
                                             .relative()
                                             .size_full()
-                                            .pl(px(14.0))
-                                            .pr(px(10.0))
-                                            .rounded(px(M3_CARD_RADIUS))
+                                            .pl(px(8.0))
+                                            .pr(px(12.0))
+                                            .rounded(px(radius::CONTROL))
                                             .bg(card_bg)
                                             .flex()
                                             .items_center()
                                             .gap(px(10.0))
                                             .cursor_pointer()
-                                            .hover(move |s| {
-                                                if is_selected {
-                                                    s.bg(sel_hover_bg)
-                                                } else {
-                                                    s.bg(palette.hover)
-                                                }
-                                            })
-                                            .when(is_selected, |d| {
-                                                d.child(
-                                                    div()
-                                                        .absolute()
-                                                        .left(px(4.0))
-                                                        .top(px(15.0))
-                                                        .bottom(px(15.0))
-                                                        .w(px(3.5))
-                                                        .rounded_full()
-                                                        .bg(sel_indicator),
-                                                )
-                                            })
+                                            .hover(
+                                                move |s| {
+                                                    if is_selected { s.bg(sel_hover_bg) } else { s.bg(palette.hover) }
+                                                },
+                                            )
                                             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                                                 this.selected = Some(SelectedItem::Chunithm(song_id));
                                                 if ev.click_count() >= 2 {
@@ -2254,15 +2050,8 @@ impl ChartBrowserDialog {
                                                 div()
                                                     .id(("cb-prev", row_idx))
                                                     .flex_none()
-                                                    .w(px(30.0))
-                                                    .h(px(30.0))
+                                                    .size(px(32.0))
                                                     .rounded_full()
-                                                    .border_1()
-                                                    .border_color(if is_playing {
-                                                        palette.accent_hover
-                                                    } else {
-                                                        palette.border
-                                                    })
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
@@ -2309,13 +2098,10 @@ impl ChartBrowserDialog {
                                                             .truncate()
                                                             .child(song.title),
                                                     )
-                                                    .child(
-                                                        div()
-                                                            .type_caption()
-                                                            .text_color(palette.text_secondary)
-                                                            .truncate()
-                                                            .child(format!("{} · {} · #{:04}", song.artist, song.genre, song.num_id)),
-                                                    ),
+                                                    .child(div().type_meta().truncate().child(format!(
+                                                        "{} · {} · #{:04}",
+                                                        song.artist, song.genre, song.num_id
+                                                    ))),
                                             )
                                             .child(diff_row),
                                     )
@@ -2337,40 +2123,26 @@ impl ChartBrowserDialog {
                                 div()
                                     .w_full()
                                     .h(px(ROW_HEIGHT))
-                                    .px(px(6.0))
-                                    .py(px(3.0))
+                                    .px(px(PANEL_INSET))
+                                    .py(px(2.0))
                                     .child(
                                         div()
                                             .id(("cb-row", row_idx))
                                             .relative()
                                             .size_full()
-                                            .pl(px(14.0))
-                                            .pr(px(10.0))
-                                            .rounded(px(M3_CARD_RADIUS))
+                                            .pl(px(8.0))
+                                            .pr(px(12.0))
+                                            .rounded(px(radius::CONTROL))
                                             .bg(card_bg)
                                             .flex()
                                             .items_center()
                                             .gap(px(10.0))
                                             .cursor_pointer()
-                                            .hover(move |s| {
-                                                if is_selected {
-                                                    s.bg(sel_hover_bg)
-                                                } else {
-                                                    s.bg(palette.hover)
-                                                }
-                                            })
-                                            .when(is_selected, |d| {
-                                                d.child(
-                                                    div()
-                                                        .absolute()
-                                                        .left(px(4.0))
-                                                        .top(px(15.0))
-                                                        .bottom(px(15.0))
-                                                        .w(px(3.5))
-                                                        .rounded_full()
-                                                        .bg(sel_indicator),
-                                                )
-                                            })
+                                            .hover(
+                                                move |s| {
+                                                    if is_selected { s.bg(sel_hover_bg) } else { s.bg(palette.hover) }
+                                                },
+                                            )
                                             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                                                 this.selected = Some(SelectedItem::Wip(path_sel.clone()));
                                                 if ev.click_count() >= 2 {
@@ -2408,7 +2180,7 @@ impl ChartBrowserDialog {
                                                                         .type_caption()
                                                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                                                         .text_color(palette.on_accent)
-                                                                        .child("PIN"),
+                                                                        .child("Pinned"),
                                                                 )
                                                             })
                                                             .child(
@@ -2420,7 +2192,7 @@ impl ChartBrowserDialog {
                                                                     .child(wip.title),
                                                             ),
                                                     )
-                                                    .child(div().type_caption().text_color(palette.text_secondary).truncate().child(subtitle)),
+                                                    .child(div().type_meta().truncate().child(subtitle)),
                                             )
                                             .child(
                                                 div()
@@ -2442,7 +2214,11 @@ impl ChartBrowserDialog {
                                                                 .type_caption()
                                                                 .tabular()
                                                                 .text_color(palette.text)
-                                                                .child(format!("{} {}", wip.difficulty, wip.level).trim().to_owned()),
+                                                                .child(
+                                                                    format!("{} {}", wip.difficulty, wip.level)
+                                                                        .trim()
+                                                                        .to_owned(),
+                                                                ),
                                                         )
                                                     })
                                                     .child(
@@ -2479,40 +2255,26 @@ impl ChartBrowserDialog {
                                 div()
                                     .w_full()
                                     .h(px(ROW_HEIGHT))
-                                    .px(px(6.0))
-                                    .py(px(3.0))
+                                    .px(px(PANEL_INSET))
+                                    .py(px(2.0))
                                     .child(
                                         div()
                                             .id(("cb-row", row_idx))
                                             .relative()
                                             .size_full()
-                                            .pl(px(14.0))
-                                            .pr(px(10.0))
-                                            .rounded(px(M3_CARD_RADIUS))
+                                            .pl(px(8.0))
+                                            .pr(px(12.0))
+                                            .rounded(px(radius::CONTROL))
                                             .bg(card_bg)
                                             .flex()
                                             .items_center()
                                             .gap(px(10.0))
                                             .cursor_pointer()
-                                            .hover(move |s| {
-                                                if is_selected {
-                                                    s.bg(sel_hover_bg)
-                                                } else {
-                                                    s.bg(palette.hover)
-                                                }
-                                            })
-                                            .when(is_selected, |d| {
-                                                d.child(
-                                                    div()
-                                                        .absolute()
-                                                        .left(px(4.0))
-                                                        .top(px(15.0))
-                                                        .bottom(px(15.0))
-                                                        .w(px(3.5))
-                                                        .rounded_full()
-                                                        .bg(sel_indicator),
-                                                )
-                                            })
+                                            .hover(
+                                                move |s| {
+                                                    if is_selected { s.bg(sel_hover_bg) } else { s.bg(palette.hover) }
+                                                },
+                                            )
                                             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                                                 this.selected = Some(SelectedItem::Local(path_sel.clone()));
                                                 if ev.click_count() >= 2 {
@@ -2543,7 +2305,7 @@ impl ChartBrowserDialog {
                                                             .truncate()
                                                             .child(entry.title),
                                                     )
-                                                    .child(div().type_caption().text_color(palette.text_secondary).truncate().child(subtitle)),
+                                                    .child(div().type_meta().truncate().child(subtitle)),
                                             )
                                             .child(
                                                 div()
@@ -2565,7 +2327,11 @@ impl ChartBrowserDialog {
                                                                 .type_caption()
                                                                 .tabular()
                                                                 .text_color(palette.text)
-                                                                .child(format!("{} {}", entry.difficulty, entry.level).trim().to_owned()),
+                                                                .child(
+                                                                    format!("{} {}", entry.difficulty, entry.level)
+                                                                        .trim()
+                                                                        .to_owned(),
+                                                                ),
                                                         )
                                                     })
                                                     .child(
@@ -2588,11 +2354,7 @@ impl ChartBrowserDialog {
                             ListRow::PathFallback(path) => {
                                 let p = Path::new(&path);
                                 let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or(&path).to_owned();
-                                let ext = p
-                                    .extension()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or("file")
-                                    .to_ascii_lowercase();
+                                let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("file").to_ascii_lowercase();
                                 let path_sel = path.clone();
                                 let path_fav = path.clone();
                                 let is_fav = this.library.is_local_favorite(&path);
@@ -2600,40 +2362,26 @@ impl ChartBrowserDialog {
                                 div()
                                     .w_full()
                                     .h(px(ROW_HEIGHT))
-                                    .px(px(6.0))
-                                    .py(px(3.0))
+                                    .px(px(PANEL_INSET))
+                                    .py(px(2.0))
                                     .child(
                                         div()
                                             .id(("cb-row", row_idx))
                                             .relative()
                                             .size_full()
-                                            .pl(px(14.0))
-                                            .pr(px(10.0))
-                                            .rounded(px(M3_CARD_RADIUS))
+                                            .pl(px(8.0))
+                                            .pr(px(12.0))
+                                            .rounded(px(radius::CONTROL))
                                             .bg(card_bg)
                                             .flex()
                                             .items_center()
                                             .gap(px(10.0))
                                             .cursor_pointer()
-                                            .hover(move |s| {
-                                                if is_selected {
-                                                    s.bg(sel_hover_bg)
-                                                } else {
-                                                    s.bg(palette.hover)
-                                                }
-                                            })
-                                            .when(is_selected, |d| {
-                                                d.child(
-                                                    div()
-                                                        .absolute()
-                                                        .left(px(4.0))
-                                                        .top(px(15.0))
-                                                        .bottom(px(15.0))
-                                                        .w(px(3.5))
-                                                        .rounded_full()
-                                                        .bg(sel_indicator),
-                                                )
-                                            })
+                                            .hover(
+                                                move |s| {
+                                                    if is_selected { s.bg(sel_hover_bg) } else { s.bg(palette.hover) }
+                                                },
+                                            )
                                             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                                                 this.selected = Some(SelectedItem::Local(path_sel.clone()));
                                                 if ev.click_count() >= 2 {
@@ -2664,7 +2412,7 @@ impl ChartBrowserDialog {
                                                             .truncate()
                                                             .child(name),
                                                     )
-                                                    .child(div().type_caption().text_color(palette.text_secondary).truncate().child(path)),
+                                                    .child(div().type_meta().truncate().child(path)),
                                             ),
                                     )
                                     .into_any_element()
@@ -2682,11 +2430,9 @@ impl ChartBrowserDialog {
             .flex_1()
             .min_h_0()
             .w_full()
-            .py(px(4.0))
-            .rounded(px(M3_PANEL_RADIUS))
+            .py(px(PANEL_INSET - 2.0))
+            .rounded(px(radius::OVERLAY))
             .bg(palette.raised)
-            .border_1()
-            .border_color(palette.border)
             .overflow_hidden()
             .flex()
             .flex_row()
@@ -2695,7 +2441,10 @@ impl ChartBrowserDialog {
             .into_any_element()
     }
 
-    #[expect(clippy::too_many_lines, reason = "inspector shows M3 Expressive hero card and actions for CHUNITHM, WIP, or Local selection")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "inspector shows M3 Expressive hero card and actions for CHUNITHM, WIP, or Local selection"
+    )]
     fn render_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ui();
         let container = div()
@@ -2706,30 +2455,22 @@ impl ChartBrowserDialog {
             .flex_col()
             .min_h_0()
             .overflow_y_scroll()
-            .p(px(14.0))
+            .p(px(PANEL_INSET))
             .gap(px(12.0))
-            .rounded(px(M3_PANEL_RADIUS))
-            .bg(palette.raised)
-            .border_1()
-            .border_color(palette.border);
+            .rounded(px(radius::OVERLAY))
+            .bg(palette.raised);
 
         match &self.selected {
             Some(SelectedItem::Chunithm(song_id)) => {
-                let Some(song) = self
-                    .catalog
-                    .as_ref()
-                    .and_then(|c| c.music.iter().find(|m| m.num_id == *song_id))
-                    .cloned()
+                let Some(song) =
+                    self.catalog.as_ref().and_then(|c| c.music.iter().find(|m| m.num_id == *song_id)).cloned()
                 else {
-                    return self.render_empty_inspector(container);
+                    return Self::render_empty_inspector(container);
                 };
                 let is_fav = self.favorites.contains(&song.num_id);
                 let is_playing = self.preview_song_id == Some(song.num_id);
                 let is_loading_audio = self.preview_loading_id == Some(song.num_id);
-                let jacket = song
-                    .jacket_path
-                    .as_ref()
-                    .and_then(|p| this_jacket(&self.jackets, p));
+                let jacket = song.jacket_path.as_ref().and_then(|p| this_jacket(&self.jackets, p));
                 let folder = song.fumens.first().and_then(|f| f.c2s_path.parent()).map(Path::to_path_buf);
 
                 let fumen_cards = song
@@ -2738,133 +2479,115 @@ impl ChartBrowserDialog {
                     .enumerate()
                     .filter(|(_, f)| !self.hide_worlds_end || f.difficulty != Difficulty::WorldsEnd)
                     .map(|(fi, fumen)| {
-                    let s_open = song.clone();
-                    let f_open = fumen.clone();
-                    let s_fork = song.clone();
-                    let f_fork = fumen.clone();
-                    let color = rgb(diff_accent_color(fumen.difficulty));
-                    let diff_title = if fumen.difficulty == Difficulty::WorldsEnd {
-                        if song.we_tag.is_empty() {
-                            format!("WORLD'S END ★{}", fumen.level_text)
+                        let s_open = song.clone();
+                        let f_open = fumen.clone();
+                        let s_fork = song.clone();
+                        let f_fork = fumen.clone();
+                        let color = rgb(diff_accent_color(fumen.difficulty));
+                        let diff_title = if fumen.difficulty == Difficulty::WorldsEnd {
+                            if song.we_tag.is_empty() {
+                                format!("WORLD'S END ★{}", fumen.level_text)
+                            } else {
+                                format!("WORLD'S END ★{} {}", fumen.level_text, song.we_tag)
+                            }
                         } else {
-                            format!("WORLD'S END ★{} {}", fumen.level_text, song.we_tag)
-                        }
-                    } else {
-                        format!("{} {}", diff_full(fumen.difficulty), fumen.level_text)
-                    };
-                    let cc_label = if fumen.chart_constant > 0.0 {
-                        format!("Const {:.1}", fumen.chart_constant)
-                    } else {
-                        fumen
-                            .c2s_path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("")
-                            .to_owned()
-                    };
+                            format!("{} {}", diff_full(fumen.difficulty), fumen.level_text)
+                        };
+                        let cc_label = if fumen.chart_constant > 0.0 {
+                            format!("Const {:.1}", fumen.chart_constant)
+                        } else {
+                            fumen.c2s_path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_owned()
+                        };
 
-                    div()
-                        .id(("cb-insp-diff", fi))
-                        .flex_none()
-                        .w_full()
-                        .px(px(10.0))
-                        .py(px(8.0))
-                        .rounded(px(M3_CARD_RADIUS))
-                        .bg(palette.interactive)
-                        .border_1()
-                        .border_color(palette.border)
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(palette.hover).border_color(palette.border_strong))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_fumen(&s_open, &f_open, window, cx);
-                        }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.0))
-                                .child(div().flex_none().w(px(5.0)).h(px(34.0)).rounded_full().bg(color))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(1.0))
-                                        .child(
-                                            div()
-                                                .type_meta()
-                                                .font_weight(gpui::FontWeight::BOLD)
-                                                .text_color(palette.text)
-                                                .truncate()
-                                                .child(diff_title),
-                                        )
-                                        .child(
-                                            div()
-                                                .type_caption()
-                                                .tabular()
-                                                .text_color(palette.text_secondary)
-                                                .truncate()
-                                                .child(cc_label),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id(("cb-fork-wip", fi))
-                                .flex_none()
-                                .h(px(28.0))
-                                .px(px(11.0))
-                                .rounded_full()
-                                .bg(palette.focus)
-                                .border_1()
-                                .border_color(palette.border_strong)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .gap(px(5.0))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(m3_tonal_hover(palette.focus)))
-                                .active(|s| s.bg(palette.pressed))
-                                .tooltip(|_, cx| {
-                                    crate::chrome::hint("Fork this chart into WIP Charts as editable .mgxc", cx)
-                                })
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.fork_chunithm_to_wip(&s_fork, &f_fork, window, cx);
-                                }))
-                                .child(
-                                    svg()
-                                        .path(IconName::Copy.path())
-                                        .size(px(12.0))
-                                        .flex_none()
-                                        .text_color(palette.text),
-                                )
-                                .child(
-                                    div()
-                                        .type_caption()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(palette.text)
-                                        .whitespace_nowrap()
-                                        .child("WIP"),
-                                ),
-                        )
-                });
+                        div()
+                            .id(("cb-insp-diff", fi))
+                            .flex_none()
+                            .w_full()
+                            .pl(px(12.0))
+                            .pr(px(8.0))
+                            .py(px(8.0))
+                            .rounded(px(radius::CONTROL))
+                            .bg(palette.interactive)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(palette.hover))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_fumen(&s_open, &f_open, window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(div().flex_none().w(px(4.0)).h(px(32.0)).rounded_full().bg(color))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.0))
+                                            .child(
+                                                div()
+                                                    .type_body()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .truncate()
+                                                    .child(diff_title),
+                                            )
+                                            .child(div().type_meta().tabular().truncate().child(cc_label)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(("cb-fork-wip", fi))
+                                    .flex_none()
+                                    .h(px(32.0))
+                                    .px(px(12.0))
+                                    .rounded_full()
+                                    .bg(palette.focus)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(5.0))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(m3_tonal_hover(palette.focus)))
+                                    .active(|s| s.bg(palette.pressed))
+                                    .tooltip(|_, cx| crate::chrome::hint("Fork to WIP", cx))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.fork_chunithm_to_wip(&s_fork, &f_fork, window, cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(IconName::Copy.path())
+                                            .size(px(12.0))
+                                            .flex_none()
+                                            .text_color(palette.text),
+                                    )
+                                    .child(
+                                        div()
+                                            .type_meta()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(palette.text)
+                                            .whitespace_nowrap()
+                                            .child("WIP"),
+                                    ),
+                            )
+                    });
 
                 let sid = song.num_id;
                 let cid = song.cue_id;
                 let bgm_label = if is_playing {
-                    "Stop BGM"
+                    "Stop"
                 } else if is_loading_audio {
-                    "Loading..."
+                    "Loading…"
                 } else {
-                    "Preview BGM"
+                    "Preview"
                 };
 
                 container
@@ -2873,10 +2596,8 @@ impl ChartBrowserDialog {
                             .flex_none()
                             .w_full()
                             .p(px(12.0))
-                            .rounded(px(M3_HERO_RADIUS))
+                            .rounded(px(radius::CONTROL))
                             .bg(palette.interactive)
-                            .border_1()
-                            .border_color(palette.border)
                             .flex()
                             .items_start()
                             .gap(px(12.0))
@@ -2891,7 +2612,6 @@ impl ChartBrowserDialog {
                                     .child(
                                         div()
                                             .type_section()
-                                            .font_weight(gpui::FontWeight::BOLD)
                                             .text_color(palette.text)
                                             .truncate()
                                             .child(song.title.clone()),
@@ -2923,56 +2643,31 @@ impl ChartBrowserDialog {
                             .items_center()
                             .gap(px(8.0))
                             .child(
-                                m3_tonal_pill_btn("cb-insp-bgm", Some(IconName::Play), bgm_label, is_playing, px(38.0))
+                                m3_tonal_pill_btn("cb-insp-bgm", Some(IconName::Play), bgm_label, is_playing, px(40.0))
                                     .flex_1()
                                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_preview(sid, cid, cx))),
                             )
                             .child(
-                                m3_fav_circle_btn("cb-insp-fav", is_fav, px(38.0))
-                                    .tooltip(|_, cx| crate::chrome::hint("Toggle Favorite", cx))
+                                m3_fav_circle_btn("cb-insp-fav", is_fav, px(40.0))
+                                    .tooltip(|_, cx| crate::chrome::hint("Favorite", cx))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.toggle_chunithm_favorite(sid, window, cx);
                                     })),
                             )
                             .when_some(folder, |d, dir| {
                                 d.child(
-                                    m3_icon_circle_btn("cb-insp-dir", IconName::ExternalLink, px(38.0))
+                                    m3_icon_circle_btn("cb-insp-dir", IconName::ExternalLink, px(40.0))
                                         .tooltip(|_, cx| crate::chrome::hint("Reveal folder", cx))
                                         .on_click(move |_, _, _| reveal_in_file_manager(&dir)),
                                 )
                             }),
                     )
-                    .child(
-                        div()
-                            .flex_none()
-                            .w_full()
-                            .px(px(4.0))
-                            .pt(px(2.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .type_caption()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(palette.text_muted)
-                                    .whitespace_nowrap()
-                                    .child(i18n::ui("DIFFICULTIES", "難易度")),
-                            )
-                            .child(
-                                div()
-                                    .type_caption()
-                                    .text_color(palette.text_muted)
-                                    .whitespace_nowrap()
-                                    .child(i18n::ui("Click to open", "クリックで開く")),
-                            ),
-                    )
+                    .child(section_label(i18n::ui("Difficulties", "難易度")))
                     .child(div().flex_none().w_full().flex().flex_col().gap(px(8.0)).children(fumen_cards))
             }
             Some(SelectedItem::Wip(path)) => {
                 let Some(wip) = self.library.wip_charts.iter().find(|w| w.path == *path).cloned() else {
-                    return self.render_empty_inspector(container);
+                    return Self::render_empty_inspector(container);
                 };
                 let is_fav = self.library.is_local_favorite(&wip.path);
                 let jacket = wip
@@ -3024,10 +2719,8 @@ impl ChartBrowserDialog {
                             .flex_none()
                             .w_full()
                             .p(px(12.0))
-                            .rounded(px(M3_HERO_RADIUS))
+                            .rounded(px(radius::CONTROL))
                             .bg(palette.interactive)
-                            .border_1()
-                            .border_color(palette.border)
                             .flex()
                             .items_start()
                             .gap(px(12.0))
@@ -3042,13 +2735,18 @@ impl ChartBrowserDialog {
                                     .child(
                                         div()
                                             .type_section()
-                                            .font_weight(gpui::FontWeight::BOLD)
                                             .text_color(palette.text)
                                             .truncate()
                                             .child(wip.title.clone()),
                                     )
                                     .when(!wip.artist.is_empty(), |d| {
-                                        d.child(div().type_meta().text_color(palette.text_secondary).truncate().child(wip.artist.clone()))
+                                        d.child(
+                                            div()
+                                                .type_meta()
+                                                .text_color(palette.text_secondary)
+                                                .truncate()
+                                                .child(wip.artist.clone()),
+                                        )
                                     })
                                     .child(
                                         div()
@@ -3058,7 +2756,9 @@ impl ChartBrowserDialog {
                                             .flex_wrap()
                                             .gap(px(5.0))
                                             .when(!wip.level.is_empty(), |d| {
-                                                d.child(meta_chip(format!("{} {}", wip.difficulty, wip.level).trim().to_owned()))
+                                                d.child(meta_chip(
+                                                    format!("{} {}", wip.difficulty, wip.level).trim().to_owned(),
+                                                ))
                                             })
                                             .when_some(wip.bpm, |d, bpm| d.child(meta_chip(format!("{bpm:.0} BPM"))))
                                             .child(meta_chip(format_relative_time(wip.updated_unix))),
@@ -3072,27 +2772,15 @@ impl ChartBrowserDialog {
                             .flex()
                             .flex_col()
                             .gap(px(6.0))
-                            .child(
-                                div()
-                                    .px(px(4.0))
-                                    .type_caption()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(palette.text_muted)
-                                    .child("STATUS"),
-                            )
+                            .child(section_label(i18n::ui("Status", "ステータス")))
                             .child(div().flex().items_center().gap(px(2.0)).children(status_btns)),
                     )
                     .child(
-                        m3_filled_pill_btn(
-                            "cb-wip-open",
-                            Some(IconName::Play),
-                            i18n::ui("Open in Editor", "エディタで開く"),
-                            px(40.0),
-                        )
-                        .w_full()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_local_chart(open_path.clone(), window, cx);
-                        })),
+                        m3_filled_pill_btn("cb-wip-open", Some(IconName::Play), i18n::ui("Open", "開く"), px(40.0))
+                            .w_full()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_local_chart(open_path.clone(), window, cx);
+                            })),
                     )
                     .child(
                         div()
@@ -3113,17 +2801,19 @@ impl ChartBrowserDialog {
                                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_wip_pin(&p_pin, cx))),
                             )
                             .child(
-                                m3_fav_circle_btn("cb-wip-fav-btn", is_fav, px(36.0))
-                                    .tooltip(|_, cx| crate::chrome::hint("Toggle Favorite", cx))
-                                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_local_favorite(&p_fav, cx))),
+                                m3_fav_circle_btn("cb-wip-fav-btn", is_fav, px(40.0))
+                                    .tooltip(|_, cx| crate::chrome::hint("Favorite", cx))
+                                    .on_click(
+                                        cx.listener(move |this, _, _, cx| this.toggle_local_favorite(&p_fav, cx)),
+                                    ),
                             )
                             .child(
-                                m3_icon_circle_btn("cb-wip-dup", IconName::Copy, px(36.0))
-                                    .tooltip(|_, cx| crate::chrome::hint("Duplicate WIP chart", cx))
+                                m3_icon_circle_btn("cb-wip-dup", IconName::Copy, px(40.0))
+                                    .tooltip(|_, cx| crate::chrome::hint("Duplicate", cx))
                                     .on_click(cx.listener(move |this, _, _, cx| this.duplicate_wip(&p_dup, cx))),
                             )
                             .child(
-                                m3_icon_circle_btn("cb-wip-rev", IconName::ExternalLink, px(36.0))
+                                m3_icon_circle_btn("cb-wip-rev", IconName::ExternalLink, px(40.0))
                                     .tooltip(|_, cx| crate::chrome::hint("Reveal file", cx))
                                     .on_click(move |_, _, _| reveal_in_file_manager(&reveal_path)),
                             ),
@@ -3133,21 +2823,18 @@ impl ChartBrowserDialog {
                             .flex_none()
                             .w_full()
                             .p(px(12.0))
-                            .rounded(px(M3_CARD_RADIUS))
+                            .rounded(px(radius::CONTROL))
                             .bg(palette.interactive)
-                            .border_1()
-                            .border_color(palette.border)
                             .flex()
                             .flex_col()
-                            .gap(px(6.0))
+                            .gap(px(8.0))
                             .when(!wip.designer.is_empty(), |d| d.child(kv_row("Designer", &wip.designer)))
-                            .when_some(wip.source_song_id, |d, id| d.child(kv_row("Forked from", &format!("CHUNITHM #{id:04}"))))
+                            .when_some(wip.source_song_id, |d, id| {
+                                d.child(kv_row("Forked from", &format!("CHUNITHM #{id:04}")))
+                            })
                             .child(kv_row(
                                 "File",
-                                Path::new(&wip.path)
-                                    .file_name()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or(&wip.path),
+                                Path::new(&wip.path).file_name().and_then(|s| s.to_str()).unwrap_or(&wip.path),
                             )),
                     )
                     .child(
@@ -3155,7 +2842,7 @@ impl ChartBrowserDialog {
                             .id("cb-wip-remove")
                             .flex_none()
                             .w_full()
-                            .h(px(34.0))
+                            .h(px(40.0))
                             .px(px(14.0))
                             .rounded_full()
                             .flex()
@@ -3175,7 +2862,7 @@ impl ChartBrowserDialog {
                                     .flex_none()
                                     .text_color(palette.text_secondary),
                             )
-                            .child(i18n::ui("Remove from WIP List", "WIPリストから外す")),
+                            .child(i18n::ui("Remove from WIP", "WIPから外す")),
                     )
             }
             Some(SelectedItem::Local(path)) => {
@@ -3188,12 +2875,8 @@ impl ChartBrowserDialog {
 
                 let (title, artist, designer, ext, diff, level, bpm, folder, modified, size_bytes, jacket) =
                     if let Some(l) = local {
-                        let j = l
-                            .jacket_path
-                            .as_ref()
-                            .and_then(|p| self.jackets.get(p))
-                            .and_then(Option::as_ref)
-                            .cloned();
+                        let j =
+                            l.jacket_path.as_ref().and_then(|p| self.jackets.get(p)).and_then(Option::as_ref).cloned();
                         (
                             l.title,
                             l.artist,
@@ -3234,10 +2917,8 @@ impl ChartBrowserDialog {
                             .flex_none()
                             .w_full()
                             .p(px(12.0))
-                            .rounded(px(M3_HERO_RADIUS))
+                            .rounded(px(radius::CONTROL))
                             .bg(palette.interactive)
-                            .border_1()
-                            .border_color(palette.border)
                             .flex()
                             .items_start()
                             .gap(px(12.0))
@@ -3249,16 +2930,15 @@ impl ChartBrowserDialog {
                                     .flex()
                                     .flex_col()
                                     .gap(px(4.0))
-                                    .child(
-                                        div()
-                                            .type_section()
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(palette.text)
-                                            .truncate()
-                                            .child(title),
-                                    )
+                                    .child(div().type_section().text_color(palette.text).truncate().child(title))
                                     .when(!artist.is_empty(), |d| {
-                                        d.child(div().type_meta().text_color(palette.text_secondary).truncate().child(artist))
+                                        d.child(
+                                            div()
+                                                .type_meta()
+                                                .text_color(palette.text_secondary)
+                                                .truncate()
+                                                .child(artist),
+                                        )
                                     })
                                     .child(
                                         div()
@@ -3276,16 +2956,11 @@ impl ChartBrowserDialog {
                             ),
                     )
                     .child(
-                        m3_filled_pill_btn(
-                            "cb-loc-open",
-                            Some(IconName::Play),
-                            i18n::ui("Open in Editor", "エディタで開く"),
-                            px(40.0),
-                        )
-                        .w_full()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_local_chart(open_path.clone(), window, cx);
-                        })),
+                        m3_filled_pill_btn("cb-loc-open", Some(IconName::Play), i18n::ui("Open", "開く"), px(40.0))
+                            .w_full()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_local_chart(open_path.clone(), window, cx);
+                            })),
                     )
                     .child(
                         div()
@@ -3303,20 +2978,19 @@ impl ChartBrowserDialog {
                                     px(36.0),
                                 )
                                 .flex_1()
-                                .tooltip(|_, cx| {
-                                    crate::chrome::hint("Save a fresh editable .mgxc copy in WIP Charts", cx)
-                                })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.copy_local_to_wip(&p_copy, window, cx);
                                 })),
                             )
                             .child(
-                                m3_fav_circle_btn("cb-loc-fav", is_fav, px(36.0))
-                                    .tooltip(|_, cx| crate::chrome::hint("Toggle Favorite", cx))
-                                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_local_favorite(&p_fav, cx))),
+                                m3_fav_circle_btn("cb-loc-fav", is_fav, px(40.0))
+                                    .tooltip(|_, cx| crate::chrome::hint("Favorite", cx))
+                                    .on_click(
+                                        cx.listener(move |this, _, _, cx| this.toggle_local_favorite(&p_fav, cx)),
+                                    ),
                             )
                             .child(
-                                m3_icon_circle_btn("cb-loc-rev", IconName::ExternalLink, px(36.0))
+                                m3_icon_circle_btn("cb-loc-rev", IconName::ExternalLink, px(40.0))
                                     .tooltip(|_, cx| crate::chrome::hint("Reveal file", cx))
                                     .on_click(move |_, _, _| reveal_in_file_manager(&reveal_path)),
                             ),
@@ -3326,7 +3000,7 @@ impl ChartBrowserDialog {
                             m3_tonal_pill_btn(
                                 "cb-loc-track-wip",
                                 Some(IconName::Pencil),
-                                i18n::ui("Track in WIP Charts", "このままWIPに登録"),
+                                i18n::ui("Track in WIP", "WIPに登録"),
                                 false,
                                 px(34.0),
                             )
@@ -3339,74 +3013,38 @@ impl ChartBrowserDialog {
                             .flex_none()
                             .w_full()
                             .p(px(12.0))
-                            .rounded(px(M3_CARD_RADIUS))
+                            .rounded(px(radius::CONTROL))
                             .bg(palette.interactive)
-                            .border_1()
-                            .border_color(palette.border)
                             .flex()
                             .flex_col()
-                            .gap(px(6.0))
+                            .gap(px(8.0))
                             .when(!designer.is_empty(), |d| d.child(kv_row("Designer", &designer)))
                             .when(!folder.is_empty(), |d| d.child(kv_row("Folder", &folder)))
                             .when(size_bytes > 0, |d| d.child(kv_row("Size", &format_size(size_bytes))))
                             .when(modified > 0, |d| d.child(kv_row("Modified", &format_relative_time(modified)))),
                     )
             }
-            None => self.render_empty_inspector(container),
+            None => Self::render_empty_inspector(container),
         }
     }
 
-    fn render_empty_inspector(&self, container: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
+    fn render_empty_inspector(container: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
         let palette = ui();
-        let cat_count = self.catalog.as_ref().map_or(0, |c| c.music.len());
-        let fav_count = self.favorites.len() + self.library.local_favorites.len();
         container
-            .justify_between()
             .child(
                 div()
-                    .flex_none()
-                    .w_full()
+                    .flex_1()
                     .flex()
                     .flex_col()
+                    .items_center()
+                    .justify_center()
                     .gap(px(12.0))
+                    .child(svg().path(IconName::Music.path()).size(px(24.0)).text_color(palette.text_muted))
                     .child(
                         div()
-                            .px(px(2.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .type_section()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(palette.text)
-                                    .child(i18n::ui("Chart Workspace", "譜面ワークスペース")),
-                            )
-                            .child(
-                                div()
-                                    .type_meta()
-                                    .text_color(palette.text_secondary)
-                                    .child(i18n::ui(
-                                        "Select any chart to inspect its details, preview BGM, or fork it into WIP Charts.",
-                                        "譜面を選択すると詳細・BGM試聴・WIP複製が表示されます。",
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .p(px(12.0))
-                            .rounded(px(M3_CARD_RADIUS))
-                            .bg(palette.interactive)
-                            .border_1()
-                            .border_color(palette.border)
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(kv_row("CHUNITHM Songs", &cat_count.to_string()))
-                            .child(kv_row("WIP Charts", &self.library.wip_charts.len().to_string()))
-                            .child(kv_row("Favorites", &fav_count.to_string()))
-                            .child(kv_row("Local Charts", &self.local_charts.len().to_string())),
+                            .type_body()
+                            .text_color(palette.text_secondary)
+                            .child(i18n::ui("No chart selected", "譜面が未選択")),
                     ),
             )
             .child(
@@ -3414,23 +3052,14 @@ impl ChartBrowserDialog {
                     .flex_none()
                     .w_full()
                     .p(px(12.0))
-                    .rounded(px(M3_CARD_RADIUS))
+                    .rounded(px(radius::CONTROL))
                     .bg(palette.interactive)
-                    .border_1()
-                    .border_color(palette.border)
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .type_caption()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(palette.text_muted)
-                            .child("SHORTCUTS"),
-                    )
-                    .child(shortcut_row("↑ / ↓", "Move selection"))
-                    .child(shortcut_row("Enter", "Open selected"))
-                    .child(shortcut_row("Ctrl+Shift+O", "Toggle browser")),
+                    .gap(px(8.0))
+                    .child(shortcut_row("↑ ↓", i18n::ui("Move", "移動")))
+                    .child(shortcut_row("Enter", i18n::ui("Open", "開く")))
+                    .child(shortcut_row("Ctrl+Shift+O", i18n::ui("Close", "閉じる"))),
             )
     }
 }
@@ -3442,10 +3071,12 @@ impl Focusable for ChartBrowserDialog {
 }
 
 impl Render for ChartBrowserDialog {
-    #[expect(clippy::too_many_lines, reason = "top-level M3 Expressive 3-pane workspace modal with pill search bar and connected sort group")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "top-level M3 Expressive 3-pane workspace modal with pill search bar and connected sort group"
+    )]
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ui();
-        let matched = self.rows.len();
         let is_wip = self.collection == BrowserCollection::Wip;
         let use_local_sort = matches!(self.collection, BrowserCollection::Local | BrowserCollection::Wip);
         let is_recent = self.collection == BrowserCollection::Recent;
@@ -3511,7 +3142,7 @@ impl Render for ChartBrowserDialog {
             .min_h_0()
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(16.0))
             .child(
                 div()
                     .flex_1()
@@ -3521,7 +3152,7 @@ impl Render for ChartBrowserDialog {
                     .flex()
                     .flex_row()
                     .items_stretch()
-                    .gap(px(14.0))
+                    .gap(px(12.0))
                     .child(self.render_sidebar(cx))
                     .child(
                         div()
@@ -3530,7 +3161,7 @@ impl Render for ChartBrowserDialog {
                             .min_h_0()
                             .flex()
                             .flex_col()
-                            .gap(px(10.0))
+                            .gap(px(12.0))
                             .child(
                                 div()
                                     .w_full()
@@ -3543,12 +3174,12 @@ impl Render for ChartBrowserDialog {
                                         div().flex_1().min_w_0().child(
                                             Input::new(&self.search)
                                                 .cleanable(true)
-                                                .h(px(38.0))
+                                                .h(px(40.0))
                                                 .px(px(16.0))
                                                 .rounded_full()
                                                 .bg(palette.interactive)
                                                 .border_1()
-                                                .border_color(palette.border_strong),
+                                                .border_color(palette.border),
                                         ),
                                     )
                                     // M3 Expressive Connected Split Button Group (Sort Field + Direction)
@@ -3563,28 +3194,18 @@ impl Render for ChartBrowserDialog {
                                                 div()
                                                     .id("cb-sort-dir")
                                                     .flex_none()
-                                                    .h(px(36.0))
+                                                    .h(px(40.0))
                                                     .px(px(12.0))
-                                                    .rounded_l(px(6.0))
+                                                    .rounded_l(px(radius::SMALL))
                                                     .rounded_r_full()
                                                     .bg(palette.interactive)
                                                     .border_1()
                                                     .border_color(palette.border_strong)
                                                     .flex()
                                                     .items_center()
-                                                    .gap(px(5.0))
+                                                    .gap(px(6.0))
                                                     .cursor_pointer()
                                                     .hover(|s| s.bg(palette.hover))
-                                                    .tooltip(move |_, cx| {
-                                                        crate::chrome::hint(
-                                                            if sort_dir == SortDirection::Asc {
-                                                                "Ascending — click to switch to Descending"
-                                                            } else {
-                                                                "Descending — click to switch to Ascending"
-                                                            },
-                                                            cx,
-                                                        )
-                                                    })
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         if use_local_sort {
                                                             this.local_sort_dir = this.local_sort_dir.toggle();
@@ -3604,32 +3225,12 @@ impl Render for ChartBrowserDialog {
                                                     )
                                                     .child(
                                                         div()
-                                                            .type_meta()
-                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                            .text_color(palette.text)
+                                                            .type_body()
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
                                                             .whitespace_nowrap()
                                                             .child(sort_dir.label()),
                                                     ),
                                             ),
-                                    )
-                                    // Tonal stadium item count pill
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .h(px(36.0))
-                                            .px(px(13.0))
-                                            .rounded_full()
-                                            .bg(palette.raised)
-                                            .border_1()
-                                            .border_color(palette.border)
-                                            .flex()
-                                            .items_center()
-                                            .type_caption()
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .tabular()
-                                            .whitespace_nowrap()
-                                            .text_color(palette.text_secondary)
-                                            .child(format!("{matched} items")),
                                     ),
                             )
                             .child(self.render_filters(cx))
@@ -3646,29 +3247,13 @@ impl Render for ChartBrowserDialog {
                     .items_center()
                     .justify_between()
                     .gap(px(12.0))
+                    .child(div().flex_1().min_w_0().px(px(8.0)).type_meta().truncate().when_some(
+                        self.status_notice.clone().or_else(|| self.scanning_local.then(|| "Scanning…".into())),
+                        gpui::ParentElement::child,
+                    ))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .px(px(4.0))
-                            .type_caption()
-                            .text_color(if self.status_notice.is_some() {
-                                palette.accent_hover
-                            } else {
-                                palette.text_muted
-                            })
-                            .truncate()
-                            .child(self.status_notice.clone().unwrap_or_else(|| {
-                                if self.scanning_local {
-                                    "Scanning local library folders...".into()
-                                } else {
-                                    "Tip: Double-click any row or press Enter to open. Click WIP on a difficulty to fork it.".into()
-                                }
-                            })),
-                    )
-                    .child(
-                        m3_tonal_pill_btn("cb-close", None, i18n::ui("Close", "閉じる"), false, px(36.0))
-                            .px(px(22.0))
+                        m3_tonal_pill_btn("cb-close", None, i18n::ui("Close", "閉じる"), false, px(40.0))
+                            .px(px(24.0))
                             .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
                     ),
             )
@@ -3706,7 +3291,7 @@ fn m3_filled_pill_btn(
         })
         .child(
             div()
-                .type_meta()
+                .type_body()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(palette.on_accent)
                 .whitespace_nowrap()
@@ -3726,42 +3311,26 @@ fn m3_tonal_pill_btn(
         .id(id)
         .flex_none()
         .h(height)
-        .px(px(14.0))
+        .px(px(16.0))
         .rounded_full()
-        .bg(if active { palette.accent } else { palette.interactive })
-        .border_1()
-        .border_color(if active { gpui::transparent_black() } else { palette.border_strong })
+        .bg(if active { palette.accent } else { palette.focus })
         .flex()
         .items_center()
         .justify_center()
         .gap(px(7.0))
         .cursor_pointer()
-        .hover(move |s| {
-            if active {
-                s.bg(palette.accent_hover)
-            } else {
-                s.bg(palette.hover)
-            }
-        })
-        .active(move |s| {
-            if active {
-                s.bg(palette.accent_pressed)
-            } else {
-                s.bg(palette.pressed)
-            }
-        })
+        .hover(move |s| if active { s.bg(palette.accent_hover) } else { s.bg(m3_tonal_hover(palette.focus)) })
+        .active(move |s| if active { s.bg(palette.accent_pressed) } else { s.bg(palette.pressed) })
         .when_some(icon, |d, ic| {
-            d.child(
-                svg()
-                    .path(ic.path())
-                    .size(px(size::ICON_SM))
-                    .flex_none()
-                    .text_color(if active { palette.on_accent } else { palette.text_secondary }),
-            )
+            d.child(svg().path(ic.path()).size(px(size::ICON_SM)).flex_none().text_color(if active {
+                palette.on_accent
+            } else {
+                palette.text_secondary
+            }))
         })
         .child(
             div()
-                .type_meta()
+                .type_body()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(if active { palette.on_accent } else { palette.text })
                 .whitespace_nowrap()
@@ -3780,14 +3349,12 @@ fn m3_icon_circle_btn(
         .flex_none()
         .size(diameter)
         .rounded_full()
-        .bg(palette.interactive)
-        .border_1()
-        .border_color(palette.border_strong)
+        .bg(palette.focus)
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .hover(|s| s.bg(palette.hover))
+        .hover(|s| s.bg(m3_tonal_hover(palette.focus)))
         .active(|s| s.bg(palette.pressed))
         .child(svg().path(icon.path()).size(px(size::ICON_SM)).text_color(palette.text_secondary))
 }
@@ -3804,9 +3371,7 @@ fn m3_fav_circle_btn(
         .flex_none()
         .size(diameter)
         .rounded_full()
-        .bg(if is_fav { gpui::Hsla { a: 0.16, ..gold } } else { palette.interactive })
-        .border_1()
-        .border_color(if is_fav { gpui::Hsla { a: 0.52, ..gold } } else { palette.border_strong })
+        .bg(if is_fav { gpui::Hsla { a: 0.16, ..gold } } else { palette.focus })
         .flex()
         .items_center()
         .justify_center()
@@ -3817,7 +3382,7 @@ fn m3_fav_circle_btn(
             if is_fav {
                 s.bg(gpui::Hsla { a: 0.24, ..gold })
             } else {
-                s.bg(palette.hover).text_color(palette.text)
+                s.bg(m3_tonal_hover(palette.focus)).text_color(palette.text)
             }
         })
         .child(if is_fav { "★" } else { "☆" })
@@ -3834,7 +3399,7 @@ fn m3_filter_chip(
     let active_hover = m3_tonal_hover(palette.accent_container);
     div()
         .id(id)
-        .h(px(30.0))
+        .h(px(32.0))
         .px(px(12.0))
         .rounded_full()
         .border_1()
@@ -3844,23 +3409,15 @@ fn m3_filter_chip(
         .items_center()
         .gap(px(6.0))
         .cursor_pointer()
-        .type_caption()
+        .type_meta()
         .font_weight(if active { gpui::FontWeight::SEMIBOLD } else { gpui::FontWeight::MEDIUM })
         .text_color(if active { palette.text } else { palette.text_secondary })
-        .hover(move |s| {
-            if active {
-                s.bg(active_hover)
-            } else {
-                s.bg(palette.hover).text_color(palette.text)
-            }
-        })
+        .hover(move |s| if active { s.bg(active_hover) } else { s.bg(palette.hover).text_color(palette.text) })
         .when(active, |d| {
-            d.child(svg().path(IconName::Check.path()).size(px(13.0)).flex_none().text_color(palette.text))
+            d.child(svg().path(IconName::Check.path()).size(px(size::ICON_SM)).flex_none().text_color(palette.text))
         })
         .when(!active, |d| {
-            d.when_some(dot_color, |d, color| {
-                d.child(div().size(px(7.0)).rounded_full().flex_none().bg(rgb(color)))
-            })
+            d.when_some(dot_color, |d, color| d.child(div().size(px(7.0)).rounded_full().flex_none().bg(rgb(color))))
         })
         .child(label.into())
 }
@@ -3875,9 +3432,9 @@ fn m3_action_chip(
     let has_label = label.is_some();
     div()
         .id(id)
-        .h(px(30.0))
+        .h(px(32.0))
         .when(has_label, |d| d.px(px(12.0)))
-        .when(!has_label, |d| d.w(px(30.0)))
+        .when(!has_label, |d| d.w(px(32.0)))
         .rounded_full()
         .bg(palette.interactive)
         .border_1()
@@ -3885,14 +3442,14 @@ fn m3_action_chip(
         .flex()
         .items_center()
         .justify_center()
-        .gap(px(5.0))
+        .gap(px(6.0))
         .when(disabled, |d| d.opacity(0.45))
         .when(!disabled, |d| d.cursor_pointer().hover(|s| s.bg(palette.hover)))
-        .child(svg().path(icon.path()).size(px(13.0)).flex_none().text_color(palette.text_secondary))
+        .child(svg().path(icon.path()).size(px(size::ICON_SM)).flex_none().text_color(palette.text_secondary))
         .when_some(label, |d, text| {
             d.child(
                 div()
-                    .type_caption()
+                    .type_meta()
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(palette.text)
                     .whitespace_nowrap()
@@ -3909,20 +3466,21 @@ fn shortcut_row(keys: &str, action: &str) -> gpui::Div {
         .items_center()
         .justify_between()
         .gap(px(8.0))
+        .child(div().type_meta().child(action.to_owned()))
         .child(
             div()
-                .px(px(7.0))
-                .py(px(1.0))
-                .rounded_full()
+                .px(px(8.0))
+                .rounded(px(radius::XS))
                 .bg(palette.focus)
-                .border_1()
-                .border_color(palette.border)
                 .type_caption()
-                .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(palette.text)
                 .child(keys.to_owned()),
         )
-        .child(div().type_caption().text_color(palette.text_secondary).child(action.to_owned()))
+}
+
+/// The label over a group in the inspector.
+fn section_label(text: &'static str) -> gpui::Div {
+    div().flex_none().px(px(4.0)).pt(px(4.0)).type_meta().font_weight(gpui::FontWeight::MEDIUM).child(text)
 }
 
 fn favorite_star(id: impl Into<gpui::ElementId>, is_fav: bool) -> gpui::Stateful<gpui::Div> {
@@ -3930,8 +3488,7 @@ fn favorite_star(id: impl Into<gpui::ElementId>, is_fav: bool) -> gpui::Stateful
     div()
         .id(id)
         .flex_none()
-        .w(px(28.0))
-        .h(px(28.0))
+        .size(px(32.0))
         .rounded_full()
         .flex()
         .items_center()
@@ -3949,9 +3506,7 @@ fn dropdown_dot_row(label: &str, tint: Option<u32>) -> gpui::AnyElement {
         .items_center()
         .gap(px(8.0))
         .min_w_0()
-        .when_some(tint, |d, color| {
-            d.child(div().w(px(8.0)).h(px(8.0)).rounded_full().flex_none().bg(rgb(color)))
-        })
+        .when_some(tint, |d, color| d.child(div().w(px(8.0)).h(px(8.0)).rounded_full().flex_none().bg(rgb(color))))
         .child(div().truncate().child(label.to_owned()))
         .into_any_element()
 }
@@ -3997,7 +3552,7 @@ fn row_thumb(jacket: Option<Arc<RenderImage>>, fallback: &str, fallback_color: u
         .flex_none()
         .w(px(JACKET_ROW_PX))
         .h(px(JACKET_ROW_PX))
-        .rounded(px(M3_INNER_RADIUS))
+        .rounded(px(radius::SMALL))
         .overflow_hidden()
         .border_1()
         .border_color(palette.border_strong)
@@ -4025,7 +3580,7 @@ fn inspector_cover(jacket: Option<Arc<RenderImage>>, badge: &str, badge_color: u
         .flex_none()
         .w(px(JACKET_INSPECTOR_PX))
         .h(px(JACKET_INSPECTOR_PX))
-        .rounded(px(14.0))
+        .rounded(px(radius::SMALL))
         .overflow_hidden()
         .border_1()
         .border_color(palette.border_strong)
@@ -4070,8 +3625,8 @@ fn kv_row(key: &str, value: &str) -> gpui::Div {
         .items_center()
         .justify_between()
         .gap(px(8.0))
-        .child(div().type_caption().text_color(palette.text_muted).flex_none().child(key.to_owned()))
-        .child(div().type_caption().text_color(palette.text).truncate().child(value.to_owned()))
+        .child(div().type_meta().flex_none().child(key.to_owned()))
+        .child(div().type_meta().text_color(palette.text).truncate().child(value.to_owned()))
 }
 
 fn diff_badge_color(diff: Difficulty) -> u32 {
@@ -4178,17 +3733,11 @@ fn format_local_subtitle(entry: &LocalChartEntry) -> String {
     if let Some(bpm) = entry.bpm {
         parts.push(format!("{bpm:.0} BPM"));
     }
-    if parts.is_empty() {
-        entry.file_name.clone()
-    } else {
-        parts.join("  •  ")
-    }
+    if parts.is_empty() { entry.file_name.clone() } else { parts.join("  •  ") }
 }
 
 fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 fn format_relative_time(unix: u64) -> String {
@@ -4317,10 +3866,7 @@ fn parse_level_sort_key(raw: &str) -> f64 {
         return -1.0;
     }
     let has_plus = trimmed.ends_with('+');
-    let num_str: String = trimmed
-        .chars()
-        .filter(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
+    let num_str: String = trimmed.chars().filter(|c| c.is_ascii_digit() || *c == '.').collect();
     let base = num_str.parse::<f64>().unwrap_or(-1.0);
     if base < 0.0 {
         -1.0
@@ -4374,12 +3920,7 @@ fn sort_catalog_indices(
     });
 }
 
-fn sort_local_indices(
-    indices: &mut [usize],
-    entries: &[LocalChartEntry],
-    field: LocalSortField,
-    dir: SortDirection,
-) {
+fn sort_local_indices(indices: &mut [usize], entries: &[LocalChartEntry], field: LocalSortField, dir: SortDirection) {
     indices.sort_by(|&a, &b| {
         let ea = &entries[a];
         let eb = &entries[b];
@@ -4396,12 +3937,7 @@ fn sort_local_indices(
     });
 }
 
-fn sort_wip_indices(
-    indices: &mut [usize],
-    wips: &[WipChartEntry],
-    field: LocalSortField,
-    dir: SortDirection,
-) {
+fn sort_wip_indices(indices: &mut [usize], wips: &[WipChartEntry], field: LocalSortField, dir: SortDirection) {
     indices.sort_by(|&a, &b| {
         let wa = &wips[a];
         let wb = &wips[b];
@@ -4495,11 +4031,7 @@ fn parse_local_chart_entry(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| ".".into());
     let (modified_unix, file_size) = fs::metadata(path).map_or((0, 0), |m| {
-        let ts = m
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_secs());
+        let ts = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
         (ts, m.len())
     });
 
@@ -4756,11 +4288,9 @@ fn find_sibling_jacket(chart_path: &Path) -> Option<PathBuf> {
     }
     for name in [stem, "jacket", "cover", "thumb"] {
         if !name.is_empty()
-            && let Some(hit) = entries.iter().find(|p| {
-                p.file_stem()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|s| s.eq_ignore_ascii_case(name))
-            })
+            && let Some(hit) = entries
+                .iter()
+                .find(|p| p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case(name)))
         {
             return Some(hit.clone());
         }
@@ -4773,11 +4303,6 @@ impl Shell {
     pub(super) fn open_chart_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shell = cx.entity().downgrade();
         let data_dir = self.settings.umiguri.chunithm_data_dir.clone();
-        let current_chart_title = if self.chart.meta.title.trim().is_empty() {
-            self.document_name()
-        } else {
-            self.chart.meta.title.clone()
-        };
         let favorites = self.settings.chart_browser_favorites.clone();
         let recent = self.settings.chart_browser_recent.clone();
         let local_dir = self.settings.chart_browser_local_dir.clone();
@@ -4785,22 +4310,10 @@ impl Shell {
         self.open_dialog(DialogSpec::panel(title, DIALOG_WIDTH), window, cx, move |window, cx| {
             let shell = shell.clone();
             let data_dir = data_dir.clone();
-            let current_chart_title = current_chart_title.clone();
             let favorites = favorites.clone();
             let recent = recent.clone();
             let local_dir = local_dir.clone();
-            cx.new(|cx| {
-                ChartBrowserDialog::new(
-                    shell,
-                    data_dir,
-                    current_chart_title,
-                    favorites,
-                    recent,
-                    &local_dir,
-                    window,
-                    cx,
-                )
-            })
+            cx.new(|cx| ChartBrowserDialog::new(shell, data_dir, favorites, recent, &local_dir, window, cx))
         });
     }
 
@@ -4917,11 +4430,9 @@ fn load_chunithm_chart_entry(
     fumen: &FumenEntry,
     data_dir: &str,
 ) -> Result<(Chart, Option<String>), String> {
-    let bytes =
-        fs::read(&fumen.c2s_path).map_err(|err| format!("Cannot read {}: {err}", fumen.c2s_path.display()))?;
+    let bytes = fs::read(&fumen.c2s_path).map_err(|err| format!("Cannot read {}: {err}", fumen.c2s_path.display()))?;
     let text = String::from_utf8_lossy(&bytes);
-    let mut chart =
-        margrete_format::c2s::parse(&text).map_err(|err| format!("{}: {err}", fumen.c2s_path.display()))?;
+    let mut chart = margrete_format::c2s::parse(&text).map_err(|err| format!("{}: {err}", fumen.c2s_path.display()))?;
 
     chart.meta.title.clone_from(&song.title);
     chart.meta.sort_key.clone_from(&song.sort_name);
@@ -5256,14 +4767,7 @@ mod tests {
         recent_order.insert(10, 0);
         recent_order.insert(20, 1);
         recent_order.insert(5, 2);
-        sort_catalog_indices(
-            &mut idx,
-            &songs,
-            CatalogSortField::Recent,
-            SortDirection::Asc,
-            None,
-            Some(&recent_order),
-        );
+        sort_catalog_indices(&mut idx, &songs, CatalogSortField::Recent, SortDirection::Asc, None, Some(&recent_order));
         assert_eq!(idx, vec![2, 0, 1]);
         sort_catalog_indices(
             &mut idx,

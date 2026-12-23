@@ -168,15 +168,15 @@ impl Select {
                     d.child(
                         gpui::svg()
                             .path(IconName::Check.path())
-                            .size(px(13.0))
+                            .size(px(size::ICON_SM))
                             .flex_none()
-                            .text_color(palette.accent_hover),
+                            .text_color(palette.text),
                     )
                 })
                 .when(!prefix.is_empty(), |d| {
                     d.child(
                         div()
-                            .type_caption()
+                            .type_meta()
                             .text_color(if active { palette.text_secondary } else { palette.text_muted })
                             .whitespace_nowrap()
                             .child(prefix),
@@ -184,7 +184,7 @@ impl Select {
                 })
                 .child(
                     div()
-                        .type_caption()
+                        .type_meta()
                         .font_weight(if active { gpui::FontWeight::SEMIBOLD } else { gpui::FontWeight::MEDIUM })
                         .text_color(palette.text)
                         .truncate()
@@ -209,16 +209,9 @@ impl Select {
                 .gap(px(5.0))
                 .min_w_0()
                 .when(!prefix.is_empty(), |d| {
-                    d.child(div().type_caption().text_color(palette.text_muted).whitespace_nowrap().child(prefix))
+                    d.child(div().type_body().text_color(palette.text_secondary).whitespace_nowrap().child(prefix))
                 })
-                .child(
-                    div()
-                        .type_meta()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(palette.text)
-                        .truncate()
-                        .child(value),
-                )
+                .child(div().type_body().font_weight(gpui::FontWeight::MEDIUM).truncate().child(value))
                 .into_any_element(),
         );
         self
@@ -398,7 +391,7 @@ fn styled_trigger(
                 .border_color(palette.border_strong)
         })
         .when(style == TriggerStyle::ExpressiveChip, |el| {
-            el.h(px(30.0))
+            el.h(px(32.0))
                 .px(px(12.0))
                 .rounded_full()
                 .bg(chip_bg)
@@ -407,10 +400,10 @@ fn styled_trigger(
                 .hover(move |s| s.bg(chip_hover))
         })
         .when(style == TriggerStyle::ConnectedLeft, |el| {
-            el.h(px(36.0))
-                .px(px(13.0))
+            el.h(px(40.0))
+                .px(px(16.0))
                 .rounded_l_full()
-                .rounded_r(px(6.0))
+                .rounded_r(px(radius::SMALL))
                 .bg(palette.interactive)
                 .border_1()
                 .border_color(palette.border_strong)
@@ -422,7 +415,7 @@ fn styled_trigger(
             gpui::svg()
                 .path(IconName::ChevronDown.path())
                 .text_color(if active { palette.accent_hover } else { palette.text_secondary })
-                .size(px(if style == TriggerStyle::ExpressiveChip { 13.0 } else { 15.0 }))
+                .size(px(if style == TriggerStyle::ExpressiveChip { size::ICON_SM } else { size::ICON }))
                 .flex_none(),
         )
 }
