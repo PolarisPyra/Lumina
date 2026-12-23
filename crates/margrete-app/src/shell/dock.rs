@@ -467,6 +467,18 @@ impl Layout {
         self.stack_of(item).is_some_and(|stack| !stack.collapsed && stack.active() == item)
     }
 
+    /// Brings the Waveform pane to the front of the stack holding it, the tab the window opens
+    /// on; a collapsed stack stays collapsed.
+    pub(super) fn show_waveform_tab(&mut self) {
+        let wave = Item::Pane(PaneKind::Waveform);
+        let Some(id) = self.stack_of(wave).map(Stack::id) else { return };
+        if let Some(stack) = self.stack_mut(id)
+            && let Some(index) = stack.tabs.iter().position(|&tab| tab == wave)
+        {
+            stack.active = index;
+        }
+    }
+
     /// Shows the tab at `index` of the stack `id`, expanding the stack.
     pub(super) fn activate(&mut self, id: NodeId, index: usize) {
         if let Some(stack) = self.stack_mut(id)
@@ -1018,6 +1030,18 @@ mod tests {
         layout.show(WAVE, Target::Stack(chart, Zone::Right), 0.25);
         layout.show(PROOF, Target::Edge(Zone::Bottom), 0.25);
         layout
+    }
+
+    #[test]
+    fn the_waveform_tab_comes_to_the_front_of_its_stack() {
+        let mut layout = Layout::decode("row(0.7500:[0:chart],0.2500:[1c:wave,notes])").unwrap();
+        layout.show_waveform_tab();
+        let stack = layout.stack_of(WAVE).unwrap();
+        assert_eq!(stack.active(), WAVE);
+        assert!(stack.is_collapsed());
+        let mut without = Layout::decode("row(0.7500:[0:chart],0.2500:[0:notes])").unwrap();
+        without.show_waveform_tab();
+        assert_eq!(without.stack_of(NOTES).map(Stack::active), Some(NOTES));
     }
 
     #[test]

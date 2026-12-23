@@ -528,7 +528,10 @@ impl Panes {
             Game::Chunithm => (chunithm, sekai),
             Game::Sekai => (sekai, chunithm),
         };
-        Self { layout, parked, ..Self::default() }
+        let mut panes = Self { layout, parked, ..Self::default() };
+        panes.layout.show_waveform_tab();
+        panes.parked.show_waveform_tab();
+        panes
     }
 
     /// Writes both layouts into `settings`, the shown one as `game`'s, which the window saves
@@ -756,7 +759,7 @@ fn badge() -> Div {
         .px_2()
         .flex()
         .items_center()
-        .rounded(px(radius::CONTROL))
+        .rounded_full()
         .type_body()
         .bg(ui().selected)
 }
@@ -950,7 +953,7 @@ impl Shell {
                 .child(record)
                 .child(header)
                 .child(div().flex_1().min_h_0().flex().child(view))
-                .children(crate::design::sheet_corners());
+                .child(crate::design::sheet_corners());
         }
         let focus = cx.listener(move |this, _: &MouseDownEvent, _, cx| {
             if floating {
@@ -1006,7 +1009,7 @@ impl Shell {
         });
         card.child(self.render_tab_strip(stack, floating, cx))
             .children(content)
-            .when(!floating, |card| card.children(crate::design::sheet_corners()))
+            .when(!floating, |card| card.child(crate::design::sheet_corners()))
     }
 
     /// One tab of stack `id` at `index`, showing `item`: `selected` when it is the shown tab of the
@@ -1235,19 +1238,19 @@ impl Shell {
         let area = preview.map(|rect| {
             place(div(), rect)
                 .rounded(px(radius::OVERLAY))
-                .bg(ui().selected.opacity(0.6))
-                .border_1()
-                .border_color(ui().border_strong)
+                .bg(ui().accent_container.opacity(0.45))
+                .border_2()
+                .border_color(ui().accent)
         });
         let label = div()
             .absolute()
             .left(px(at.0 + GHOST_OFFSET))
             .top(px(at.1 + GHOST_OFFSET))
             .h(px(size::CONTROL))
-            .px_2()
+            .px_3()
             .flex()
             .items_center()
-            .rounded(px(radius::CONTROL))
+            .rounded_full()
             .bg(ui().overlay)
             .border_1()
             .border_color(ui().border_strong)

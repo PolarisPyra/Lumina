@@ -75,32 +75,47 @@ impl Toggle {
         self
     }
 
+    /// The control itself, after Material 3 Expressive at desktop density.
+    ///
+    /// - Switch: a 40 by 24 track. Off, it is outlined with a small muted thumb; on, it fills
+    ///   with the accent and the thumb grows and carries a check.
+    /// - Radio: an outlined ring that turns accent with a centre dot.
+    /// - Checkbox: an outlined square that fills with the accent and shows a check.
     fn mark(&self) -> Div {
-        let mark = row()
-            .flex_none()
-            .justify_center()
-            .size(px(16.))
-            .border_1()
-            .border_color(if self.checked { ui().accent } else { ui().border_strong })
-            .bg(if self.checked { ui().accent } else { ui().interactive });
+        let on = self.checked;
+        let outline = ui().text_secondary;
+        let mark = row().flex_none().justify_center().border_2();
         match self.role {
             Role::Switch => mark
+                .w(px(40.))
+                .h(px(24.))
                 .rounded_full()
-                .w(px(32.))
-                .px(px(2.))
-                .when(self.checked, gpui::Styled::justify_end)
-                .when(!self.checked, gpui::Styled::justify_start)
-                .child(div().size(px(10.)).rounded_full().bg(if self.checked {
-                    ui().on_accent
-                } else {
-                    ui().text_secondary
-                })),
+                .border_color(if on { ui().accent } else { outline })
+                .bg(if on { ui().accent } else { ui().interactive })
+                .px(px(if on { 1. } else { 4. }))
+                .when(on, gpui::Styled::justify_end)
+                .when(!on, gpui::Styled::justify_start)
+                .child(
+                    row()
+                        .justify_center()
+                        .rounded_full()
+                        .size(px(if on { 18. } else { 12. }))
+                        .bg(if on { ui().on_accent } else { outline })
+                        .when(on, |thumb| {
+                            thumb.child(svg().path(IconName::Check.path()).size(px(12.)).text_color(ui().accent))
+                        }),
+                ),
             Role::RadioButton => mark
+                .size(px(18.))
                 .rounded_full()
-                .when(self.checked, |s| s.child(div().rounded_full().size(px(8.)).bg(ui().on_accent))),
-            _ => mark.rounded(px(4.)).when(self.checked, |s| {
-                s.child(svg().path(IconName::Check.path()).size(px(14.)).text_color(ui().on_accent))
-            }),
+                .border_color(if on { ui().accent } else { outline })
+                .when(on, |s| s.child(div().rounded_full().size(px(8.)).bg(ui().accent))),
+            _ => mark.size(px(18.)).rounded(px(radius::XS)).border_color(if on { ui().accent } else { outline }).when(
+                on,
+                |s| {
+                    s.bg(ui().accent).child(svg().path(IconName::Check.path()).size(px(14.)).text_color(ui().on_accent))
+                },
+            ),
         }
     }
 }

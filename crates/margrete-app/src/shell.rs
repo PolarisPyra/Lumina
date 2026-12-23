@@ -1170,7 +1170,8 @@ impl Shell {
             note_type: NoteType::Tap,
             note_width: pen::DEFAULT_WIDTH,
             cursor: 0,
-            snap: if settings.snap_tick > 0 { settings.snap_tick } else { DEFAULT_SNAP },
+            // Every session starts on 1/8 whatever division the last one ended on.
+            snap: DEFAULT_SNAP,
             timeline: 0,
             ui_motion: toolbar::UiMotion::new(NoteType::Tap, Tool::Pen, game),
             combo: None,

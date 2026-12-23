@@ -235,8 +235,10 @@ impl RenderOnce for Input {
             .child(field)
             .when(self.access == Access::Disabled, |el| el.opacity(0.5))
             .when(self.access != Access::Disabled, |el| {
-                el.track_focus(&state.read(cx).focus).focus(|el| el.bg(ui().focus)).on_key_down(
-                    move |event, window, cx| {
+                el.track_focus(&state.read(cx).focus)
+                    .hover(|el| el.border_color(ui().text_muted))
+                    .focus(|el| el.bg(ui().focus).border_color(ui().accent))
+                    .on_key_down(move |event, window, cx| {
                         keys.update(cx, |s, cx| {
                             let key = event.keystroke.key.as_str();
                             if self.number && matches!(key, "up" | "down") {
@@ -246,8 +248,7 @@ impl RenderOnce for Input {
                                 s.key(event, window, cx);
                             }
                         });
-                    },
-                )
+                    })
             })
             .when(self.number, |el| {
                 el.child(crate::chrome::column().child(stepper(&state, true)).child(stepper(&state, false)))

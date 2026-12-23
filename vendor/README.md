@@ -1,7 +1,7 @@
 # Vendored crates
 
 Margrete uses gpui-pre 0.3.14 directly. Seven gpui-pre crates are
-vendored here with four patches applied, and all seven are patched in through
+vendored here with five patches applied, and all seven are patched in through
 `[patch.crates-io]` in the workspace `Cargo.toml`:
 
 - `gpui-pre-0.3.14`: GPUI itself. The new types, the `Mesh` primitive and `paint_mesh`.
@@ -95,6 +95,15 @@ the keyboard, whichever other element holds the focus.
 - `gpui-pre-0.3.14/src/window.rs`: the method, read from the `focused_text_input` the window
   already tracks for the platform's text services.
 
+## `gpui-pre-tooltip.patch`
+
+Places a tooltip centred horizontally on the cursor and 20 px below it, clear of the cursor's
+arrow, instead of hanging its top-left corner off the cursor, where it covered the controls next
+to the hovered one. It flips to 8 px above the cursor when it would leave the bottom of the
+window, and is clamped inside the window's left and right edges.
+
+- `gpui-pre-0.3.14/src/window.rs`: `Window::prepaint_tooltip`.
+
 ## Regenerating
 
 Copy the published crates and apply the patches in order:
@@ -106,7 +115,7 @@ for c in gpui-pre gpui-pre-wgpu gpui-pre-linux gpui-pre-macos gpui-pre-windows g
   cp -r ~/.cargo/registry/src/index.crates.io-*/$c-0.3.14 .
   rm -f $c-0.3.14/.cargo-ok
 done
-for p in mesh invert cursor-image text-focus; do patch -p1 < gpui-pre-$p.patch; done
+for p in mesh invert cursor-image text-focus tooltip; do patch -p1 < gpui-pre-$p.patch; done
 ```
 
 (`cargo fetch` with the patch lines commented out puts the crates in the registry first.)

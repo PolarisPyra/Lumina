@@ -116,7 +116,7 @@ pub(super) enum PopupKey {
 ///
 /// Durations start from the motion tokens: the tool indicator and popups take `duration_fast`,
 /// the note indicator `duration_normal`, and a glide grows longer with its distance. Indicators
-/// keep their width as they glide ([`glide_span`]).
+/// stretch toward their target and settle back to one segment as they glide ([`glide_span`]).
 /// Animation frames are requested only while a transition runs, so idle rendering costs nothing.
 #[derive(Debug)]
 pub(super) struct UiMotion {
@@ -306,9 +306,18 @@ fn glide_duration(base: f32, distance: f32) -> f32 {
 
 /// Left edge and width of a segment-wide tile gliding from `from` to `to` at linear progress `t`.
 ///
-/// The tile keeps its width and eases out, so it moves like a pressed step changing places.
+/// Material 3 Expressive's liquid motion: the leading edge runs ahead and the trailing edge
+/// follows, so the tile stretches out of its segment and flows into the next instead of
+/// sliding as a rigid block. Both edges land together, one segment wide.
 fn glide_span(from: f32, to: f32, t: f32) -> (f32, f32) {
-    (lerp(from, to, ease_out_cubic(t)), SEGMENT_W)
+    let lead = ease_out_cubic((t / 0.8).min(1.0));
+    let trail = ease_out_cubic(t);
+    let (left, right) = if to >= from {
+        (lerp(from, to, trail), lerp(from, to, lead) + SEGMENT_W)
+    } else {
+        (lerp(from, to, lead), lerp(from, to, trail) + SEGMENT_W)
+    };
+    (left, right - left)
 }
 
 /// Width of each segment of the editor switch, wide enough for "Project Sekai" with room to spare.
@@ -340,17 +349,39 @@ fn tool_button_x(tool: Tool) -> f32 {
     TRAY_PAD + f32::from(index) * SEGMENT_W
 }
 
+/// Inset of a segment's fill (its selection pill or hover tile) from every edge of the segment, so
+/// the fills of neighbouring segments never touch and a fill at the end of a bank is concentric
+/// with it: the bank's radius (half its height) less the [`TRAY_PAD`] and this inset is the fill's
+/// radius (half its height).
+const FILL_INSET: f32 = 2.0;
+
 /// The gliding tile under the selected segment of a bank, spanning `width` from `x`: a fill a
-/// step lighter than the bank. Its corner is the bank's less the bank's padding.
+/// step lighter than the bank, inset [`FILL_INSET`] from the segment's sides.
 fn selection_pill((x, width): (f32, f32)) -> Div {
     div()
         .absolute()
-        .left(px(x))
-        .top(px(TRAY_PAD))
-        .w(px(width))
-        .h(px(BUTTON))
-        .rounded(px(radius::CONTROL))
-        .bg(ui().selected)
+        .left(px(x + FILL_INSET))
+        .top(px(TRAY_PAD + FILL_INSET))
+        .w(px((width - 2.0 * FILL_INSET).max(0.0)))
+        .h(px(BUTTON - 2.0 * FILL_INSET))
+        .rounded_full()
+        .bg(ui().accent_container)
+}
+
+/// The hover and press tile of a bank segment: inset like the [`selection_pill`], shown while
+/// the segment (the enclosing `group` named `group`) is hovered or pressed. Add it as the
+/// segment's first child so the glyph paints over it.
+fn hover_fill(group: &'static str) -> gpui::Stateful<Div> {
+    div()
+        .id(group)
+        .absolute()
+        .top(px(FILL_INSET))
+        .bottom(px(FILL_INSET))
+        .left(px(FILL_INSET))
+        .right(px(FILL_INSET))
+        .rounded_full()
+        .group_hover(group, |s| s.bg(ui().hover))
+        .group_active(group, |s| s.bg(ui().pressed))
 }
 
 /// A recessed bank: a well a step darker than the shell. Add [`bank_edge`] as its first child.
@@ -679,24 +710,15 @@ impl Shell {
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(radius::CONTROL))
+                .rounded_full()
                 .text_color(palette.text)
                 .cursor_pointer()
                 .hover(|s| s.bg(palette.hover))
-                .active(|s| s.bg(palette.pressed))
+                .active(|s| s.bg(palette.pressed).rounded(px(radius::SMALL)))
                 .tooltip(|_, cx| {
-                    crate::chrome::key_hint(
-                        i18n::ui("Chart Browser", "譜面ブラウザ"),
-                        Some("Ctrl+Shift+O"),
-                        cx,
-                    )
+                    crate::chrome::key_hint(i18n::ui("Chart Browser", "譜面ブラウザ"), Some("Ctrl+Shift+O"), cx)
                 })
-                .child(
-                    div()
-                        .type_body()
-                        .whitespace_nowrap()
-                        .child(i18n::ui("Chart Browser", "譜面ブラウザ")),
-                )
+                .child(div().type_body().whitespace_nowrap().child(i18n::ui("Chart Browser", "譜面ブラウザ")))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.close_menus();
                     this.combo = None;
@@ -907,16 +929,16 @@ impl Shell {
     /// The switch between the CHUNITHM and Project SEKAI editors: a track with two equal segments
     /// and a thumb that starts sliding on the press; the editor swaps once it lands.
     fn render_game_switch(&self, cx: &mut Context<Self>) -> Div {
+        // The thumb shares the segments' box (the track's content box), so it is centred on the
+        // label it sits under both ways, whatever the track's border and padding.
         let thumb = div()
             .absolute()
-            .left(px(self.ui_motion.game_thumb_left()))
-            .top(px(GAME_PAD))
+            .left(px(self.ui_motion.game_thumb_left() - GAME_PAD))
+            .top_0()
+            .bottom_0()
             .w(px(GAME_SEGMENT_W))
-            .h(px(FIELD_H - 2.0 * GAME_PAD))
-            .rounded(px(radius::CONTROL))
-            .bg(ui().focus)
-            .border_1()
-            .border_color(ui().border_strong);
+            .rounded_full()
+            .bg(ui().accent_container);
         let shown = self.shown_game();
         let segments = [(Game::Chunithm, "Chunithm"), (Game::Sekai, "Project Sekai")].into_iter().enumerate().map(
             |(index, (game, label))| {
@@ -930,10 +952,10 @@ impl Shell {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(radius::CONTROL))
+                    .rounded_full()
                     .type_body()
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(if picked { ui().text } else { ui().text_muted })
+                    .font_weight(if picked { gpui::FontWeight::SEMIBOLD } else { gpui::FontWeight::MEDIUM })
+                    .text_color(if picked { ui().on_accent_container } else { ui().text_muted })
                     .when(!picked, |segment| segment.cursor_pointer().hover(|s| s.text_color(ui().text_secondary)))
                     .child(label)
                     .on_mouse_down(
@@ -951,14 +973,10 @@ impl Shell {
             .h(px(FIELD_H))
             .p(px(GAME_PAD))
             .flex()
-            .items_center()
-            .gap(px(GAME_GAP))
-            .rounded(px(radius::CARD))
+            .rounded_full()
             .bg(ui().interactive)
-            .border_1()
-            .border_color(ui().border)
-            .child(thumb)
-            .children(segments)
+            .child(div().absolute().inset_0().rounded_full().border_1().border_color(ui().border))
+            .child(div().relative().h_full().flex().items_center().gap(px(GAME_GAP)).child(thumb).children(segments))
     }
 
     /// The editor the switch shows as picked: the one it is sliding to, or the one shown.
@@ -1043,15 +1061,16 @@ impl Shell {
         div()
             .id(("note-btn", usize::from(id)))
             .flex_none()
+            .relative()
             .w(px(NOTE_BTN_W))
             .h(px(BUTTON))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(radius::CONTROL))
-            .when(enabled, |button| button.cursor_pointer().hover(|s| s.bg(ui().hover)).active(|s| s.bg(ui().pressed)))
+            .group("note-btn")
+            .when(enabled, |button| button.cursor_pointer().child(hover_fill("note-btn")))
             .tooltip(move |_, cx| crate::chrome::key_hint(title, key, cx))
-            .children(icon)
+            .children(icon.map(|icon| div().relative().child(icon)))
             .when_some(command.filter(|_| enabled), |button, command| {
                 button.on_click(cx.listener(move |this, _, window, cx| {
                     this.close_menus();
@@ -1436,9 +1455,7 @@ impl Shell {
             let frac = export.progress.fraction().clamp(0.0, 1.0);
             let pct = (frac * 100.0).round() as u32;
             let label = match export.progress.phase() {
-                super::video_export::PHASE_PREPARING => {
-                    i18n::ui("Preparing audio...", "音声を準備中...").to_owned()
-                }
+                super::video_export::PHASE_PREPARING => i18n::ui("Preparing audio...", "音声を準備中...").to_owned(),
                 super::video_export::PHASE_FINALIZING => {
                     i18n::ui("Finalizing video...", "動画を仕上げ中...").to_owned()
                 }
@@ -1570,19 +1587,33 @@ fn segment(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(radius::CONTROL))
-        .text_color(if checked { ui().text } else { ui().text_secondary })
-        .when(checked, |segment| segment.bg(ui().selected))
+        .relative()
+        .group("segment")
+        .text_color(if checked { ui().on_accent_container } else { ui().text_secondary })
         .cursor_pointer()
-        .hover(|s| s.bg(ui().hover))
-        .active(|s| s.bg(ui().pressed))
+        .child(
+            div()
+                .absolute()
+                .top(px(FILL_INSET))
+                .bottom(px(FILL_INSET))
+                .left(px(FILL_INSET))
+                .right(px(FILL_INSET))
+                .rounded_full()
+                .when(checked, |fill| fill.bg(ui().accent_container))
+                .id("segment-fill")
+                .group_hover("segment", |s| s.bg(ui().hover))
+                .group_active("segment", |s| s.bg(ui().pressed)),
+        )
         .tooltip(move |_, cx| crate::chrome::key_hint(tip, key, cx))
-        .child(glyph)
+        .child(div().relative().child(glyph))
 }
 
 /// `name` as a toolbar icon, inked as a [`segment`] that is `checked` or not inks its glyph.
 fn icon(name: IconName, checked: bool) -> gpui::Svg {
-    gpui::svg().path(name.path()).text_color(if checked { ui().text } else { ui().text_secondary }).size(px(size::ICON))
+    gpui::svg()
+        .path(name.path())
+        .text_color(if checked { ui().on_accent_container } else { ui().text_secondary })
+        .size(px(size::ICON))
 }
 
 /// Left of the note speed thumb relative to its track.
@@ -1598,7 +1629,9 @@ fn speed_thumb_left(speed: f64) -> f32 {
 /// in the primary text colour, on the selected fill if `tinted`. Never in the Tab order: Tab
 /// belongs to the chart view.
 fn icon_button(id: u16, icon: Option<IconName>, enabled: bool, checked: bool, tinted: bool) -> Stateful<Div> {
-    let ink = if checked {
+    let ink = if checked && tinted {
+        ui().on_accent_container
+    } else if checked {
         ui().text
     } else if enabled {
         ui().text_secondary
@@ -1615,12 +1648,24 @@ fn icon_button(id: u16, icon: Option<IconName>, enabled: bool, checked: bool, ti
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(radius::CONTROL))
+        .relative()
+        .group("icon-btn")
         .text_color(ink)
-        .when(checked && tinted, |button| button.bg(ui().selected))
-        .when(enabled, |button| button.cursor_pointer().hover(|s| s.bg(ui().hover)).active(|s| s.bg(ui().pressed)))
+        .when(checked && tinted, |button| {
+            button.child(
+                div()
+                    .absolute()
+                    .top(px(FILL_INSET))
+                    .bottom(px(FILL_INSET))
+                    .left(px(FILL_INSET))
+                    .right(px(FILL_INSET))
+                    .rounded_full()
+                    .bg(ui().accent_container),
+            )
+        })
+        .when(enabled, |button| button.cursor_pointer().child(hover_fill("icon-btn")))
         .tooltip(move |_, cx| crate::chrome::key_hint(title, key, cx))
-        .children(icon.map(|icon| gpui::svg().path(icon.path()).text_color(ink).size(px(size::ICON))))
+        .children(icon.map(|icon| gpui::svg().path(icon.path()).text_color(ink).size(px(size::ICON)).relative()))
 }
 
 /// The slider track: a 4px rail filled up to the thumb, and a bounds probe for click-to-seek.
@@ -1637,27 +1682,37 @@ fn slider_track(id: &'static str, width: f32, thumb_left: f32, track_x: Rc<std::
         div()
             .absolute()
             .left_0()
-            .top(px((size::CONTROL - 4.0) / 2.0))
+            .top(px((size::CONTROL - 8.0) / 2.0))
             .w(px(width))
-            .h_1()
+            .h_2()
             .rounded_full()
-            .bg(ui().border_strong)
+            .bg(ui().accent_container)
             .overflow_hidden()
             .child(div().h_full().w(px(fill_w)).rounded_full().bg(ui().accent)),
     )
 }
 
-/// The round thumb on a [`slider_track`].
+/// The thumb on a [`slider_track`]: an MD3 Expressive bar handle centred in a
+/// [`SLIDER_THUMB`]-wide hit area, narrowing under the pointer as the handle does while dragged.
 fn slider_thumb(id: &'static str, left: f32) -> Stateful<Div> {
     div()
         .id(id)
         .absolute()
         .left(px(left))
-        .top(px((size::CONTROL - SLIDER_THUMB) / 2.0))
-        .size(px(SLIDER_THUMB))
-        .rounded_full()
-        .bg(ui().text)
-        .hover(|s| s.bg(ui().text_secondary))
+        .top_0()
+        .w(px(SLIDER_THUMB))
+        .h(px(size::CONTROL))
+        .flex()
+        .justify_center()
+        .group("slider-thumb")
+        .child(
+            div()
+                .w(px(4.0))
+                .h_full()
+                .rounded_full()
+                .bg(ui().accent)
+                .group_hover("slider-thumb", |s| s.w(px(2.0)).bg(ui().accent_hover)),
+        )
 }
 
 /// Normalized `0.0..=1.0` slider fraction for a pointer click at `click_x`.
@@ -1714,17 +1769,20 @@ mod tests {
     }
 
     #[test]
-    fn glide_keeps_one_segment_wide_from_start_to_target() {
+    fn glide_stretches_and_lands_one_segment_wide() {
         use super::{SEGMENT_W, glide_duration, glide_span};
 
         for (from, to) in [(0.0, 600.0), (600.0, 0.0)] {
             let (start, _) = glide_span(from, to, 0.0);
             let (end, _) = glide_span(from, to, 1.0);
             assert!((start - from).abs() < 1e-3 && (end - to).abs() < 1e-3);
+            // The tile stretches toward its target but never shrinks below a segment, and lands
+            // one segment wide.
             for step in 0..=10 {
                 let (_, width) = glide_span(from, to, step as f32 / 10.0);
-                assert!((width - SEGMENT_W).abs() < 1e-3);
+                assert!(width >= SEGMENT_W - 1e-3 && width <= SEGMENT_W + (to - from).abs());
             }
+            assert!((glide_span(from, to, 1.0).1 - SEGMENT_W).abs() < 1e-3);
             // The tile moves without jumps between 120 Hz frames.
             let mut last = glide_span(from, to, 0.0);
             for step in 1..=60 {

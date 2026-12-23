@@ -12,8 +12,7 @@ use crate::input::InputState;
 
 use gpui::{
     AnyElement, AnyWindowHandle, App, Entity, FocusHandle, Focusable, FontFeatures, FontWeight, Hsla, IntoElement,
-    ParentElement as _, Render, RenderOnce, SharedString, Styled, Window, WindowOptions, div,
-    prelude::FluentBuilder as _, px, rgb,
+    ParentElement as _, Render, RenderOnce, SharedString, Styled, Window, WindowOptions, div, px, rgb,
 };
 
 use crate::fonts::MONO_FONT;
@@ -58,40 +57,55 @@ pub(crate) mod size {
     /// edge, leaving about 15px between it and the content.
     pub(crate) const SCROLL_GUTTER: f32 = 24.0;
     /// The dialog's own side padding, which a dialog's scrollbar sits in.
-    pub(crate) const DIALOG_PADDING: f32 = 16.0;
+    pub(crate) const DIALOG_PADDING: f32 = 24.0;
 }
 
-/// Corner radii, in pixels.
+/// Corner radii, in pixels: the Material 3 Expressive shape scale.
+///
+/// | Token     | Radius | MD3 shape         | Used by                                   |
+/// |-----------|--------|-------------------|-------------------------------------------|
+/// | `XS`      | 4      | extra-small       | inner corners of segmented lists, checkbox |
+/// | `SMALL`   | 8      | small             | a pressed button's morphed corners, chips   |
+/// | `CONTROL` | 12     | medium            | inputs, menu items, toolbar segments       |
+/// | `CARD`    | 16     | large             | cards, lists, menus, banks                 |
+/// | `OVERLAY` | 20     | large-increased   | the inset sheets (chart view, panes)       |
+/// | `DIALOG`  | 28     | extra-large       | dialogs                                    |
+///
+/// Buttons, chips and switches are fully rounded (`rounded_full`).
 pub(crate) mod radius {
-    /// Buttons, inputs, menu items.
-    pub(crate) const CONTROL: f32 = 6.0;
+    /// Inner corners of connected groups and segmented lists; checkboxes.
+    pub(crate) const XS: f32 = 4.0;
+    /// The corners a pill button morphs to while pressed, and small chips.
+    pub(crate) const SMALL: f32 = 8.0;
+    /// Inputs, menu items, toolbar segments.
+    pub(crate) const CONTROL: f32 = 12.0;
     /// Rows, cards, lists, menus.
-    pub(crate) const CARD: f32 = 8.0;
-    /// The inset content sheets (chart view, panes), dialogs and popovers.
-    pub(crate) const OVERLAY: f32 = 12.0;
+    pub(crate) const CARD: f32 = 16.0;
+    /// The inset content sheets (chart view, panes) and popovers.
+    pub(crate) const OVERLAY: f32 = 20.0;
+    /// Dialogs.
+    pub(crate) const DIALOG: f32 = 28.0;
 }
 
-/// The rounded corners and hairline of an inset sheet, drawn over its content.
+/// The rounded corners of an inset sheet, drawn over its content.
 ///
 /// gpui clips children to a rectangle, so a canvas painted edge to edge squares off its sheet's
 /// corners. This puts a ring in the shell colour around the sheet. The ring's inner edge has the
-/// sheet's radius and covers the square corners. It then redraws the hairline on top. Add it as
-/// the last child of a `relative` sheet that has no border of its own.
-pub(crate) fn sheet_corners() -> [AnyElement; 2] {
+/// sheet's radius and covers the square corners. The sheet has no outline: its tone apart from the
+/// shell sets it off, as Material 3's surface containers do. Add it as the last child of a
+/// `relative` sheet that has no border of its own.
+pub(crate) fn sheet_corners() -> AnyElement {
     let r = px(radius::OVERLAY);
-    [
-        div()
-            .absolute()
-            .top(-r)
-            .left(-r)
-            .right(-r)
-            .bottom(-r)
-            .border(r)
-            .border_color(ui().base)
-            .rounded(r * 2.0)
-            .into_any_element(),
-        div().absolute().inset_0().border_1().border_color(ui().border).rounded(r).into_any_element(),
-    ]
+    div()
+        .absolute()
+        .top(-r)
+        .left(-r)
+        .right(-r)
+        .bottom(-r)
+        .border(r)
+        .border_color(ui().base)
+        .rounded(r * 2.0)
+        .into_any_element()
 }
 
 /// The colour roles of the chrome.
@@ -134,6 +148,16 @@ pub(crate) struct Ui {
     pub accent_pressed: Hsla,
     /// Text on the accent.
     pub on_accent: Hsla,
+    /// MD3 secondary container: a neutral tonal fill a step above the controls, behind selected
+    /// and toggled controls (a picked tool, an active nav item, the current menu choice). Kept
+    /// neutral so selected labels stay plain, high-contrast text; the accent marks state only.
+    pub accent_container: Hsla,
+    /// Text and icons on [`Ui::accent_container`], and the accent used as text on surfaces.
+    pub on_accent_container: Hsla,
+    /// Tooltips and snackbars: a raised neutral surface a step off the overlays.
+    pub inverse: Hsla,
+    /// Text on [`Ui::inverse`].
+    pub on_inverse: Hsla,
     /// Muted semantic colours.
     pub success: Hsla,
     pub warning: Hsla,
@@ -215,6 +239,10 @@ static DARK: LazyLock<Ui> = LazyLock::new(|| Ui {
     accent_hover: hex(0x45_83ec),
     accent_pressed: hex(0x28_63c9),
     on_accent: hex(0xff_ffff),
+    accent_container: hex(0x38_383e),
+    on_accent_container: hex(0xff_ffff),
+    inverse: hex(0x2c_2c31),
+    on_inverse: hex(0xff_ffff),
     success: hex(0x7a_ae66),
     warning: hex(0xca_b43e),
     danger: hex(0xde_5555),
@@ -242,6 +270,10 @@ static LIGHT: LazyLock<Ui> = LazyLock::new(|| Ui {
     accent_hover: hex(0x45_83ec),
     accent_pressed: hex(0x28_63c9),
     on_accent: hex(0xff_ffff),
+    accent_container: hex(0xe2_e2e6),
+    on_accent_container: hex(0x1b_1b1f),
+    inverse: hex(0x2f_3036),
+    on_inverse: hex(0xf3_f3f3),
     success: hex(0x2e_7d32),
     warning: hex(0x8a_6d00),
     danger: hex(0xc6_2828),
@@ -262,12 +294,12 @@ fn tabular_features() -> FontFeatures {
     FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
 }
 
-/// The type scale. Sizes and line heights are in pixels.
+/// The type scale, after MD3 Expressive's emphasized styles. Sizes and line heights are in pixels.
 ///
 /// | Role     | Size/line | Weight   | Colour    |
 /// |----------|-----------|----------|-----------|
-/// | Title    | 16/24     | Medium   | primary   |
-/// | Section  | 14/20     | Medium   | primary   |
+/// | Title    | 20/28     | SemiBold | primary   |
+/// | Section  | 14/20     | SemiBold | primary   |
 /// | Body     | 14/20     | Regular  | primary   |
 /// | Meta     | 12/16     | Regular  | secondary |
 /// | Caption  | 11/16     | Medium   | muted     |
@@ -275,12 +307,12 @@ fn tabular_features() -> FontFeatures {
 pub(crate) trait TypeScale: Styled + Sized {
     /// Dialog and page titles.
     fn type_title(self) -> Self {
-        self.text_size(px(16.0)).line_height(px(24.0)).font_weight(FontWeight::MEDIUM).text_color(ui().text)
+        self.text_size(px(20.0)).line_height(px(28.0)).font_weight(FontWeight::SEMIBOLD).text_color(ui().text)
     }
 
     /// Headers of panes, groups and sections.
     fn type_section(self) -> Self {
-        self.text_size(px(14.0)).line_height(px(20.0)).font_weight(FontWeight::MEDIUM).text_color(ui().text)
+        self.text_size(px(14.0)).line_height(px(20.0)).font_weight(FontWeight::SEMIBOLD).text_color(ui().text)
     }
 
     /// Running text, labels of controls and rows.
@@ -391,7 +423,8 @@ const SECTION_ROW_INSET: f32 = 16.0;
 /// of the 8px grid.
 const SECTION_ROW_PAD: f32 = 12.0;
 
-/// A group of settings in a dialog: a header over a flat card whose rows are split by hairlines.
+/// A group of settings in a dialog: a header over an MD3 Expressive segmented list, each row its
+/// own tile 2px from the next, the group's outer corners large and its inner corners small.
 ///
 /// Every row is inset [`SECTION_ROW_INSET`] from the card's edges, so the labels of all rows
 /// share one left edge and their controls one right edge. A section without rows (a folded group)
@@ -425,22 +458,20 @@ impl Section {
 
 impl RenderOnce for Section {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        let card = (!self.rows.is_empty()).then(|| {
-            let rows = self.rows.into_iter().enumerate().map(|(index, row)| {
+        let count = self.rows.len();
+        let card = (count > 0).then(|| {
+            let (outer, inner) = (px(radius::CARD), px(radius::XS));
+            let rows = self.rows.into_iter().enumerate().map(move |(index, row)| {
+                let (first, last) = (index == 0, index + 1 == count);
                 div()
                     .px(px(SECTION_ROW_INSET))
                     .py(px(SECTION_ROW_PAD))
-                    .when(index > 0, |row| row.border_t_1().border_color(ui().border))
+                    .bg(ui().raised)
+                    .rounded_t(if first { outer } else { inner })
+                    .rounded_b(if last { outer } else { inner })
                     .child(row)
             });
-            div()
-                .flex()
-                .flex_col()
-                .rounded(px(radius::CARD))
-                .border_1()
-                .border_color(ui().border)
-                .bg(ui().raised)
-                .children(rows)
+            div().flex().flex_col().gap(px(2.0)).children(rows)
         });
         div().flex().flex_col().gap_2().child(self.header).children(card)
     }
@@ -508,11 +539,10 @@ pub(crate) fn empty_state(
                 .flex()
                 .items_center()
                 .justify_center()
-                .size_8()
-                .rounded(px(radius::CARD))
-                .bg(ui().interactive)
-                .text_color(ui().text_secondary)
-                .child(gpui::svg().path(icon.path()).text_color(ui().text_secondary).size(px(size::ICON))),
+                .size_12()
+                .rounded_full()
+                .bg(ui().accent_container)
+                .child(gpui::svg().path(icon.path()).text_color(ui().on_accent_container).size(px(20.0))),
         )
         .child(div().type_section().child(title.into()))
         .child(div().max_w(px(280.0)).type_meta().child(description.into()))

@@ -71,7 +71,8 @@ doc_markdown = "allow"
 # GPUI (gpui-pre 0.3.14) with three additions GPUI has no other way to do:
 # `invert_background()` (the splitter tracker inverts what is under it, GDI's PATINVERT),
 # `register_cursor_image()` (custom cursor pixels), and `Window::paint_mesh()` (the UMIGURI
-# preview's triangle meshes). Each platform crate handles the new variants. See vendor/README.md.
+# preview's triangle meshes), plus tooltips centred under the cursor
+# instead of hanging off its corner. Each platform crate handles the new variants. See vendor/README.md.
 [patch.crates-io]
 gpui-pre = { path = "vendor/gpui-pre-0.3.14" }
 gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu-0.3.14" }

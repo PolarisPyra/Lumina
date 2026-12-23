@@ -1510,8 +1510,8 @@ impl ChartBrowserDialog {
                     )
                     .children(nav_items.into_iter().enumerate().map(|(idx, (col, icon, label, count))| {
                         let active = self.collection == col;
-                        let active_bg = palette.focus;
-                        let active_hover = m3_tonal_hover(palette.focus);
+                        let active_bg = palette.accent_container;
+                        let active_hover = m3_tonal_hover(palette.accent_container);
                         let active_badge_bg = palette.interactive;
                         div()
                             .id(("cb-nav", idx))
@@ -2096,8 +2096,8 @@ impl ChartBrowserDialog {
             cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
                 this.queue_jackets_for_range(range.clone(), cx);
                 let palette = ui();
-                let sel_bg = palette.focus;
-                let sel_hover_bg = m3_tonal_hover(palette.focus);
+                let sel_bg = palette.accent_container;
+                let sel_hover_bg = m3_tonal_hover(palette.accent_container);
                 let sel_indicator = gpui::Hsla { a: 0.85, ..palette.text };
                 range
                     .map(|row_idx| {
@@ -3830,8 +3830,8 @@ fn m3_filter_chip(
     dot_color: Option<u32>,
 ) -> gpui::Stateful<gpui::Div> {
     let palette = ui();
-    let active_bg = palette.focus;
-    let active_hover = m3_tonal_hover(palette.focus);
+    let active_bg = palette.accent_container;
+    let active_hover = m3_tonal_hover(palette.accent_container);
     div()
         .id(id)
         .h(px(30.0))

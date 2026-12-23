@@ -265,7 +265,11 @@ impl Shell {
                 vec![
                     submenu(menus[6].title, self.rows(menus[6].items, cx)),
                     Row::Separator,
-                    entry(i18n::ui("Proofread", "校閲"), Some("F4"), Command::TogglePane(super::panes::PaneKind::Proofread)),
+                    entry(
+                        i18n::ui("Proofread", "校閲"),
+                        Some("F4"),
+                        Command::TogglePane(super::panes::PaneKind::Proofread),
+                    ),
                     entry(i18n::ui("Calculate Combo", "コンボ数計算"), None, Command::CalculateCombo),
                     entry(i18n::ui("BPM Analyze", "BPM 解析"), None, Command::BpmAnalyze),
                     entry(
@@ -1052,13 +1056,13 @@ impl Shell {
             .bg(ui().overlay)
             .border_1()
             .border_color(ui().border)
-            .rounded_md()
+            .rounded(px(radius::CARD))
             .shadow_lg()
-            .p_1()
+            .p(px(6.0))
             .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
             .children(rows.into_iter().enumerate().map(|(index, row)| {
                 let Row::Entry(entry) = row else {
-                    return div().h_px().my_1().mx_1().bg(ui().border).into_any_element();
+                    return div().h_px().my_1().mx_3().bg(ui().border).into_any_element();
                 };
                 let selected = level.and_then(|level| level.selected) == Some(index);
                 let nested = entry.nested.is_some();
@@ -1078,7 +1082,7 @@ impl Shell {
                     .items_center()
                     .pl_7()
                     .pr_2()
-                    .rounded_sm()
+                    .rounded(px(radius::SMALL))
                     .when(selected && enabled, |el| el.bg(ui().selected))
                     .on_hover(cx.listener(move |this, entered, _, cx| {
                         if *entered {
@@ -1150,10 +1154,10 @@ impl Shell {
                 .id(("menu-title", index))
                 .relative()
                 .h(px(size::CONTROL))
-                .px_2()
+                .px_3()
                 .flex()
                 .items_center()
-                .rounded(px(radius::CONTROL))
+                .rounded_full()
                 .cursor_pointer()
                 .type_body()
                 .text_color(if open || hot { ui().text } else { ui().text_muted })
@@ -1276,7 +1280,7 @@ fn entry_content(
                 .items_center()
                 .justify_center()
                 .rounded(px(radius::CONTROL))
-                .when(boxed, |frame| frame.bg(ui().selected))
+                .when(boxed, |frame| frame.bg(ui().accent_container))
                 .child(glyph)
         }));
     div()
@@ -1385,7 +1389,10 @@ mod tests {
         assert_eq!(items[1], ("SUS (.sus)", Some(Command::ImportFormat(ImportFormat::Sus))));
         assert_eq!(items[2], ("Project SEKAI (.usc, .sus)", Some(Command::ImportFormat(ImportFormat::Sekai))));
         assert_eq!(items[3], ("Sonolus (.json, .gz, .scp)", Some(Command::ImportFormat(ImportFormat::Sonolus))));
-        assert_eq!(items[4], ("UMIGURI / Margrete (.mgxc, .mgcf, .ugc)", Some(Command::ImportFormat(ImportFormat::Umiguri))));
+        assert_eq!(
+            items[4],
+            ("UMIGURI / Margrete (.mgxc, .mgcf, .ugc)", Some(Command::ImportFormat(ImportFormat::Umiguri)))
+        );
 
         // Verify File menu source resource contains the replaced Import slot (32782) and dropped New Window (33024).
         let file_items = super::main_menu()[0].items;

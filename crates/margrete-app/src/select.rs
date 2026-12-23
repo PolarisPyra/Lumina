@@ -196,11 +196,7 @@ impl Select {
     }
 
     /// Material 3 Expressive connected-left button trigger (for split/connected button groups).
-    pub(crate) fn connected_left(
-        mut self,
-        prefix: impl Into<SharedString>,
-        value: impl Into<SharedString>,
-    ) -> Self {
+    pub(crate) fn connected_left(mut self, prefix: impl Into<SharedString>, value: impl Into<SharedString>) -> Self {
         let palette = ui();
         let prefix = prefix.into();
         let value = value.into();
@@ -213,13 +209,7 @@ impl Select {
                 .gap(px(5.0))
                 .min_w_0()
                 .when(!prefix.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .type_caption()
-                            .text_color(palette.text_muted)
-                            .whitespace_nowrap()
-                            .child(prefix),
-                    )
+                    d.child(div().type_caption().text_color(palette.text_muted).whitespace_nowrap().child(prefix))
                 })
                 .child(
                     div()
@@ -324,8 +314,9 @@ fn choice_list(
     cx: &App,
 ) -> impl IntoElement + use<> {
     let popup = state.read(cx);
-    let menu_radius = if expressive { px(16.0) } else { px(radius::CONTROL) };
-    let item_radius = if expressive { px(10.0) } else { px(4.0) };
+    // Every menu is a Material 3 Expressive menu; `expressive` only tints the check.
+    let menu_radius = px(radius::CARD);
+    let item_radius = px(radius::CONTROL);
     div()
         .id("choices")
         .occlude()
@@ -339,7 +330,7 @@ fn choice_list(
         .border_color(ui().border_strong)
         .rounded(menu_radius)
         .shadow_lg()
-        .p(if expressive { px(6.0) } else { px(4.0) })
+        .p(px(6.0))
         .on_mouse_down(MouseButton::Left, |_, window, cx| {
             cx.stop_propagation();
             window.prevent_default();
@@ -352,17 +343,18 @@ fn choice_list(
                 .flex()
                 .items_center()
                 .gap_2()
-                .px(if expressive { px(10.0) } else { px(8.0) })
-                .h(px(if expressive { 32.0 } else { size::ROW }))
+                .px(px(10.0))
+                .h(px(size::FIELD))
                 .rounded(item_radius)
                 .whitespace_nowrap()
-                .when(i == cursor, |e| e.bg(ui().selected))
+                .when(Some(i) == current, |e| e.bg(ui().accent_container).text_color(ui().on_accent_container))
+                .when(i == cursor && Some(i) != current, |e| e.bg(ui().selected))
                 .hover(|e| e.bg(ui().hover))
                 .child(div().size_4().when(Some(i) == current, |e| {
                     e.child(gpui::svg().path(IconName::Check.path()).size_4().text_color(if expressive {
                         ui().accent_hover
                     } else {
-                        ui().text
+                        ui().on_accent_container
                     }))
                 }))
                 .child(row)
@@ -457,14 +449,16 @@ impl RenderOnce for Select {
                 (self.width, self.height.min(window.viewport_size().height * 0.7), is_expressive),
                 cx,
             );
-            button = button
-                .child(deferred(div().absolute().top_full().mt(px(4.0)).left_0().child(anchored().child(list))).with_priority(10));
+            button = button.child(
+                deferred(div().absolute().top_full().mt(px(4.0)).left_0().child(anchored().child(list)))
+                    .with_priority(10),
+            );
         }
         let pointer = state.clone();
         let current = self.current;
         button
             .track_focus(&focus)
-            .focus(move |s| if full { s.bg(ui().focus) } else { s.bg(ui().hover) })
+            .focus(move |s| if full { s.bg(ui().focus).border_color(ui().accent) } else { s.bg(ui().hover) })
             .cursor_pointer()
             .on_click(move |_, window, cx| {
                 window.focus(&focus, cx);

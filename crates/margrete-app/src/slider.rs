@@ -4,8 +4,8 @@
 
 use crate::design::{radius, size as sizes, ui};
 use gpui::{
-    App, Bounds, ElementId, HitboxBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, SharedString,
-    Window, canvas, div, fill, point, prelude::*, px, size,
+    App, Bounds, Corners, ElementId, HitboxBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    SharedString, Window, canvas, div, fill, point, prelude::*, px, size,
 };
 use std::rc::Rc;
 
@@ -49,6 +49,43 @@ impl Slider {
     }
 }
 
+/// Paints a Material 3 Expressive slider over `bounds`: a thick track split by a bar handle at
+/// `fraction` of the width past `left`, a gap on either side of it, outer ends fully round and
+/// the ends at the gaps nearly square, and a stop dot at the end of the inactive track. The
+/// handle narrows while `dragging`.
+fn paint_track(bounds: Bounds<gpui::Pixels>, left: f32, fraction: f32, dragging: bool, window: &mut Window) {
+    const TRACK: f32 = 12.;
+    const GAP: f32 = 4.;
+    let handle = if dragging { 2. } else { 4. };
+    let width = (f32::from(bounds.size.width) - 2. * left).max(1.);
+    let full = f32::from(bounds.size.height);
+    let mid = full / 2.;
+    let centre = left + width * fraction;
+    let right = left + width;
+    let (outer, inner) = (px(TRACK / 2.), px(2.));
+    let quad =
+        |x: f32, y: f32, w: f32, h: f32| Bounds::new(bounds.origin + point(px(x), px(y)), size(px(w.max(0.)), px(h)));
+    let active_end = centre - handle / 2. - GAP;
+    if active_end > left {
+        let corners = Corners { top_left: outer, bottom_left: outer, top_right: inner, bottom_right: inner };
+        window.paint_quad(
+            fill(quad(left, mid - TRACK / 2., active_end - left, TRACK), ui().accent).corner_radii(corners),
+        );
+    }
+    let rest_start = centre + handle / 2. + GAP;
+    if rest_start < right {
+        let corners = Corners { top_left: inner, bottom_left: inner, top_right: outer, bottom_right: outer };
+        window.paint_quad(
+            fill(quad(rest_start, mid - TRACK / 2., right - rest_start, TRACK), ui().accent_container)
+                .corner_radii(corners),
+        );
+        if right - rest_start > TRACK {
+            window.paint_quad(fill(quad(right - TRACK / 2. - 2., mid - 2., 4., 4.), ui().accent).corner_radii(px(2.)));
+        }
+    }
+    window.paint_quad(fill(quad(centre - handle / 2., 0., handle, full), ui().accent).corner_radii(px(handle / 2.)));
+}
+
 impl RenderOnce for Slider {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let Self { id, label, range, value, change } = self;
@@ -67,7 +104,7 @@ impl RenderOnce for Slider {
             .flex_1()
             .min_w_0()
             .h(px(sizes::CONTROL))
-            .rounded(px(radius::CONTROL))
+            .rounded(px(radius::SMALL))
             .focus(|s| s.bg(ui().hover))
             .cursor_pointer()
             .on_key_down(move |event, window, cx| {
@@ -84,19 +121,10 @@ impl RenderOnce for Slider {
             .child(
                 canvas(
                     |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
-                    move |bounds, hit, window, _| {
-                        let width = (f32::from(bounds.size.width) - 12.).max(1.);
-                        let mid = f32::from(bounds.size.height) / 2.;
-                        let left = 6.;
-                        let length = width * range.fraction(value) as f32;
-                        for (x, y, w, h, color) in [
-                            (left, mid - 2., width, 4., ui().border_strong),
-                            (left, mid - 2., length, 4., ui().accent),
-                            (length, mid - 6., 12., 12., ui().text),
-                        ] {
-                            let rect = Bounds::new(bounds.origin + point(px(x), px(y)), size(px(w), px(h)));
-                            window.paint_quad(fill(rect, color).corner_radii(px(h / 2.)));
-                        }
+                    move |bounds, hit, window, cx| {
+                        let left = 2.;
+                        let width = (f32::from(bounds.size.width) - 2. * left).max(1.);
+                        paint_track(bounds, left, range.fraction(value) as f32, state.read(cx).1, window);
                         let position = move |x| range.at(f64::from((f32::from(x - bounds.origin.x) - left) / width));
                         let down = state.clone();
                         let start = Rc::clone(&change);

@@ -38,10 +38,11 @@ impl Button {
                 .focusable()
                 .justify_center()
                 .gap_2()
-                .rounded(px(radius::CONTROL))
+                .rounded_full()
                 .min_w(px(size::CONTROL))
                 .h(px(size::ROW))
-                .type_body(),
+                .type_body()
+                .font_weight(gpui::FontWeight::MEDIUM),
             label: None,
             icon: None,
             variant: Variant::Regular,
@@ -115,19 +116,43 @@ impl Button {
     }
 }
 
+/// The Material 3 Expressive button: a pill (a circle with an icon alone) that morphs to
+/// [`radius::SMALL`] corners while pressed. A selected toggle button takes the accent container
+/// and squarer [`radius::CONTROL`] corners, so its state reads from its shape as well as its fill.
+///
+/// | Variant   | MD3 role | Fill                          |
+/// |-----------|----------|-------------------------------|
+/// | Primary   | filled   | the accent                    |
+/// | Regular   | tonal    | a tonal surface off the sheet |
+/// | Ghost     | text     | none until hovered            |
 impl RenderOnce for Button {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         let primary = self.variant == Variant::Primary;
-        let ink = if primary { ui().on_accent } else { ui().text };
+        let selected = self.selected && !primary;
+        let ink = if primary {
+            ui().on_accent
+        } else if selected {
+            ui().on_accent_container
+        } else {
+            ui().text
+        };
+        let rest = if primary {
+            Some(ui().accent)
+        } else if selected {
+            Some(ui().accent_container)
+        } else if self.variant == Variant::Regular {
+            Some(ui().focus)
+        } else {
+            None
+        };
         let mut body = self
             .body
-            .focus(move |s| s.bg(if primary { ui().accent_hover } else { ui().focus }))
+            .focus(move |s| s.bg(if primary { ui().accent_hover } else { ui().pressed }))
             .text_color(ink)
-            .when(primary, |s| s.bg(ui().accent))
-            .when(self.variant == Variant::Regular, |s| s.bg(ui().interactive))
-            .when(self.selected, |s| s.bg(ui().selected))
-            // A label never runs into the button's sides; an icon alone stays square.
-            .when(self.label.is_some() && !self.padded, Styled::px_3)
+            .when_some(rest, gpui::Styled::bg)
+            .when(selected, |s| s.rounded(px(radius::CONTROL)))
+            // A label never runs into the button's sides; an icon alone stays round.
+            .when(self.label.is_some() && !self.padded, Styled::px_4)
             .when(self.label.is_none(), Styled::px_1)
             .children(self.icon.map(|icon| svg().path(icon.path()).text_color(ink).size(px(size::ICON)).flex_none()))
             .children(self.label);
@@ -137,8 +162,24 @@ impl RenderOnce for Button {
         if let Some(click) = self.click {
             body = body
                 .cursor_pointer()
-                .hover(move |s| s.bg(if primary { ui().accent_hover } else { ui().hover }))
-                .active(move |s| s.bg(if primary { ui().accent_pressed } else { ui().pressed }))
+                .hover(move |s| {
+                    s.bg(if primary {
+                        ui().accent_hover
+                    } else if selected {
+                        ui().accent_container.blend(ui().hover)
+                    } else {
+                        ui().hover
+                    })
+                })
+                .active(move |s| {
+                    s.rounded(px(radius::SMALL)).bg(if primary {
+                        ui().accent_pressed
+                    } else if selected {
+                        ui().accent_container.blend(ui().pressed)
+                    } else {
+                        ui().pressed
+                    })
+                })
                 .on_click(click);
         }
         body

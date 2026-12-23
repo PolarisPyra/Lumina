@@ -3,12 +3,13 @@
 // Rust guideline compliant 2026-10-09
 
 use crate::{
-    chrome::column,
+    chrome::{column, row},
     design::{DialogSpec, Presentation, Tone, TypeScale as _, radius, size, ui},
+    icons::IconName,
 };
 use gpui::{
     AnyView, App, Entity, FocusHandle, Global, MouseButton, SharedString, WeakEntity, Window, WindowId, div,
-    prelude::*, px,
+    prelude::*, px, svg,
 };
 use std::{collections::HashMap, time::Duration};
 
@@ -116,8 +117,8 @@ impl Modal {
             .bg(ui().overlay)
             .text_color(ui().text)
             .border_1()
-            .border_color(ui().border_strong)
-            .rounded(px(radius::OVERLAY))
+            .border_color(ui().border)
+            .rounded(px(radius::DIALOG))
             .shadow_xl()
             .p(px(size::DIALOG_PADDING))
             .gap_4()
@@ -168,27 +169,40 @@ impl Modal {
 impl Render for Host {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let notices = self.notices.iter().rev().take(4).map(|note| {
-            let tint = match note.tone {
-                Tone::Info => ui().accent,
-                Tone::Warning => ui().warning,
-                Tone::Success => ui().success,
-                Tone::Error => ui().danger,
+            // An MD3 snackbar: the inverse surface, the tone as a leading icon.
+            let (tint, icon) = match note.tone {
+                Tone::Info => (ui().accent, IconName::Info),
+                Tone::Warning => (ui().warning, IconName::TriangleAlert),
+                Tone::Success => (ui().success, IconName::Check),
+                Tone::Error => (ui().danger, IconName::CircleAlert),
             };
             let id = note.id;
-            column()
+            row()
                 .id(("notice", id as usize))
                 .role(gpui::Role::Status)
-                .w(px(320.))
-                .p_3()
-                .gap_1()
-                .rounded(px(radius::CARD))
-                .shadow_md()
-                .bg(ui().overlay)
-                .border_l_2()
-                .border_color(tint)
+                .w(px(344.))
+                .items_start()
+                .px_4()
+                .py_3()
+                .gap_3()
+                .rounded(px(radius::CONTROL))
+                .shadow_lg()
+                .bg(ui().inverse)
                 .occlude()
-                .child(div().type_section().child(note.title.clone()))
-                .children(note.detail.clone().map(|s| div().type_meta().child(s)))
+                .cursor_pointer()
+                .child(svg().path(icon.path()).size(px(size::ICON)).flex_none().mt(px(2.0)).text_color(tint))
+                .child(
+                    column()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(div().type_section().text_color(ui().on_inverse).child(note.title.clone()))
+                        .children(
+                            note.detail
+                                .clone()
+                                .map(|s| div().type_meta().text_color(ui().on_inverse.opacity(0.75)).child(s)),
+                        ),
+                )
                 .on_click(cx.listener(move |this, _, _, cx| this.dismiss(id, cx)))
         });
         div()
