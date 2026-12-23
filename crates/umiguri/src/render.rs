@@ -124,14 +124,19 @@ pub fn render_3d_scene_with_text(
 ) -> Vec<SurfRideTextSlot> {
     let assets = UmiguriAssets::get();
     fb.begin_frame();
-    let hi_div = settings.hi_speed_divisor();
-    let visual_time = engine.current_time + settings.visual_offset_secs();
-
     let chu_pack = if settings.skin_mode == SkinMode::ChunithmData {
         crate::chunithm_fs::get_or_load_pack(&settings.chunithm_data_dir)
     } else {
         None
     };
+    // CHUNITHM mode also applies the game's own `JudgeTiming.ini` `[OFFSET] DRAW` (retail `0`).
+    let visual_time = engine.current_time + settings.visual_offset_secs()
+        - chu_pack.as_deref().map_or(0.0, |pack| pack.db.draw_offset_secs());
+    // CHUNITHM mode scrolls at the game's own rate from `PlayOptionSpeedTableRecord.bin`; the
+    // UMIGURI skin keeps UMIGURI's curve.
+    let hi_div = chu_pack
+        .as_deref()
+        .map_or_else(|| settings.hi_speed_divisor(), |pack| pack.db.hi_speed_divisor(settings.scroll_speed));
     let air_clip_lo = if chu_pack.is_some() { CHU_PG_AIR_MIN } else { PG_AIR_MIN };
     let wall_pg = if let Some(pack) = chu_pack.as_deref() {
         pack.db.field_wall_progress(settings.field_wall)
@@ -259,10 +264,9 @@ pub fn render_3d_scene_with_text(
         if let Some(pf) = chu_pf.as_deref() {
             crate::chunithm_skin::paint_chunithm_field_lines(fb, stage_line_color, pf, settings, wall_pg);
         }
-        if settings.field_wall > 0 {
-            let wall_tex = pack.load_field_wall_tex(&settings.field_wall_id);
-            paint_field_wall(fb, wall_pg, z_span, true, wall_tex.as_ref());
-        }
+        // The game builds the wall at every step, the default `-460` included (`0x00d810d0`).
+        let wall_tex = pack.load_field_wall_tex(&settings.field_wall_id);
+        paint_field_wall(fb, wall_pg, z_span, true, wall_tex.as_ref());
     } else {
         // Pure built-in UMIGURI sky + plates + 3D tile grid + static field cache.
         let base_key = static_base_key(fb, settings, meta.difficulty);
@@ -465,20 +469,7 @@ pub fn render_3d_scene_with_text(
             let note = &chart.notes[idx];
             let st = &engine.states[idx];
             if matches!(note.kind, PlayNoteKind::AirHold { .. } | PlayNoteKind::AirSlide { .. }) && st.long_state < 5 {
-                paint_air_long_post(
-                    fb,
-                    assets,
-                    chu_pf.as_deref(),
-                    chu_models.as_deref(),
-                    chart,
-                    note,
-                    st.long_state,
-                    visual_time,
-                    hi_div,
-                    wall_pg,
-                    z_span,
-                    engine.anim_time as f32,
-                );
+                paint_air_long_post(fb, assets, chu_pf.as_deref(), chart, note, st.long_state, visual_time, hi_div, wall_pg, z_span);
             }
         }
         for &(_, idx) in &air_order {
@@ -532,20 +523,7 @@ pub fn render_3d_scene_with_text(
             let note = &chart.notes[idx];
             let st = &engine.states[idx];
             if matches!(note.kind, PlayNoteKind::AirHold { .. } | PlayNoteKind::AirSlide { .. }) && st.long_state < 5 {
-                paint_air_long_post(
-                    fb,
-                    assets,
-                    chu_pf.as_deref(),
-                    None,
-                    chart,
-                    note,
-                    st.long_state,
-                    visual_time,
-                    hi_div,
-                    wall_pg,
-                    z_span,
-                    engine.anim_time as f32,
-                );
+                paint_air_long_post(fb, assets, chu_pf.as_deref(), chart, note, st.long_state, visual_time, hi_div, wall_pg, z_span);
             }
         }
 
@@ -2322,7 +2300,6 @@ fn paint_air_long_post(
     fb: &mut Framebuffer,
     assets: &'static UmiguriAssets,
     chu_pf: Option<&crate::chunithm_fs::ChunithmPlayfieldTex>,
-    chu_models: Option<&crate::chunithm_fs::ChunithmNoteModels>,
     chart: &CompiledChart,
     note: &CompiledNote,
     long_state: u8,
@@ -2330,7 +2307,6 @@ fn paint_air_long_post(
     hi_div: f64,
     wall_pg: f64,
     z_span: f64,
-    anim_time: f32,
 ) {
     let Some(first) = note.path.first() else {
         return;
@@ -2351,9 +2327,19 @@ fn paint_air_long_post(
     let line_hw = if is_chu_line { 31.36_f32 } else { 34.0_f32 };
     let clamp = (WrapMode::Clamp, WrapMode::Clamp);
 
-    // Ground post (`k.uc`, `J.$o`, `txAirHoldCenter/R` or CHUNITHM `ntt_ahline*.dds`, Alpha only, alpha 1.0):
-    // ALWAYS at head `(first.lane, first.width, transZ = -(Pg|Og)*z_span)`. In CHUNITHM (`JointAirSlide`
-    // `0x00c4076e`), AirHold/AirSlide near clip is `Z_cab = +50.0` (`CHU_PG_AIR_MIN`), never `pg = 0.0`.
+    // Ground post (`k.uc`, `J.$o`, `txAirHoldCenter/R` or CHUNITHM `ntt_ahline*.dds`, Alpha only):
+    // ALWAYS at head `(first.lane, first.width, transZ = -(Pg|Og)*z_span)`.
+    // - CHUNITHM AirHold (`0x00c5f4fe`) draws the standalone `ntt_ahline` SVO model at alpha `1.0`.
+    // - CHUNITHM AirSlide (`JointAirSlide::update`, `0x00c40131..0x00c402bc`, `type == 8` Segment 0)
+    //   prepends a vertical Layer 2 (`ntt_ahline*.dds`) quad of half-width `1.96` (`31.36` Lumina
+    //   units) from `y0` to the head height, using alpha `0xff` when unjudged/active and `0x80` when
+    //   missed (`0x00c40fb1`, `long_state == 3`).
+    // - In CHUNITHM (`JointAirSlide` `0x00c4076e`), near clip is `Z_cab = +50.0` (`CHU_PG_AIR_MIN`).
+    let post_alpha = if is_chu_line && is_slide && long_state == 3 {
+        128.0_f32 / 255.0
+    } else {
+        1.0_f32
+    };
     let post_min = if is_chu_line {
         CHU_PG_AIR_MIN
     } else if active {
@@ -2373,19 +2359,7 @@ fn paint_air_long_post(
             Vertex::new([cx + line_hw, 0.0, z], [1.0, 1.0]),
             Vertex::new([cx - line_hw, 0.0, z], [0.0, 1.0]),
         ];
-        fb.draw_quad_textured(post, center_tex, clamp, BlendMode::Alpha, [1.0; 4]);
-        if let Some(models) = chu_models {
-            crate::chunithm_skin::draw_chunithm_air_hold_line_top(
-                fb,
-                models,
-                cx,
-                y_top,
-                z_top,
-                wall_pg,
-                inverted,
-                anim_time,
-            );
-        }
+        fb.draw_quad_textured(post, center_tex, clamp, BlendMode::Alpha, [1.0, 1.0, 1.0, post_alpha]);
     }
 }
 
@@ -3446,9 +3420,11 @@ fn paint_field_wall(
     is_chu: bool,
     chu_wall_tex: Option<&GpuTexture>,
 ) {
-    let rail = FIELD_RAIL_HALF_WIDTH as f32;
+    // `chusanApp.exe:0x00d810d0`: the CHUNITHM wall quad is `x = ±36`, `y = 0..54` cabinet units
+    // (`16` Lumina units each). Its top edge is above the camera eye, so it hides all that is behind.
+    let rail = if is_chu { 576.0 } else { FIELD_RAIL_HALF_WIDTH as f32 };
     let z_wall = (-wall_pg * z_span) as f32;
-    let y_top = 1158.0_f32;
+    let y_top = if is_chu { 864.0_f32 } else { 1158.0_f32 };
     // CHUNITHM air notes are vertical (`z_top = z_wall`); UMIGURI applies `slant_j`.
     let z_top = if is_chu { z_wall } else { z_wall + slant_j(f64::from(y_top)) as f32 };
     if let Some(wall_tex) = chu_wall_tex {
@@ -5839,5 +5815,44 @@ mod tests {
         engine.air_hold_active = true;
         engine.air_line_alpha = 1.0;
         assert_eq!(air_line_visibility(&engine), 1.0);
+    }
+
+    #[test]
+    fn chunithm_air_slide_emits_stem_and_dims_when_missed() {
+        let mut chart = Chart::new_default();
+        let mut air_slide = Note::new(NoteKind::AirSlide, LongAttr::Begin, Tick(480), 4, 4);
+        air_slide.height = 80;
+        let mut air_end = Note::new(NoteKind::AirSlide, LongAttr::End, Tick(1440), 8, 4);
+        air_end.height = 100;
+        air_slide.children.push(air_end);
+        chart.notes.push(air_slide);
+
+        let compiled = CompiledChart::compile(&chart, false, true);
+        let note = compiled
+            .notes
+            .iter()
+            .find(|n| matches!(n.kind, PlayNoteKind::AirSlide { .. }))
+            .expect("compiled AirSlide");
+        let assets = UmiguriAssets::get();
+        let mut chu_pf = crate::chunithm_fs::ChunithmPlayfieldTex::default();
+        let white = crate::raster::GpuTexture::from_texture(std::sync::Arc::new(
+            crate::Texture::from_rgba_2d(1, 1, vec![255; 4]),
+        ));
+        chu_pf.airhold_line = Some(white);
+
+        let render_stem = |long_state: u8| -> Vec<f32> {
+            let mut fb = Framebuffer::new(960, 540);
+            fb.set_chunithm_playfield_mode(true);
+            paint_air_long_post(&mut fb, assets, Some(&chu_pf), &compiled, note, long_state, 0.25, 1.0, 1.0, 5120.0);
+            fb.mesh().vertices.iter().map(|v| v.color[3]).collect()
+        };
+
+        let active_alphas = render_stem(1);
+        assert_eq!(active_alphas.len(), 6, "CHUNITHM AirSlide must emit the 2-triangle vertical stem quad");
+        assert!(active_alphas.iter().all(|&a| (a - 1.0).abs() < 1e-6));
+
+        let missed_alphas = render_stem(3);
+        assert_eq!(missed_alphas.len(), 6);
+        assert!(missed_alphas.iter().all(|&a| (a - 128.0 / 255.0).abs() < 1e-6));
     }
 }

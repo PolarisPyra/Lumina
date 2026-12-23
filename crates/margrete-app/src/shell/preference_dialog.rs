@@ -1558,6 +1558,14 @@ impl PreferenceDialog {
         let judge = section("Judge Display").children((2..7).filter_map(|ix| self.choice_row(ix, VALUE_WIDTH, cx)));
 
         let volumes = section("SE Volumes (0..10)")
+            .child(Self::switch_row(
+                "umi-vol-pc-balance",
+                u.pc_se_balance,
+                "Balanced SE Levels",
+                Some("Even out the CHUNITHM sounds by perceived loudness for desktop headphones and speakers. Off plays the arcade headphone mix unchanged."),
+                |this| this.draft.umiguri.pc_se_balance = !this.draft.umiguri.pc_se_balance,
+                cx,
+            ))
             .child(volume(
                 "umi-vol-guide",
                 "Guide SE:",

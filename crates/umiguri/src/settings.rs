@@ -613,6 +613,8 @@ pub struct UmiguriSettings {
     pub vol_skill: u8,
     /// CHUNITHM Tap SE instrument selector (`PlayOptionJudgeSeTapTableRecord`, `0..=9` = A..=J).
     pub tap_se_kind: u8,
+    /// Level the CHUNITHM cues by perceived loudness for desktop listening instead of the arcade mix.
+    pub pc_se_balance: bool,
     /// Judgment alert SE condition (`jTimingSeCond`).
     pub judge_se_cond: JudgeSeCond,
     /// Judgment popup position (`judgeAnsPos`).
@@ -715,6 +717,7 @@ impl Default for UmiguriSettings {
             vol_flick: 5,
             vol_skill: 5,
             tap_se_kind: 0,
+            pc_se_balance: true,
             judge_se_cond: JudgeSeCond::Off,
             judge_pos: JudgePos::Bottom,
             judge_jc_details: JudgeDetail::Standard,
@@ -810,8 +813,16 @@ impl UmiguriSettings {
         }
     }
 
-    /// Steps scroll speed by `delta` notches (`-1` or `+1`) through UMIGURI's exact `_list1` table.
+    /// Steps scroll speed by `delta` notches (`-1` or `+1`): through the game's
+    /// `PlayOptionSpeedTableRecord.bin` rows in CHUNITHM mode, else through UMIGURI's `_list1` table.
     pub fn step_scroll_speed(&mut self, delta: i32) {
+        if self.skin_mode == SkinMode::ChunithmData
+            && let Some(pack) = crate::chunithm_fs::get_or_load_pack(&self.chunithm_data_dir)
+            && let Some(next) = pack.db.step_play_option_speed(self.scroll_speed, delta)
+        {
+            self.scroll_speed = next;
+            return;
+        }
         if delta > 0 {
             if self.scroll_speed >= SCROLL_SPEED_MAX_NORMAL {
                 self.scroll_speed = SCROLL_SPEED_SONIC;
@@ -942,6 +953,7 @@ impl UmiguriSettings {
         let _ = writeln!(out, "VolFlick={}", self.vol_flick);
         let _ = writeln!(out, "VolSkill={}", self.vol_skill);
         let _ = writeln!(out, "TapSeKind={}", self.tap_se_kind);
+        let _ = writeln!(out, "PcSeBalance={}", i32::from(self.pc_se_balance));
         let _ = writeln!(out, "JudgeSeCond={}", self.judge_se_cond as i32);
         let _ = writeln!(out, "JudgePos={}", self.judge_pos as i32);
         let _ = writeln!(out, "JudgeJcDetails={}", self.judge_jc_details as i32);
@@ -1031,6 +1043,7 @@ impl UmiguriSettings {
             vol_flick: vol("VolFlick", defaults.vol_flick),
             vol_skill: vol("VolSkill", defaults.vol_skill),
             tap_se_kind: int("TapSeKind", i32::from(defaults.tap_se_kind)).clamp(0, 9) as u8,
+            pc_se_balance: flag("PcSeBalance", defaults.pc_se_balance),
             judge_se_cond: JudgeSeCond::from_code(int("JudgeSeCond", defaults.judge_se_cond as i32)),
             judge_pos: JudgePos::from_code(int("JudgePos", defaults.judge_pos as i32)),
             judge_jc_details: JudgeDetail::from_code(int("JudgeJcDetails", defaults.judge_jc_details as i32)),
@@ -1134,6 +1147,7 @@ mod tests {
             vol_flick: 3,
             vol_skill: 7,
             tap_se_kind: 8,
+            pc_se_balance: false,
             judge_se_cond: JudgeSeCond::BelowAttack,
             judge_pos: JudgePos::Top,
             judge_jc_details: JudgeDetail::AllDetails,

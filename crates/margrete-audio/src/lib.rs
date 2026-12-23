@@ -14,6 +14,7 @@ pub mod bpm;
 mod chunithm_acf;
 mod chunithm_se;
 mod engine;
+mod rt;
 mod schedule;
 mod session;
 mod tags;
@@ -30,7 +31,7 @@ pub use chunithm_acf::{
     SoundAisacRecord, SoundChRecord, SoundCueLabelRecord, SoundCueRecord, SoundCueSheetRecord, TAP_SE_SELECTOR_LABELS,
     TAP_SE_VARIANT_COUNT,
 };
-pub use chunithm_se::ChunithmSeBank;
+pub use chunithm_se::{ChunithmSeBank, SeBalance};
 pub use engine::{
     Engine, UmiguriSe, Volumes, decode_audio_stereo_f32, decode_umiguri_se_stereo, mix_stereo_at, resample_to_stereo,
     write_wav_stereo_i16,

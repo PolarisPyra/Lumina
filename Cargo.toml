@@ -92,6 +92,10 @@ opt-level = 3
 [profile.dev.package.umiguri]
 opt-level = 3
 
+# The mixer, resampler and sound bank decoding run on the audio thread or at chart load.
+[profile.dev.package.margrete-audio]
+opt-level = 3
+
 # Release builds are what frame times are judged by: whole-program inlining across the gpui,
 # umiguri and app crates is worth the longer link.
 [profile.release]

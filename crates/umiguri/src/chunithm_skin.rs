@@ -194,11 +194,8 @@ pub(crate) fn paint_chunithm_field_lines(
     };
     let hw = settings.field_lines.half_width() as f32;
     let step = 16.0 / divs as f64;
-    let z_far = if settings.field_wall > 0 {
-        CHU_FIELD_Z_FAR.max((-wall_pg * CHU_FIELD_Z_SPAN) as f32)
-    } else {
-        CHU_FIELD_Z_FAR
-    };
+    // The wall stands at every step (`0x00d810d0`), so the dividers always end at it.
+    let z_far = CHU_FIELD_Z_FAR.max((-wall_pg * CHU_FIELD_Z_SPAN) as f32);
     for i in 0..=divs {
         let x = lane_left_x(i as f64 * step) as f32;
         fb.draw_field_line_aa(x, hw, z_far, CHU_FIELD_Z_NEAR, tex);
@@ -605,7 +602,7 @@ pub(crate) fn draw_chunithm_air_arrow(
     let mirror_x = matches!(dir, Direction::Left | Direction::UpLeft | Direction::DownRight);
     let sx = chu_note_scale_x(width, base_width) * if mirror_x { -1.0 } else { 1.0 };
     let air_y = chu_air_height_to_y(if height > 0 { height } else { 80 }) as f32;
-    let sy = (air_y / 15.57).clamp(8.0, 48.0);
+    let sy = (air_y / 15.574).clamp(8.0, 48.0);
     paint_svo_model_at(
         fb,
         svo,
@@ -638,10 +635,12 @@ pub(crate) fn draw_chunithm_air_action_shadow(
         return false;
     };
     let cx = lane_center_x(lane, width) as f32;
-    let y = chu_air_height_to_y(height) as f32;
+    // AirSlide node models (`chusanApp.exe:0x00c6572a`, `0x00c65789`): both sit at
+    // `y = (h - 1) * 3.8935 + 0.15`, and the shadow walls are scaled by `y * 0.063597` (`1 / 15.724`).
+    let y = chu_air_crush_bar_y(height) as f32;
     let z = (-pg * CHU_FIELD_Z_SPAN) as f32;
     let sx = chu_note_scale_x(width, base_width);
-    let sy = (y / 15.45).max(0.01);
+    let sy = (y / 15.724).max(0.01);
     paint_svo_model_at(
         fb,
         svo,
@@ -673,7 +672,7 @@ pub(crate) fn draw_chunithm_air_action(
         return false;
     };
     let cx = lane_center_x(lane, width) as f32;
-    let y = chu_air_height_to_y(height) as f32;
+    let y = chu_air_crush_bar_y(height) as f32;
     let z = (-pg * CHU_FIELD_Z_SPAN) as f32;
     let sx = chu_note_scale_x(width, base_width);
     paint_svo_model_at(
@@ -741,32 +740,6 @@ pub(crate) fn draw_chunithm_air_crush_bar(
         Some(chu_note_z_clip(wall_pg)),
     );
     true
-}
-
-/// Draws the CHUNITHM 3D AirHold/AirSlide line-top cap (`ntt_ahlinetop[_pink].svo`) at `(cx, y_top, z_top)`.
-pub(crate) fn draw_chunithm_air_hold_line_top(
-    fb: &mut Framebuffer,
-    models: &ChunithmNoteModels,
-    cx: f32,
-    y_top: f32,
-    z_top: f32,
-    wall_pg: f64,
-    inverted: bool,
-    anim_time: f32,
-) {
-    if let Some(svo) = models.air_hold_line_top(inverted) {
-        paint_svo_model_at(
-            fb,
-            svo,
-            None,
-            [cx, y_top, z_top],
-            [0.0; 3],
-            [16.0, 16.0, 16.0],
-            [1.0; 4],
-            anim_time,
-            Some(chu_note_z_clip(wall_pg)),
-        );
-    }
 }
 
 /// Maps a judgment to CHUNITHM AcroArts container tag (`110` JC, `120` Justice, `130` Attack, `140` Miss).

@@ -39,6 +39,124 @@ pub struct ChunithmSeBank {
     pub(crate) result_bgm: Option<DecodedBgm>,
     pub(crate) acf: Option<ChunithmAcf>,
     pub(crate) sound_tables: Option<ChunithmSoundTables>,
+    pub(crate) balance: SeBalance,
+}
+
+/// Per-cue gain trims that level the CHUNITHM cues by perceived loudness for desktop listening.
+///
+/// The arcade headphone mix is authored for a cabinet: on `Phone_1pass` the result voices sit about
+/// 15 dB above a tap and the quietest gameplay cues about 14 dB below the loudest. Each cue's loudest
+/// 100 ms is measured with ITU-R BS.1770 K-weighting when the bank loads; its distance from
+/// [`Self::TARGET_LUFS`] is scaled by `1 - STRENGTH` (so the game's ordering survives), and nothing may
+/// end up more than [`Self::CEILING_LU`] above the target.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SeBalance {
+    kinds: [f32; UmiguriSe::COUNT],
+    tap: [f32; TAP_SE_VARIANT_COUNT],
+    attack: [f32; TAP_SE_VARIANT_COUNT],
+}
+
+impl Default for SeBalance {
+    fn default() -> Self {
+        Self { kinds: [1.0; UmiguriSe::COUNT], tap: [1.0; TAP_SE_VARIANT_COUNT], attack: [1.0; TAP_SE_VARIANT_COUNT] }
+    }
+}
+
+impl SeBalance {
+    /// Loudness the cues are pulled toward, in LUFS over a cue's loudest 100 ms.
+    pub const TARGET_LUFS: f32 = -11.0;
+    /// Share of a cue's distance from the target that is removed.
+    pub const STRENGTH: f32 = 0.6;
+    /// No cue stays louder than the target by more than this.
+    pub const CEILING_LU: f32 = 3.0;
+    /// Largest boost and cut a trim may apply, in dB.
+    pub const MAX_BOOST_DB: f32 = 6.0;
+    pub const MAX_CUT_DB: f32 = 16.0;
+
+    /// The linear gain trim for a cue whose loudest 100 ms measures `lufs`.
+    #[must_use]
+    pub fn trim_for_loudness(lufs: f32) -> f32 {
+        let leveled = lufs + Self::STRENGTH * (Self::TARGET_LUFS - lufs);
+        let leveled = leveled.min(Self::TARGET_LUFS + Self::CEILING_LU);
+        let db = (leveled - lufs).clamp(-Self::MAX_CUT_DB, Self::MAX_BOOST_DB);
+        10.0_f32.powf(db / 20.0)
+    }
+
+    fn measure(
+        voices: &[Option<DecodedSe>; UmiguriSe::COUNT],
+        tap: &[Option<DecodedSe>; TAP_SE_VARIANT_COUNT],
+        attack: &[Option<DecodedSe>; TAP_SE_VARIANT_COUNT],
+    ) -> Self {
+        let trim = |se: &Option<DecodedSe>| {
+            se.as_ref().and_then(momentary_loudness_lufs).map_or(1.0, Self::trim_for_loudness)
+        };
+        Self {
+            kinds: std::array::from_fn(|i| trim(&voices[i])),
+            tap: std::array::from_fn(|i| trim(&tap[i])),
+            attack: std::array::from_fn(|i| trim(&attack[i])),
+        }
+    }
+
+    /// The trim for `kind`; Tap and Attack follow the `Options_Tap_Inst` variant `tap_se_kind`.
+    #[must_use]
+    pub fn trim(&self, kind: UmiguriSe, tap_se_kind: u8) -> f32 {
+        let variant = usize::from(tap_se_kind).min(TAP_SE_VARIANT_COUNT - 1);
+        match kind {
+            UmiguriSe::Tap => self.tap[variant],
+            UmiguriSe::Attack => self.attack[variant],
+            _ => self.kinds[kind.index()],
+        }
+    }
+}
+
+/// Loudness of the loudest 100 ms of `se` in LUFS (ITU-R BS.1770 K-weighting; a mono cue counts as
+/// playing on both speakers). `None` for an empty or silent cue.
+fn momentary_loudness_lufs(se: &DecodedSe) -> Option<f32> {
+    let ch = usize::from(se.channels).max(1);
+    let sr = f64::from(se.sample_rate.max(8000));
+    if se.samples.len() < ch {
+        return None;
+    }
+    let mut weighted = DecodedSe { samples: se.samples.clone(), channels: se.channels, sample_rate: se.sample_rate };
+    // Stage 1: +4 dB high shelf at 1682 Hz. Stage 2: 38 Hz high-pass. Both in the rate-independent form.
+    let k = (std::f64::consts::PI * 1_681.974_450_955_533 / sr).tan();
+    let q = 0.707_175_236_955_419_6;
+    let vh = 10.0_f64.powf(3.999_843_853_973_347 / 20.0);
+    let vb = vh.powf(0.499_666_774_154_541_6);
+    run_biquad_df2t(
+        &mut weighted,
+        vh + vb * k / q + k * k,
+        2.0 * (k * k - vh),
+        vh - vb * k / q + k * k,
+        1.0 + k / q + k * k,
+        2.0 * (k * k - 1.0),
+        1.0 - k / q + k * k,
+    );
+    let k = (std::f64::consts::PI * 38.135_470_876_024_44 / sr).tan();
+    let q = 0.500_327_037_323_877_3;
+    let a0 = 1.0 + k / q + k * k;
+    run_biquad_df2t(&mut weighted, a0, -2.0 * a0, a0, a0, 2.0 * (k * k - 1.0), 1.0 - k / q + k * k);
+
+    let power: Vec<f64> = weighted
+        .samples
+        .chunks_exact(ch)
+        .map(|frame| {
+            let sum: f64 = frame.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+            if ch == 1 { sum * 2.0 } else { sum }
+        })
+        .collect();
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "100 ms of frames at an audio rate")]
+    let window = ((sr * 0.1) as usize).max(1);
+    let mut acc: f64 = power.iter().take(window).sum();
+    let mut best = acc;
+    for i in window..power.len() {
+        acc += power[i] - power[i - window];
+        best = best.max(acc);
+    }
+    #[expect(clippy::cast_precision_loss, reason = "window is a few thousand frames")]
+    let mean = best / window as f64;
+    #[expect(clippy::cast_possible_truncation, reason = "loudness in LUFS fits f32")]
+    (mean > 1e-12).then(|| (-0.691 + 10.0 * mean.log10()) as f32)
 }
 
 const SYSTEM_VOICE_CUES: [(UmiguriSe, &str, &str); 17] = [
@@ -77,93 +195,81 @@ fn decode_all_voices(ctx: &AcbCtx<'_>) -> DecodedVoicesMeta {
     let mut load = |kind: UmiguriSe,
                     db_sym: &str,
                     fallback: &str,
-                    pick: TrackPick,
-                    post: Option<fn(DecodedSe) -> DecodedSe>| {
+                    pick: TrackPick| {
         if let Some(cue_idx) = ctx.resolve_cue0(db_sym, fallback) {
             let (c, lim) = ctx.cue_seq_meta(cue_idx);
             let cat_gain = ctx.phone_category_gain(&c);
             cats[kind.index()] = c;
             limits[kind.index()] = lim;
-            out[kind.index()] = ctx.decode_cue_idx(cue_idx, pick, cat_gain).map(|s| match post {
-                Some(f) => f(s),
-                None => s,
-            });
+            out[kind.index()] = ctx.decode_cue_idx(cue_idx, pick, cat_gain);
         }
     };
 
-    // `se_touch_hold_jcritical` and `se_touch_slide_jcritical` are 2.48 s looping waveforms
-    // (`LoopFlag = 1`, `Op 37` 20 ms attack, `Op 38` 100/130 ms decay, `Op 39` sustain, `Op 40`
-    // 500 ms release). Gate each per-step trigger cleanly after 120 ms without altering its
-    // authentic `Phone_1pass` amplitude.
-    let gate_hold_slide: fn(DecodedSe) -> DecodedSe = |s| shape_soft_decay(s, 0.12, 0.25);
-
-    load(UmiguriSe::Guide, "CHU_SE_TOUCH_ANSWER", "se_touch_answer", TrackPick::FirstPhoneTrack, None);
+    load(UmiguriSe::Guide, "CHU_SE_TOUCH_ANSWER", "se_touch_answer", TrackPick::FirstPhoneTrack);
     load(
         UmiguriSe::Tap,
         "CHU_SE_TOUCH_TAP_JCRITICAL_ACTION",
         "se_touch_tap_jcritical_action",
         TrackPick::FirstPhoneTrack,
-        None,
     );
-    load(UmiguriSe::ExTap, "CHU_SE_TOUCH_CHARA_LASER", "se_touch_chara_laser", TrackPick::FirstPhoneTrack, None);
-    load(UmiguriSe::Flick, "CHU_SE_TOUCH_FLICK_JCRITICAL", "se_touch_flick_jcritical", TrackPick::FirstPhoneTrack, None);
+    load(UmiguriSe::ExTap, "CHU_SE_TOUCH_CHARA_LASER", "se_touch_chara_laser", TrackPick::FirstPhoneTrack);
+    load(UmiguriSe::Flick, "CHU_SE_TOUCH_FLICK_JCRITICAL", "se_touch_flick_jcritical", TrackPick::FirstPhoneTrack);
+    // `se_touch_hold_jcritical` and `se_touch_slide_jcritical` layer two 2.48 s one-shot waveforms
+    // (`LoopFlag = 1`, i.e. no loop). Their envelope starts at full level (`Op 37` 20 ms hold), then
+    // `Op 38` decays over 100/130 ms to the `Op 39` sustain and the waveform plays out from there.
     load(
         UmiguriSe::HoldStep,
         "CHU_SE_TOUCH_HOLD_JCRITICAL",
         "se_touch_hold_jcritical",
         TrackPick::AllPhoneTracks(2),
-        Some(gate_hold_slide),
     );
     load(
         UmiguriSe::SlideStep,
         "CHU_SE_TOUCH_SLIDE_JCRITICAL",
         "se_touch_slide_jcritical",
         TrackPick::AllPhoneTracks(2),
-        Some(gate_hold_slide),
     );
     // `se_air_cut_up` has 3 speaker/headphone tracks (`Tr[92]` SE_Main, `Tr[93]` SE_Sub, `Tr[94]`
     // Phone_1pass); `FirstPhoneTrack` skips speaker-only tracks (`Phone_1pass == 0.0`) and decodes `Tr[94]`.
-    load(UmiguriSe::Air, "CHU_SE_AIR_CUT_UP", "se_air_cut_up", TrackPick::FirstPhoneTrack, None);
-    load(UmiguriSe::AirDown, "CHU_SE_AIR_CUT_DOWN", "se_air_cut_down", TrackPick::FirstPhoneTrack, None);
-    load(UmiguriSe::AirHold, "CHU_SE_AIR_HOLD_IN", "se_air_hold_in", TrackPick::FirstPhoneTrack, None);
-    load(UmiguriSe::AirAction, "CHU_SE_AIR_HOLD_BEAT", "se_air_hold_beat", TrackPick::FirstPhoneTrack, None);
-    load(UmiguriSe::AirCrush, "CHU_SE_AIR_CUT_BREAK", "se_air_cut_break", TrackPick::AllPhoneTracks(2), None);
+    load(UmiguriSe::Air, "CHU_SE_AIR_CUT_UP", "se_air_cut_up", TrackPick::FirstPhoneTrack);
+    load(UmiguriSe::AirDown, "CHU_SE_AIR_CUT_DOWN", "se_air_cut_down", TrackPick::FirstPhoneTrack);
+    load(UmiguriSe::AirHold, "CHU_SE_AIR_HOLD_IN", "se_air_hold_in", TrackPick::FirstPhoneTrack);
+    load(UmiguriSe::AirAction, "CHU_SE_AIR_HOLD_BEAT", "se_air_hold_beat", TrackPick::FirstPhoneTrack);
+    load(UmiguriSe::AirCrush, "CHU_SE_AIR_CUT_BREAK", "se_air_cut_break", TrackPick::AllPhoneTracks(2));
     load(
         UmiguriSe::Attack,
         "CHU_SE_TOUCH_TAP_ATTACK_ACTION",
         "se_touch_tap_attack_action",
         TrackPick::FirstPhoneTrack,
-        None,
     );
-    load(UmiguriSe::Miss, "CHU_SE_TOUCH_TAP_MISS", "se_touch_tap_miss", TrackPick::FirstPhoneTrack, None);
-    load(UmiguriSe::Damage, "CHU_SE_TOUCH_NONTAP_MISS", "se_touch_nontap_miss", TrackPick::FirstPhoneTrack, None);
+    load(UmiguriSe::Miss, "CHU_SE_TOUCH_TAP_MISS", "se_touch_tap_miss", TrackPick::FirstPhoneTrack);
+    load(UmiguriSe::Damage, "CHU_SE_TOUCH_NONTAP_MISS", "se_touch_nontap_miss", TrackPick::FirstPhoneTrack);
     // Track-start 1-bar metronome (`Fumen::createClick` -> `CHU_SE_COUNT`) and pre-chart skill cut-in
     // (`PlayMusicInfoObject` State 2 `0xd1cd13` -> `CHU_SE_SKILL_IN`).
-    load(UmiguriSe::Metronome, "CHU_SE_COUNT", "se_count", TrackPick::FirstPhoneTrack, None);
-    load(UmiguriSe::SkillIn, "CHU_SE_SKILL_IN", "se_skill_in", TrackPick::AllPhoneTracks(4), None);
+    load(UmiguriSe::Metronome, "CHU_SE_COUNT", "se_count", TrackPick::FirstPhoneTrack);
+    load(UmiguriSe::SkillIn, "CHU_SE_SKILL_IN", "se_skill_in", TrackPick::AllPhoneTracks(4));
     // Result screen cues (`SoundCue0TableRecord.bin` / `chusanApp.exe:0xd0520d..0xd10283`).
-    load(UmiguriSe::ResultFullCombo, "CHU_SE_RESULT_FULLCOMBO", "se_result_fullcombo", TrackPick::AllPhoneTracks(4), None);
-    load(UmiguriSe::ResultPerfect, "CHU_SE_RESULT_PERFECT", "se_result_perfect", TrackPick::AllPhoneTracks(4), None);
-    load(UmiguriSe::SystemTransition, "CHU_SE_SYSTEM_TRANSITION", "se_system_transition", TrackPick::AllPhoneTracks(4), None);
-    load(UmiguriSe::ResultSuccess, "CHU_SE_RESULT_SUCCESS", "se_result_success", TrackPick::AllPhoneTracks(4), None);
-    load(UmiguriSe::ResultFailed, "CHU_SE_RESULT_FAILED", "se_result_failed", TrackPick::AllPhoneTracks(4), None);
-    load(UmiguriSe::ResultScore, "CHU_SE_RESULT_SCORE", "se_result_score", TrackPick::AllPhoneTracks(4), None);
-    load(UmiguriSe::ResultRankS, "CHU_SE_RESULT_RANK_S", "se_result_rank_s", TrackPick::AllPhoneTracks(4), None);
-    load(UmiguriSe::ResultRankSPlus, "CHU_SE_RESULT_RANK_SPLUS", "se_result_rank_splus", TrackPick::AllPhoneTracks(4), None);
-    load(UmiguriSe::ResultRankSS, "CHU_SE_RESULT_RANK_SS", "se_result_rank_ss", TrackPick::AllPhoneTracks(4), None);
-    load(UmiguriSe::ResultRankSSPlus, "CHU_SE_RESULT_RANK_SSPLUS", "se_result_rank_ssplus", TrackPick::AllPhoneTracks(4), None);
-    load(UmiguriSe::ResultRankSSS, "CHU_SE_RESULT_RANK_SSS", "se_result_rank_sss", TrackPick::AllPhoneTracks(4), None);
-    load(UmiguriSe::ResultRankSSSPlus, "CHU_SE_RESULT_RANK_SSSPLUS", "se_result_rank_sssplus", TrackPick::AllPhoneTracks(4), None);
-    load(UmiguriSe::ResultDetail, "CHU_SE_RESULT_DETAIL", "se_result_detail", TrackPick::AllPhoneTracks(4), None);
-    load(UmiguriSe::ResultRatingEffect, "CHU_SE_RESULT_RATING_EFFECT", "se_result_rating_effect", TrackPick::AllPhoneTracks(4), None);
+    load(UmiguriSe::ResultFullCombo, "CHU_SE_RESULT_FULLCOMBO", "se_result_fullcombo", TrackPick::AllPhoneTracks(4));
+    load(UmiguriSe::ResultPerfect, "CHU_SE_RESULT_PERFECT", "se_result_perfect", TrackPick::AllPhoneTracks(4));
+    load(UmiguriSe::SystemTransition, "CHU_SE_SYSTEM_TRANSITION", "se_system_transition", TrackPick::AllPhoneTracks(4));
+    load(UmiguriSe::ResultSuccess, "CHU_SE_RESULT_SUCCESS", "se_result_success", TrackPick::AllPhoneTracks(4));
+    load(UmiguriSe::ResultFailed, "CHU_SE_RESULT_FAILED", "se_result_failed", TrackPick::AllPhoneTracks(4));
+    load(UmiguriSe::ResultScore, "CHU_SE_RESULT_SCORE", "se_result_score", TrackPick::AllPhoneTracks(4));
+    load(UmiguriSe::ResultRankS, "CHU_SE_RESULT_RANK_S", "se_result_rank_s", TrackPick::AllPhoneTracks(4));
+    load(UmiguriSe::ResultRankSPlus, "CHU_SE_RESULT_RANK_SPLUS", "se_result_rank_splus", TrackPick::AllPhoneTracks(4));
+    load(UmiguriSe::ResultRankSS, "CHU_SE_RESULT_RANK_SS", "se_result_rank_ss", TrackPick::AllPhoneTracks(4));
+    load(UmiguriSe::ResultRankSSPlus, "CHU_SE_RESULT_RANK_SSPLUS", "se_result_rank_ssplus", TrackPick::AllPhoneTracks(4));
+    load(UmiguriSe::ResultRankSSS, "CHU_SE_RESULT_RANK_SSS", "se_result_rank_sss", TrackPick::AllPhoneTracks(4));
+    load(UmiguriSe::ResultRankSSSPlus, "CHU_SE_RESULT_RANK_SSSPLUS", "se_result_rank_sssplus", TrackPick::AllPhoneTracks(4));
+    load(UmiguriSe::ResultDetail, "CHU_SE_RESULT_DETAIL", "se_result_detail", TrackPick::AllPhoneTracks(4));
+    load(UmiguriSe::ResultRatingEffect, "CHU_SE_RESULT_RATING_EFFECT", "se_result_rating_effect", TrackPick::AllPhoneTracks(4));
     load(
         UmiguriSe::ResultRatingEffectRainbow,
         "CHU_SE_RESULT_RATING_EFFECT_RAINBOW",
         "se_result_rating_effect_rainbow",
         TrackPick::AllPhoneTracks(4),
-        None,
     );
-    load(UmiguriSe::ResultWindow, "CHU_SE_RESULT_WINDOW", "se_result_window", TrackPick::AllPhoneTracks(4), None);
+    load(UmiguriSe::ResultWindow, "CHU_SE_RESULT_WINDOW", "se_result_window", TrackPick::AllPhoneTracks(4));
 
     // Decode all 10 `Options_Tap_Inst` Tap SE variants (`A..=J`) via `Op 100` (`SelectorLabel`)
     // using their exact `Phone_1pass` bus send (`0.80`) and `SE_Game * HeadphoneMasterVolume` (`0.525`).
@@ -273,8 +379,10 @@ impl ChunithmSeBank {
         if voices.iter().all(Option::is_none) && result_bgm.is_none() {
             return None;
         }
+        let balance = SeBalance::measure(&voices, &tap_variants, &attack_variants);
         Some(Self {
             source_dir: dir.to_path_buf(),
+            balance,
             voices,
             tap_variants,
             attack_variants,
@@ -305,10 +413,11 @@ impl ChunithmSeBank {
     }
 
     /// Returns whether `kind` has a strict monophonic (`CueLimit == 1`) constraint in `chu.acb`
-    /// (`Op 79`) or `chu.acf` (`Op 73`), or is an AirCrush/SystemVoice cue.
+    /// (`Op 79`) or `chu.acf` (`Op 73`), plays on a retail single-voice note channel
+    /// ([`UmiguriSe::note_channel`]), or is a SystemVoice cue.
     #[must_use]
     pub fn is_monophonic(&self, kind: UmiguriSe) -> bool {
-        if kind == UmiguriSe::AirCrush || kind.is_system_voice() {
+        if kind.note_channel().is_some() || kind.is_system_voice() {
             return true;
         }
         let acf_lim = self.acf.as_ref().and_then(|a| a.category_cue_limit(&self.cue_categories[kind.index()]));
@@ -334,7 +443,14 @@ impl ChunithmSeBank {
     #[must_use]
     pub fn eval_playback_gain(&self, kind: UmiguriSe, mix: &ChunithmMixConfig) -> f32 {
         let steps = self.sound_tables.as_ref().map_or(&DEFAULT_VOLUME_STEPS, |t| &t.volume_steps);
-        eval_playback_gain_for_cue(self.acf.as_ref(), &self.cue_categories[kind.index()], kind, *mix, steps)
+        let gain = eval_playback_gain_for_cue(self.acf.as_ref(), &self.cue_categories[kind.index()], kind, *mix, steps);
+        if mix.pc_balance { gain * self.balance.trim(kind, mix.tap_se_kind) } else { gain }
+    }
+
+    /// The per-cue loudness trims applied while [`ChunithmMixConfig::pc_balance`] is on.
+    #[must_use]
+    pub fn balance(&self) -> SeBalance {
+        self.balance
     }
 
     /// Returns a stereo interleaved `f32` copy of the decoded CHUNITHM SE resampled to `dst_rate`.
@@ -740,7 +856,8 @@ enum TrackPick {
 #[derive(Clone, Copy, Debug)]
 struct BiquadSpec {
     filter_type: u8,
-    freq_hz: u16,
+    /// Normalized cutoff x 10000; see `cri_cutoff_hz`.
+    cof_x10000: u16,
     q_x100: u16,
     gain_x100: u16,
 }
@@ -753,8 +870,9 @@ struct BandpassSpec {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct AdsrSpec {
-    delay_ms: u16,
     attack_ms: u16,
+    /// Time at full level between the attack and the decay (`Op 37`).
+    hold_ms: u16,
     decay_ms: u16,
     /// Sustain level (`0.0..=1.0`, defaults to `1.0` when `Op 39` is absent).
     sustain: Option<f32>,
@@ -764,8 +882,8 @@ struct AdsrSpec {
 impl AdsrSpec {
     fn combine(seq: Self, tr: Self, sy: Self) -> Self {
         Self {
-            delay_ms: seq.delay_ms.max(tr.delay_ms).max(sy.delay_ms),
             attack_ms: seq.attack_ms.max(tr.attack_ms).max(sy.attack_ms),
+            hold_ms: seq.hold_ms.max(tr.hold_ms).max(sy.hold_ms),
             decay_ms: seq.decay_ms.max(tr.decay_ms).max(sy.decay_ms),
             sustain: sy.sustain.or(tr.sustain).or(seq.sustain),
             release_ms: seq.release_ms.max(tr.release_ms).max(sy.release_ms),
@@ -820,11 +938,11 @@ fn parse_cmd_params(rows: &[HashMap<&str, UtfVal<'_>>], cmd_idx: usize, str_valu
             }
             31 if sz == 7 => {
                 let filter_type = cmd[pos + 3];
-                let freq_hz = read_be_u16(cmd, pos + 4);
+                let cof_x10000 = read_be_u16(cmd, pos + 4);
                 let q_x100 = read_be_u16(cmd, pos + 6);
                 let gain_x100 = read_be_u16(cmd, pos + 8);
-                if filter_type > 0 && freq_hz > 0 {
-                    out.biquad = Some(BiquadSpec { filter_type, freq_hz, q_x100, gain_x100 });
+                if filter_type > 0 && filter_type != 0xff {
+                    out.biquad = Some(BiquadSpec { filter_type, cof_x10000, q_x100, gain_x100 });
                 }
             }
             32 if sz == 4 => {
@@ -837,12 +955,12 @@ fn parse_cmd_params(rows: &[HashMap<&str, UtfVal<'_>>], cmd_idx: usize, str_valu
             33 if sz >= 1 && cmd[pos + 3] == 1 => {
                 out.muted = true;
             }
-            37 if sz == 4 => {
-                out.adsr.delay_ms = out.adsr.delay_ms.max(read_be_u16(cmd, pos + 3));
-                out.adsr.attack_ms = out.adsr.attack_ms.max(read_be_u16(cmd, pos + 5));
-            }
-            37 if sz == 2 => {
+            36 if sz >= 2 => {
                 out.adsr.attack_ms = out.adsr.attack_ms.max(read_be_u16(cmd, pos + 3));
+            }
+            // `chusanApp.exe:0x013967af` skips the first `u16` and stores the second as the hold time.
+            37 if sz == 4 => {
+                out.adsr.hold_ms = out.adsr.hold_ms.max(read_be_u16(cmd, pos + 5));
             }
             38 if sz == 4 => {
                 out.adsr.decay_ms = out.adsr.decay_ms.max(read_be_u16(cmd, pos + 3));
@@ -1088,17 +1206,29 @@ fn run_biquad_df2t(se: &mut DecodedSe, b0: f64, b1: f64, b2: f64, a0: f64, a1: f
     }
 }
 
-/// Applies CRI `Op 31` biquad filter (1=LPF, 2=HPF, 3=BPF, 4=Peaking, 5=LowShelf, 6=HighShelf).
+/// CRI normalized cutoff to Hz: `24 * 1000^x`, clamped to 24 Hz..24 kHz.
+///
+/// `chusanApp.exe` `0x13814eb` computes `2^((x * 2.17358 + 1) * 4.58496)`, which is the same curve
+/// (`4.58496 = log2(24)`, `2.17358 = log2(1000) / log2(24)`). Both `Op 31` and `Op 32` cutoffs go through it.
+fn cri_cutoff_hz(cof_x10000: u16) -> f64 {
+    let x = (f64::from(cof_x10000) * 1e-4).clamp(0.0, 1.0);
+    (24.0 * 1000.0_f64.powf(x)).clamp(24.0, 24_000.0)
+}
+
+/// Applies CRI `Op 31` biquad filter.
+///
+/// Types follow `CriAtomExBiquadFilterType` as dispatched at `0x13c6469`:
+/// 1 = low-pass, 2 = high-pass, 3 = notch, 4 = low shelf, 5 = high shelf, 6 = peaking.
+/// Gain is a linear amplitude (`A = sqrt(gain)`), Q is clamped to `0.001..=10`.
 fn apply_biquad(se: &mut DecodedSe, spec: BiquadSpec) {
     let sr = f64::from(se.sample_rate.max(8000));
-    let nyquist = sr * 0.5;
-    let freq = f64::from(spec.freq_hz).clamp(20.0, nyquist * 0.95);
+    let freq = cri_cutoff_hz(spec.cof_x10000).clamp(10.0, sr * 0.5 - 100.0);
     let w0 = std::f64::consts::TAU * freq / sr;
     let cos_w0 = w0.cos();
     let sin_w0 = w0.sin();
-    let q = (f64::from(spec.q_x100) / 100.0).max(0.05);
+    let q = (f64::from(spec.q_x100) / 100.0).clamp(0.001, 10.0);
     let alpha = sin_w0 / (2.0 * q);
-    let gain_lin = (f64::from(spec.gain_x100) / 100.0).max(1e-4);
+    let gain_lin = (f64::from(spec.gain_x100) / 100.0).max(1.525_878_9e-5);
     let a = gain_lin.sqrt();
 
     let (b0, b1, b2, a0, a1, a2) = match spec.filter_type {
@@ -1118,16 +1248,8 @@ fn apply_biquad(se: &mut DecodedSe, spec: BiquadSpec) {
             -2.0 * cos_w0,
             1.0 - alpha,
         ),
-        3 => (alpha, 0.0, -alpha, 1.0 + alpha, -2.0 * cos_w0, 1.0 - alpha),
-        4 => (
-            1.0 + alpha * a,
-            -2.0 * cos_w0,
-            1.0 - alpha * a,
-            1.0 + alpha / a,
-            -2.0 * cos_w0,
-            1.0 - alpha / a,
-        ),
-        5 => {
+        3 => (1.0, -2.0 * cos_w0, 1.0, 1.0 + alpha, -2.0 * cos_w0, 1.0 - alpha),
+        4 => {
             let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
             (
                 a * ((a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha),
@@ -1138,7 +1260,7 @@ fn apply_biquad(se: &mut DecodedSe, spec: BiquadSpec) {
                 (a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha,
             )
         }
-        6 => {
+        5 => {
             let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
             (
                 a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha),
@@ -1149,96 +1271,68 @@ fn apply_biquad(se: &mut DecodedSe, spec: BiquadSpec) {
                 (a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha,
             )
         }
+        6 => (
+            1.0 + alpha * a,
+            -2.0 * cos_w0,
+            1.0 - alpha * a,
+            1.0 + alpha / a,
+            -2.0 * cos_w0,
+            1.0 - alpha / a,
+        ),
         _ => return,
     };
     run_biquad_df2t(se, b0, b1, b2, a0, a1, a2);
 }
 
-/// Applies CRI `Op 32` normalized bandpass (`cof_low`, `cof_high` in `0..=10000`).
-/// Uses quadratic cutoff mapping (`cof^2 * nyquist`, matching CRI AtomCraft's sub-4 kHz
-/// non-linear range observed on `chu.acb` `se_air_cut_break` and `se_touch_flick_jcritical`).
+/// Applies CRI `Op 32` bandpass between two normalized cutoffs (see [`cri_cutoff_hz`]).
+///
+/// The game (`0x13d756a` / `0x13d648b`) designs one band-pass biquad from the low and high cutoff and runs it
+/// as two identical sections; when the band is empty it passes audio through. The section here is the
+/// bilinear first-order Butterworth band-pass, which is the shape that design reduces to.
 fn apply_bandpass(se: &mut DecodedSe, spec: BandpassSpec) {
     let sr = f64::from(se.sample_rate.max(8000));
-    let nyquist = sr * 0.5;
-    if spec.cof_low_x10000 > 0 {
-        let cof = (f64::from(spec.cof_low_x10000) / 10_000.0).clamp(0.0, 1.0);
-        let freq = (cof * cof * nyquist).clamp(20.0, nyquist * 0.95);
-        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped positive Hz")]
-        apply_biquad(se, BiquadSpec { filter_type: 2, freq_hz: freq.round() as u16, q_x100: 71, gain_x100: 100 });
+    let high = cri_cutoff_hz(spec.cof_high_x10000).min(sr * 0.5 - 100.0);
+    let low = cri_cutoff_hz(spec.cof_low_x10000).max(10.0);
+    if low > high - 1.0 {
+        return;
     }
-    if spec.cof_high_x10000 < 10_000 {
-        let cof = (f64::from(spec.cof_high_x10000) / 10_000.0).clamp(0.0, 1.0);
-        let freq = (cof * cof * nyquist).clamp(20.0, nyquist * 0.95);
-        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped positive Hz")]
-        apply_biquad(se, BiquadSpec { filter_type: 1, freq_hz: freq.round() as u16, q_x100: 71, gain_x100: 100 });
+    let w1 = (std::f64::consts::PI * low / sr).tan();
+    let w2 = (std::f64::consts::PI * high / sr).tan();
+    let bw = w2 - w1;
+    let w0_sq = w1 * w2;
+    for _ in 0..2 {
+        run_biquad_df2t(se, bw, 0.0, -bw, 1.0 + bw + w0_sq, 2.0 * (w0_sq - 1.0), 1.0 - bw + w0_sq);
     }
 }
 
-/// Applies CRI AtomEx EG ADSR (`Op 37` delay/attack, `Op 38` decay, `Op 39` sustain).
+/// Applies the CRI AtomEx envelope: `Op 36` attack, `Op 37` hold, `Op 38` decay, `Op 39` sustain.
 #[expect(clippy::cast_precision_loss, reason = "short SE buffer envelope")]
 fn apply_adsr(se: &mut DecodedSe, spec: AdsrSpec) {
     let sustain = spec.sustain.unwrap_or(1.0);
-    if spec.delay_ms == 0 && spec.attack_ms == 0 && (spec.decay_ms == 0 || sustain >= 0.9999) {
+    let decays = spec.decay_ms > 0 || spec.sustain.is_some();
+    if spec.attack_ms == 0 && (!decays || sustain >= 0.9999) {
         return;
     }
     let ch = usize::from(se.channels).max(1);
     let sr = se.sample_rate.max(8000) as usize;
-    let total_frames = se.samples.len() / ch;
-    let pre_delay_frames = (sr * usize::from(spec.delay_ms)) / 1000;
-    let attack_frames = (sr * usize::from(spec.attack_ms)) / 1000;
-    let decay_frames = if sustain < 0.9999 { (sr * usize::from(spec.decay_ms)) / 1000 } else { 0 };
-
-    let pre_delay_end = pre_delay_frames.min(total_frames);
-    for frame in 0..pre_delay_end {
-        for c in 0..ch {
-            se.samples[frame * ch + c] = 0.0;
+    let frames = |ms: u16| (sr * usize::from(ms)) / 1000;
+    let attack = frames(spec.attack_ms);
+    let decay_start = attack + frames(spec.hold_ms);
+    let decay = frames(spec.decay_ms);
+    for (i, frame) in se.samples.chunks_mut(ch).enumerate() {
+        let gain = if i < attack {
+            i as f32 / attack as f32
+        } else if i < decay_start {
+            1.0
+        } else if i < decay_start + decay {
+            1.0 + (sustain - 1.0) * ((i - decay_start) as f32 / decay as f32)
+        } else {
+            sustain
+        };
+        for s in frame {
+            *s *= gain;
         }
     }
-    let attack_end = pre_delay_frames.saturating_add(attack_frames).min(total_frames);
-    if attack_frames > 0 {
-        for frame in pre_delay_end..attack_end {
-            let gain = (frame - pre_delay_frames) as f32 / attack_frames as f32;
-            for c in 0..ch {
-                se.samples[frame * ch + c] *= gain;
-            }
-        }
-    }
-    let decay_start = pre_delay_frames.saturating_add(attack_frames);
-    let decay_end = decay_start.saturating_add(decay_frames).min(total_frames);
-    if decay_frames > 0 {
-        for frame in decay_start.min(total_frames)..decay_end {
-            let t = (frame - decay_start) as f32 / decay_frames as f32;
-            let gain = 1.0 + (sustain - 1.0) * t;
-            for c in 0..ch {
-                se.samples[frame * ch + c] *= gain;
-            }
-        }
-    }
-    if sustain < 0.9999 {
-        for frame in decay_end..total_frames {
-            for c in 0..ch {
-                se.samples[frame * ch + c] *= sustain;
-            }
-        }
-    }
-}
-
-#[expect(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "short SE envelope shaping")]
-fn shape_soft_decay(mut se: DecodedSe, hold_secs: f32, fade_secs: f32) -> DecodedSe {
-    let ch = usize::from(se.channels).max(1);
-    let sr = se.sample_rate.max(8000) as f32;
-    let hold_frames = (hold_secs.max(0.0) * sr).round() as usize;
-    let fade_frames = (fade_secs.max(0.01) * sr).round() as usize;
-    let total_frames = (se.samples.len() / ch).min(hold_frames + fade_frames);
-    se.samples.truncate(total_frames * ch);
-    for frame in hold_frames..total_frames {
-        let t = (frame - hold_frames) as f32 / fade_frames as f32;
-        let env = (1.0 - t).powi(2);
-        for c in 0..ch {
-            se.samples[frame * ch + c] *= env;
-        }
-    }
-    se
 }
 
 fn pitch_shift(src: DecodedSe, cents: i32) -> DecodedSe {
@@ -1250,21 +1344,7 @@ fn pitch_shift(src: DecodedSe, cents: i32) -> DecodedSe {
     let ratio = 2.0_f64.powf(f64::from(cents) / 1200.0);
     #[expect(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "short SE buffer")]
     let dst_frames = ((src_frames as f64) / ratio).round().max(1.0) as usize;
-    let mut out = Vec::with_capacity(dst_frames * ch);
-    for i in 0..dst_frames {
-        #[expect(clippy::cast_precision_loss, reason = "short SE buffer")]
-        let pos = i as f64 * ratio;
-        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "bounded by src_frames")]
-        let i0 = (pos as usize).min(src_frames - 1);
-        let i1 = (i0 + 1).min(src_frames - 1);
-        #[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss, reason = "interpolation fraction")]
-        let frac = (pos - i0 as f64) as f32;
-        for c in 0..ch {
-            let s0 = src.samples[i0 * ch + c];
-            let s1 = src.samples[i1 * ch + c];
-            out.push(s0 + (s1 - s0) * frac);
-        }
-    }
+    let out = crate::engine::resample_interleaved(&src.samples, ch, ratio, dst_frames);
     DecodedSe { samples: out, channels: src.channels, sample_rate: src.sample_rate }
 }
 
@@ -1733,32 +1813,55 @@ pub(crate) fn read_be_u32(b: &[u8], off: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{AdsrSpec, BandpassSpec, BiquadSpec, DecodedSe, apply_adsr, apply_bandpass, apply_biquad, shape_soft_decay};
+    use std::collections::HashMap;
+
+    use super::{
+        AdsrSpec, BandpassSpec, BiquadSpec, DecodedSe, UtfVal, apply_adsr, apply_bandpass, apply_biquad, cri_cutoff_hz,
+        parse_cmd_params,
+    };
 
     #[test]
-    fn adsr_and_soft_decay_shape_slide_shimmer() {
-        let mut se = DecodedSe {
-            samples: vec![1.0_f32; 44_100 * 2],
-            channels: 1,
-            sample_rate: 44_100,
+    fn adsr_attacks_holds_then_decays_to_sustain() {
+        let shape = |spec| {
+            let mut se = DecodedSe { samples: vec![1.0_f32; 44_100], channels: 1, sample_rate: 44_100 };
+            apply_adsr(&mut se, spec);
+            se.samples
         };
-        apply_adsr(
-            &mut se,
-            AdsrSpec { delay_ms: 0, attack_ms: 20, decay_ms: 100, sustain: Some(0.40), release_ms: 500 },
-        );
-        assert_eq!(se.samples[0], 0.0, "attack ramp must start silently");
-        assert!(se.samples[441] > 0.45 && se.samples[441] < 0.55, "10ms midpoint should be ~0.5");
-        assert!((se.samples[882] - 1.0).abs() < 0.02, "20ms peak should reach unity");
-        assert!((se.samples[882 + 2205] - 0.70).abs() < 0.03, "50ms into decay should sit halfway to 0.40");
-        assert!((se.samples[882 + 4410 + 100] - 0.40).abs() < 1e-4, "sustain plateau must hold 0.40");
+        let at = |ms: usize| ms * 441 / 10;
 
-        let shaped = shape_soft_decay(se, 0.10, 0.25);
-        assert_eq!(shaped.samples.len(), ((0.10 + 0.25) * 44_100.0_f32).round() as usize);
-        assert!(*shaped.samples.last().unwrap() < 0.01, "tail must decay cleanly to silence");
+        // The hold/slide step cue: no attack, so it starts at full level.
+        let step = shape(AdsrSpec { attack_ms: 0, hold_ms: 20, decay_ms: 100, sustain: Some(0.40), release_ms: 500 });
+        assert!(step[..at(20)].iter().all(|&s| s > 0.9999), "hold keeps full level from the first sample");
+        assert!((step[at(70)] - 0.70).abs() < 0.01, "half of the decay sits halfway to 0.40");
+        assert!((step[at(121)] - 0.40).abs() < 1e-4 && (step[at(900)] - 0.40).abs() < 1e-4, "sustain holds 0.40");
+
+        let attack = shape(AdsrSpec { attack_ms: 20, ..AdsrSpec::default() });
+        assert!(attack[0].abs() < 1e-6, "attack starts silent");
+        assert!((attack[at(10)] - 0.5).abs() < 0.01 && attack[at(20)] > 0.9999, "attack ramps to full level");
     }
 
     #[test]
-    fn cri_biquad_highshelf_and_bandpass_match_crush_track_specs() {
+    fn op_37_is_a_hold_time_and_op_36_an_attack_time() {
+        // `Op 37 [0, 20]`, `Op 38 [100, curve 100]`, `Op 39 4000`, as on the hold/slide step cue.
+        let cmd = [0, 37, 4, 0, 9, 0, 20, 0, 38, 4, 0, 100, 0, 100, 0, 39, 2, 0x0f, 0xa0];
+        let rows = [HashMap::from([("Command", UtfVal::Bytes(&cmd))])];
+        let adsr = parse_cmd_params(&rows, 0, &[]).adsr;
+        assert_eq!((adsr.attack_ms, adsr.hold_ms, adsr.decay_ms), (0, 20, 100));
+        assert_eq!(adsr.sustain, Some(0.4));
+
+        let cmd = [0, 36, 4, 0, 15, 0, 100];
+        let rows = [HashMap::from([("Command", UtfVal::Bytes(&cmd))])];
+        assert_eq!(parse_cmd_params(&rows, 0, &[]).adsr.attack_ms, 15);
+    }
+
+    #[test]
+    fn cri_filters_use_the_game_cutoff_curve_and_type_numbering() {
+        // 24 * 1000^x, as computed at chusanApp.exe 0x13814eb.
+        assert!((cri_cutoff_hz(0) - 24.0).abs() < 1e-6);
+        assert!((cri_cutoff_hz(10_000) - 24_000.0).abs() < 1e-3);
+        assert!((cri_cutoff_hz(5000) - 758.95).abs() < 0.1);
+        assert!((cri_cutoff_hz(0x0e74) - 309.3).abs() < 0.5);
+
         let sr = 48_000_u32;
         let sine_rms = |freq_hz: f64, apply: fn(&mut DecodedSe)| -> f32 {
             let n = sr / 2;
@@ -1771,24 +1874,77 @@ mod tests {
             let tail = &se.samples[half..];
             (tail.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>() / f64::from(n - n / 2)).sqrt() as f32
         };
+        let unity = std::f32::consts::FRAC_1_SQRT_2;
 
-        // `se_air_cut_break` track 538 (`mid=56`): Op 31 HighShelf 3700 Hz, Q=0.79, gain=0.23 (-12.76 dB).
-        let hs = |se: &mut DecodedSe| {
-            apply_biquad(se, BiquadSpec { filter_type: 6, freq_hz: 3700, q_x100: 79, gain_x100: 23 });
+        // `se_air_cut_break` track 538: Op 31 type 6 (peaking) at 0x0e74 = 309 Hz, Q 0.79, gain 0.23.
+        let peak = |se: &mut DecodedSe| {
+            apply_biquad(se, BiquadSpec { filter_type: 6, cof_x10000: 0x0e74, q_x100: 79, gain_x100: 23 });
         };
-        let low_hs = sine_rms(200.0, hs);
-        let high_hs = sine_rms(12_000.0, hs);
-        assert!((low_hs - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.03, "HighShelf must keep 200 Hz near unity, got {low_hs}");
-        assert!(high_hs < low_hs * 0.30, "HighShelf gain=0.23 must strongly cut 12 kHz, got {high_hs} vs {low_hs}");
+        let at_center = sine_rms(309.0, peak);
+        assert!((at_center / unity - 0.23).abs() < 0.02, "peaking gain 0.23 at its centre, got {at_center}");
+        assert!((sine_rms(8000.0, peak) - unity).abs() < 0.03, "peaking cut leaves 8 kHz alone");
 
-        // `se_air_cut_break` track 537 (`mid=55`): Op 32 Bandpass cof_low=0.25, cof_high=1.0.
+        // Type 4 is a low shelf: 0x1194 = 537 Hz, gain 1.93 lifts the bass and leaves the treble.
+        let shelf = |se: &mut DecodedSe| {
+            apply_biquad(se, BiquadSpec { filter_type: 4, cof_x10000: 0x1194, q_x100: 239, gain_x100: 193 });
+        };
+        assert!((sine_rms(60.0, shelf) / unity - 1.93).abs() < 0.08, "low shelf lifts 60 Hz by its gain");
+        assert!((sine_rms(10_000.0, shelf) - unity).abs() < 0.03, "low shelf leaves 10 kHz alone");
+
+        // Type 2 is a high-pass: 0x157c = 1072 Hz.
+        let hpf = |se: &mut DecodedSe| {
+            apply_biquad(se, BiquadSpec { filter_type: 2, cof_x10000: 0x157c, q_x100: 100, gain_x100: 100 });
+        };
+        assert!(sine_rms(100.0, hpf) < 0.02);
+        assert!((sine_rms(6000.0, hpf) - unity).abs() < 0.03);
+
+        // `se_air_cut_break` track 537: Op 32 bandpass low 0.25 (135 Hz), high 1.0 (open).
         let bp = |se: &mut DecodedSe| {
             apply_bandpass(se, BandpassSpec { cof_low_x10000: 2500, cof_high_x10000: 10_000 });
         };
-        let low_bp = sine_rms(200.0, bp);
-        let high_bp = sine_rms(5000.0, bp);
-        assert!(low_bp < 0.05, "cof_low=0.25 HPF must strongly attenuate 200 Hz, got {low_bp}");
-        assert!(high_bp > 0.65, "cof_low=0.25 HPF must pass 5 kHz shatter cleanly, got {high_bp}");
+        assert!(sine_rms(30.0, bp) < unity * 0.12, "30 Hz sits well below the 135 Hz low cutoff");
+        assert!((sine_rms(135.0, bp) / unity - 0.5).abs() < 0.05, "two sections give -6 dB at the cutoff");
+        assert!(sine_rms(1000.0, bp) > unity * 0.95, "1 kHz passes");
+        assert!(sine_rms(5000.0, bp) > unity * 0.95, "5 kHz passes");
+    }
+
+    #[test]
+    fn balance_trims_shrink_the_spread_and_cap_the_loudest() {
+        use super::SeBalance;
+        let db = |lufs: f32| 20.0 * SeBalance::trim_for_loudness(lufs).log10();
+        assert!(db(SeBalance::TARGET_LUFS).abs() < 1e-4, "a cue at the target is left alone");
+        // A quiet cue is lifted and a loud one lowered, by 60 % of the distance: the order survives.
+        assert!((db(-21.0) - 6.0).abs() < 1e-3);
+        assert!((db(-16.0) - 3.0).abs() < 1e-3);
+        assert!((db(-7.0) + 2.4).abs() < 1e-3);
+        assert!(-16.0 + db(-16.0) < -7.0 + db(-7.0));
+        // A result voice at +2 LUFS lands on the ceiling, 3 LU over the target.
+        assert!((2.0 + db(2.0) - (SeBalance::TARGET_LUFS + SeBalance::CEILING_LU)).abs() < 1e-3);
+        assert!((db(-40.0) - SeBalance::MAX_BOOST_DB).abs() < 1e-4, "the boost is bounded");
+    }
+
+    #[test]
+    fn momentary_loudness_follows_bs1770() {
+        // A 997 Hz full-scale sine on both channels reads 0 LUFS (one channel alone is -3.01).
+        let sr = 48_000_u32;
+        let samples: Vec<f32> = (0..sr)
+            .flat_map(|i| {
+                let s = (std::f64::consts::TAU * 997.0 * f64::from(i) / f64::from(sr)).sin() as f32;
+                [s, s]
+            })
+            .collect();
+        let stereo = DecodedSe { samples, channels: 2, sample_rate: sr };
+        let lufs = super::momentary_loudness_lufs(&stereo).expect("audible");
+        assert!(lufs.abs() < 0.15, "got {lufs}");
+        let mono = DecodedSe {
+            samples: stereo.samples.iter().step_by(2).copied().collect(),
+            channels: 1,
+            sample_rate: sr,
+        };
+        let mono_lufs = super::momentary_loudness_lufs(&mono).expect("audible");
+        assert!((mono_lufs - lufs).abs() < 0.01, "a mono cue plays on both speakers");
+        let silent = DecodedSe { samples: vec![0.0; 4800], channels: 1, sample_rate: sr };
+        assert!(super::momentary_loudness_lufs(&silent).is_none());
     }
 
     #[test]
@@ -1842,7 +1998,7 @@ mod tests {
         // Verify AISAC gain evaluation across steps 0, 5 (default = unity), 10 (1.55x).
         // `Phone_1pass` bus/category attenuation is baked into the decoded waveforms, so
         // `eval_playback_gain` matches the exact CRI AtomEx AISAC multiplier.
-        let mut mix = super::ChunithmMixConfig::default();
+        let mut mix = super::ChunithmMixConfig { pc_balance: false, ..Default::default() };
         assert!((bank.eval_se_gain(crate::engine::UmiguriSe::Guide, &mix) - 1.0).abs() < 1e-4);
         assert!((bank.eval_se_gain(crate::engine::UmiguriSe::Tap, &mix) - 0.996).abs() < 1e-4);
         assert!((bank.eval_playback_gain(crate::engine::UmiguriSe::Guide, &mix) - 1.0).abs() < 1e-4);

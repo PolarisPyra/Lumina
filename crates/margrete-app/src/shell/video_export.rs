@@ -229,6 +229,7 @@ fn load_export_se_bank(settings: &umiguri::UmiguriSettings) -> ExportSeBank {
         vol_flick: settings.vol_flick,
         vol_skill: settings.vol_skill,
         tap_se_kind: settings.tap_se_kind,
+        pc_balance: settings.pc_se_balance,
     };
     let use_chunithm = settings.skin_mode == umiguri::SkinMode::ChunithmData;
     let chu = (use_chunithm && !settings.chunithm_data_dir.is_empty())
@@ -253,7 +254,7 @@ fn load_export_se_bank(settings: &umiguri::UmiguriSettings) -> ExportSeBank {
 }
 
 /// Mixes a monophonic SE (choking any previous tail over a 3 ms fade-out on retrigger,
-/// matching `chusanApp.exe` `FixSE_Airhold_Jcritical` / `chu.acb` `Op 79 = 1`).
+/// matching the single-voice note channels of `chusanApp.exe` and `chu.acb` `Op 79 = 1`).
 fn mix_monophonic_at(
     dst: &mut [f32],
     active_end: &mut usize,
@@ -381,8 +382,10 @@ pub(crate) fn export_chart_video(params: &ExportParams, progress: &VideoExportPr
             let gain = master_se
                 * aisac_gains.map_or_else(|| f32::from(vol) / 10.0, |g| g[kind.index()]);
             if monophonic[kind.index()] {
+                // Sounds on one retail note channel share a buffer, so they cut each other off.
+                let channel = kind.note_channel().unwrap_or(kind);
                 let (buf, active_end) =
-                    mono_mixes[kind.index()].get_or_insert_with(|| (vec![0.0_f32; total_audio_frames * 2], 0));
+                    mono_mixes[channel.index()].get_or_insert_with(|| (vec![0.0_f32; total_audio_frames * 2], 0));
                 mix_monophonic_at(buf, active_end, src, sample_frame, gain, EXPORT_AUDIO_RATE);
             } else {
                 mix_stereo_at(&mut audio_mix, src, sample_frame, gain);

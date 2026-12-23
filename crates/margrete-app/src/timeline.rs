@@ -980,6 +980,15 @@ impl Painter<'_> {
 
     /// Effect directions of ExTAP and "L"/"R" of FLICK, in bold above the notes (`FUN_140017ca0`).
     fn direction_labels(&mut self, chart: &Chart, visible: &[usize]) {
+        // The first bold label makes the text system load the bold face and rasterize its
+        // glyphs, tens of milliseconds that would otherwise land mid-playback when the first
+        // ExTap or Flick scrolls into view. Pay that on the first paint instead, out of view.
+        static WARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARMED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let line = self.shape("CDILORU".to_owned(), font(LABEL_FONT).bold(), color(palette::SIGNATURE));
+            let origin = self.at(-1000.0, -1000.0);
+            line.paint(origin, px(LABEL_SIZE), gpui::TextAlign::Left, None, self.window, self.cx).ok();
+        }
         for &idx in visible {
             let note = &chart.notes[idx];
             if self.is_hidden(note) || !self.layout.shows(note.tick.0) {

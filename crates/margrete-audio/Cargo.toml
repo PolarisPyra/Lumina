@@ -12,5 +12,12 @@ rodio.workspace = true
 symphonia.workspace = true
 open-bpm.workspace = true
 
+# On Linux, talk to PipeWire directly instead of through the pipewire-alsa compatibility plugin;
+# cpal falls back to ALSA by itself when no PipeWire daemon is running. libc is for raising the
+# output thread to real-time priority (`rt.rs`).
+[target.'cfg(target_os = "linux")'.dependencies]
+cpal = { version = "0.18", default-features = false, features = ["pipewire"] }
+libc = "0.2"
+
 [lints]
 workspace = true

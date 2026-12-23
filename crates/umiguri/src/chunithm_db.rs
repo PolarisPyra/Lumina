@@ -53,6 +53,15 @@ impl<'a> BinCursor<'a> {
     }
 }
 
+/// Cabinet units a note travels per frame at field speed `1.0` (`field + 0x35c`, set at `0xb550be`).
+const CHU_UNITS_PER_FRAME: f64 = 1.5;
+/// The game's fixed logic rate (`0x1954594 = 16.666666` ms a frame).
+const CHU_FRAMES_PER_SEC: f64 = 60.0;
+/// Cabinet units in one `Pg` of Lumina's CHUNITHM field (`CHU_FIELD_Z_SPAN / 16`).
+const CHU_FIELD_SPAN_CAB: f64 = 400.0;
+/// Cabinet `Z` of the judgment line (`chusanApp.exe:0x00b528f0`).
+const CHU_JUDGE_Z_CAB: f64 = -65.0;
+
 // -----------------------------------------------------------------------------
 // Typed `App/data/db/*.bin` Records
 // -----------------------------------------------------------------------------
@@ -140,6 +149,20 @@ pub struct FieldWallPosRecord {
     pub label: String,
     /// Cabinet-unit Z coordinate (`-460.0` .. `-55.2`).
     pub z_cab: f64,
+}
+
+/// Row from `PlayOptionSpeedTableRecord.bin` (`62` rows in Mate Plus: `1.00..15.00` step `0.25`,
+/// then `16`, `17`, `18`, `19` and `SONIC`).
+#[derive(Debug, Clone)]
+pub struct PlayOptionSpeedRecord {
+    pub id: u32,
+    pub code: String,
+    /// Label the option screen shows (`"7.25"`, `"SONIC"`).
+    pub label: String,
+    /// Field speed the game stores at `field + 0x358` (`chusanApp.exe:0xdf267f` -> `0xb556f0`).
+    pub multiplier: f64,
+    /// The label in hundredths (`725`; `2000` for `SONIC`), the same unit as `ScrollSpeed` in settings.
+    pub label_x100: u32,
 }
 
 /// Row from `ScoreRankTableRecord.bin`.
@@ -279,6 +302,11 @@ pub struct ChunithmDatabase {
     pub field_line_files: Vec<FieldLineFileRecord>,
     pub judge_positions: Vec<JudgePosRecord>,
     pub field_wall_positions: Vec<FieldWallPosRecord>,
+    pub play_option_speeds: Vec<PlayOptionSpeedRecord>,
+    /// `[OFFSET] DRAW` of `App/bin/JudgeTiming.ini`, in 60 fps frames: the game adds it to every
+    /// note's remaining time before placing the note (`chusanApp.exe:0x00b53d00`, field `+0x3ac`).
+    /// `0.0` in the retail file, and `0.0` when the key is absent (`0x004e1c04`).
+    pub draw_offset_frames: f32,
     pub score_ranks: Vec<ScoreRankRecord>,
     pub gauge_blocks: Vec<ScoreGaugeBlockRecord>,
     pub rating_score_points: Vec<RatingScorePoint>,
@@ -314,7 +342,16 @@ impl ChunithmDatabase {
             judge_positions: parse_judge_pos_table(&db_dir.join("PlayOptionJudgePosTableRecord.bin"))
                 .unwrap_or_default(),
             field_wall_positions: parse_field_wall_pos_table(&db_dir.join("PlayOptionFieldWallPositionTableRecord.bin"))
-                .unwrap_or_default(),
+                .filter(|rows| !rows.is_empty())
+                .unwrap_or_else(retail_field_wall_positions),
+            play_option_speeds: parse_play_option_speed_table(&db_dir.join("PlayOptionSpeedTableRecord.bin"))
+                .filter(|rows| !rows.is_empty())
+                .unwrap_or_else(retail_play_option_speeds),
+            draw_offset_frames: roots
+                .data_dir
+                .parent()
+                .and_then(|app| parse_judge_timing_draw_offset(&app.join("bin/JudgeTiming.ini")))
+                .unwrap_or(0.0),
             score_ranks: parse_score_rank_table(&db_dir.join("ScoreRankTableRecord.bin")).unwrap_or_default(),
             gauge_blocks: parse_score_gauge_table(&db_dir.join("ScoreGaugeNumTableRecord.bin")).unwrap_or_default(),
             rating_score_points: parse_rating_calc_tbl(&db_dir.join("RatingCalcTblTableRecord.bin"))
@@ -349,30 +386,69 @@ impl ChunithmDatabase {
         }
     }
 
-    /// Returns the CHUNITHM field wall progress (`Pg` in `CHU_FIELD_Z_SPAN = 6400.0`) for
-    /// wall step `0..=16` using `PlayOptionFieldWallPositionTableRecord.bin`.
+    /// The `PlayOptionSpeedTableRecord.bin` row for a `ScrollSpeed` setting in hundredths: the row
+    /// with that label, or else the fastest row below it (a setting left over from UMIGURI's finer
+    /// `15.25..15.75` steps lands on the game's `15.00`).
+    #[must_use]
+    pub fn play_option_speed(&self, label_x100: u16) -> Option<&PlayOptionSpeedRecord> {
+        let want = u32::from(label_x100);
+        self.play_option_speeds
+            .iter()
+            .filter(|r| r.label_x100 <= want)
+            .max_by_key(|r| r.label_x100)
+            .or_else(|| self.play_option_speeds.iter().min_by_key(|r| r.label_x100))
+    }
+
+    /// Field speed for a `ScrollSpeed` setting, as `chusanApp.exe:0xdf267f` computes it:
+    /// `max((float)table_value, 0.1)`. [`Self::load`] always fills the table (from the file, or the
+    /// built-in retail rows), so the `1.0` here, the value the field's constructor writes
+    /// (`0xb550b4`), is only reached by a database that was never loaded.
+    #[must_use]
+    pub fn field_speed(&self, label_x100: u16) -> f64 {
+        self.play_option_speed(label_x100).map_or(1.0, |r| f64::from(r.multiplier as f32).max(f64::from(0.1_f32)))
+    }
+
+    /// Seconds a note takes to cross one `Pg` of the CHUNITHM field (`CHU_FIELD_Z_SPAN`, `400`
+    /// cabinet units). The game places a note at `Z_cab = -65 - 1.5 * frames * speed`
+    /// (`0xb52aa0`, `0xb53d00`; `1.5` is `field + 0x35c`), which is `90 * speed` cabinet units a
+    /// second at its `60` frames a second.
+    #[must_use]
+    pub fn hi_speed_divisor(&self, label_x100: u16) -> f64 {
+        CHU_FIELD_SPAN_CAB / (CHU_UNITS_PER_FRAME * CHU_FRAMES_PER_SEC * self.field_speed(label_x100))
+    }
+
+    /// The next `ScrollSpeed` setting `delta` rows away in the game's speed list, clamped to its
+    /// ends. `None` when the table is not loaded.
+    #[must_use]
+    pub fn step_play_option_speed(&self, label_x100: u16, delta: i32) -> Option<u16> {
+        let mut labels: Vec<u32> = self.play_option_speeds.iter().map(|r| r.label_x100).collect();
+        labels.sort_unstable();
+        labels.dedup();
+        let cur = self.play_option_speed(label_x100)?.label_x100;
+        let at = labels.iter().position(|&l| l == cur)?;
+        let next = (at as i64 + i64::from(delta)).clamp(0, labels.len() as i64 - 1) as usize;
+        u16::try_from(labels[next]).ok()
+    }
+
+    /// Returns the field wall position as scroll progress `Pg` for wall step `0..=16`, from
+    /// `PlayOptionFieldWallPositionTableRecord.bin`.
     ///
-    /// In `chusanApp.exe`, `Z_judge = -65.0` cabinet and `Z_cab` runs from `-460.0` (step 0)
-    /// to `-55.2` (step 16), so distance ahead of the judge line is `(-z_cab - 65.0) * 16.0`.
+    /// `chusanApp.exe:0x00d810d0` builds the wall as a quad at the table's `Z_cab` for every step,
+    /// step `0` (`-460`) included. Notes sit at `Z_cab = -65 - 400 * Pg` (`0x00b528f0`), so the
+    /// wall is at `Pg = (-Z_cab - 65) / 400`: `0.9875` at step `0`, slightly in front of the
+    /// judgment line at steps `15` and `16`.
     #[must_use]
     pub fn field_wall_progress(&self, wall_step: u8) -> f64 {
         let step = usize::from(wall_step.min(16));
-        if step == 0 {
-            return 6960.0 / 6400.0;
-        }
-        if let Some(rec) = self.field_wall_positions.get(step) {
-            // Map `-460.0` -> `1.0875` (`6960/6400`) and `-55.2` -> `0.0` proportionally.
-            let dist_cab = (-rec.z_cab - 55.2).max(0.0);
-            let max_dist_cab = 460.0 - 55.2;
-            (dist_cab / max_dist_cab) * (6960.0 / 6400.0)
-        } else {
-            let wall = wall_step.min(16);
-            if wall == 16 {
-                -0.02
-            } else {
-                f64::from(15 - wall) / 15.0 * (6960.0 / 6400.0)
-            }
-        }
+        let z_cab = self.field_wall_positions.get(step).map_or(RETAIL_FIELD_WALL_Z_CAB[step], |rec| rec.z_cab);
+        (CHU_JUDGE_Z_CAB - z_cab) / CHU_FIELD_SPAN_CAB
+    }
+
+    /// Seconds to subtract from the visual clock so every note sits `draw_offset_frames` further
+    /// from the judgment line, as the game's `[OFFSET] DRAW` does.
+    #[must_use]
+    pub fn draw_offset_secs(&self) -> f64 {
+        f64::from(self.draw_offset_frames) / CHU_FRAMES_PER_SEC
     }
 
     /// Returns whether note effect index `record_id` uses `EF_AirAction_text` (`26`) vs
@@ -789,6 +865,85 @@ fn parse_field_wall_pos_table(path: &Path) -> Option<Vec<FieldWallPosRecord>> {
     Some(out)
 }
 
+/// `Z_cab` of the `17` rows of the retail (Mate Plus) `PlayOptionFieldWallPositionTableRecord.bin`.
+const RETAIL_FIELD_WALL_Z_CAB: [f64; 17] = [
+    -460.0, -437.0, -414.0, -391.0, -368.0, -345.0, -322.0, -299.0, -276.0, -253.0, -230.0, -207.0, -179.4, -151.8,
+    -110.4, -64.4, -55.2,
+];
+
+/// The retail field wall rows, for an install whose copy is missing or unreadable.
+fn retail_field_wall_positions() -> Vec<FieldWallPosRecord> {
+    RETAIL_FIELD_WALL_Z_CAB
+        .iter()
+        .zip(0u32..)
+        .map(|(&z_cab, id)| FieldWallPosRecord { id, code: format!("ID_{id:02}"), label: format!("{z_cab}"), z_cab })
+        .collect()
+}
+
+/// Reads `[OFFSET] DRAW` from `JudgeTiming.ini` (Shift-JIS text; the keys are ASCII).
+fn parse_judge_timing_draw_offset(path: &Path) -> Option<f32> {
+    let raw = std::fs::read(path).ok()?;
+    let text = String::from_utf8_lossy(&raw);
+    let mut in_offset = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(section) = line.strip_prefix('[') {
+            in_offset = section.trim_end_matches(']').trim() == "OFFSET";
+        } else if in_offset && let Some((key, value)) = line.split_once('=') && key.trim() == "DRAW" {
+            return value.trim().parse().ok();
+        }
+    }
+    None
+}
+
+/// The `62` rows of the retail (Mate Plus) `PlayOptionSpeedTableRecord.bin`, for an install whose
+/// copy is missing or unreadable, so the scroll rate is still the game's.
+fn retail_play_option_speeds() -> Vec<PlayOptionSpeedRecord> {
+    let quarter_steps = (0..=56u32).map(|i| {
+        let label_x100 = 100 + i * 25;
+        let label = if label_x100 % 100 == 0 {
+            format!("{}", label_x100 / 100)
+        } else {
+            format!("{}", f64::from(label_x100) / 100.0)
+        };
+        (label, f64::from(label_x100) * 0.8 / 100.0, label_x100)
+    });
+    let top = [("16", 14.0, 1600), ("17", 16.0, 1700), ("18", 18.0, 1800), ("19", 20.0, 1900), ("SONIC", 60.0, 2000)]
+        .into_iter()
+        .map(|(label, multiplier, label_x100)| (label.to_owned(), multiplier, label_x100));
+    quarter_steps
+        .chain(top)
+        .enumerate()
+        .map(|(id, (label, multiplier, label_x100))| PlayOptionSpeedRecord {
+            id: id as u32,
+            code: format!("ID_{id:02}"),
+            label,
+            multiplier,
+            label_x100,
+        })
+        .collect()
+}
+
+fn parse_play_option_speed_table(path: &Path) -> Option<Vec<PlayOptionSpeedRecord>> {
+    let raw = std::fs::read(path).ok()?;
+    let mut cur = BinCursor::new(&raw);
+    let count = cur.read_u32()? as usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let id = cur.read_u32()?;
+        let code = cur.read_str()?;
+        let label = cur.read_str()?;
+        let multiplier = cur.read_f64()?;
+        for _ in 0..5 {
+            let _ = cur.read_u32()?;
+        }
+        let label_x100 = cur.read_u32()?;
+        let _ = cur.read_u32()?;
+        out.push(PlayOptionSpeedRecord { id, code, label, multiplier, label_x100 });
+    }
+    Some(out)
+}
+
 fn parse_score_rank_table(path: &Path) -> Option<Vec<ScoreRankRecord>> {
     let raw = std::fs::read(path).ok()?;
     let mut cur = BinCursor::new(&raw);
@@ -1025,6 +1180,20 @@ mod tests {
     use crate::chunithm_fs::resolve_chunithm_roots;
 
     #[test]
+    fn judge_timing_draw_offset_reads_the_offset_section_only() {
+        let dir = std::env::temp_dir().join(format!("lumina_judge_timing_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("JudgeTiming.ini");
+        std::fs::write(&path, "[AIR.LADDER]\r\nOFFSET = 0.0\r\nDRAW = 9\r\n\r\n[OFFSET]\r\nMUSIC = 0.0\r\nDRAW = -1.5\r\nJUDGE = 0.0\r\n")
+            .unwrap();
+        assert_eq!(parse_judge_timing_draw_offset(&path), Some(-1.5));
+        std::fs::write(&path, "[OFFSET]\r\nMUSIC = 0.0\r\n").unwrap();
+        assert_eq!(parse_judge_timing_draw_offset(&path), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(parse_judge_timing_draw_offset(&path), None);
+    }
+
+    #[test]
     fn loads_real_chunithm_db_game_tables_and_gauge_sets() {
         let root = Path::new("/home/polaris/Documents/Chunithm Mate Plus");
         let Some(roots) = resolve_chunithm_roots(root) else {
@@ -1042,6 +1211,21 @@ mod tests {
         assert_eq!(db.field_line_files.len(), 10);
         assert_eq!(db.judge_positions.len(), 4);
         assert_eq!(db.field_wall_positions.len(), 17);
+        // The built-in wall rows are the file's rows, and each step maps to `(-65 - Z_cab) / 400`.
+        let retail_walls = retail_field_wall_positions();
+        assert_eq!(retail_walls.len(), db.field_wall_positions.len());
+        for (a, b) in retail_walls.iter().zip(&db.field_wall_positions) {
+            assert_eq!((a.id, a.code.as_str(), a.label.as_str()), (b.id, b.code.as_str(), b.label.as_str()));
+            assert!((a.z_cab - b.z_cab).abs() < 1e-9, "wall row {}", a.id);
+        }
+        assert!((db.field_wall_progress(0) - 395.0 / 400.0).abs() < 1e-12);
+        assert!((db.field_wall_progress(1) - 372.0 / 400.0).abs() < 1e-12);
+        assert!((db.field_wall_progress(12) - 114.4 / 400.0).abs() < 1e-12);
+        assert!((db.field_wall_progress(16) - (-9.8 / 400.0)).abs() < 1e-12);
+        assert!((ChunithmDatabase::default().field_wall_progress(0) - 0.9875).abs() < 1e-12);
+        // `App/bin/JudgeTiming.ini` `[OFFSET] DRAW = 0.0`.
+        assert_eq!(db.draw_offset_frames, 0.0);
+        assert_eq!(db.draw_offset_secs(), 0.0);
         assert_eq!(db.score_ranks.len(), 14);
         assert_eq!(db.gauge_blocks.len(), 20);
         assert_eq!(db.rating_score_points.len(), 11);
@@ -1050,6 +1234,29 @@ mod tests {
         assert_eq!(db.skill_categories.len(), 17);
         assert!(db.game_tables.len() >= 25, "expected >= 25 gameTable XMLs, got {}", db.game_tables.len());
         assert!(db.gauge_sets.len() >= 3, "expected >= 3 Gauge.xml sets, got {}", db.gauge_sets.len());
+
+        // PlayOptionSpeedTableRecord: 62 rows, 0.8 x label through 15.00, then 14/16/18/20 and SONIC = 60.
+        assert_eq!(db.play_option_speeds.len(), 62);
+        // The built-in copy used when the file is missing is the same table, row for row.
+        let retail = retail_play_option_speeds();
+        assert_eq!(retail.len(), db.play_option_speeds.len());
+        for (a, b) in retail.iter().zip(&db.play_option_speeds) {
+            assert_eq!((a.id, a.code.as_str(), a.label.as_str(), a.label_x100), (b.id, b.code.as_str(), b.label.as_str(), b.label_x100));
+            assert!((a.multiplier - b.multiplier).abs() < 1e-9, "row {}", a.id);
+        }
+        for (label, speed) in [(100, 0.8), (700, 5.6), (725, 5.8), (1500, 12.0), (1600, 14.0), (1700, 16.0), (1800, 18.0), (1900, 20.0), (2000, 60.0)] {
+            assert!((db.field_speed(label) - speed).abs() < 1e-6, "label {label}");
+        }
+        assert_eq!(db.play_option_speed(2000).map(|r| r.label.as_str()), Some("SONIC"));
+        // 90 * 5.6 = 504 cabinet units a second over a 400 unit field.
+        assert!((db.hi_speed_divisor(700) - 400.0 / 504.0).abs() < 1e-6);
+        assert!((db.field_speed(1550) - 12.0).abs() < 1e-6, "between rows snaps down");
+        assert_eq!(db.step_play_option_speed(1500, 1), Some(1600));
+        assert_eq!(db.step_play_option_speed(1900, 1), Some(2000));
+        assert_eq!(db.step_play_option_speed(2000, 1), Some(2000));
+        assert_eq!(db.step_play_option_speed(2000, -1), Some(1900));
+        assert_eq!(db.step_play_option_speed(725, -1), Some(700));
+        assert_eq!(db.step_play_option_speed(100, -1), Some(100));
 
         // Exact PlayOptionJudgePosTableRecord values (0, -40, -80, -100 * 16).
         assert!((db.judge_pos_world_z(0) - 0.0).abs() < 1e-4);

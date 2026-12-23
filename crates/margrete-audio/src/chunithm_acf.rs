@@ -77,6 +77,9 @@ pub struct ChunithmMixConfig {
     pub vol_flick: u8,
     pub vol_skill: u8,
     pub tap_se_kind: u8,
+    /// Levels the cues by perceived loudness for desktop listening (see `SeBalance`); off gives the
+    /// arcade headphone mix exactly as `chu.acb` and `chu.acf` author it.
+    pub pc_balance: bool,
 }
 
 impl Default for ChunithmMixConfig {
@@ -90,6 +93,7 @@ impl Default for ChunithmMixConfig {
             vol_flick: 5,
             vol_skill: 5,
             tap_se_kind: 0,
+            pc_balance: true,
         }
     }
 }

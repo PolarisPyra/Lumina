@@ -63,6 +63,9 @@ const FRAME_PERIOD_GAIN: f64 = 0.02;
 const FRAME_PULL_GAIN: f64 = 0.05;
 /// The distance to the real clock, in frame periods, past which the frame clock jumps to it.
 const FRAME_SNAP_PERIODS: f64 = 4.0;
+/// How late a frame callback must be, in frame periods, to count as a skipped refresh. Ordinary
+/// delivery jitter stays well under this.
+const FRAME_DROP_PERIODS: f64 = 0.85;
 
 /// A clock for animation that advances by one display refresh period per frame.
 ///
@@ -108,8 +111,18 @@ impl FrameClock {
             self.time = real;
             return self.time;
         }
-        self.period = (self.period + (interval - self.period) * FRAME_PERIOD_GAIN).clamp(shortest, longest);
-        self.time += self.period;
+        let learned = (self.period + (interval - self.period) * FRAME_PERIOD_GAIN).clamp(shortest, longest);
+        let mut step = learned;
+        // A callback this late means the display repeated the previous frame, so the frame being
+        // drawn now is shown that many refreshes later: step over them at once instead of
+        // trailing the audio and creeping back. Such an interval says nothing about the refresh
+        // rate, so the period is left as it was.
+        if real - (self.time + step) > learned * FRAME_DROP_PERIODS {
+            step = self.period * ((real - self.time) / self.period).round().max(1.0);
+        } else {
+            self.period = learned;
+        }
+        self.time += step;
         let error = real - self.time;
         if error.abs() > self.period * FRAME_SNAP_PERIODS {
             self.time = real;
@@ -236,6 +249,7 @@ pub(super) fn chunithm_mix(u: &umiguri::UmiguriSettings) -> margrete_audio::Chun
         vol_flick: u.vol_flick,
         vol_skill: u.vol_skill,
         tap_se_kind: u.tap_se_kind,
+        pc_balance: u.pc_se_balance,
     }
 }
 
@@ -779,7 +793,12 @@ impl Shell {
                     engine.tap();
                 }
             }
-            if step.metronome {
+            // The game view sounds the chart's own count-in clicks (`CLK_DEF`) in the first bar.
+            let game_counts_in = umiguri_open
+                && self.settings.umiguri.vol_guide > 0
+                && self.chart.events.c2s_clk_def_ticks.is_some_and(|ticks| ticks > 0)
+                && self.playback.as_ref().is_some_and(|playback| playback.session.status().bar == 0);
+            if step.metronome && !game_counts_in {
                 if use_chunithm {
                     let gain = vols.metronome * engine.eval_chunithm_playback_gain(margrete_audio::UmiguriSe::Metronome);
                     let _ = engine.play_chunithm_se(margrete_audio::UmiguriSe::Metronome, gain);
@@ -1155,6 +1174,27 @@ mod tests {
         let paused = paused_cursor_tick(&chart, 12.5);
         assert_eq!(paused, 12_000);
         assert!((chart.events.seconds_at(Tick(paused)) - 12.5).abs() < 1e-3);
+    }
+
+    /// A frame that misses a refresh is shown one period later than usual, so the clock must
+    /// step two periods there and carry on evenly, not lag and creep back.
+    #[test]
+    fn frame_clock_steps_over_a_dropped_frame() {
+        let period = 1.0 / 120.0;
+        let mut clock = FrameClock::new(0.0);
+        let mut real = 0.0;
+        let mut previous = 0.0;
+        for frame in 1..=400 {
+            let dropped = frame == 300;
+            real += if dropped { period * 2.0 } else { period };
+            let time = clock.tick(real);
+            if frame > 120 {
+                let expected = if dropped { period * 2.0 } else { period };
+                assert!((time - previous - expected).abs() < period * 0.05, "uneven step at frame {frame}");
+                assert!((real - time).abs() < period * 0.1, "the clock trails the real one at frame {frame}");
+            }
+            previous = time;
+        }
     }
 
     #[test]

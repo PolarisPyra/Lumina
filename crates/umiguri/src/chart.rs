@@ -215,6 +215,9 @@ impl CompiledChart {
             .note_speeds
             .iter()
             .enumerate()
+            // `chusanApp.exe:0x012336c0` passes over a `DCM` entry whose speed is `0`, so such an
+            // entry leaves the note speed as it was instead of pinning notes to the judgment line.
+            .filter(|(_, s)| s.speed != 0.0)
             .map(|(i, s)| (s.tick, i, s.speed))
             .collect();
         sorted_note_speeds.sort_by_key(|&(t, i, _)| (t, i));
@@ -1300,7 +1303,7 @@ fn eval_bezier_2d(pts: &[[f64; 2]], t: f64) -> [f64; 2] {
 
 #[cfg(test)]
 mod tests {
-    use margrete_model::{ObjectId, ScrollSpeedChange};
+    use margrete_model::{NoteSpeedChange, ObjectId, ScrollSpeedChange};
 
     use super::*;
 
@@ -1318,6 +1321,21 @@ mod tests {
         assert_eq!(compiled.notes[0].lane, 10);
         assert_eq!(compiled.notes[1].lane, 10);
         assert!(matches!(compiled.notes[1].kind, PlayNoteKind::Air { dir: Direction::UpRight, .. }));
+    }
+
+    #[test]
+    fn zero_note_speed_entry_is_skipped_like_the_game() {
+        let mut chart = Chart::default();
+        for (tick, speed) in [(0, 2.0), (960, 0.0), (1920, 0.5)] {
+            chart.events.note_speeds.push(NoteSpeedChange { id: ObjectId::new(), tick: Tick(tick), speed });
+        }
+        for tick in [480, 1440, 2400] {
+            chart.notes.push(Note::new(NoteKind::Tap, LongAttr::None, Tick(tick), 0, 4));
+        }
+        let compiled = CompiledChart::compile(&chart, false, true);
+        let speeds: Vec<f64> = compiled.notes.iter().map(|n| n.note_speed).collect();
+        // The `0` entry at tick 960 leaves the earlier `2.0` in force.
+        assert_eq!(speeds, vec![2.0, 2.0, 0.5]);
     }
 
     #[test]
