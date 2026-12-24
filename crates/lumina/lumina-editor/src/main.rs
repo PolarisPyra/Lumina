@@ -2,9 +2,8 @@
 //!
 //! Usage: `lumina [/windowPosLeft=X /windowPosTop=Y] [--sekai] [CHART]`, where `CHART` is a
 //! `.mgxc`, `.ugc` or `.sus` file and X and Y place the window's top-left corner (File > New
-//! window passes them). Project SEKAI level data (`.json`, `.gz`, `LevelData`) as `CHART`, or
-//! `--sekai` alone, starts in the Project SEKAI editor; the switch at the top right of the chart
-//! view changes between the two editors.
+//! window passes them). USC opens in Project SEKAI and JSON, gzip, SCP and LevelData open
+//! in Sonolus. Use --sekai to select Project SEKAI for shared level formats.
 
 // Rust guideline compliant 2026-10-09
 

@@ -34,11 +34,14 @@ const FLOAT_SIZE: (f32, f32) = (360.0, 280.0);
 const FLOAT_GRAB: (f32, f32) = (24.0, 16.0);
 const DEFAULT: &str = "row(0.3700:[0:chart],0.6300:[0:umiguri])";
 const SEKAI_DEFAULT: &str = "row(0.3700:[0:chart],0.6300:[0:preview])";
+#[cfg(test)]
 const PREVIOUS_DEFAULT: &str = "col(0.7800:row(0.3000:[0:chart],0.4800:[0:umiguri],0.2200:[0:notes,wave]),0.2200:[0:front,proofread])";
+#[cfg(test)]
 const PREVIOUS_SEKAI_DEFAULT: &str =
     "row(0.3000:[0:chart],0.4800:[0:preview],0.2200:[0:inspector,library])";
 const OLD_SEKAI_DEFAULT: &str =
     "col(0.7800:row(0.3000:[0:chart],0.4800:[0:preview],0.2200:[0:inspector]),0.2200:[0:library])";
+#[cfg(test)]
 const OLD_DEFAULT: &str =
     "col(0.7800:row(0.7800:[0:chart],0.2200:[0:notes,wave]),0.2200:[0:front,proofread])";
 
@@ -438,16 +441,11 @@ impl Layout {
     }
 
     pub(super) fn restore_pair(chunithm: &str, sekai: &str) -> (Self, Self) {
-        let mut main = Self::decode(chunithm)
-            .filter(|layout| layout.encode() != PREVIOUS_DEFAULT && layout.encode() != OLD_DEFAULT)
+        let main = Self::decode(chunithm)
+            .filter(|layout| !layout.is_legacy_default())
             .unwrap_or_default();
-        let saved = Self::decode(sekai).filter(|layout| {
-            layout.encode() != PREVIOUS_SEKAI_DEFAULT && layout.encode() != OLD_SEKAI_DEFAULT
-        });
+        let saved = Self::decode(sekai).filter(|layout| !layout.is_legacy_sekai_default());
         let migrate = saved.as_ref().is_none_or(Self::legacy_preview);
-        if migrate && chunithm == OLD_DEFAULT {
-            main = Self::default();
-        }
         let mut other = saved
             .filter(|layout| !layout.legacy_preview())
             .unwrap_or_else(Self::sekai);
@@ -455,6 +453,73 @@ impl Layout {
             other.follow_playfield(&main);
         }
         (main, other)
+    }
+
+    fn is_legacy_default(&self) -> bool {
+        if !self.floating.is_empty() {
+            return false;
+        }
+        let Node::Split(column) = &self.root else {
+            return false;
+        };
+        let [Node::Split(row), Node::Stack(bottom)] = column.children.as_slice() else {
+            return false;
+        };
+        if column.axis != Axis::Column
+            || row.axis != Axis::Row
+            || !weights_match(&column.weights, &[0.78, 0.22])
+            || !stack_pair(
+                bottom,
+                Item::Pane(PaneKind::FrontView),
+                Item::Pane(PaneKind::Proofread),
+            )
+        {
+            return false;
+        }
+        let notes = Item::Pane(PaneKind::VisibleNotes);
+        let wave = Item::Pane(PaneKind::Waveform);
+        match row.children.as_slice() {
+            [Node::Stack(chart), Node::Stack(playfield), Node::Stack(tools)] => {
+                weights_match(&row.weights, &[0.30, 0.48, 0.22])
+                    && chart.holds_chart()
+                    && !playfield.collapsed
+                    && playfield.tabs == [Item::Pane(PaneKind::Umiguri)]
+                    && stack_pair(tools, notes, wave)
+            }
+            [Node::Stack(chart), Node::Stack(tools)] => {
+                weights_match(&row.weights, &[0.78, 0.22])
+                    && chart.holds_chart()
+                    && stack_pair(tools, notes, wave)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_legacy_sekai_default(&self) -> bool {
+        if !self.floating.is_empty() {
+            return false;
+        }
+        if self.encode() == OLD_SEKAI_DEFAULT {
+            return true;
+        }
+        let Node::Split(row) = &self.root else {
+            return false;
+        };
+        let [Node::Stack(chart), Node::Stack(preview), Node::Stack(tools)] =
+            row.children.as_slice()
+        else {
+            return false;
+        };
+        row.axis == Axis::Row
+            && weights_match(&row.weights, &[0.30, 0.48, 0.22])
+            && chart.holds_chart()
+            && !preview.collapsed
+            && preview.tabs == [Item::Pane(PaneKind::SekaiPreview)]
+            && stack_pair(
+                tools,
+                Item::Pane(PaneKind::SekaiInspector),
+                Item::Pane(PaneKind::SekaiLibrary),
+            )
     }
 
     fn legacy_preview(&self) -> bool {
@@ -1094,6 +1159,20 @@ fn stack_mut(node: &mut Node, id: NodeId) -> Option<&mut Stack> {
     }
 }
 
+/// Whether `stack` is expanded and holds exactly `a` and `b` in either order.
+fn stack_pair(stack: &Stack, a: Item, b: Item) -> bool {
+    !stack.collapsed && (stack.tabs == [a, b] || stack.tabs == [b, a])
+}
+
+/// Whether `weights` match `expected` within encoding tolerance.
+fn weights_match(weights: &[f32], expected: &[f32]) -> bool {
+    weights.len() == expected.len()
+        && weights
+            .iter()
+            .zip(expected)
+            .all(|(weight, target)| (weight - target).abs() < 1e-3)
+}
+
 /// Writes `node` in the profile's form: `row(w:node,...)`, `col(w:node,...)` or a stack.
 fn encode_node(node: &Node, text: &mut String) {
     match node {
@@ -1285,6 +1364,29 @@ mod tests {
             Layout::restore_pair(PREVIOUS_DEFAULT, PREVIOUS_SEKAI_DEFAULT),
             (Layout::default(), Layout::sekai())
         );
+        for saved in [
+            OLD_DEFAULT,
+            "col(0.7800:row(0.3000:[0:chart],0.4800:[0:umiguri],0.2200:[0:wave,notes]),0.2200:[0:front,proofread])",
+            "col(0.7800:row(0.3000:[0:chart],0.4800:[0:umiguri],0.2200:[1:notes,wave]),0.2200:[1:proofread,front])",
+            "col(0.7800:row(0.7800:[0:chart],0.2200:[1:wave,notes]),0.2200:[1:front,proofread])",
+        ] {
+            assert_eq!(
+                Layout::restore_pair(saved, PREVIOUS_SEKAI_DEFAULT).0,
+                Layout::default(),
+                "{saved}"
+            );
+        }
+        assert_eq!(
+            Layout::restore_pair(
+                DEFAULT,
+                "row(0.3000:[0:chart],0.4800:[0:preview],0.2200:[1:library,inspector])",
+            )
+            .1,
+            Layout::sekai()
+        );
+        let custom =
+            "col(0.7000:row(0.3000:[0:chart],0.4800:[0:umiguri],0.2200:[0:wave,notes]),0.3000:[0:front,proofread])";
+        assert_eq!(Layout::restore_pair(custom, SEKAI_DEFAULT).0.encode(), custom);
     }
 
     #[test]

@@ -948,18 +948,53 @@ impl Shell {
 /// The game the chart view edits; the switch at the top right of the view picks it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Game {
-    /// CHUNITHM charts (`.mgxc`, `.ugc`, `.sus`), edited by the Margrete port.
     Chunithm,
-    /// Project SEKAI levels (`.json` level data), edited by [`crate::sekai::Workspace`].
     Sekai,
+    Umiguri,
+    Sonolus,
 }
 
 impl Game {
-    /// The value of the `EditorGame` preference for the game.
+    const ALL: [Self; 4] = [Self::Chunithm, Self::Sekai, Self::Umiguri, Self::Sonolus];
+
     const fn setting(self) -> i32 {
+        self as i32
+    }
+
+    fn is_level(self) -> bool {
+        matches!(self, Self::Sekai | Self::Sonolus)
+    }
+
+    fn for_path(path: &Path) -> Self {
+        let ext = path
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        match ext.as_str() {
+            "mgxc" | "mgcf" | "ugc" => Self::Umiguri,
+            "usc" => Self::Sekai,
+            _ if crate::sekai::is_level(path) => Self::Sonolus,
+            _ => Self::Chunithm,
+        }
+    }
+
+    fn apply_skin(self, settings: &mut Settings) {
+        use lumina_play_settings::SkinMode;
         match self {
-            Self::Chunithm => 0,
-            Self::Sekai => 1,
+            Self::Umiguri => settings.umiguri.skin_mode = SkinMode::Umiguri,
+            Self::Chunithm => settings.umiguri.skin_mode = SkinMode::ChunithmData,
+            Self::Sonolus | Self::Sekai => {
+                let mode = if self == Self::Sonolus {
+                    0
+                } else {
+                    settings.sekai_skin_mode
+                };
+                crate::sekai::skin::configure(
+                    crate::sekai::skin::SekaiSkinMode::from_i32(mode),
+                    &settings.sekai_data_directory,
+                );
+            }
         }
     }
 }
@@ -1220,11 +1255,17 @@ impl Shell {
             guard
         });
         let level = path.filter(|path| crate::sekai::is_level(path));
-        let game = match (level, path) {
-            (Some(_), _) => Game::Sekai,
-            (None, None) if sekai => Game::Sekai,
-            (None, Some(_) | None) => Game::Chunithm,
+        let game = match path {
+            Some(_) if sekai && level.is_some() => Game::Sekai,
+            Some(path) => Game::for_path(path),
+            None if sekai => Game::Sekai,
+            None => Game::ALL
+                .get(settings.editor_game as usize)
+                .copied()
+                .unwrap_or(Game::Chunithm),
         };
+        let mut settings = settings;
+        game.apply_skin(&mut settings);
         let panes = panes::Panes::from_settings(&settings, game);
         let sekai = context.new(|context| crate::sekai::Workspace::new(level, context));
         context.observe(&sekai, |_, _, context| context.notify()).detach();
@@ -1350,19 +1391,20 @@ impl Shell {
             return;
         }
         match self.game {
-            Game::Chunithm => self.stop_playback(),
-            Game::Sekai => self.sekai.update(context, crate::sekai::Workspace::stop),
+            Game::Chunithm | Game::Umiguri => self.stop_playback(),
+            Game::Sekai | Game::Sonolus => self.sekai.update(context, crate::sekai::Workspace::stop),
         }
         self.close_menus();
         self.combo = None;
         self.context_menu = None;
         self.attribute_menu = None;
         self.tab_switch_pending = false;
-        self.panes.switch_game();
+        self.panes.switch_game(self.game, game);
+        game.apply_skin(&mut self.settings);
         self.game = game;
         match game {
-            Game::Chunithm => window.focus(&self.focus, context),
-            Game::Sekai => window.focus(&self.sekai.focus_handle(context), context),
+            Game::Chunithm | Game::Umiguri => window.focus(&self.focus, context),
+            Game::Sekai | Game::Sonolus => window.focus(&self.sekai.focus_handle(context), context),
         }
         context.notify();
     }
@@ -1370,7 +1412,11 @@ impl Shell {
     /// Opens the Project SEKAI level at `path` in the Project SEKAI editor, once the level it
     /// shows is saved or its changes dismissed.
     fn open_level(&mut self, path: PathBuf, window: &mut Window, context: &mut Context<Self>) {
-        self.set_game(Game::Sekai, window, context);
+        self.open_level_as(Game::for_path(&path), path, window, context);
+    }
+
+    fn open_level_as(&mut self, game: Game, path: PathBuf, window: &mut Window, context: &mut Context<Self>) {
+        self.set_game(game, window, context);
         self.sekai.update(context, |sekai, context| {
             sekai.settle(window, context, move |sekai, _, context| sekai.load(&path, context));
         });
@@ -1574,7 +1620,7 @@ impl Shell {
 
     /// The window title, with a star while the chart has unsaved changes (`FUN_1400e89a0`).
     fn title(&self, context: &App) -> String {
-        if self.game == Game::Sekai {
+        if self.game.is_level() {
             let sekai = self.sekai.read(context);
             let star = if sekai.is_dirty() { " *" } else { "" };
             return format!("{}{star} - {APP_TITLE}", sekai.title());
@@ -2026,7 +2072,12 @@ impl Shell {
             if matches!(format, ImportFormat::Sonolus)
                 || (matches!(format, ImportFormat::Sekai) && crate::sekai::is_level(&path))
             {
-                this.update_in(context, |this, window, context| this.open_level(path, window, context))
+                let game = if matches!(format, ImportFormat::Sonolus) {
+                    Game::Sonolus
+                } else {
+                    Game::Sekai
+                };
+                this.update_in(context, |this, window, context| this.open_level_as(game, path, window, context))
                     .ok();
                 return;
             }
@@ -2123,7 +2174,7 @@ impl Shell {
         let same = |this: &Self| this.path.as_deref().is_some_and(|own| same_file(own, path));
         if open && this.read_with(context, |this, _| same(this)).unwrap_or(true) {
             this.update_in(context, |this, window, context| {
-                this.set_game(Game::Chunithm, window, context);
+                this.set_game(Game::for_path(path), window, context);
             })
             .ok();
             return None;
@@ -2134,7 +2185,7 @@ impl Shell {
         this.update_in(context, |this, window, context| {
             let read = this.load(path);
             if read {
-                this.set_game(Game::Chunithm, window, context);
+                this.set_game(Game::for_path(path), window, context);
                 this.load_waveform(context);
             }
             context.notify();
@@ -2202,7 +2253,7 @@ impl Shell {
 
     #[expect(clippy::too_many_lines, reason = "top-level command dispatch table")]
     fn run(&mut self, command: Command, window: &mut Window, context: &mut Context<Self>) {
-        if self.game == Game::Sekai
+        if self.game.is_level()
             && let Some(command) = Self::sekai_command(command)
         {
             self.sekai
@@ -2679,7 +2730,7 @@ impl Shell {
 
     /// Whether `command` can run now; Margrete greys the menu entry and the button otherwise.
     fn is_enabled(&self, command: Command, context: &App) -> bool {
-        if self.game == Game::Sekai {
+        if self.game.is_level() {
             return match Self::sekai_command(command) {
                 Some(command) => self.sekai.read(context).can(command),
                 None => Self::is_window_command(command),
@@ -2733,10 +2784,7 @@ impl Shell {
         if event.keystroke.key == TAB {
             self.tab_held = false;
             if mem::take(&mut self.tab_switch_pending) && self.editor_shortcut_ready(window, context) {
-                let next = match self.game {
-                    Game::Chunithm => Game::Sekai,
-                    Game::Sekai => Game::Chunithm,
-                };
+                let next = Game::ALL[(self.game as usize + 1) % Game::ALL.len()];
                 self.set_game(next, window, context);
             }
         }
@@ -2808,7 +2856,7 @@ impl Shell {
             context.notify();
             return;
         }
-        if self.game == Game::Sekai {
+        if self.game.is_level() {
             self.sekai_key_down(&event.keystroke, typing, window, context);
             return;
         }
@@ -6731,7 +6779,7 @@ impl Render for Shell {
             popup_key,
             window,
         );
-        if self.game == Game::Sekai {
+        if self.game.is_level() {
             self.sekai.update(context, |sekai, context| sekai.prepare(window, context));
         }
         let title = self.title(context);
@@ -7788,6 +7836,25 @@ fn open_new_window(window: &Window, context: &App) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn game_modes_route_files_and_restore_ids() {
+        use super::Game;
+        for (file, mode) in [
+            ("chart.c2s", Game::Chunithm),
+            ("chart.MGXC", Game::Umiguri),
+            ("chart.ugc", Game::Umiguri),
+            ("chart.mgcf", Game::Umiguri),
+            ("chart.usc", Game::Sekai),
+            ("chart.json", Game::Sonolus),
+            ("chart.gz", Game::Sonolus),
+            ("chart.scp", Game::Sonolus),
+            ("LevelData", Game::Sonolus),
+        ] {
+            assert_eq!(Game::for_path(Path::new(file)), mode);
+            assert_eq!(Game::ALL[mode.setting() as usize], mode);
+        }
+    }
+
     use gpui::{Keystroke, Modifiers};
 
     use std::fs;

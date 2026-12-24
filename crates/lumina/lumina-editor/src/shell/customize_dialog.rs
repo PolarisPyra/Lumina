@@ -84,7 +84,9 @@ impl CustomizeDialog {
                 .update(context, |shell, context| {
                     shell.settings.toolbars_shown = toolbars;
                     for (index, pane) in PaneKind::ALL.into_iter().enumerate() {
-                        if pane.game() == shell.game && shell.panes.is_shown(pane) != panes[index] {
+                        if pane.game().is_level() == shell.game.is_level()
+                            && shell.panes.is_shown(pane) != panes[index]
+                        {
                             shell.panes.toggle(pane);
                         }
                     }
@@ -170,7 +172,7 @@ impl Render for CustomizeDialog {
         let mut panes = Vec::new();
         for pane in PaneKind::ALL
             .into_iter()
-            .filter(|pane| pane.game() == self.game)
+            .filter(|pane| pane.game().is_level() == self.game.is_level())
         {
             let checked = self.panes[pane.index()];
             panes.push(self.row(Kind::Pane, pane.index(), pane.title(), checked, context));

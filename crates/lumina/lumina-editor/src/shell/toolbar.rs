@@ -366,7 +366,7 @@ fn glide_span(from: f32, to: f32, t: f32) -> (f32, f32) {
 }
 
 /// Width of each segment of the editor switch, wide enough for "Project Sekai" with room to spare.
-const GAME_SEGMENT_WIDTH: f32 = 120.0;
+const GAME_SEGMENT_WIDTH: f32 = 108.0;
 /// Inner padding of the editor switch, around its thumb.
 const GAME_PAD: f32 = 4.0;
 /// Space between the editor switch's two segments.
@@ -377,10 +377,7 @@ pub(super) const GAME_GLIDE: f32 = 0.18;
 
 /// Left edge of the editor switch's thumb on `game`'s segment.
 fn game_thumb_x(game: Game) -> f32 {
-    match game {
-        Game::Chunithm => GAME_PAD,
-        Game::Sekai => GAME_PAD + GAME_SEGMENT_WIDTH + GAME_GAP,
-    }
+    GAME_PAD + game as usize as f32 * (GAME_SEGMENT_WIDTH + GAME_GAP)
 }
 
 /// Horizontal offset of `tool`'s segment inside the tool tray.
@@ -830,7 +827,7 @@ impl Shell {
     /// same height as the selectors, and the groups sit [`GROUP_GAP`] apart. Everything packs from
     /// the left; hiding a toolbar closes its gap.
     fn render_toolbar_row(&self, context: &mut Context<Self>) -> Div {
-        if self.game == Game::Sekai {
+        if self.game.is_level() {
             return self.render_sekai_toolbar_row(context);
         }
         let mut group = |ids: &[u16]| {
@@ -891,7 +888,7 @@ impl Shell {
         if !self.toolbar_shown(ToolbarId::Notes) {
             return None;
         }
-        if self.game == Game::Sekai {
+        if self.game.is_level() {
             return Some(self.render_sekai_note_row(context));
         }
         let indicator = selection_pill(self.ui_motion.note_indicator_span());
@@ -1073,7 +1070,7 @@ impl Shell {
         )
     }
 
-    /// The switch between the CHUNITHM and Project SEKAI editors: a track with two equal segments
+    /// The switch between game modes: a track with four equal segments
     /// and a thumb that starts sliding on the press; the editor swaps once it lands.
     fn render_game_switch(&self, context: &mut Context<Self>) -> Div {
         // The thumb shares the segments' box (the track's content box), so it is centred on the
@@ -1087,7 +1084,9 @@ impl Shell {
             .rounded_full()
             .bg(ui().accent_container);
         let shown = self.shown_game();
-        let segments = [(Game::Chunithm, "Chunithm"), (Game::Sekai, "Project Sekai")]
+        let segments = Game::ALL
+            .into_iter()
+            .zip(["Chunithm", "Project Sekai", "UMIGURI", "Sonolus"])
             .into_iter()
             .enumerate()
             .map(|(index, (game, label))| {
@@ -1213,8 +1212,8 @@ impl Shell {
     fn render_play_button(&self, context: &mut Context<Self>) -> Stateful<Div> {
         let command = Command::from_id(PLAY_CURSOR_ID);
         let playing = match self.game {
-            Game::Chunithm => self.playing(),
-            Game::Sekai => self.sekai.read(context).is_playing(),
+            Game::Chunithm | Game::Umiguri => self.playing(),
+            Game::Sekai | Game::Sonolus => self.sekai.read(context).is_playing(),
         };
         icon_button(
             PLAY_CURSOR_ID,
@@ -1744,10 +1743,10 @@ impl Shell {
                 .child(text)
         };
         let status_message = match self.game {
-            Game::Chunithm => {
+            Game::Chunithm | Game::Umiguri => {
                 (self.message.as_ref() != i18n::string(super::READY)).then(|| self.message.clone())
             }
-            Game::Sekai => Some(self.sekai.read(context).status()),
+            Game::Sekai | Game::Sonolus => Some(self.sekai.read(context).status()),
         };
         let right_side = if let Some(export) = &self.video_export {
             let fraction = export.progress.fraction().clamp(0.0, 1.0);
@@ -1809,8 +1808,10 @@ impl Shell {
                 )
         } else {
             let items: Vec<Div> = match self.game {
-                Game::Chunithm => self.status_items(item),
-                Game::Sekai => self.sekai.read(context).facts().into_iter().map(item).collect(),
+                Game::Chunithm | Game::Umiguri => self.status_items(item),
+                Game::Sekai | Game::Sonolus => {
+                    self.sekai.read(context).facts().into_iter().map(item).collect()
+                }
             };
             div()
                 .flex_none()

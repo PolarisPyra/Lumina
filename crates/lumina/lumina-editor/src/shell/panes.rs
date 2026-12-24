@@ -514,7 +514,7 @@ pub(super) struct Panes {
     /// Where the chart view and each shown pane of the game being edited are.
     layout: Layout,
     /// The layout of the other game, kept while it is not edited.
-    parked: Layout,
+    parked: [Layout; 4],
     /// Where the last frame painted the workspace, its nodes and its stacks.
     geometry: Rc<RefCell<Geometry>>,
     /// The tab, divider or floating stack being dragged.
@@ -652,7 +652,12 @@ impl Default for Panes {
     fn default() -> Self {
         Self {
             layout: Layout::default(),
-            parked: Layout::sekai(),
+            parked: [
+                Layout::default(),
+                Layout::sekai(),
+                Layout::default(),
+                Layout::sekai(),
+            ],
             geometry: Rc::default(),
             dock_drag: None,
             active_stack: None,
@@ -682,38 +687,37 @@ impl Panes {
     /// The panes with the layouts `settings` keeps, laid out for `game`; a missing or
     /// unreadable layout is the game's default.
     pub(super) fn from_settings(settings: &crate::settings::Settings, game: Game) -> Self {
-        let (chunithm, sekai) =
-            Layout::restore_pair(&settings.dock_layout, &settings.sekai_dock_layout);
-        let (layout, parked) = match game {
-            Game::Chunithm => (chunithm, sekai),
-            Game::Sekai => (sekai, chunithm),
-        };
-        let mut panes = Self {
-            layout,
+        let (chunithm, sekai) = Layout::restore_pair(&settings.dock_layout, &settings.sekai_dock_layout);
+        let (umiguri, sonolus) =
+            Layout::restore_pair(&settings.umiguri_dock_layout, &settings.sonolus_dock_layout);
+        let mut parked = [chunithm, sekai, umiguri, sonolus];
+        for layout in &mut parked {
+            layout.show_waveform_tab();
+        }
+        Self {
+            layout: std::mem::take(&mut parked[game as usize]),
             parked,
             ..Self::default()
-        };
-        panes.layout.show_waveform_tab();
-        panes.parked.show_waveform_tab();
-        panes
+        }
     }
 
-    /// Writes both layouts into `settings`, the shown one as `game`'s, which the window saves
-    /// when it closes.
     pub(super) fn save_into(&self, settings: &mut crate::settings::Settings, game: Game) {
-        let (chunithm, sekai) = match game {
-            Game::Chunithm => (&self.layout, &self.parked),
-            Game::Sekai => (&self.parked, &self.layout),
+        let encode = |mode: Game| {
+            if mode == game {
+                self.layout.encode()
+            } else {
+                self.parked[mode as usize].encode()
+            }
         };
-        settings.dock_layout = chunithm.encode();
-        settings.sekai_dock_layout = sekai.encode();
+        settings.dock_layout = encode(Game::Chunithm);
+        settings.sekai_dock_layout = encode(Game::Sekai);
+        settings.umiguri_dock_layout = encode(Game::Umiguri);
+        settings.sonolus_dock_layout = encode(Game::Sonolus);
     }
 
-    /// Shows the other game's layout and keeps this one until it comes back; a drag in progress
-    /// is dropped.
-    pub(super) fn switch_game(&mut self) {
-        self.parked.follow_playfield(&self.layout);
-        std::mem::swap(&mut self.layout, &mut self.parked);
+    pub(super) fn switch_game(&mut self, old: Game, new: Game) {
+        self.parked[old as usize] =
+            std::mem::replace(&mut self.layout, std::mem::take(&mut self.parked[new as usize]));
         self.dock_drag = None;
         self.active_stack = None;
         self.release_hidden();
@@ -743,8 +747,8 @@ impl Panes {
     /// Restores `game`'s layout of a new profile, its panes docked around the chart view.
     pub(super) fn reset_layout(&mut self, game: Game) {
         self.layout = match game {
-            Game::Chunithm => Layout::default(),
-            Game::Sekai => Layout::sekai(),
+            Game::Chunithm | Game::Umiguri => Layout::default(),
+            Game::Sekai | Game::Sonolus => Layout::sekai(),
         };
         self.dock_drag = None;
         self.active_stack = None;
@@ -1239,12 +1243,14 @@ impl Shell {
         });
         if chart {
             let view = match self.game {
-                Game::Chunithm => self
+                Game::Chunithm | Game::Umiguri => self
                     .render_timeline(window, context)
                     .min_w_0()
                     .min_h_0()
                     .into_any_element(),
-                Game::Sekai => self.sekai.update(context, |sekai, context| sekai.timeline(context)),
+                Game::Sekai | Game::Sonolus => self
+                    .sekai
+                    .update(context, |sekai, context| sekai.timeline(context)),
             };
             let header = Self::render_header(
                 id,

@@ -501,7 +501,7 @@ impl Shell {
     fn pane_rows(&self) -> Vec<Row> {
         let mut rows: Vec<Row> = PaneKind::ALL
             .into_iter()
-            .filter(|pane| pane.game() == self.game)
+            .filter(|pane| pane.game().is_level() == self.game.is_level())
             .map(|pane| {
                 Row::Entry(Entry {
                     label: pane.title().into(),
