@@ -21,37 +21,46 @@ use crate::slider::Slider;
 use crate::toggle::Toggle;
 use crate::update;
 use gpui::{
-    AnyElement, App, Div, Entity, FocusHandle, Focusable, KeyDownEvent, PathPromptOptions,
-    SharedString, Subscription, WeakEntity, Window, div, prelude::*, px,
+    AnyElement, App, Div, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
+    PathPromptOptions, SharedString, Subscription, WeakEntity, Window, div, prelude::*, px, svg,
 };
 use chunithm_avatar::{AvatarCatalog, AvatarCategory};
 use chunithm_game_data::{ChunithmCatalog, GameData, catalog::ImageEntry};
-use lumina_play_settings::{FieldInfo, FieldLines, JudgeDetail, JudgePosition, JudgeSoundEffectCondition, PlaySettings, SkinMode, TIMING_OFFSET_MAX, TIMING_OFFSET_MIN, TIMING_OFFSET_STEP};
+use lumina_play_settings::{
+    ChunithmFps, FieldInfo, FieldLines, JudgeDetail, JudgePosition, JudgeSoundEffectCondition,
+    PlaySettings, TIMING_OFFSET_MAX, TIMING_OFFSET_MIN, TIMING_OFFSET_STEP,
+};
 
 use super::Shell;
 use super::playback::{VOLUME_RANGE, volume_position};
 use super::titlebar::Update;
-use crate::design::{self, Section, TypeScale as _, size, ui};
+use crate::design::{Section, TypeScale as _, radius, size, ui};
 use crate::i18n::{self, Language, dialog_id};
 use crate::settings::Settings;
 
 /// OK button string (542) and Convert options (strings 569..571).
 const OK_LABEL: u16 = 542;
 const CONVERT_OPTIONS: [u16; 3] = [569, 570, 571];
+/// Width of the left Material 3 Expressive navigation rail.
+const NAV_RAIL_WIDTH: f32 = 196.0;
+/// Height of each pill in the navigation rail.
+const NAV_PILL_HEIGHT: f32 = 40.0;
+/// Diameter of the status dot shown on the Chunithm navigation pill.
+const NAV_STATUS_DOT: f32 = 7.0;
+/// Gap between segments of a connected segmented button group.
+const SEGMENT_GAP: f32 = 2.0;
 /// Width of the label column of a volume row.
 const VOLUME_LABEL_WIDTH: f32 = 128.0;
 /// Width of a select, and of a stepped value with its buttons.
 const VALUE_WIDTH: f32 = 160.0;
+/// Minimum width of a tabular value pill badge beside a slider.
+const VALUE_PILL_MIN_WIDTH: f32 = 38.0;
 /// Width of the field of a short number.
 const NUMBER_WIDTH: f32 = 64.0;
 /// Width of the field of a name.
 const NAME_WIDTH: f32 = 240.0;
 /// Most values a cyclic UMIGURI option is walked through before giving up.
 const CYCLE_LIMIT: usize = 64;
-/// Extra width of the CHUNITHM folder's row and of the Project SEKAI package's row, over
-/// [`NAME_WIDTH`], for the buttons beside the field.
-const FOLDER_ROW_EXTRA_WIDTH: f32 = 88.0;
-const PACKAGE_ROW_EXTRA_WIDTH: f32 = 168.0;
 /// Widths of the fields of the player's values: the level and the rating, the Over Power and its
 /// percentage.
 const PLAYER_VALUE_WIDTH: f32 = 96.0;
@@ -84,13 +93,6 @@ mod gauge_set {
     pub const HARD: u32 = 34;
 }
 
-/// Pages of the result screen.
-mod result_page {
-    pub const COUNT: u8 = 3;
-    /// Added, modulo the count, to go one page back.
-    pub const BACK: u8 = 2;
-}
-
 /// Kinds of the tap sound, A to J.
 mod tap_sound_kind {
     pub const COUNT: u8 = 10;
@@ -103,7 +105,6 @@ mod choice_index {
     pub const FIELD_END: usize = 2;
     pub const JUDGE_DISPLAY_START: usize = 2;
     pub const JUDGE_DISPLAY_END: usize = 7;
-    pub const SKIN: usize = 7;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,7 +117,7 @@ enum Tab {
 }
 
 impl Tab {
-    /// The tabs in the order the tab bar shows them.
+    /// The tabs in the order the navigation rail shows them.
     const ORDER: [Self; 5] = [
         Self::General,
         Self::Play,
@@ -125,9 +126,54 @@ impl Tab {
         Self::Updates,
     ];
 
-    /// Position of the tab in the tab bar.
+    /// Position of the tab in the navigation rail.
     fn index(self) -> usize {
         Self::ORDER.iter().position(|&tab| tab == self).unwrap_or(0)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::General => i18n::dialog(dialog_id::PREFERENCE_GENERAL, "General"),
+            Self::Play => i18n::dialog(dialog_id::PREFERENCE_PLAY, "Play"),
+            Self::Chunithm => i18n::ui("Chunithm", "CHUNITHM"),
+            Self::ProjectSekai => i18n::ui("Project Sekai", "プロジェクトセカイ"),
+            Self::Updates => i18n::ui("Updates", "アップデート"),
+        }
+    }
+
+    fn subtitle(self) -> &'static str {
+        match self {
+            Self::General => i18n::ui(
+                "Chart files, defaults, and editor presentation",
+                "チャートファイル、既定値、エディタ表示",
+            ),
+            Self::Play => i18n::ui(
+                "Playback audio mix and timing engine options",
+                "再生音量とタイミングエンジンの設定",
+            ),
+            Self::Chunithm => i18n::ui(
+                "Game data assets, scene, profile, gameplay, and keymap",
+                "ゲームデータ、ステージ、プロフィール、プレイ設定とキーマップ",
+            ),
+            Self::ProjectSekai => i18n::ui(
+                "Playfield skin and extracted game package assets",
+                "プレイフィールドスキンと抽出アセット",
+            ),
+            Self::Updates => i18n::ui(
+                "Version status, release channel, and changelogs",
+                "バージョン状況、更新チャンネル、リリースノート",
+            ),
+        }
+    }
+
+    const fn icon(self) -> IconName {
+        match self {
+            Self::General => IconName::Settings,
+            Self::Play => IconName::Volume2,
+            Self::Chunithm => IconName::Sparkles,
+            Self::ProjectSekai => IconName::Music,
+            Self::Updates => IconName::DownloadSimple,
+        }
     }
 }
 
@@ -195,8 +241,8 @@ struct Choice {
     set: fn(&mut PlaySettings, &str),
 }
 
-/// The UMIGURI list options: `0..2` field settings, `2..7` judge display, `7` skin selector.
-fn umiguri_choices() -> [Choice; 8] {
+/// The UMIGURI / CHUNITHM list options: `0..2` field settings, `2..7` judge display.
+fn umiguri_choices() -> [Choice; 7] {
     [
         Choice {
             id: "umi-pref-lines",
@@ -256,18 +302,6 @@ fn umiguri_choices() -> [Choice; 8] {
             labels: || cycle_labels(JudgeSoundEffectCondition::next, JudgeSoundEffectCondition::label),
             get: |s| s.judge_sound_effect_condition.label(),
             set: |s, l| s.judge_sound_effect_condition = cycle_value(JudgeSoundEffectCondition::next, JudgeSoundEffectCondition::label, l),
-        },
-        Choice {
-            id: "umi-skin-mode",
-            label: "Playfield Skin:",
-            labels: || SkinMode::ALL.map(SkinMode::label).to_vec(),
-            get: |s| s.skin_mode.label(),
-            set: |s, l| {
-                s.skin_mode = SkinMode::ALL
-                    .into_iter()
-                    .find(|v| v.label() == l)
-                    .unwrap_or_default();
-            },
         },
     ]
 }
@@ -588,6 +622,143 @@ fn labeled_row(
                 .children(description.map(|text| div().type_metadata().child(text))),
         )
         .child(div().flex_shrink_0().child(control))
+}
+
+/// Compact tabular pill badge showing a slider's current numeric value.
+fn value_pill(text: impl Into<SharedString>) -> Div {
+    div()
+        .min_w(px(VALUE_PILL_MIN_WIDTH))
+        .h(px(size::CONTROL))
+        .px_2()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(ui().interactive)
+        .border_1()
+        .border_color(ui().border)
+        .type_metadata()
+        .text_color(ui().text)
+        .font_weight(FontWeight::MEDIUM)
+        .tabular()
+        .child(text.into())
+}
+
+/// Tonal status pill (green check when ready, amber alert when missing or unconfigured).
+fn status_pill(ready: bool, label: impl Into<SharedString>) -> Div {
+    let tone = if ready { ui().success } else { ui().warning };
+    let icon = if ready {
+        IconName::Check
+    } else {
+        IconName::TriangleAlert
+    };
+    crate::chrome::row()
+        .gap_1p5()
+        .px_2p5()
+        .py_1()
+        .rounded_full()
+        .bg(tone.opacity(0.14))
+        .border_1()
+        .border_color(tone.opacity(0.32))
+        .child(
+            svg()
+                .path(icon.path())
+                .size(px(size::ICON_SM))
+                .flex_none()
+                .text_color(tone),
+        )
+        .child(
+            div()
+                .type_metadata()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(tone)
+                .child(label.into()),
+        )
+}
+
+/// Compact tonal metric chip for asset counts.
+fn metric_chip(count: usize, label: &'static str) -> Div {
+    crate::chrome::row()
+        .gap_1()
+        .px_2p5()
+        .py_0p5()
+        .rounded_full()
+        .bg(ui().interactive)
+        .border_1()
+        .border_color(ui().border)
+        .child(
+            div()
+                .type_caption()
+                .text_color(ui().text)
+                .font_weight(FontWeight::SEMIBOLD)
+                .tabular()
+                .child(count.to_string()),
+        )
+        .child(div().type_caption().child(label))
+}
+
+/// Material 3 Expressive connected segmented button group: outer corners fully rounded,
+/// inner corners extra-small, selected segment highlighted with the accent fill.
+fn segmented_group<T: Copy + PartialEq + 'static>(
+    id: &'static str,
+    options: &[(&'static str, T)],
+    current: T,
+    on_select: fn(&mut PlaySettings, T),
+    context: &mut Context<PreferenceDialog>,
+) -> Div {
+    let count = options.len();
+    crate::chrome::row()
+        .gap(px(SEGMENT_GAP))
+        .children(options.iter().enumerate().map(|(index, &(label, value))| {
+            let selected = value == current;
+            let first = index == 0;
+            let last = index + 1 == count;
+            let outer = px(size::FIELD / 2.0);
+            let inner = px(radius::XS);
+            crate::chrome::row()
+                .id((id, index))
+                .focusable()
+                .cursor_pointer()
+                .h(px(size::FIELD))
+                .px_3()
+                .gap_1p5()
+                .justify_center()
+                .rounded_tl(if first { outer } else { inner })
+                .rounded_bl(if first { outer } else { inner })
+                .rounded_tr(if last { outer } else { inner })
+                .rounded_br(if last { outer } else { inner })
+                .type_metadata()
+                .font_weight(if selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .when(selected, |seg| {
+                    seg.bg(ui().accent)
+                        .text_color(ui().on_accent)
+                        .hover(|s| s.bg(ui().accent_hover))
+                })
+                .when(!selected, |seg| {
+                    seg.bg(ui().interactive)
+                        .text_color(ui().text_secondary)
+                        .hover(|s| s.bg(ui().hover).text_color(ui().text))
+                })
+                .when(selected, |seg| {
+                    seg.child(
+                        svg()
+                            .path(IconName::Check.path())
+                            .size(px(size::ICON_SM))
+                            .flex_none()
+                            .text_color(ui().on_accent),
+                    )
+                })
+                .child(label)
+                .on_click(context.listener(move |this, _, _, context| {
+                    on_select(&mut this.draft.umiguri, value);
+                    context.notify();
+                }))
+        }))
 }
 
 /// The name Preferences shows for `channel`.
@@ -1283,6 +1454,32 @@ impl PreferenceDialog {
         }
     }
 
+    fn browse_chunithm_folder(window: &Window, context: &mut Context<Self>) {
+        let options = PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select CHUNITHM folder (containing App/data)".into()),
+        };
+        let chosen = context.prompt_for_paths(options);
+        context.spawn_in(window, async move |this, context| {
+            let Ok(Ok(Some(paths))) = chosen.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let text = path.to_string_lossy().into_owned();
+            this.update_in(context, |this, window, context| {
+                this.chunithm_directory_input
+                    .update(context, |input, context| input.set_value(text, window, context));
+                this.rescan_chunithm_folder(context);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn browse_sekai_package(window: &Window, context: &mut Context<Self>) {
         let options = PathPromptOptions {
             files: true,
@@ -1363,24 +1560,106 @@ impl PreferenceDialog {
         .detach();
     }
 
-    fn render_tabs(&self, context: &mut Context<Self>) -> gpui::Stateful<Div> {
-        crate::chrome::tabs(
-            "pref-tabs",
-            &[
-                i18n::dialog(dialog_id::PREFERENCE_GENERAL, "General"),
-                i18n::dialog(dialog_id::PREFERENCE_PLAY, "Play"),
-                i18n::ui("Chunithm", "CHUNITHM"),
-                i18n::ui("Project Sekai", "プロジェクトセカイ"),
-                i18n::ui("Updates", "アップデート"),
-            ],
-            self.tab.index(),
-            context.listener(|this, index: &usize, _, context| {
-                if let Some(&tab) = Tab::ORDER.get(*index) {
-                    this.tab = tab;
-                    context.notify();
-                }
-            }),
-        )
+    /// Left Material 3 Expressive pill navigation rail (no underlines, no divider lines).
+    fn render_nav_rail(&self, context: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let chunithm_ready = self.catalog.is_some();
+        crate::chrome::column()
+            .id("pref-tabs")
+            .role(gpui::Role::TabList)
+            .w(px(NAV_RAIL_WIDTH))
+            .flex_shrink_0()
+            .gap_1()
+            .children(Tab::ORDER.into_iter().map(|tab| {
+                let selected = tab == self.tab;
+                let ink = if selected {
+                    ui().on_accent_container
+                } else {
+                    ui().text_secondary
+                };
+                crate::chrome::row()
+                    .id(("pref-nav", tab.index()))
+                    .role(gpui::Role::Tab)
+                    .aria_selected(selected)
+                    .aria_label(tab.label())
+                    .focusable()
+                    .cursor_pointer()
+                    .w_full()
+                    .h(px(NAV_PILL_HEIGHT))
+                    .px_4()
+                    .gap_3()
+                    .rounded_full()
+                    .type_body()
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .when(selected, |pill| {
+                        pill.bg(ui().accent_container)
+                            .text_color(ui().on_accent_container)
+                    })
+                    .when(!selected, |pill| {
+                        pill.text_color(ui().text_secondary)
+                            .hover(|s| s.bg(ui().hover).text_color(ui().text))
+                            .focus(|s| s.bg(ui().hover))
+                    })
+                    .child(
+                        svg()
+                            .path(tab.icon().path())
+                            .size(px(size::ICON))
+                            .flex_none()
+                            .text_color(ink),
+                    )
+                    .child(div().flex_1().truncate().child(tab.label()))
+                    .when(tab == Tab::Chunithm, |pill| {
+                        pill.child(
+                            div()
+                                .size(px(NAV_STATUS_DOT))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(if chunithm_ready {
+                                    ui().success
+                                } else {
+                                    ui().warning
+                                }),
+                        )
+                    })
+                    .on_click(context.listener(move |this, _, _, context| {
+                        this.tab = tab;
+                        context.notify();
+                    }))
+            }))
+    }
+
+    /// Emphasized Material 3 Expressive category header at the top of each settings page.
+    fn render_page_header(&self) -> Div {
+        crate::chrome::row()
+            .gap_3()
+            .pb_1()
+            .child(
+                div()
+                    .size_10()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(ui().accent_container)
+                    .child(
+                        svg()
+                            .path(self.tab.icon().path())
+                            .size(px(size::ICON))
+                            .text_color(ui().on_accent_container),
+                    ),
+            )
+            .child(
+                crate::chrome::column()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(div().type_title().child(self.tab.label()))
+                    .child(div().type_metadata().child(self.tab.subtitle())),
+            )
     }
 
     /// A switch that flips the setting `toggle` flips.
@@ -1459,15 +1738,7 @@ impl PreferenceDialog {
                 }),
             )))
             .child(step("inc", IconName::Plus, 1, context))
-            .child(
-                div()
-                    .w_6()
-                    .flex_shrink_0()
-                    .text_right()
-                    .type_body()
-                    .tabular()
-                    .child(self.volume(kind).to_string()),
-            )
+            .child(value_pill(self.volume(kind).to_string()))
     }
 
     fn render_play_tab(&self, context: &mut Context<Self>) -> Div {
@@ -1566,7 +1837,7 @@ impl PreferenceDialog {
             )
     }
 
-    /// A UMIGURI value stepped by `-` and `+` buttons.
+    /// A UMIGURI / CHUNITHM value stepped by `-` and `+` buttons inside a tonal pill capsule.
     fn step_row(
         id: &'static str,
         label: &'static str,
@@ -1586,11 +1857,61 @@ impl PreferenceDialog {
         };
         let control = crate::chrome::row()
             .w(px(VALUE_WIDTH))
+            .h(px(size::FIELD))
+            .px_1()
+            .rounded_full()
+            .bg(ui().interactive)
+            .border_1()
+            .border_color(ui().border)
             .justify_between()
             .child(button(0, IconName::Minus, decrease, context))
-            .child(div().type_body().tabular().child(value))
+            .child(div().type_body().font_weight(FontWeight::MEDIUM).tabular().child(value))
             .child(button(1, IconName::Plus, increment, context));
         setting_row(label, None, control)
+    }
+
+    /// A CHUNITHM integer setting rendered with a Material 3 Expressive slider and value pill.
+    fn slider_row(
+        id: &'static str,
+        label: &'static str,
+        range: (u8, u8),
+        value: u8,
+        set: fn(&mut PlaySettings, u8),
+        context: &mut Context<Self>,
+    ) -> Div {
+        let min = i32::from(range.0);
+        let max = i32::from(range.1);
+        let current = i32::from(value);
+        let title = field_label(label);
+        crate::chrome::row()
+            .w_full()
+            .min_h(px(size::FIELD))
+            .gap_3()
+            .child(
+                div()
+                    .w(px(VOLUME_LABEL_WIDTH))
+                    .flex_shrink_0()
+                    .type_body()
+                    .child(title.clone()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .px_1()
+                    .child(Slider::new(
+                        id,
+                        title,
+                        (min, max),
+                        current,
+                        context.listener(move |this, next: &i32, _, context| {
+                            let clamped = (*next).clamp(min, max) as u8;
+                            set(&mut this.draft.umiguri, clamped);
+                            context.notify();
+                        }),
+                    )),
+            )
+            .child(value_pill(value.to_string()))
     }
 
     /// The UMIGURI list option at `index` of [`umiguri_choices`] as a select row.
@@ -1622,203 +1943,226 @@ impl PreferenceDialog {
     fn render_chunithm_tab(&self, context: &mut Context<Self>) -> Div {
         let u = &self.draft.umiguri;
         let format_timing = |v: i16| format!("{:+.1}f", f32::from(v) / TIMING_HUNDREDTHS);
-        let volume = |id: &'static str,
-                      label: &'static str,
-                      value: u8,
-                      decrease: fn(&mut PlaySettings),
-                      increment: fn(&mut PlaySettings),
-                      context: &mut Context<Self>| {
-            Self::step_row(id, label, format!("{value}"), decrease, increment, context)
-        };
 
-        let catalog_status: SharedString = match self.catalog.as_deref() {
-            Some(catalog) => format!(
-                "Loaded: {} stages, {} frames, {} nameplates, {} trophies, {} characters, {} skills",
-                catalog.stages.len(),
-                catalog.frames.len(),
-                catalog.nameplates.len(),
-                catalog.trophies.len(),
-                catalog.characters.len(),
-                catalog.skills.len(),
-            )
-            .into(),
-            None => "Point to a local CHUNITHM folder (containing App/data).".into(),
+        let configured_directory = self.chunithm_directory_input.read(context).value();
+        let status_badge = match self.catalog.as_deref() {
+            Some(_) => status_pill(true, "Game data loaded"),
+            None if configured_directory.trim().is_empty() => status_pill(false, "Folder not set"),
+            None => status_pill(false, "App/data not found"),
         };
+        let catalog_chips = self.catalog.as_deref().map(|catalog| {
+            crate::chrome::row()
+                .flex_wrap()
+                .gap_1p5()
+                .child(metric_chip(catalog.stages.len(), "stages"))
+                .child(metric_chip(catalog.frames.len(), "frames"))
+                .child(metric_chip(catalog.nameplates.len(), "plates"))
+                .child(metric_chip(catalog.trophies.len(), "trophies"))
+                .child(metric_chip(catalog.characters.len(), "characters"))
+                .child(metric_chip(catalog.skills.len(), "skills"))
+        });
+
+        let browse_button = Button::new("umi-chu-browse")
+            .action()
+            .icon(IconName::FolderOpen)
+            .label("Browse")
+            .on_click(context.listener(|_, _, window, context| {
+                Self::browse_chunithm_folder(window, context);
+            }));
 
         let rescan_button = Button::new("umi-chu-rescan")
             .action()
+            .icon(IconName::RotateCw)
             .label("Rescan")
             .on_click(context.listener(|this, _, _, context| {
                 this.rescan_chunithm_folder(context);
             }));
 
-        let skin_section = section("Skin & Game Assets")
-            .children(self.choice_row(choice_index::SKIN, NAME_WIDTH, context))
-            .child(labeled_row(
-                "CHUNITHM Folder".into(),
-                Some(catalog_status),
+        let assets_section = section("Game Data & Assets").child(
+            crate::chrome::column()
+                .w_full()
+                .gap_3()
+                .child(
+                    crate::chrome::row()
+                        .w_full()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            crate::chrome::column()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(div().type_body().child("CHUNITHM Data Folder"))
+                                .child(div().type_metadata().child(
+                                    "Used in Chunithm mode for stages, HUD, art, and audio. UMIGURI mode stays on the built-in skin.",
+                                )),
+                        )
+                        .child(status_badge),
+                )
+                .child(
+                    crate::chrome::row()
+                        .w_full()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&self.chunithm_directory_input)),
+                        )
+                        .child(browse_button)
+                        .child(rescan_button),
+                )
+                .children(catalog_chips),
+        );
+
+        let chunithm_scene = section("CHUNITHM Scene & Profile")
+            .child(setting_row(
+                "Filter Catalog:",
+                Some("Filter stages, nameplates, trophies, and characters by name or ID."),
+                div().w(px(NAME_WIDTH)).child(Input::new(&self.catalog_filter_input)),
+            ))
+            .child(Self::catalog_row("umi-scene-stage", "Stage:", &self.stage_select, context))
+            .child(Self::catalog_row("umi-scene-frame", "HUD Art Version:", &self.frame_select, context))
+            .child(Self::catalog_row("umi-scene-plate", "Nameplate:", &self.nameplate_select, context))
+            .child(Self::catalog_row("umi-scene-wall", "Field Wall Art:", &self.field_wall_select, context))
+            .child(Self::catalog_row("umi-scene-trophy1", "Trophy (Primary):", &self.trophy1_select, context))
+            .child(Self::catalog_row("umi-scene-trophy2", "Trophy (Secondary):", &self.trophy2_select, context))
+            .child(Self::catalog_row("umi-scene-chara", "Character:", &self.character_select, context))
+            .child(Self::catalog_row("umi-scene-skill", "Skill:", &self.skill_select, context))
+            .child(Self::catalog_row("umi-av-wear", "Avatar Wear:", &self.avatar_selects[0], context))
+            .child(Self::catalog_row("umi-av-head", "Avatar Head:", &self.avatar_selects[1], context))
+            .child(Self::catalog_row("umi-av-face", "Avatar Face:", &self.avatar_selects[2], context))
+            .child(Self::catalog_row("umi-av-skin", "Avatar Skin:", &self.avatar_selects[3], context))
+            .child(Self::catalog_row("umi-av-item", "Avatar Item:", &self.avatar_selects[4], context))
+            .child(Self::catalog_row("umi-av-front", "Avatar Front:", &self.avatar_selects[5], context))
+            .child(Self::catalog_row("umi-av-back", "Avatar Back:", &self.avatar_selects[6], context))
+            .child(setting_row(
+                "Gauge Rule Set:",
+                Some("Easy (2-block), Normal (3-block), or Hard (4-block / 12 max)."),
+                segmented_group(
+                    "umi-scene-gauge",
+                    &[
+                        ("Easy", gauge_set::EASY),
+                        ("Normal", gauge_set::NORMAL),
+                        ("Hard", gauge_set::HARD),
+                    ],
+                    match u.gauge_set_id {
+                        gauge_set::EASY => gauge_set::EASY,
+                        gauge_set::HARD => gauge_set::HARD,
+                        _ => gauge_set::NORMAL,
+                    },
+                    |s, value| s.gauge_set_id = value,
+                    context,
+                ),
+            ))
+            .child(setting_row(
+                "Result Screen Page:",
+                Some("Initial tab shown on the post-song result overlay."),
+                segmented_group(
+                    "umi-scene-res-page",
+                    &[("Score", 0u8), ("Details", 1u8), ("Map", 2u8)],
+                    u.result_page.min(2),
+                    |s, value| s.result_page = value,
+                    context,
+                ),
+            ))
+            .child(Self::switch_row(
+                "umi-scene-extap-off",
+                u.extap_effect_off,
+                "ExTAP Effect OFF",
+                Some("Use no-effect ExTAP models (ntt_extap_noeff) and disable ExTAP background bursts."),
+                |this| this.draft.umiguri.extap_effect_off = !this.draft.umiguri.extap_effect_off,
+                context,
+            ))
+            .child(Self::switch_row(
+                "umi-scene-small-cnt",
+                u.small_field_counter,
+                "Compact Playfield Counters",
+                Some("Use small on-field combo/score/border counters (chu_count_*_s.afb)."),
+                |this| this.draft.umiguri.small_field_counter = !this.draft.umiguri.small_field_counter,
+                context,
+            ))
+            .child(Self::switch_row(
+                "umi-scene-bga",
+                u.bga_movie_enabled,
+                "Intro Movie as Stage Backdrop (Non-Arcade)",
+                Some("Override the 3D stage during gameplay with a song's pre-song intro movie (A000/movie/*.enc). Off by default to match the arcade."),
+                |this| this.draft.umiguri.bga_movie_enabled = !this.draft.umiguri.bga_movie_enabled,
+                context,
+            ))
+            .child(Self::switch_row(
+                "umi-scene-skip-entry",
+                u.skip_entry_animation,
+                "Skip Entry Animation",
+                Some("Skip the pre-chart skill cut-in and ARE YOU READY? intro and start immediately."),
+                |this| this.draft.umiguri.skip_entry_animation = !this.draft.umiguri.skip_entry_animation,
+                context,
+            ))
+            .child(Self::switch_row(
+                "umi-scene-vfx",
+                u.acroarts_effect_enabled,
+                "CHUNITHM Hit & Hold Animations",
+                Some("Render authentic per-note CHUNITHM hit explosions, flick sweeps, and hold auras."),
+                |this| this.draft.umiguri.acroarts_effect_enabled = !this.draft.umiguri.acroarts_effect_enabled,
+                context,
+            ))
+            .child(Self::switch_row(
+                "umi-scene-avatar",
+                u.show_avatar,
+                "Penguin Avatar",
+                Some("Show the CHUNITHM Penguin Avatar layer in the gameplay HUD."),
+                |this| this.draft.umiguri.show_avatar = !this.draft.umiguri.show_avatar,
+                context,
+            ))
+            .child(Self::switch_row(
+                "umi-scene-result",
+                u.show_result_overlay,
+                "Post-Song Result Overlay",
+                Some("Show rank (SSS+..D), AJ/FC badge, and judgment breakdown when playback finishes."),
+                |this| this.draft.umiguri.show_result_overlay = !this.draft.umiguri.show_result_overlay,
+                context,
+            ))
+            .child(setting_row("Team Name:", None, div().w(px(NAME_WIDTH)).child(Input::new(&self.team_input))))
+            .child(setting_row(
+                "Player Name:",
+                None,
+                div().w(px(NAME_WIDTH)).child(Input::new(&self.player_name_input)),
+            ))
+            .child(setting_row(
+                "Player Level:",
+                None,
+                div().w(px(PLAYER_VALUE_WIDTH)).child(Input::new(&self.player_level_input)),
+            ))
+            .child(setting_row(
+                "Player Rating:",
+                None,
+                div().w(px(PLAYER_VALUE_WIDTH)).child(Input::new(&self.player_rating_input)),
+            ))
+            .child(setting_row(
+                "Over Power:",
+                Some("Value and completion percentage shown on the result screen."),
                 crate::chrome::row()
-                    .w(px(NAME_WIDTH + FOLDER_ROW_EXTRA_WIDTH))
                     .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.chunithm_directory_input)),
-                    )
-                    .child(rescan_button),
+                    .child(div().w(px(OVERPOWER_WIDTH)).child(Input::new(&self.player_overpower_input)))
+                    .child(div().type_metadata().child("("))
+                    .child(div().w(px(OVERPOWER_PERCENT_WIDTH)).child(Input::new(&self.player_overpower_percent_input)))
+                    .child(div().type_metadata().child("% )")),
             ));
 
-        let chunithm_scene = (u.skin_mode == SkinMode::ChunithmData).then(|| {
-            section("CHUNITHM Scene & Profile")
-                .child(setting_row(
-                    "Filter Catalog:",
-                    Some("Filter stages, nameplates, trophies, and characters by name or ID."),
-                    div().w(px(NAME_WIDTH)).child(Input::new(&self.catalog_filter_input)),
-                ))
-                .child(Self::catalog_row("umi-scene-stage", "Stage:", &self.stage_select, context))
-                .child(Self::catalog_row("umi-scene-frame", "HUD Art Version:", &self.frame_select, context))
-                .child(Self::catalog_row("umi-scene-plate", "Nameplate:", &self.nameplate_select, context))
-                .child(Self::catalog_row("umi-scene-wall", "Field Wall Art:", &self.field_wall_select, context))
-                .child(Self::catalog_row("umi-scene-trophy1", "Trophy (Primary):", &self.trophy1_select, context))
-                .child(Self::catalog_row("umi-scene-trophy2", "Trophy (Secondary):", &self.trophy2_select, context))
-                .child(Self::catalog_row("umi-scene-chara", "Character:", &self.character_select, context))
-                .child(Self::catalog_row("umi-scene-skill", "Skill:", &self.skill_select, context))
-                .child(Self::catalog_row("umi-av-wear", "Avatar Wear:", &self.avatar_selects[0], context))
-                .child(Self::catalog_row("umi-av-head", "Avatar Head:", &self.avatar_selects[1], context))
-                .child(Self::catalog_row("umi-av-face", "Avatar Face:", &self.avatar_selects[2], context))
-                .child(Self::catalog_row("umi-av-skin", "Avatar Skin:", &self.avatar_selects[3], context))
-                .child(Self::catalog_row("umi-av-item", "Avatar Item:", &self.avatar_selects[4], context))
-                .child(Self::catalog_row("umi-av-front", "Avatar Front:", &self.avatar_selects[5], context))
-                .child(Self::catalog_row("umi-av-back", "Avatar Back:", &self.avatar_selects[6], context))
-                .child(Self::step_row(
-                    "umi-scene-gauge",
-                    "Gauge Rule Set:",
-                    match u.gauge_set_id {
-                        gauge_set::EASY => "Easy (2-Block Clear)".to_owned(),
-                        gauge_set::HARD => "Hard (4-Block / 12 Max)".to_owned(),
-                        _ => "Normal (3-Block / 10 Max)".to_owned(),
-                    },
-                    |s| {
-                        s.gauge_set_id = match s.gauge_set_id {
-                            gauge_set::HARD => gauge_set::NORMAL,
-                            gauge_set::NORMAL => gauge_set::EASY,
-                            _ => gauge_set::HARD,
-                        };
-                    },
-                    |s| {
-                        s.gauge_set_id = match s.gauge_set_id {
-                            gauge_set::EASY => gauge_set::NORMAL,
-                            gauge_set::NORMAL => gauge_set::HARD,
-                            _ => gauge_set::EASY,
-                        };
-                    },
-                    context,
-                ))
-                .child(Self::step_row(
-                    "umi-scene-res-page",
-                    "Result Screen Page:",
-                    match u.result_page {
-                        1 => "Page 2: Note Detail & Skill".to_owned(),
-                        2 => "Page 3: Map & Bonus (Result_02)".to_owned(),
-                        _ => "Page 1: Score & Rank".to_owned(),
-                    },
-                    |s| s.result_page = (s.result_page + result_page::BACK) % result_page::COUNT,
-                    |s| s.result_page = (s.result_page + 1) % result_page::COUNT,
-                    context,
-                ))
-                .child(Self::switch_row(
-                    "umi-scene-extap-off",
-                    u.extap_effect_off,
-                    "ExTAP Effect OFF",
-                    Some("Use no-effect ExTAP models (ntt_extap_noeff) and disable ExTAP background bursts."),
-                    |this| this.draft.umiguri.extap_effect_off = !this.draft.umiguri.extap_effect_off,
-                    context,
-                ))
-                .child(Self::switch_row(
-                    "umi-scene-small-cnt",
-                    u.small_field_counter,
-                    "Compact Playfield Counters",
-                    Some("Use small on-field combo/score/border counters (chu_count_*_s.afb)."),
-                    |this| this.draft.umiguri.small_field_counter = !this.draft.umiguri.small_field_counter,
-                    context,
-                ))
-                .child(Self::switch_row(
-                    "umi-scene-bga",
-                    u.bga_movie_enabled,
-                    "Intro Movie as Stage Backdrop (Non-Arcade)",
-                    Some("Override the 3D stage during gameplay with a song's pre-song intro movie (A000/movie/*.enc). Off by default to match the arcade."),
-                    |this| this.draft.umiguri.bga_movie_enabled = !this.draft.umiguri.bga_movie_enabled,
-                    context,
-                ))
-                .child(Self::switch_row(
-                    "umi-scene-skip-entry",
-                    u.skip_entry_animation,
-                    "Skip Entry Animation",
-                    Some("Skip the pre-chart skill cut-in and ARE YOU READY? intro and start immediately."),
-                    |this| this.draft.umiguri.skip_entry_animation = !this.draft.umiguri.skip_entry_animation,
-                    context,
-                ))
-                .child(Self::switch_row(
-                    "umi-scene-vfx",
-                    u.acroarts_effect_enabled,
-                    "CHUNITHM Hit & Hold Animations",
-                    Some("Render authentic per-note CHUNITHM hit explosions, flick sweeps, and hold auras."),
-                    |this| this.draft.umiguri.acroarts_effect_enabled = !this.draft.umiguri.acroarts_effect_enabled,
-                    context,
-                ))
-                .child(Self::switch_row(
-                    "umi-scene-avatar",
-                    u.show_avatar,
-                    "Penguin Avatar",
-                    Some("Show the CHUNITHM Penguin Avatar layer in the gameplay HUD."),
-                    |this| this.draft.umiguri.show_avatar = !this.draft.umiguri.show_avatar,
-                    context,
-                ))
-                .child(Self::switch_row(
-                    "umi-scene-result",
-                    u.show_result_overlay,
-                    "Post-Song Result Overlay",
-                    Some("Show rank (SSS+..D), AJ/FC badge, and judgment breakdown when playback finishes."),
-                    |this| this.draft.umiguri.show_result_overlay = !this.draft.umiguri.show_result_overlay,
-                    context,
-                ))
-                .child(setting_row("Team Name:", None, div().w(px(NAME_WIDTH)).child(Input::new(&self.team_input))))
-                .child(setting_row(
-                    "Player Name:",
-                    None,
-                    div().w(px(NAME_WIDTH)).child(Input::new(&self.player_name_input)),
-                ))
-                .child(setting_row(
-                    "Player Level:",
-                    None,
-                    div().w(px(PLAYER_VALUE_WIDTH)).child(Input::new(&self.player_level_input)),
-                ))
-                .child(setting_row(
-                    "Player Rating:",
-                    None,
-                    div().w(px(PLAYER_VALUE_WIDTH)).child(Input::new(&self.player_rating_input)),
-                ))
-                .child(setting_row(
-                    "Over Power:",
-                    Some("Value and completion percentage shown on the result screen."),
-                    crate::chrome::row()
-                        .gap_2()
-                        .child(div().w(px(OVERPOWER_WIDTH)).child(Input::new(&self.player_overpower_input)))
-                        .child(div().type_metadata().child("("))
-                        .child(div().w(px(OVERPOWER_PERCENT_WIDTH)).child(Input::new(&self.player_overpower_percent_input)))
-                        .child(div().type_metadata().child("% )")),
-                ))
-        });
-
         let gameplay = section("Gameplay & Timing")
-            .child(Self::step_row(
-                "umi-pref-fps",
+            .child(setting_row(
                 "Frame Rate:",
-                u.chunithm_fps.label().to_owned(),
-                |s| s.chunithm_fps = s.chunithm_fps.toggle(),
-                |s| s.chunithm_fps = s.chunithm_fps.toggle(),
-                context,
+                None,
+                segmented_group(
+                    "umi-pref-fps",
+                    &[
+                        ("60 FPS", ChunithmFps::Fps60),
+                        ("120 FPS", ChunithmFps::Fps120),
+                    ],
+                    u.chunithm_fps,
+                    |s, value| s.chunithm_fps = value,
+                    context,
+                ),
             ))
             .child(Self::step_row(
                 "umi-pref-spd",
@@ -1870,20 +2214,20 @@ impl PreferenceDialog {
             ));
 
         let field = section("Field & Display")
-            .child(volume(
+            .child(Self::slider_row(
                 "umi-pref-wall",
                 "Field Wall:",
+                (0, HIGHEST_FIELD_WALL),
                 u.field_wall,
-                |s| s.field_wall = s.field_wall.saturating_sub(1),
-                |s| s.field_wall = (s.field_wall + 1).min(HIGHEST_FIELD_WALL),
+                |s, v| s.field_wall = v,
                 context,
             ))
-            .child(volume(
+            .child(Self::slider_row(
                 "umi-pref-bright",
                 "Field Brightness:",
+                (0, HIGHEST_FIELD_BRIGHTNESS),
                 u.field_color,
-                |s| s.field_color = s.field_color.saturating_sub(1),
-                |s| s.field_color = (s.field_color + 1).min(HIGHEST_FIELD_BRIGHTNESS),
+                |s, v| s.field_color = v,
                 context,
             ))
             .children((0..choice_index::FIELD_END).filter_map(|index| self.choice_row(index, VALUE_WIDTH, context)));
@@ -1900,60 +2244,60 @@ impl PreferenceDialog {
                 |this| this.draft.umiguri.pc_sound_effect_balance = !this.draft.umiguri.pc_sound_effect_balance,
                 context,
             ))
-            .child(volume(
+            .child(Self::slider_row(
                 "umi-vol-guide",
                 "Guide SE:",
+                (0, HIGHEST_VOLUME),
                 u.volume_guide,
-                |s| s.volume_guide = s.volume_guide.saturating_sub(1),
-                |s| s.volume_guide = (s.volume_guide + 1).min(HIGHEST_VOLUME),
+                |s, v| s.volume_guide = v,
                 context,
             ))
-            .child(volume(
+            .child(Self::slider_row(
                 "umi-vol-tap",
                 "Tap SE:",
+                (0, HIGHEST_VOLUME),
                 u.volume_tap,
-                |s| s.volume_tap = s.volume_tap.saturating_sub(1),
-                |s| s.volume_tap = (s.volume_tap + 1).min(HIGHEST_VOLUME),
+                |s, v| s.volume_tap = v,
                 context,
             ))
-            .child(volume(
+            .child(Self::slider_row(
                 "umi-vol-extap",
                 "ExTap SE:",
+                (0, HIGHEST_VOLUME),
                 u.volume_extap,
-                |s| s.volume_extap = s.volume_extap.saturating_sub(1),
-                |s| s.volume_extap = (s.volume_extap + 1).min(HIGHEST_VOLUME),
+                |s, v| s.volume_extap = v,
                 context,
             ))
-            .child(volume(
+            .child(Self::slider_row(
                 "umi-vol-slide",
                 "Slide SE:",
+                (0, HIGHEST_VOLUME),
                 u.volume_slide,
-                |s| s.volume_slide = s.volume_slide.saturating_sub(1),
-                |s| s.volume_slide = (s.volume_slide + 1).min(HIGHEST_VOLUME),
+                |s, v| s.volume_slide = v,
                 context,
             ))
-            .child(volume(
+            .child(Self::slider_row(
                 "umi-vol-air",
                 "Air SE:",
+                (0, HIGHEST_VOLUME),
                 u.volume_air,
-                |s| s.volume_air = s.volume_air.saturating_sub(1),
-                |s| s.volume_air = (s.volume_air + 1).min(HIGHEST_VOLUME),
+                |s, v| s.volume_air = v,
                 context,
             ))
-            .child(volume(
+            .child(Self::slider_row(
                 "umi-vol-flick",
                 "Flick SE:",
+                (0, HIGHEST_VOLUME),
                 u.volume_flick,
-                |s| s.volume_flick = s.volume_flick.saturating_sub(1),
-                |s| s.volume_flick = (s.volume_flick + 1).min(HIGHEST_VOLUME),
+                |s, v| s.volume_flick = v,
                 context,
             ))
-            .child(volume(
+            .child(Self::slider_row(
                 "umi-vol-skill",
                 "Skill SE:",
+                (0, HIGHEST_VOLUME),
                 u.volume_skill,
-                |s| s.volume_skill = s.volume_skill.saturating_sub(1),
-                |s| s.volume_skill = (s.volume_skill + 1).min(HIGHEST_VOLUME),
+                |s, v| s.volume_skill = v,
                 context,
             ))
             .child(setting_row(
@@ -1961,6 +2305,12 @@ impl PreferenceDialog {
                 Some("CHUNITHM Options_Tap_Inst instrument selector (A..J)."),
                 crate::chrome::row()
                     .w(px(VALUE_WIDTH))
+                    .h(px(size::FIELD))
+                    .px_1()
+                    .rounded_full()
+                    .bg(ui().interactive)
+                    .border_1()
+                    .border_color(ui().border)
                     .justify_between()
                     .child(Self::icon_button(("umi-tap-se-kind", 0usize), IconName::Minus).on_click(
                         context.listener(|this, _, _, context| {
@@ -1971,7 +2321,7 @@ impl PreferenceDialog {
                             context.notify();
                         }),
                     ))
-                    .child(div().type_body().child(u.tap_sound_effect_label()))
+                    .child(div().type_body().font_weight(FontWeight::MEDIUM).child(u.tap_sound_effect_label()))
                     .child(Self::icon_button(("umi-tap-se-kind", 1usize), IconName::Plus).on_click(
                         context.listener(|this, _, _, context| {
                             let next = (this.draft.umiguri.tap_sound_effect_kind + 1) % tap_sound_kind::COUNT;
@@ -1985,8 +2335,8 @@ impl PreferenceDialog {
 
         crate::chrome::column()
             .gap_6()
-            .child(skin_section)
-            .children(chunithm_scene)
+            .child(assets_section)
+            .child(chunithm_scene)
             .child(gameplay)
             .child(field)
             .child(judge)
@@ -2037,14 +2387,15 @@ impl PreferenceDialog {
         let data_directory = crate::sekai::skin::effective_data_directory(&self.draft.sekai_data_directory);
         let data_directory_text = data_directory.to_string_lossy().into_owned();
         let (found, total) = crate::sekai::skin::scan_directory(&self.draft.sekai_data_directory);
-        let status: SharedString = if found > 0 {
-            format!("{found}/{total} textures installed in {data_directory_text}").into()
+        let badge = if found > 0 {
+            status_pill(true, format!("{found}/{total} textures ready"))
         } else {
-            format!("No extracted assets yet (extracts to {data_directory_text}).").into()
+            status_pill(false, "No extracted assets yet")
         };
 
         let browse_button = Button::new("sekai-pkg-browse")
             .action()
+            .icon(IconName::FolderOpen)
             .label("Browse")
             .disabled(self.sekai_extracting)
             .on_click(context.listener(|_, _, window, context| {
@@ -2054,6 +2405,7 @@ impl PreferenceDialog {
         let extract_button = Button::new("sekai-pkg-extract")
             .primary()
             .action()
+            .icon(IconName::DownloadSimple)
             .label(if self.sekai_extracting {
                 "Extracting..."
             } else {
@@ -2066,6 +2418,7 @@ impl PreferenceDialog {
 
         let reload_button = Button::new("sekai-assets-reload")
             .action()
+            .icon(IconName::RotateCw)
             .label("Reload")
             .disabled(self.sekai_extracting)
             .on_click(context.listener(|this, _, _, context| {
@@ -2096,22 +2449,38 @@ impl PreferenceDialog {
                 ))
                 .child(
                     crate::chrome::column()
-                        .gap_2()
-                        .child(labeled_row(
-                            "Game Package (.xapk / .apk)".into(),
-                            Some("Select the official Project SEKAI .xapk or .apk and click Extract.".into()),
+                        .w_full()
+                        .gap_3()
+                        .child(
                             crate::chrome::row()
-                                .w(px(NAME_WIDTH + PACKAGE_ROW_EXTRA_WIDTH))
+                                .w_full()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    crate::chrome::column()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_0p5()
+                                        .child(div().type_body().child("Game Package (.xapk / .apk)"))
+                                        .child(div().type_metadata().child(
+                                            "Select the official Project SEKAI .xapk or .apk and click Extract.",
+                                        )),
+                                )
+                                .child(badge),
+                        )
+                        .child(
+                            crate::chrome::row()
+                                .w_full()
                                 .gap_2()
                                 .child(div().flex_1().min_w_0().child(Input::new(&self.sekai_package_input)))
                                 .child(browse_button)
                                 .child(extract_button),
-                        ))
+                        )
                         .children(extract_feedback),
                 )
                 .child(labeled_row(
                     "Extracted Assets".into(),
-                    Some(status),
+                    Some(data_directory_text.into()),
                     reload_button,
                 )),
         )
@@ -2256,9 +2625,7 @@ impl PreferenceDialog {
     fn render_footer(context: &mut Context<Self>) -> gpui::Div {
         crate::chrome::footer()
             .flex_shrink_0()
-            .py_4()
-            .border_t_1()
-            .border_color(ui().border)
+            .pt_4()
             .child(
                 Button::new("pref-cancel")
                     .action()
@@ -2290,16 +2657,27 @@ impl Render for PreferenceDialog {
             Tab::ProjectSekai => self.render_sekai_tab(context).into_any_element(),
             Tab::Updates => self.render_updates_tab(context).into_any_element(),
         };
-        let body = design::dialog_scroll(crate::scroll_frame::ScrollFrame::new(
-            "pref-body-scroll",
-            crate::chrome::column()
-                .id("pref-body")
-                .flex_1()
-                .min_h_0()
-                .py_6()
-                .pr(px(size::DIALOG_PADDING))
-                .child(content),
-        ));
+        let sheet = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .bg(ui().base)
+            .rounded(px(radius::OVERLAY))
+            .overflow_hidden()
+            .child(crate::scroll_frame::ScrollFrame::new(
+                "pref-body-scroll",
+                crate::chrome::column()
+                    .id("pref-body")
+                    .flex_1()
+                    .min_h_0()
+                    .p_5()
+                    .pr(px(size::DIALOG_PADDING))
+                    .gap_5()
+                    .child(self.render_page_header())
+                    .child(content),
+            ));
         crate::chrome::column()
             .id("preference-dialog")
             .flex_1()
@@ -2310,12 +2688,14 @@ impl Render for PreferenceDialog {
             .on_key_down(context.listener(Self::on_key_down))
             .child(
                 div()
-                    .flex_shrink_0()
-                    .border_b_1()
-                    .border_color(ui().border)
-                    .child(self.render_tabs(context)),
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h_0()
+                    .gap_4()
+                    .child(self.render_nav_rail(context))
+                    .child(sheet),
             )
-            .child(body)
             .child(Self::render_footer(context))
     }
 }
@@ -2345,7 +2725,7 @@ impl Shell {
         let update_channel = self.update_channel;
         let shell = context.entity().downgrade();
         self.open_dialog(
-            crate::design::DialogSpecification::panel(title(), size::DIALOG_LG),
+            crate::design::DialogSpecification::panel(title(), size::DIALOG_SETTINGS),
             window,
             context,
             |window, context| {
@@ -2369,6 +2749,7 @@ impl Shell {
             crate::sekai::skin::SekaiSkinMode::from_i32(self.settings.sekai_skin_mode),
             &self.settings.sekai_data_directory,
         );
+        self.game.apply_skin(&mut self.settings);
         self.apply_volumes();
         self.ensure_chunithm_sounds(context);
     }

@@ -504,7 +504,7 @@ impl Shell {
             .filter(|pane| pane.game().is_level() == self.game.is_level())
             .map(|pane| {
                 Row::Entry(Entry {
-                    label: pane.title().into(),
+                    label: pane.title_for(self.game).into(),
                     shortcut: (pane == PaneKind::Umiguri).then_some("F3"),
                     icon: None,
                     mark: if self.panes.is_shown(pane) {

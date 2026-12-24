@@ -43,6 +43,8 @@ pub(crate) mod size {
     pub(crate) const DIALOG_MD: f32 = 480.0;
     /// Width of a large dialog.
     pub(crate) const DIALOG_LG: f32 = 640.0;
+    /// Width of the two-pane Material 3 Expressive settings dialog.
+    pub(crate) const DIALOG_SETTINGS: f32 = 860.0;
     /// Height of every dialog form field (text, number, dropdown), of a
     /// dialog action button and of a form row, so switches line up with the fields around them.
     pub(crate) const FIELD: f32 = 32.0;

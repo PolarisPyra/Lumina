@@ -979,7 +979,7 @@ impl Game {
         }
     }
 
-    fn apply_skin(self, settings: &mut Settings) {
+    pub(super) fn apply_skin(self, settings: &mut Settings) {
         use lumina_play_settings::SkinMode;
         match self {
             Self::Umiguri => settings.umiguri.skin_mode = SkinMode::Umiguri,
@@ -1402,6 +1402,9 @@ impl Shell {
         self.panes.switch_game(self.game, game);
         game.apply_skin(&mut self.settings);
         self.game = game;
+        if game == Game::Chunithm {
+            self.ensure_chunithm_sounds(context);
+        }
         match game {
             Game::Chunithm | Game::Umiguri => window.focus(&self.focus, context),
             Game::Sekai | Game::Sonolus => window.focus(&self.sekai.focus_handle(context), context),

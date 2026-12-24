@@ -9,14 +9,10 @@ use crate::design::{TypeScale as _, radius, ui};
 /// Opacity of the key shown after a hint's label.
 const HINT_KEY_OPACITY: f32 = 0.7;
 
-/// Measures of a tab strip, in pixels.
+/// Measures of a pill tab strip, in pixels.
 mod tab_strip {
-    /// What a tab is taller than a form field by.
-    pub const EXTRA_HEIGHT: f32 = 4.0;
-    /// Distance of the active tab's bar from the tab's sides.
-    pub const INDICATOR_INSET: f32 = 12.0;
-    pub const INDICATOR_HEIGHT: f32 = 3.0;
-    pub const INDICATOR_RADIUS: f32 = 3.0;
+    /// Gap between pill tabs.
+    pub const GAP: f32 = 4.0;
 }
 
 /// The pulsing dot of [`activity`].
@@ -82,8 +78,7 @@ pub(crate) fn tabs(
     row()
         .id(id)
         .role(gpui::Role::TabList)
-        .border_b_1()
-        .border_color(ui().border)
+        .gap(px(tab_strip::GAP))
         .children(labels.iter().enumerate().map(|(index, &label)| {
             let select = std::rc::Rc::clone(&select);
             let selected = index == active;
@@ -94,37 +89,25 @@ pub(crate) fn tabs(
                 .aria_label(label)
                 .focusable()
                 .cursor_pointer()
-                .relative()
-                .h(px(crate::design::size::FIELD + tab_strip::EXTRA_HEIGHT))
+                .h(px(crate::design::size::FIELD))
                 .px_4()
-                .rounded_t(px(radius::CONTROL))
+                .rounded_full()
                 .type_body()
                 .font_weight(if selected {
                     gpui::FontWeight::SEMIBOLD
                 } else {
                     gpui::FontWeight::MEDIUM
                 })
-                .hover(|s| s.bg(ui().hover))
-                .focus(|s| s.bg(ui().hover))
-                .text_color(if selected {
-                    ui().text
-                } else {
-                    ui().text_secondary
+                .when(selected, |tab| {
+                    tab.bg(ui().accent_container)
+                        .text_color(ui().on_accent_container)
+                })
+                .when(!selected, |tab| {
+                    tab.text_color(ui().text_secondary)
+                        .hover(|s| s.bg(ui().hover).text_color(ui().text))
+                        .focus(|s| s.bg(ui().hover))
                 })
                 .child(label)
-                // MD3 primary tab indicator: a 3px accent bar, rounded on top, under the label.
-                .when(selected, |tab| {
-                    tab.child(
-                        div()
-                            .absolute()
-                            .bottom_0()
-                            .left(px(tab_strip::INDICATOR_INSET))
-                            .right(px(tab_strip::INDICATOR_INSET))
-                            .h(px(tab_strip::INDICATOR_HEIGHT))
-                            .rounded_t(px(tab_strip::INDICATOR_RADIUS))
-                            .bg(ui().accent),
-                    )
-                })
                 .on_click(move |_, window, context| select(&index, window, context))
         }))
 }

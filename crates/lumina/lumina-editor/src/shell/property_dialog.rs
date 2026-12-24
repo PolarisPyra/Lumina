@@ -1552,8 +1552,7 @@ impl Render for PropertyDialog {
             .child(
                 div()
                     .flex_shrink_0()
-                    .border_b_1()
-                    .border_color(ui().border)
+                    .pb_2()
                     .child(self.render_tabs(context)),
             )
             .child(body)

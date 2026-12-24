@@ -175,7 +175,13 @@ impl Render for CustomizeDialog {
             .filter(|pane| pane.game().is_level() == self.game.is_level())
         {
             let checked = self.panes[pane.index()];
-            panes.push(self.row(Kind::Pane, pane.index(), pane.title(), checked, context));
+            panes.push(self.row(
+                Kind::Pane,
+                pane.index(),
+                pane.title_for(self.game),
+                checked,
+                context,
+            ));
         }
         let locked = self.locked.then(|| {
             div().type_metadata().child(i18n::ui(

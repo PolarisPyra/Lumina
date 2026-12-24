@@ -238,8 +238,9 @@ impl PaneKind {
         }
     }
 
-    /// The caption of the pane and its entry in the View menu (strings 130, 131, 527, 549).
-    pub(super) fn title(self) -> &'static str {
+    /// Mode-aware caption of the pane and its View menu entry (strings 130, 131, 527, 549),
+    /// so UMIGURI and Sonolus show their own playfield titles.
+    pub(super) fn title_for(self, game: Game) -> &'static str {
         match self {
             Self::Proofread => i18n::string(caption_string::PROOFREAD),
             Self::FrontView => i18n::string(caption_string::FRONT_VIEW),
@@ -249,9 +250,15 @@ impl PaneKind {
                 i18n::Language::English => "Overview",
                 i18n::Language::Japanese => "全体表示",
             },
-            Self::Umiguri => "Chunithm",
+            Self::Umiguri => match game {
+                Game::Umiguri => "UMIGURI",
+                _ => "Chunithm",
+            },
             Self::SekaiLibrary => i18n::ui("Library", "ライブラリ"),
-            Self::SekaiPreview => "Project Sekai",
+            Self::SekaiPreview => match game {
+                Game::Sonolus => "Sonolus",
+                _ => "Project Sekai",
+            },
             Self::SekaiInspector => i18n::ui("Inspector", "インスペクター"),
         }
     }
@@ -993,10 +1000,10 @@ fn badge() -> Div {
         .bg(ui().selected)
 }
 
-fn title(item: Item) -> &'static str {
+fn title(item: Item, game: Game) -> &'static str {
     match item {
         Item::Chart => i18n::ui("Timeline", "タイムライン"),
-        Item::Pane(pane) => pane.title(),
+        Item::Pane(pane) => pane.title_for(game),
     }
 }
 
@@ -1259,7 +1266,7 @@ impl Shell {
                     .flex_1()
                     .min_w_0()
                     .flex()
-                    .child(badge().child(div().truncate().child(title(Item::Chart)))),
+                    .child(badge().child(div().truncate().child(title(Item::Chart, self.game)))),
             );
             return div()
                 .relative()
@@ -1340,6 +1347,7 @@ impl Shell {
         id: NodeId,
         index: usize,
         item: Item,
+        game: Game,
         selected: bool,
         muted: bool,
         context: &mut Context<Self>,
@@ -1355,7 +1363,7 @@ impl Shell {
             .when(!muted && !selected, |tab| {
                 tab.text_color(ui().text_secondary)
             })
-            .child(div().truncate().child(title(item)))
+            .child(div().truncate().child(title(item, game)))
             .on_mouse_down(
                 MouseButton::Left,
                 context.listener(move |this, event: &MouseDownEvent, _, context| {
@@ -1456,7 +1464,7 @@ impl Shell {
         let tabs = (stack.tabs().iter().enumerate())
             .map(|(index, &item)| {
                 let shown = item == stack.active() && !collapsed;
-                Self::render_tab(id, index, item, shown && current, !shown, context)
+                Self::render_tab(id, index, item, self.game, shown && current, !shown, context)
             })
             .collect::<Vec<_>>();
         let active = stack.active();
@@ -1650,7 +1658,7 @@ impl Shell {
             .border_color(ui().border_strong)
             .shadow_md()
             .type_body()
-            .child(title(item));
+            .child(title(item, self.game));
         Some(div().absolute().inset_0().children(area).child(label))
     }
 
@@ -2479,22 +2487,72 @@ impl Shell {
             })
             .flatten();
 
-        let game = div().size_full().child(
-            div()
-                .id("umiguri-canvas")
-                .relative()
-                .size_full()
-                .overflow_hidden()
-                .child(view_canvas)
-                .children(result_overlay)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    context.listener(|this, _, _, context| {
-                        this.panes.umiguri.borrow_mut().focused = true;
-                        context.notify();
-                    }),
+        let missing_chunithm_data = self.game == Game::Chunithm
+            && chunithm_rendering::get_or_load_pack(&self.settings.umiguri.chunithm_data_directory)
+                .is_none();
+
+        let game = if missing_chunithm_data {
+            let configured = self.settings.umiguri.chunithm_data_directory.trim();
+            let (heading, description) = if configured.is_empty() {
+                (
+                    i18n::ui(
+                        "Set CHUNITHM game folder",
+                        "CHUNITHM データフォルダを設定",
+                    )
+                    .to_owned(),
+                    i18n::ui(
+                        "Choose your CHUNITHM folder (containing App/data) in Settings to render game art, stages, HUD, and audio. UMIGURI mode uses the built-in skin.",
+                        "設定で CHUNITHM フォルダ（App/data を含む）を指定すると、ゲームアート・ステージ・HUD・音声で再生できます。",
+                    )
+                    .to_owned(),
+                )
+            } else {
+                (
+                    i18n::ui(
+                        "CHUNITHM game folder not found",
+                        "CHUNITHM データフォルダが見つかりません",
+                    )
+                    .to_owned(),
+                    format!(
+                        "Could not find App/data at \"{configured}\". Choose your CHUNITHM folder in Settings to load game art, stages, HUD, and audio."
+                    ),
+                )
+            };
+            let action = Button::new("chu-open-settings")
+                .primary()
+                .action()
+                .icon(IconName::Settings)
+                .label(i18n::ui("Open Chunithm Settings", "CHUNITHM 設定を開く"))
+                .on_click(context.listener(|this, _, window, context| {
+                    this.open_umiguri_preferences(window, context);
+                }))
+                .into_any_element();
+            div().size_full().flex().bg(ui().raised).child(
+                crate::design::empty_state(
+                    IconName::FolderOpen,
+                    heading,
+                    description,
+                    Some(action),
                 ),
-        );
+            )
+        } else {
+            div().size_full().child(
+                div()
+                    .id("umiguri-canvas")
+                    .relative()
+                    .size_full()
+                    .overflow_hidden()
+                    .child(view_canvas)
+                    .children(result_overlay)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        context.listener(|this, _, _, context| {
+                            this.panes.umiguri.borrow_mut().focused = true;
+                            context.notify();
+                        }),
+                    ),
+            )
+        };
         (game, controls)
     }
 
