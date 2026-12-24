@@ -36,7 +36,7 @@ use crate::select::{Select, SelectItem, SelectState, Selected};
 use crate::toggle::Toggle;
 use gpui::{
     AnyElement, App, Div, Entity, FocusHandle, Focusable, KeyDownEvent, PathPromptOptions,
-    SharedString, Subscription, WeakEntity, Window, div, prelude::*, px,
+    SharedString, Subscription, WeakEntity, Window, div, prelude::*, px, svg,
 };
 use chunithm_charting::model::{Chart, ChartMetadata, Difficulty, FIELD_LANES, Note};
 
@@ -1241,28 +1241,126 @@ impl PropertyDialog {
         }
     }
 
-    fn render_tabs(&self, context: &mut Context<Self>) -> gpui::Stateful<Div> {
-        crate::chrome::tabs(
-            "prop-tabs",
-            &[
+    /// Left Material 3 Expressive pill navigation rail.
+    fn render_nav_rail(&self, context: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let items = [
+            (
+                Tab::BasicInfo,
+                IconName::SlidersHorizontal,
                 i18n::dialog(dialog_id::CHART_BASIC_INFO, "Basic Info"),
+            ),
+            (
+                Tab::Comments,
+                IconName::ScrollText,
                 i18n::dialog(dialog_id::CHART_COMMENTS, "Comments"),
-            ],
-            self.tab as usize,
-            context.listener(|this, index: &usize, window, context| {
-                this.tab = if *index == 0 {
-                    Tab::BasicInfo
+            ),
+        ];
+        crate::chrome::column()
+            .id("prop-tabs")
+            .role(gpui::Role::TabList)
+            .w(px(188.0))
+            .flex_shrink_0()
+            .gap_1()
+            .children(items.into_iter().map(|(tab, icon, label)| {
+                let selected = tab == self.tab;
+                let ink = if selected {
+                    ui().on_accent_container
                 } else {
-                    Tab::Comments
+                    ui().text_secondary
                 };
-                let handle = match this.tab {
-                    Tab::BasicInfo => this.focus.clone(),
-                    Tab::Comments => this.comment.focus_handle(context),
-                };
-                window.focus(&handle, context);
-                context.notify();
-            }),
-        )
+                crate::chrome::row()
+                    .id(("prop-nav", tab as usize))
+                    .role(gpui::Role::Tab)
+                    .aria_selected(selected)
+                    .aria_label(label)
+                    .focusable()
+                    .cursor_pointer()
+                    .w_full()
+                    .h(px(42.0))
+                    .px_4()
+                    .gap_3()
+                    .rounded_full()
+                    .type_body()
+                    .font_weight(if selected {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::MEDIUM
+                    })
+                    .when(selected, |pill| {
+                        pill.bg(ui().accent_container)
+                            .text_color(ui().on_accent_container)
+                    })
+                    .when(!selected, |pill| {
+                        pill.text_color(ui().text_secondary)
+                            .hover(|s| s.bg(ui().hover).text_color(ui().text))
+                            .focus(|s| s.bg(ui().hover))
+                    })
+                    .child(
+                        svg()
+                            .path(icon.path())
+                            .size(px(size::ICON_LG))
+                            .flex_none()
+                            .text_color(ink),
+                    )
+                    .child(div().flex_1().truncate().child(label))
+                    .on_click(context.listener(move |this, _, window, context| {
+                        this.tab = tab;
+                        let handle = match tab {
+                            Tab::BasicInfo => this.focus.clone(),
+                            Tab::Comments => this.comment.focus_handle(context),
+                        };
+                        window.focus(&handle, context);
+                        context.notify();
+                    }))
+            }))
+    }
+
+    fn render_page_header(&self) -> Div {
+        let (icon, title, subtitle) = match self.tab {
+            Tab::BasicInfo => (
+                IconName::SlidersHorizontal,
+                i18n::dialog(dialog_id::CHART_BASIC_INFO, "Basic Info"),
+                i18n::ui(
+                    "Title, artist, difficulty, timing, and audio assets",
+                    "曲名、アーティスト、難易度、タイミング、音声設定",
+                ),
+            ),
+            Tab::Comments => (
+                IconName::ScrollText,
+                i18n::dialog(dialog_id::CHART_COMMENTS, "Comments"),
+                i18n::ui(
+                    "Notes and metadata saved alongside the chart",
+                    "チャートと一緒に保存されるコメントとメモ",
+                ),
+            ),
+        };
+        crate::chrome::row()
+            .gap_3()
+            .pb_1()
+            .child(
+                div()
+                    .size_11()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(ui().accent_container)
+                    .child(
+                        svg()
+                            .path(icon.path())
+                            .size(px(22.0))
+                            .text_color(ui().on_accent_container),
+                    ),
+            )
+            .child(
+                crate::chrome::column()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(div().type_title().child(title))
+                    .child(div().type_metadata().child(subtitle)),
+            )
     }
 
     /// The Basic Info form: one section per group, its header folding it.
@@ -1471,9 +1569,7 @@ impl PropertyDialog {
     fn render_footer(&self, context: &mut Context<Self>) -> gpui::Div {
         crate::chrome::footer()
             .flex_shrink_0()
-            .py_4()
-            .border_t_1()
-            .border_color(ui().border)
+            .pt_4()
             .child(
                 crate::chrome::row()
                     .mr_auto()
@@ -1522,25 +1618,39 @@ impl Focusable for PropertyDialog {
 
 impl Render for PropertyDialog {
     fn render(&mut self, _window: &mut Window, context: &mut Context<Self>) -> impl IntoElement {
-        let body = match self.tab {
-            Tab::BasicInfo => design::dialog_scroll(crate::scroll_frame::ScrollFrame::new(
+        let sheet_content: AnyElement = match self.tab {
+            Tab::BasicInfo => crate::scroll_frame::ScrollFrame::new(
                 "prop-body-scroll",
                 crate::chrome::column()
                     .id("prop-body")
                     .flex_1()
                     .min_h_0()
-                    .py_6()
+                    .p_5()
                     .pr(px(size::DIALOG_PADDING))
+                    .gap_5()
+                    .child(self.render_page_header())
                     .child(self.render_basic_info(context)),
-            ))
+            )
             .into_any_element(),
             Tab::Comments => crate::chrome::column()
                 .flex_1()
                 .min_h_0()
-                .py_6()
-                .child(Input::new(&self.comment).h_full())
+                .p_5()
+                .gap_4()
+                .child(self.render_page_header())
+                .child(div().flex_1().min_h_0().child(Input::new(&self.comment).h_full()))
                 .into_any_element(),
         };
+        let sheet = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .bg(ui().base)
+            .rounded(px(radius::OVERLAY))
+            .overflow_hidden()
+            .child(sheet_content);
         crate::chrome::column()
             .id("property-dialog")
             .flex_1()
@@ -1551,11 +1661,14 @@ impl Render for PropertyDialog {
             .on_key_down(context.listener(Self::on_key_down))
             .child(
                 div()
-                    .flex_shrink_0()
-                    .pb_2()
-                    .child(self.render_tabs(context)),
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h_0()
+                    .gap_4()
+                    .child(self.render_nav_rail(context))
+                    .child(sheet),
             )
-            .child(body)
             .child(self.render_footer(context))
     }
 }
@@ -1571,7 +1684,7 @@ impl Shell {
         let chart_path = self.path.clone();
         let outside_field = has_notes_outside_field(&self.chart);
         let shell = context.entity().downgrade();
-        let specification = design::DialogSpecification::panel(i18n::string(TITLE), size::DIALOG_LG);
+        let specification = design::DialogSpecification::panel(i18n::string(TITLE), size::DIALOG_SETTINGS);
         self.open_dialog(specification, window, context, |window, context| {
             context.new(|context| PropertyDialog::new(shell, metadata, chart_path, outside_field, window, context))
         });

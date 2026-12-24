@@ -437,14 +437,11 @@ impl BookmarksDialog {
             .h(px(size::ROW))
             .px_3()
             .gap_3()
-            .border_b_1()
-            .border_color(ui().border)
-            .bg(ui().raised)
             .child(
                 div()
                     .flex_none()
                     .w(px(self.position_width))
-                    .type_metadata()
+                    .type_caption()
                     .child(i18n::string(COLUMNS[0])),
             )
             .child(
@@ -467,19 +464,20 @@ impl BookmarksDialog {
                         }),
                     ),
             )
-            .child(div().flex_1().type_metadata().child(i18n::string(COLUMNS[1])));
+            .child(div().flex_1().type_caption().child(i18n::string(COLUMNS[1])));
         let body = crate::chrome::column()
             .id("bookmark-rows")
             .max_h(px(size::ROW * VISIBLE_ROWS))
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
+            .gap_0p5()
             .children(rows);
         crate::chrome::column()
             .id("bookmark-list")
-            .rounded(px(radius::CARD))
-            .border_1()
-            .border_color(ui().border)
-            .bg(ui().interactive)
+            .p_2()
+            .gap_1()
+            .rounded(px(radius::OVERLAY))
+            .bg(ui().base)
             .overflow_hidden()
             .track_focus(self.focus_of(Field::List))
             .child(header)

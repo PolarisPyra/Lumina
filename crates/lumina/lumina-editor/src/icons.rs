@@ -1,5 +1,4 @@
-//! Margrete commands and embedded Lucide 1.94.0 icons, with the title bar's icons taken from
-//! Patchwork: Phosphor's `question`, `download-simple` and `circle-notch`, and its window buttons.
+//! Margrete commands and embedded Phosphor Regular icons, plus the custom window chrome buttons.
 
 // Rust guideline compliant 2026-10-09
 

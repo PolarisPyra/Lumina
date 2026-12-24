@@ -9,12 +9,6 @@ use crate::design::{TypeScale as _, radius, ui};
 /// Opacity of the key shown after a hint's label.
 const HINT_KEY_OPACITY: f32 = 0.7;
 
-/// Measures of a pill tab strip, in pixels.
-mod tab_strip {
-    /// Gap between pill tabs.
-    pub const GAP: f32 = 4.0;
-}
-
 /// The pulsing dot of [`activity`].
 mod activity_dot {
     /// Diameter in pixels.
@@ -66,50 +60,6 @@ pub(crate) fn hint(label: &'static str, context: &mut App) -> AnyView {
 
 pub(crate) fn key_hint(label: &'static str, key: Option<&'static str>, context: &mut App) -> AnyView {
     context.new(|_| Hint(label, key)).into()
-}
-
-pub(crate) fn tabs(
-    id: &'static str,
-    labels: &[&'static str],
-    active: usize,
-    select: impl Fn(&usize, &mut Window, &mut App) + 'static,
-) -> gpui::Stateful<Div> {
-    let select = std::rc::Rc::new(select);
-    row()
-        .id(id)
-        .role(gpui::Role::TabList)
-        .gap(px(tab_strip::GAP))
-        .children(labels.iter().enumerate().map(|(index, &label)| {
-            let select = std::rc::Rc::clone(&select);
-            let selected = index == active;
-            row()
-                .id((id, index))
-                .role(gpui::Role::Tab)
-                .aria_selected(selected)
-                .aria_label(label)
-                .focusable()
-                .cursor_pointer()
-                .h(px(crate::design::size::FIELD))
-                .px_4()
-                .rounded_full()
-                .type_body()
-                .font_weight(if selected {
-                    gpui::FontWeight::SEMIBOLD
-                } else {
-                    gpui::FontWeight::MEDIUM
-                })
-                .when(selected, |tab| {
-                    tab.bg(ui().accent_container)
-                        .text_color(ui().on_accent_container)
-                })
-                .when(!selected, |tab| {
-                    tab.text_color(ui().text_secondary)
-                        .hover(|s| s.bg(ui().hover).text_color(ui().text))
-                        .focus(|s| s.bg(ui().hover))
-                })
-                .child(label)
-                .on_click(move |_, window, context| select(&index, window, context))
-        }))
 }
 
 pub(crate) fn activity(id: &'static str) -> impl IntoElement {

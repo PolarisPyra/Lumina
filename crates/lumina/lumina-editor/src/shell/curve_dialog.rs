@@ -706,9 +706,17 @@ impl Render for CurveDialog {
         let body = crate::chrome::row()
             .w_full()
             .items_start()
-            .gap_6()
+            .gap_5()
             .child(self.render_canvas(context))
-            .child(self.render_fields(context));
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .p_4()
+                    .rounded(px(radius::OVERLAY))
+                    .bg(ui().base)
+                    .child(self.render_fields(context)),
+            );
         crate::chrome::column()
             .id("curve-dialog")
             .gap_6()

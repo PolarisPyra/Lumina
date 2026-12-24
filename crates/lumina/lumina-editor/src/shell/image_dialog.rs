@@ -28,7 +28,7 @@ use lumina_chart_image::{ChartImage, NoteIcons, Options};
 use chunithm_charting::model::Chart;
 
 use super::Shell;
-use crate::design::{DialogSpecification, Tone, TypeScale as _, radius, size, ui};
+use crate::design::{DialogSpecification, Section, Tone, TypeScale as _, radius, size, ui};
 use crate::fonts;
 use crate::i18n::{self, dialog_id};
 
@@ -257,30 +257,38 @@ impl ImageDialog {
         }
     }
 
-    /// The two check boxes.
+    /// The two export options as a Material 3 Expressive switch section.
     fn render_options(&self, context: &mut Context<Self>) -> impl IntoElement {
-        let check = |id: &'static str,
-                     label: &'static str,
-                     checked: bool,
-                     extended_field: bool,
-                     context: &mut Context<Self>| {
-            Toggle::checkbox(id)
-                .label(without_mnemonic(label))
-                .checked(checked)
-                .on_click(context.listener(move |this, _: &bool, window, context| {
-                    this.toggle(extended_field, window, context);
-                }))
+        let option = |id: &'static str,
+                      label: &'static str,
+                      checked: bool,
+                      extended_field: bool,
+                      context: &mut Context<Self>| {
+            let text = without_mnemonic(label);
+            crate::chrome::row()
+                .w_full()
+                .min_h(px(size::FIELD))
+                .justify_between()
+                .gap_4()
+                .child(div().type_body().child(text.clone()))
+                .child(
+                    Toggle::switch(id)
+                        .accessibility_label(text.into())
+                        .checked(checked)
+                        .on_click(context.listener(move |this, _: &bool, window, context| {
+                            this.toggle(extended_field, window, context);
+                        })),
+                )
         };
-        crate::chrome::column()
-            .gap_2()
-            .child(check(
+        Section::new(div())
+            .child(option(
                 "image-music-info",
                 i18n::dialog(dialog_id::CHART_IMAGE, "Display music &info"),
                 self.options.music_info,
                 false,
                 context,
             ))
-            .child(check(
+            .child(option(
                 "image-extended-field",
                 i18n::dialog(dialog_id::CHART_IMAGE, "E&xtended Field (48 lanes)"),
                 self.options.extended_field,

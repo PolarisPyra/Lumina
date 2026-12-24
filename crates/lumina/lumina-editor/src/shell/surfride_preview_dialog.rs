@@ -886,7 +886,7 @@ impl Render for SurfRidePreviewDialog {
             .is_none_or(|p| p.borrow().files.is_empty())
         {
             let detail = if self.data_directory.trim().is_empty() {
-                "Configure a CHUNITHM game data folder in Preferences > Play first.".to_owned()
+                "Configure a CHUNITHM game data folder in Preferences > Chunithm first.".to_owned()
             } else {
                 format!("No .srd files found under {}/surfboard", self.data_directory)
             };

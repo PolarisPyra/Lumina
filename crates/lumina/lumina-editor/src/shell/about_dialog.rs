@@ -3,11 +3,11 @@
 
 // Rust guideline compliant 2026-12-19
 
-use gpui::{App, FocusHandle, Focusable, KeyDownEvent, Window, div, prelude::*};
+use gpui::{App, FocusHandle, Focusable, KeyDownEvent, Window, div, prelude::*, px, svg};
 
 use super::Shell;
 use crate::button::Button;
-use crate::design::{TypeScale as _, size, ui};
+use crate::design::{TypeScale as _, radius, size, ui};
 use crate::icons::IconName;
 
 /// The project's home, where its releases and issues are.
@@ -28,18 +28,45 @@ impl Focusable for AboutDialog {
 impl Render for AboutDialog {
     fn render(&mut self, _window: &mut Window, _context: &mut Context<Self>) -> impl IntoElement {
         let body = crate::chrome::column()
-            .gap_1()
-            .child(div().type_section().child("Lumina"))
+            .p_5()
+            .gap_3()
+            .rounded(px(radius::CARD))
+            .bg(ui().raised)
             .child(
-                div()
-                    .type_metadata()
-                    .child(concat!("Version ", env!("CARGO_PKG_VERSION"))),
+                crate::chrome::row()
+                    .gap_3()
+                    .child(
+                        div()
+                            .size_11()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(ui().accent_container)
+                            .child(
+                                svg()
+                                    .path(IconName::Sparkles.path())
+                                    .size(px(22.0))
+                                    .text_color(ui().on_accent_container),
+                            ),
+                    )
+                    .child(
+                        crate::chrome::column()
+                            .gap_0p5()
+                            .child(div().type_section().child("Lumina"))
+                            .child(
+                                div()
+                                    .type_metadata()
+                                    .tabular()
+                                    .child(concat!("Version ", env!("CARGO_PKG_VERSION"))),
+                            ),
+                    ),
             )
             .child(
                 div()
-                    .pt_3()
-                    .text_color(ui().text_secondary)
-                    .child("A chart editor for CHUNITHM and Project SEKAI."),
+                    .type_metadata()
+                    .child("A chart editor for CHUNITHM, UMIGURI, Project SEKAI, and Sonolus."),
             );
         let footer = crate::chrome::footer()
             .justify_between()

@@ -28,7 +28,7 @@ use lumina_editing::events;
 use chunithm_charting::model::{Bookmark, Tick};
 
 use super::Shell;
-use crate::design::{DialogSpecification, TypeScale as _, radius, size, ui};
+use crate::design::{DialogSpecification, Section, TypeScale as _, radius, size, ui};
 use crate::i18n::{self, dialog_id};
 
 /// Title of the dialog and label of its Confirm button when it edits a bookmark.
@@ -298,8 +298,7 @@ impl Focusable for BookmarkDialog {
 
 impl Render for BookmarkDialog {
     fn render(&mut self, window: &mut Window, context: &mut Context<Self>) -> impl IntoElement {
-        let fields = crate::chrome::column()
-            .gap_4()
+        let fields = Section::new(div())
             .child(labeled(
                 LABELS[0],
                 div()
@@ -307,28 +306,32 @@ impl Render for BookmarkDialog {
                     .child(Input::new(&self.position).readonly(true)),
             ))
             .child(labeled(LABELS[1], Input::new(&self.name)))
-            .child(labeled(LABELS[2], self.render_swatches(window, context)))
             .child(
-                crate::chrome::row()
-                    .gap_2()
-                    .child(div().size_4().rounded_sm().bg(rgb(self.color)))
-                    .child(div().type_mono().child(format!("#{:06X}", self.color)))
-                    .children([("R", 16u32), ("G", 8), ("B", 0)].map(|(label, shift)| {
-                        let value = ((self.color >> shift) & 255) as i32;
-                        crate::chrome::row().gap_1().flex_1().child(label).child(
-                            crate::slider::Slider::new(
-                                ("rgb", shift as usize),
-                                label.into(),
-                                (0, 255),
-                                value,
-                                context.listener(move |this, value: &i32, _, context| {
-                                    this.color =
-                                        (this.color & !(255 << shift)) | ((*value as u32) << shift);
-                                    context.notify();
-                                }),
-                            ),
-                        )
-                    })),
+                crate::chrome::column()
+                    .gap_3()
+                    .child(labeled(LABELS[2], self.render_swatches(window, context)))
+                    .child(
+                        crate::chrome::row()
+                            .gap_2()
+                            .child(div().size_5().rounded(px(radius::SMALL)).bg(rgb(self.color)))
+                            .child(div().type_mono().child(format!("#{:06X}", self.color)))
+                            .children([("R", 16u32), ("G", 8), ("B", 0)].map(|(label, shift)| {
+                                let value = ((self.color >> shift) & 255) as i32;
+                                crate::chrome::row().gap_1().flex_1().child(div().type_caption().child(label)).child(
+                                    crate::slider::Slider::new(
+                                        ("rgb", shift as usize),
+                                        label.into(),
+                                        (0, 255),
+                                        value,
+                                        context.listener(move |this, value: &i32, _, context| {
+                                            this.color = (this.color & !(255 << shift))
+                                                | ((*value as u32) << shift);
+                                            context.notify();
+                                        }),
+                                    ),
+                                )
+                            })),
+                    ),
             );
         let confirm = match self.mode {
             Mode::Insert => i18n::dialog(dialog_id::BOOKMARK, "Insert"),

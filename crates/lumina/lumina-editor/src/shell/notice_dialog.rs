@@ -11,11 +11,11 @@
 
 use crate::button::Button;
 use crate::toggle::Toggle;
-use gpui::{App, FocusHandle, Focusable, KeyDownEvent, WeakEntity, Window, div, prelude::*};
+use gpui::{App, FocusHandle, Focusable, KeyDownEvent, WeakEntity, Window, div, prelude::*, px};
 
 use super::Shell;
 use super::playback::PlayFrom;
-use crate::design::{TypeScale as _, size, ui};
+use crate::design::{Section, TypeScale as _, size, ui};
 use crate::i18n;
 
 /// The OK button's label, which Windows draws in its own language.
@@ -73,21 +73,29 @@ impl Focusable for NoticeDialog {
 
 impl Render for NoticeDialog {
     fn render(&mut self, _window: &mut Window, context: &mut Context<Self>) -> impl IntoElement {
-        let check = Toggle::checkbox("notice-check")
-            .label(i18n::string(DONT_SHOW))
-            .checked(self.dont_show)
-            .on_click(context.listener(|this, checked: &bool, _, context| {
-                this.dont_show = *checked;
-                context.notify();
-            }));
-        let body = crate::chrome::column()
+        let label = i18n::string(DONT_SHOW);
+        let toggle_row = crate::chrome::row()
+            .w_full()
+            .min_h(px(size::FIELD))
+            .justify_between()
             .gap_4()
+            .child(div().type_body().child(label))
+            .child(
+                Toggle::switch("notice-check")
+                    .accessibility_label(label.into())
+                    .checked(self.dont_show)
+                    .on_click(context.listener(|this, checked: &bool, _, context| {
+                        this.dont_show = *checked;
+                        context.notify();
+                    })),
+            );
+        let body = Section::new(div())
             .child(
                 div()
                     .text_color(ui().text_secondary)
                     .child(i18n::string(CONTENT)),
             )
-            .child(check);
+            .child(toggle_row);
         let footer = crate::chrome::footer().child(
             Button::new("notice-ok")
                 .primary()

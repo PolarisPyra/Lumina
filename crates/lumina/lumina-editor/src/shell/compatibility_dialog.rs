@@ -16,11 +16,12 @@ use crate::button::Button;
 use crate::toggle::Toggle;
 use gpui::{
     App, FocusHandle, Focusable, KeyDownEvent, SharedString, WeakEntity, Window, div, prelude::*,
+    px,
 };
 use chunithm_charting::model::EX_VERSION_NEXT;
 
 use super::Shell;
-use crate::design::{TypeScale as _, size, ui};
+use crate::design::{Section, TypeScale as _, size, ui};
 use crate::i18n;
 
 /// The instruction, its content and the label of the check box (string table).
@@ -158,15 +159,23 @@ impl Focusable for CompatDialog {
 
 impl Render for CompatDialog {
     fn render(&mut self, _window: &mut Window, context: &mut Context<Self>) -> impl IntoElement {
-        let check = Toggle::checkbox("compat-check")
-            .label(i18n::string(DONT_ASK))
-            .checked(self.dont_ask)
-            .on_click(context.listener(|this, checked: &bool, _, context| {
-                this.dont_ask = *checked;
-                context.notify();
-            }));
-        let body = crate::chrome::column()
+        let label = i18n::string(DONT_ASK);
+        let toggle_row = crate::chrome::row()
+            .w_full()
+            .min_h(px(size::FIELD))
+            .justify_between()
             .gap_4()
+            .child(div().type_body().child(label))
+            .child(
+                Toggle::switch("compat-check")
+                    .accessibility_label(label.into())
+                    .checked(self.dont_ask)
+                    .on_click(context.listener(|this, checked: &bool, _, context| {
+                        this.dont_ask = *checked;
+                        context.notify();
+                    })),
+            );
+        let body = Section::new(div())
             .child(
                 crate::chrome::column()
                     .gap_1()
@@ -177,7 +186,7 @@ impl Render for CompatDialog {
                             .child(i18n::string(CONTENT)),
                     ),
             )
-            .child(check);
+            .child(toggle_row);
         let answer = |id: &'static str, label: &'static str, yes: bool| {
             Button::new(id).action().label(label).on_click(
                 context.listener(move |this, _, window, context| this.finish(Some(yes), window, context)),

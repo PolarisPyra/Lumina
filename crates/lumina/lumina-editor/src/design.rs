@@ -33,10 +33,12 @@ pub(crate) mod size {
     pub(crate) const ROW: f32 = 28.0;
     /// Height of a small control.
     pub(crate) const CONTROL: f32 = 24.0;
-    /// Side of an icon.
-    pub(crate) const ICON: f32 = 16.0;
+    /// Side of a standard icon.
+    pub(crate) const ICON: f32 = 18.0;
     /// Side of a small icon, inside dense controls.
-    pub(crate) const ICON_SM: f32 = 14.0;
+    pub(crate) const ICON_SM: f32 = 16.0;
+    /// Side of a prominent icon, in navigation rails and dialog headers.
+    pub(crate) const ICON_LG: f32 = 20.0;
     /// Width of a small dialog.
     pub(crate) const DIALOG_SM: f32 = 360.0;
     /// Width of a medium dialog.
@@ -343,7 +345,7 @@ mod field_error_size {
 
 /// Measures of an [`empty_state`], in pixels.
 mod empty_state_size {
-    pub(super) const ICON: f32 = 20.0;
+    pub(super) const ICON: f32 = 24.0;
     pub(super) const MAX_DESCRIPTION_WIDTH: f32 = 280.0;
 }
 
@@ -485,20 +487,6 @@ impl<E: Styled> ScrollGutter for E {
     fn scroll_gutter(self) -> Self {
         self.pr(px(size::SCROLL_GUTTER))
     }
-}
-
-/// Wraps a dialog's scrolling body so it reaches across the dialog's right padding
-/// ([`size::DIALOG_PADDING`]): the scrollbar sits out in that padding, clear of the content. Pad
-/// the body's right edge by the same [`size::DIALOG_PADDING`], so its content ends where the
-/// tab bar and the footer end.
-pub(crate) fn dialog_scroll(body: impl IntoElement) -> gpui::Div {
-    div()
-        .flex_1()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .mr(-px(size::DIALOG_PADDING))
-        .child(body)
 }
 
 /// Inset of a [`Section`] row from the edges of its card.

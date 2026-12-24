@@ -10,14 +10,13 @@
 use crate::button::Button;
 use crate::toggle::Toggle;
 use gpui::{
-    AnyElement, App, FocusHandle, Focusable, KeyDownEvent, MouseButton, WeakEntity, Window, div,
-    prelude::*, px,
+    AnyElement, App, FocusHandle, Focusable, KeyDownEvent, WeakEntity, Window, div, prelude::*, px,
 };
 
 use super::panes::PaneKind;
 use super::toolbar::ToolbarId;
 use super::{Game, Shell};
-use crate::design::{DialogSpecification, TypeScale as _, radius, size, ui};
+use crate::design::{DialogSpecification, Section, TypeScale as _, size};
 use crate::i18n;
 
 /// Title of the dialog, which Margrete has no string for.
@@ -131,27 +130,21 @@ impl CustomizeDialog {
         );
         crate::chrome::row()
             .id(id)
-            .h(px(size::ROW))
-            .px_2()
-            .rounded(px(radius::CONTROL))
-            .when(!locked, |row| {
-                row.hover(|row| row.bg(ui().hover)).cursor_pointer()
-            })
+            .w_full()
+            .min_h(px(size::FIELD))
+            .justify_between()
+            .gap_4()
+            .child(div().type_body().child(label))
             .child(
-                Toggle::checkbox(box_id)
+                Toggle::switch(box_id)
                     .checked(checked)
                     .disabled(locked)
-                    .label(label),
-            )
-            .when(!locked, |row| {
-                row.on_mouse_down(
-                    MouseButton::Left,
-                    context.listener(move |this, _, _, context| {
+                    .accessibility_label(label.into())
+                    .on_click(context.listener(move |this, _: &bool, _, context| {
                         this.flip(kind, index);
                         context.notify();
-                    }),
-                )
-            })
+                    })),
+            )
             .into_any_element()
     }
 }
@@ -204,16 +197,16 @@ impl Render for CustomizeDialog {
                     .on_click(context.listener(|this, _, window, context| this.finish(true, window, context))),
             );
         crate::chrome::column()
-            .gap_4()
+            .gap_5()
             .type_body()
             .child(
-                div()
-                    .type_section()
-                    .child(i18n::ui("Toolbars", "ツールバー")),
+                Section::new(div().type_section().child(i18n::ui("Toolbars", "ツールバー")))
+                    .children(toolbars),
             )
-            .child(crate::chrome::column().gap_0p5().children(toolbars))
-            .child(div().type_section().child(i18n::ui("Panes", "ペイン")))
-            .child(crate::chrome::column().gap_0p5().children(panes))
+            .child(
+                Section::new(div().type_section().child(i18n::ui("Panes", "ペイン")))
+                    .children(panes),
+            )
             .children(locked)
             .child(footer)
             .capture_key_down(context.listener(|this, event: &KeyDownEvent, window, context| {
@@ -230,7 +223,7 @@ impl Shell {
     pub(super) fn open_customize_dialog(&mut self, window: &mut Window, context: &mut Context<Self>) {
         let shell = context.entity().downgrade();
         self.open_dialog(
-            DialogSpecification::modal(title(), size::DIALOG_SM),
+            DialogSpecification::modal(title(), size::DIALOG_MD),
             window,
             context,
             |window, context| context.new(|context| CustomizeDialog::new(shell, window, context)),

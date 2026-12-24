@@ -31,7 +31,7 @@ use lumina_editing::{NotePath, attributes, events};
 use chunithm_charting::model::{CRUSH_HEAD_ONLY, TICKS_PER_BAR, Tick, TimeSignature};
 
 use super::Shell;
-use crate::design::{DialogSpecification, TypeScale as _, size, ui};
+use crate::design::{DialogSpecification, TypeScale as _, radius, size, ui};
 use crate::i18n::{self, dialog_id};
 
 /// What Confirm in dialog 317 shows when either number is below 1: string 425 with its `%1`
@@ -579,9 +579,12 @@ impl FractionDialog {
     /// under them.
     fn render_body(&self, context: &mut Context<Self>) -> impl IntoElement + use<> {
         let fraction = self.render_fraction(context);
+        let card = crate::chrome::column()
+            .p_4()
+            .rounded(px(radius::CARD))
+            .bg(ui().raised);
         if let Some(prompt) = self.kind.prompt() {
-            crate::chrome::column()
-                .gap_2()
+            card.gap_2p5()
                 .child(div().type_metadata().child(prompt))
                 .child(fraction)
                 .when(self.kind == Kind::TimeSignature, |body| {
@@ -594,8 +597,7 @@ impl FractionDialog {
         } else {
             let [custom, head_only, no_puts] =
                 RADIOS.map(|(choice, label)| self.render_radio(choice, label(), context));
-            crate::chrome::column()
-                .gap_3()
+            card.gap_3()
                 .child(custom)
                 .child(div().pl_6().child(fraction))
                 .child(head_only)

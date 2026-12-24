@@ -44,9 +44,9 @@ const CONVERT_OPTIONS: [u16; 3] = [569, 570, 571];
 /// Width of the left Material 3 Expressive navigation rail.
 const NAV_RAIL_WIDTH: f32 = 196.0;
 /// Height of each pill in the navigation rail.
-const NAV_PILL_HEIGHT: f32 = 40.0;
-/// Diameter of the status dot shown on the Chunithm navigation pill.
-const NAV_STATUS_DOT: f32 = 7.0;
+const NAV_PILL_HEIGHT: f32 = 42.0;
+/// Size of the icon inside the category header badge.
+const HEADER_ICON_SIZE: f32 = 22.0;
 /// Gap between segments of a connected segmented button group.
 const SEGMENT_GAP: f32 = 2.0;
 /// Width of the label column of a volume row.
@@ -645,53 +645,47 @@ fn value_pill(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
-/// Tonal status pill (green check when ready, amber alert when missing or unconfigured).
-fn status_pill(ready: bool, label: impl Into<SharedString>) -> Div {
-    let tone = if ready { ui().success } else { ui().warning };
-    let icon = if ready {
-        IconName::Check
+/// Understated neutral status label (no bright or neon pill accents).
+fn quiet_status(ready: bool, label: impl Into<SharedString>) -> Div {
+    let color = if ready {
+        ui().text_secondary
     } else {
-        IconName::TriangleAlert
+        ui().text_muted
     };
     crate::chrome::row()
+        .flex_shrink_0()
         .gap_1p5()
-        .px_2p5()
-        .py_1()
-        .rounded_full()
-        .bg(tone.opacity(0.14))
-        .border_1()
-        .border_color(tone.opacity(0.32))
-        .child(
-            svg()
-                .path(icon.path())
-                .size(px(size::ICON_SM))
-                .flex_none()
-                .text_color(tone),
-        )
+        .when(ready, |row| {
+            row.child(
+                svg()
+                    .path(IconName::Check.path())
+                    .size(px(size::ICON_SM))
+                    .flex_none()
+                    .text_color(color),
+            )
+        })
         .child(
             div()
                 .type_metadata()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(tone)
+                .text_color(color)
                 .child(label.into()),
         )
 }
 
-/// Compact tonal metric chip for asset counts.
-fn metric_chip(count: usize, label: &'static str) -> Div {
-    crate::chrome::row()
-        .gap_1()
-        .px_2p5()
-        .py_0p5()
-        .rounded_full()
+/// One cell of an even Material 3 Expressive stat grid.
+fn stat_cell(count: usize, label: &'static str) -> Div {
+    crate::chrome::column()
+        .flex_1()
+        .min_w_0()
+        .px_3()
+        .py_2p5()
+        .gap_0p5()
+        .rounded(px(radius::CONTROL))
         .bg(ui().interactive)
-        .border_1()
-        .border_color(ui().border)
         .child(
             div()
-                .type_caption()
-                .text_color(ui().text)
-                .font_weight(FontWeight::SEMIBOLD)
+                .type_section()
                 .tabular()
                 .child(count.to_string()),
         )
@@ -1562,7 +1556,6 @@ impl PreferenceDialog {
 
     /// Left Material 3 Expressive pill navigation rail (no underlines, no divider lines).
     fn render_nav_rail(&self, context: &mut Context<Self>) -> gpui::Stateful<Div> {
-        let chunithm_ready = self.catalog.is_some();
         crate::chrome::column()
             .id("pref-tabs")
             .role(gpui::Role::TabList)
@@ -1606,24 +1599,11 @@ impl PreferenceDialog {
                     .child(
                         svg()
                             .path(tab.icon().path())
-                            .size(px(size::ICON))
+                            .size(px(size::ICON_LG))
                             .flex_none()
                             .text_color(ink),
                     )
                     .child(div().flex_1().truncate().child(tab.label()))
-                    .when(tab == Tab::Chunithm, |pill| {
-                        pill.child(
-                            div()
-                                .size(px(NAV_STATUS_DOT))
-                                .flex_none()
-                                .rounded_full()
-                                .bg(if chunithm_ready {
-                                    ui().success
-                                } else {
-                                    ui().warning
-                                }),
-                        )
-                    })
                     .on_click(context.listener(move |this, _, _, context| {
                         this.tab = tab;
                         context.notify();
@@ -1638,7 +1618,7 @@ impl PreferenceDialog {
             .pb_1()
             .child(
                 div()
-                    .size_10()
+                    .size_11()
                     .flex_none()
                     .flex()
                     .items_center()
@@ -1648,7 +1628,7 @@ impl PreferenceDialog {
                     .child(
                         svg()
                             .path(self.tab.icon().path())
-                            .size(px(size::ICON))
+                            .size(px(HEADER_ICON_SIZE))
                             .text_color(ui().on_accent_container),
                     ),
             )
@@ -1945,21 +1925,31 @@ impl PreferenceDialog {
         let format_timing = |v: i16| format!("{:+.1}f", f32::from(v) / TIMING_HUNDREDTHS);
 
         let configured_directory = self.chunithm_directory_input.read(context).value();
-        let status_badge = match self.catalog.as_deref() {
-            Some(_) => status_pill(true, "Game data loaded"),
-            None if configured_directory.trim().is_empty() => status_pill(false, "Folder not set"),
-            None => status_pill(false, "App/data not found"),
+        let status_label = match self.catalog.as_deref() {
+            Some(_) => quiet_status(true, "Loaded"),
+            None if configured_directory.trim().is_empty() => quiet_status(false, "Folder not set"),
+            None => quiet_status(false, "App/data not found"),
         };
-        let catalog_chips = self.catalog.as_deref().map(|catalog| {
-            crate::chrome::row()
-                .flex_wrap()
-                .gap_1p5()
-                .child(metric_chip(catalog.stages.len(), "stages"))
-                .child(metric_chip(catalog.frames.len(), "frames"))
-                .child(metric_chip(catalog.nameplates.len(), "plates"))
-                .child(metric_chip(catalog.trophies.len(), "trophies"))
-                .child(metric_chip(catalog.characters.len(), "characters"))
-                .child(metric_chip(catalog.skills.len(), "skills"))
+        let catalog_grid = self.catalog.as_deref().map(|catalog| {
+            crate::chrome::column()
+                .w_full()
+                .gap_2()
+                .child(
+                    crate::chrome::row()
+                        .w_full()
+                        .gap_2()
+                        .child(stat_cell(catalog.stages.len(), "Stages"))
+                        .child(stat_cell(catalog.frames.len(), "Frames"))
+                        .child(stat_cell(catalog.nameplates.len(), "Nameplates")),
+                )
+                .child(
+                    crate::chrome::row()
+                        .w_full()
+                        .gap_2()
+                        .child(stat_cell(catalog.trophies.len(), "Trophies"))
+                        .child(stat_cell(catalog.characters.len(), "Characters"))
+                        .child(stat_cell(catalog.skills.len(), "Skills")),
+                )
         });
 
         let browse_button = Button::new("umi-chu-browse")
@@ -1978,42 +1968,44 @@ impl PreferenceDialog {
                 this.rescan_chunithm_folder(context);
             }));
 
-        let assets_section = section("Game Data & Assets").child(
-            crate::chrome::column()
-                .w_full()
-                .gap_3()
-                .child(
-                    crate::chrome::row()
-                        .w_full()
-                        .justify_between()
-                        .gap_3()
-                        .child(
-                            crate::chrome::column()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_0p5()
-                                .child(div().type_body().child("CHUNITHM Data Folder"))
-                                .child(div().type_metadata().child(
-                                    "Used in Chunithm mode for stages, HUD, art, and audio. UMIGURI mode stays on the built-in skin.",
-                                )),
-                        )
-                        .child(status_badge),
-                )
-                .child(
-                    crate::chrome::row()
-                        .w_full()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(&self.chunithm_directory_input)),
-                        )
-                        .child(browse_button)
-                        .child(rescan_button),
-                )
-                .children(catalog_chips),
-        );
+        let assets_section = section("Game Data & Assets")
+            .child(
+                crate::chrome::column()
+                    .w_full()
+                    .gap_3()
+                    .child(
+                        crate::chrome::row()
+                            .w_full()
+                            .justify_between()
+                            .items_start()
+                            .gap_3()
+                            .child(
+                                crate::chrome::column()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(div().type_body().child("CHUNITHM Data Folder"))
+                                    .child(div().type_metadata().child(
+                                        "Used in Chunithm mode for stages, HUD, art, and audio. UMIGURI mode stays on the built-in skin.",
+                                    )),
+                            )
+                            .child(status_label),
+                    )
+                    .child(
+                        crate::chrome::row()
+                            .w_full()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.chunithm_directory_input)),
+                            )
+                            .child(browse_button)
+                            .child(rescan_button),
+                    ),
+            )
+            .children(catalog_grid);
 
         let chunithm_scene = section("CHUNITHM Scene & Profile")
             .child(setting_row(
@@ -2387,10 +2379,10 @@ impl PreferenceDialog {
         let data_directory = crate::sekai::skin::effective_data_directory(&self.draft.sekai_data_directory);
         let data_directory_text = data_directory.to_string_lossy().into_owned();
         let (found, total) = crate::sekai::skin::scan_directory(&self.draft.sekai_data_directory);
-        let badge = if found > 0 {
-            status_pill(true, format!("{found}/{total} textures ready"))
+        let status = if found > 0 {
+            quiet_status(true, format!("{found}/{total} textures ready"))
         } else {
-            status_pill(false, "No extracted assets yet")
+            quiet_status(false, "No extracted assets yet")
         };
 
         let browse_button = Button::new("sekai-pkg-browse")
@@ -2466,7 +2458,7 @@ impl PreferenceDialog {
                                             "Select the official Project SEKAI .xapk or .apk and click Extract.",
                                         )),
                                 )
-                                .child(badge),
+                                .child(status),
                         )
                         .child(
                             crate::chrome::row()

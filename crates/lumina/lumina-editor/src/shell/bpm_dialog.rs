@@ -25,15 +25,13 @@ use chunithm_charting::model::Tick;
 
 use super::Shell;
 use super::playback::resolve_music_path;
-use crate::design::{Tone, TypeScale as _, radius, size, ui};
+use crate::design::{Section, Tone, TypeScale as _, radius, size, ui};
 use crate::i18n;
 
 /// Width of a Min/Max BPM input in pixels.
 const RANGE_INPUT_WIDTH: f32 = 64.0;
 /// Width of the row labels ("Range", "Presets") in pixels.
 const ROW_LABEL_WIDTH: f32 = 64.0;
-/// Height in pixels of the line kept for a range error.
-const ERROR_HEIGHT: f32 = 16.0;
 /// Height in pixels of the result card.
 const RESULT_HEIGHT: f32 = 56.0;
 /// Height in pixels of the area the result or the status takes.
@@ -357,19 +355,48 @@ impl BpmDialog {
 
     fn render_range_controls(&self, context: &mut Context<Self>) -> impl IntoElement {
         let current_range = self.range(context).ok();
+        let preset_count = RANGE_PRESETS.len();
         let presets =
             RANGE_PRESETS
                 .into_iter()
                 .enumerate()
                 .map(|(index, (label, min_bpm, max_bpm))| {
                     let selected = current_range.is_some_and(|r| {
-                        (r.min_bpm - min_bpm).abs() < PRESET_TOLERANCE && (r.max_bpm - max_bpm).abs() < PRESET_TOLERANCE
+                        (r.min_bpm - min_bpm).abs() < PRESET_TOLERANCE
+                            && (r.max_bpm - max_bpm).abs() < PRESET_TOLERANCE
                     });
-                    Button::new(("bpm-preset", index))
-                        .large()
+                    let first = index == 0;
+                    let last = index + 1 == preset_count;
+                    let outer = px(size::FIELD / 2.0);
+                    let inner = px(radius::XS);
+                    crate::chrome::row()
+                        .id(("bpm-preset", index))
+                        .focusable()
+                        .cursor_pointer()
                         .flex_1()
-                        .label(label)
-                        .selected(selected)
+                        .h(px(size::FIELD))
+                        .justify_center()
+                        .rounded_tl(if first { outer } else { inner })
+                        .rounded_bl(if first { outer } else { inner })
+                        .rounded_tr(if last { outer } else { inner })
+                        .rounded_br(if last { outer } else { inner })
+                        .type_metadata()
+                        .font_weight(if selected {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::MEDIUM
+                        })
+                        .when(selected, |seg| {
+                            seg.bg(ui().accent)
+                                .text_color(ui().on_accent)
+                                .hover(|s| s.bg(ui().accent_hover))
+                        })
+                        .when(!selected, |seg| {
+                            seg.bg(ui().interactive)
+                                .text_color(ui().text_secondary)
+                                .hover(|s| s.bg(ui().hover).text_color(ui().text))
+                        })
+                        .child(label)
                         .on_click(context.listener(move |this, _, window, context| {
                             this.apply_preset(min_bpm, max_bpm, window, context);
                         }))
@@ -378,50 +405,48 @@ impl BpmDialog {
             div()
                 .w(px(ROW_LABEL_WIDTH))
                 .flex_shrink_0()
-                .type_metadata()
+                .type_body()
                 .child(text)
         };
-        crate::chrome::column()
-            .w_full()
-            .gap_2()
-            .child(div().type_metadata().truncate().child(self.file_name.clone()))
+        Section::new(div().type_metadata().truncate().child(self.file_name.clone()))
             .child(
-                crate::chrome::row()
+                crate::chrome::column()
                     .w_full()
                     .gap_2()
-                    .child(row_label(i18n::ui("Range", "範囲")))
                     .child(
-                        Input::new(&self.min_input)
-                            .tabular()
-                            .w(px(RANGE_INPUT_WIDTH)),
+                        crate::chrome::row()
+                            .w_full()
+                            .gap_2()
+                            .child(row_label(i18n::ui("Range", "範囲")))
+                            .child(
+                                Input::new(&self.min_input)
+                                    .tabular()
+                                    .w(px(RANGE_INPUT_WIDTH)),
+                            )
+                            .child(div().type_metadata().child("-"))
+                            .child(
+                                Input::new(&self.max_input)
+                                    .tabular()
+                                    .w(px(RANGE_INPUT_WIDTH)),
+                            )
+                            .child(div().flex_1().type_caption().child("BPM"))
+                            .child(
+                                Button::new("bpm-reanalyze")
+                                    .action()
+                                    .icon(IconName::RotateCw)
+                                    .label(i18n::ui("Analyze", "解析"))
+                                    .disabled(self.audio.is_none())
+                                    .on_click(context.listener(|this, _, _, context| this.reanalyze(context))),
+                            ),
                     )
-                    .child(div().type_metadata().child("–"))
-                    .child(
-                        Input::new(&self.max_input)
-                            .tabular()
-                            .w(px(RANGE_INPUT_WIDTH)),
-                    )
-                    .child(div().flex_1().type_caption().child("BPM"))
-                    .child(
-                        Button::new("bpm-reanalyze")
-                            .action()
-                            .label(i18n::ui("Analyze", "解析"))
-                            .disabled(self.audio.is_none())
-                            .on_click(context.listener(|this, _, _, context| this.reanalyze(context))),
-                    ),
+                    .children(self.range_error.map(crate::design::field_error)),
             )
             .child(
                 crate::chrome::row()
                     .w_full()
                     .gap_2()
                     .child(row_label(i18n::ui("Presets", "プリセット")))
-                    .child(crate::chrome::row().flex_1().gap_2().children(presets)),
-            )
-            // The error's line is kept, so the panel does not move when one shows.
-            .child(
-                div()
-                    .min_h(px(ERROR_HEIGHT))
-                    .children(self.range_error.map(crate::design::field_error)),
+                    .child(crate::chrome::row().flex_1().gap(px(2.0)).children(presets)),
             )
     }
 
@@ -431,19 +456,28 @@ impl BpmDialog {
         bpm: f64,
         context: &mut Context<Self>,
     ) -> impl IntoElement {
-        let offset_check = Toggle::checkbox("bpm-offset-check")
-            .label(SharedString::from(
-                i18n::ui(
-                    "Also set Music Offset ({} s)",
-                    "楽曲オフセットも設定 ({} 秒)",
-                )
-                .replace("{}", &format!("{:.3}", -analysis.grid_offset)),
-            ))
-            .checked(self.apply_offset)
-            .on_click(context.listener(|this, checked: &bool, _, context| {
-                this.apply_offset = *checked;
-                context.notify();
-            }));
+        let offset_label = SharedString::from(
+            i18n::ui(
+                "Also set Music Offset ({} s)",
+                "楽曲オフセットも設定 ({} 秒)",
+            )
+            .replace("{}", &format!("{:.3}", -analysis.grid_offset)),
+        );
+        let offset_row = crate::chrome::row()
+            .w_full()
+            .min_h(px(size::FIELD))
+            .justify_between()
+            .gap_3()
+            .child(div().type_body().child(offset_label.clone()))
+            .child(
+                Toggle::switch("bpm-offset-check")
+                    .accessibility_label(offset_label)
+                    .checked(self.apply_offset)
+                    .on_click(context.listener(|this, checked: &bool, _, context| {
+                        this.apply_offset = *checked;
+                        context.notify();
+                    })),
+            );
         let adjust = |id: &'static str,
                       label: &'static str,
                       f: fn(f64, &BpmAnalysis) -> f64,
@@ -456,13 +490,8 @@ impl BpmDialog {
         };
         let result = crate::chrome::row()
             .w_full()
-            .h(px(RESULT_HEIGHT))
-            .px_4()
+            .min_h(px(RESULT_HEIGHT))
             .justify_between()
-            .rounded(px(radius::CARD))
-            .bg(ui().interactive)
-            .border_1()
-            .border_color(ui().border)
             .child(
                 crate::chrome::row()
                     .items_baseline()
@@ -476,30 +505,33 @@ impl BpmDialog {
                         .replace("{}", &format!("{:.0}", analysis.confidence * 100.0)),
                 ),
             );
-        crate::chrome::column()
-            .w_full()
-            .gap_3()
-            .child(result)
+        Section::new(div().type_section().child(i18n::ui("Result", "解析結果")))
             .child(
-                crate::chrome::row()
+                crate::chrome::column()
                     .w_full()
-                    .gap_2()
-                    .child(adjust("bpm-half", "÷2", |b, _| b * 0.5, context))
-                    .child(adjust("bpm-double", "×2", |b, _| b * 2.0, context))
-                    .child(adjust(
-                        "bpm-round",
-                        i18n::ui("Round", "丸める"),
-                        |b, _| b.round(),
-                        context,
-                    ))
-                    .child(adjust(
-                        "bpm-reset",
-                        i18n::ui("Reset", "リセット"),
-                        |_, a| a.bpm,
-                        context,
-                    )),
+                    .gap_3()
+                    .child(result)
+                    .child(
+                        crate::chrome::row()
+                            .w_full()
+                            .gap_2()
+                            .child(adjust("bpm-half", "÷2", |b, _| b * 0.5, context))
+                            .child(adjust("bpm-double", "×2", |b, _| b * 2.0, context))
+                            .child(adjust(
+                                "bpm-round",
+                                i18n::ui("Round", "丸める"),
+                                |b, _| b.round(),
+                                context,
+                            ))
+                            .child(adjust(
+                                "bpm-reset",
+                                i18n::ui("Reset", "リセット"),
+                                |_, a| a.bpm,
+                                context,
+                            )),
+                    ),
             )
-            .child(offset_check)
+            .child(offset_row)
     }
 
     /// The status shown while analyzing, with a spinner, or after a failure.
@@ -580,13 +612,13 @@ impl Render for BpmDialog {
 
         let panel = crate::chrome::column()
             .w(px(size::DIALOG_MD))
-            .p_6()
-            .gap_6()
+            .p(px(size::DIALOG_PADDING))
+            .gap_5()
             .shadow_xl()
             .bg(ui().overlay)
             .border_1()
-            .border_color(ui().border_strong)
-            .rounded(px(radius::OVERLAY))
+            .border_color(ui().border)
+            .rounded(px(radius::DIALOG))
             .type_body()
             .cursor_default()
             // A press inside the panel does not reach the backdrop, which closes the dialog.
@@ -596,9 +628,7 @@ impl Render for BpmDialog {
                 crate::chrome::column()
                     .gap_4()
                     .child(self.render_range_controls(context))
-                    // The result and the status share one height, so nothing moves when the
-                    // analysis finishes.
-                    .child(div().w_full().h(px(CONTENT_HEIGHT)).child(content)),
+                    .child(div().w_full().min_h(px(CONTENT_HEIGHT)).child(content)),
             )
             .child(footer);
 

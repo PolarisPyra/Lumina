@@ -25,13 +25,13 @@ use crate::button::Button;
 use crate::input::{Input, InputEvent, InputState, Step};
 use gpui::{
     App, Entity, FocusHandle, Focusable, KeyDownEvent, SharedString, Subscription, WeakEntity,
-    Window, div, prelude::*,
+    Window, div, prelude::*, px,
 };
 use lumina_editing::{events, transform};
 use chunithm_charting::model::Tick;
 
 use super::Shell;
-use crate::design::{TypeScale as _, size};
+use crate::design::{TypeScale as _, radius, size, ui};
 use crate::i18n::{self, dialog_id};
 
 /// What Confirm shows when the field holds a character it does not accept (string 424).
@@ -312,7 +312,10 @@ impl Render for ValueDialog {
     fn render(&mut self, _window: &mut Window, context: &mut Context<Self>) -> impl IntoElement {
         let template = self.kind.template();
         let field = crate::chrome::column()
-            .gap_2()
+            .p_4()
+            .gap_2p5()
+            .rounded(px(radius::CARD))
+            .bg(ui().raised)
             .child(div().type_metadata().child(self.kind.prompt()))
             .child(Input::number(&self.field).tabular())
             .children(self.error.clone().map(crate::design::field_error));

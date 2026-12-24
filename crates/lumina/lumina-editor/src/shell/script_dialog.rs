@@ -831,15 +831,13 @@ impl ScriptDialog {
                 .id(("script-panel", self.current))
                 .flex_1()
                 .min_h_0()
-                .rounded(px(radius::CARD))
-                .border_1()
-                .border_color(ui().border)
-                .bg(ui().raised)
+                .rounded(px(radius::OVERLAY))
+                .bg(ui().base)
                 .child(
                     crate::chrome::column()
-                        .p_2()
+                        .p_3()
                         .scroll_gutter()
-                        .gap_1()
+                        .gap_1p5()
                         .children(rows),
                 ),
         );

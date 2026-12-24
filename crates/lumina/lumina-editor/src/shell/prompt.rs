@@ -140,10 +140,10 @@ impl Prompt {
     fn icon(&self) -> (IconName, Hsla) {
         match self.level {
             PromptLevel::Info if self.message.trim_end().ends_with('?') => {
-                (IconName::CircleQuestionMark, ui().text_secondary)
+                (IconName::Question, ui().on_accent_container)
             }
-            PromptLevel::Info => (IconName::Info, ui().text_secondary),
-            PromptLevel::Warning => (IconName::TriangleAlert, ui().warning),
+            PromptLevel::Info => (IconName::Info, ui().on_accent_container),
+            PromptLevel::Warning => (IconName::TriangleAlert, ui().on_accent_container),
             PromptLevel::Critical => (IconName::CircleX, ui().danger),
         }
     }
@@ -162,19 +162,21 @@ impl Render for Prompt {
         let (icon, tint) = self.icon();
         let body = crate::chrome::row()
             .items_start()
-            .gap_3()
+            .gap_4()
             .child(
                 div()
                     .flex_none()
-                    .h_6()
+                    .size_11()
+                    .rounded_full()
+                    .bg(ui().accent_container)
                     .flex()
                     .items_center()
-                    .text_color(tint)
+                    .justify_center()
                     .child(
                         gpui::svg()
                             .path(icon.path())
                             .text_color(tint)
-                            .size(px(size::ICON)),
+                            .size(px(size::ICON_LG)),
                     ),
             )
             .child(
@@ -191,48 +193,23 @@ impl Render for Prompt {
             );
         let buttons = self.order.iter().map(|&index| {
             let primary = index == self.selected;
-            crate::chrome::row()
-                .id(("prompt-action", index))
-                .justify_center()
-                .h(px(size::FIELD))
-                .min_w(px(size::ACTION_MIN_WIDTH))
-                .px_4()
-                .rounded(px(radius::CONTROL))
-                .cursor_pointer()
-                .text_color(if primary { ui().on_accent } else { ui().text })
-                .bg(if primary {
-                    ui().accent
-                } else {
-                    ui().interactive
-                })
-                .hover(move |style| {
-                    style.bg(if primary {
-                        ui().accent_hover
-                    } else {
-                        ui().hover
-                    })
-                })
-                .active(move |style| {
-                    style.bg(if primary {
-                        ui().accent_pressed
-                    } else {
-                        ui().pressed
-                    })
-                })
-                .child(self.actions[index].label().clone())
-                .on_click(context.listener(move |this, _, _, context| this.choose(index, context)))
+            let button = crate::button::Button::new(("prompt-action", index))
+                .action()
+                .label(self.actions[index].label().clone())
+                .on_click(context.listener(move |this, _, _, context| this.choose(index, context)));
+            if primary { button.primary() } else { button }
         });
         let panel = crate::chrome::column()
             .id("prompt")
             .track_focus(&self.focus)
             .on_key_down(context.listener(Self::on_key_down))
-            .w(px(size::DIALOG_SM))
-            .p_6()
+            .w(px(size::DIALOG_MD))
+            .p(px(size::DIALOG_PADDING))
             .gap_6()
             .bg(ui().overlay)
             .border_1()
-            .border_color(ui().border_strong)
-            .rounded(px(radius::OVERLAY))
+            .border_color(ui().border)
+            .rounded(px(radius::DIALOG))
             .shadow_xl()
             .font_family(crate::fonts::UI_FONT)
             .type_body()
