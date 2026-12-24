@@ -6,7 +6,7 @@ use crate::judgment::Judgment;
 use crate::sound_event::SoundEvent;
 
 /// Bits of [`NoteState::judged_tick_mask`].
-const TICK_MASK_BITS: usize = 128;
+const TICK_MASK_BITS: usize = u128::BITS as usize;
 /// How far an AIR-ACTION and its tick may lie apart, to absorb rounding.
 const ACTION_TICK_TOLERANCE_SECONDS: f64 = 1e-4;
 
@@ -35,8 +35,8 @@ pub struct NoteState {
     pub re_held: bool,
     /// Index of the next unjudged `LongTick` in `note.ticks`.
     pub next_tick: usize,
-    /// Bitmask of `AirAction` / `AirActionEnd` ticks judged out-of-order ahead of `next_tick`.
-    pub judged_tick_mask: u128,
+    /// Ticks judged ahead of `next_tick`: bit `n` is tick `next_tick + n`.
+    judged_tick_mask: u128,
     /// Whether the Guide SE has fired for the head.
     pub guide_fired: bool,
     /// Index of the next Guide click: into `step_times` for ground longs, else into `ticks`.
@@ -88,19 +88,23 @@ impl NoteState {
     #[inline]
     #[must_use]
     pub const fn is_tick_judged(&self, tick_index: usize) -> bool {
-        tick_index < self.next_tick || (tick_index < TICK_MASK_BITS && (self.judged_tick_mask & (1u128 << tick_index)) != 0)
+        match tick_index.checked_sub(self.next_tick) {
+            None => true,
+            Some(ahead) => ahead < TICK_MASK_BITS && self.judged_tick_mask & (1 << ahead) != 0,
+        }
     }
 
+    /// Notes that `tick_index` is judged, which may be before the ticks in front of it are.
     #[inline]
-    pub(crate) fn mark_tick_judged(&mut self, tick_index: usize, total_ticks: usize) {
-        if tick_index < TICK_MASK_BITS {
-            self.judged_tick_mask |= 1u128 << tick_index;
+    pub const fn mark_tick_judged(&mut self, tick_index: usize) {
+        if let Some(ahead) = tick_index.checked_sub(self.next_tick)
+            && ahead < TICK_MASK_BITS
+        {
+            self.judged_tick_mask |= 1 << ahead;
         }
-        if tick_index == self.next_tick {
+        while self.judged_tick_mask & 1 != 0 {
+            self.judged_tick_mask >>= 1;
             self.next_tick += 1;
-            while self.next_tick < total_ticks && self.is_tick_judged(self.next_tick) {
-                self.next_tick += 1;
-            }
         }
     }
 }

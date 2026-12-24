@@ -68,11 +68,11 @@ impl GameEngine {
         for index in low..high {
             let note = &chart.notes[index];
             match note.kind {
-                PlayNoteKind::Air { down, on_flick, .. } => {
+                PlayNoteKind::Air { down, seat, .. } => {
                     if self.states[index].judgment.is_some() {
                         continue;
                     }
-                    let w = match (down, on_flick) {
+                    let w = match (down, seat == chunithm_charting::playback::AirSeat::Flick) {
                         (false, false) => &windows.air_up,
                         (true, false) => &windows.air_down,
                         (false, true) => &windows.air_up_flick,
@@ -222,7 +222,7 @@ impl GameEngine {
                             match tick.kind {
                                 LongTickKind::SustainTick => {
                                     if td <= 0.0 {
-                                        self.states[index].mark_tick_judged(ti, total_ticks);
+                                        self.states[index].mark_tick_judged(ti);
                                         let note_state = &mut self.states[index];
                                         let j = if !note_state.ever_held || note_state.drop_timer > windows.air_long.limit_attack {
                                             Judgment::Miss
@@ -263,7 +263,7 @@ impl GameEngine {
                                         HitEffectKind::AirAction
                                     };
                                     if td < windows.air_action.late_attack {
-                                        self.states[index].mark_tick_judged(ti, total_ticks);
+                                        self.states[index].mark_tick_judged(ti);
                                         self.record_tick_judge(
                                             tick.lane + tick.width * 0.5,
                                             tick.width,
@@ -282,7 +282,7 @@ impl GameEngine {
                                         && td <= windows.air_action.fast_attack
                                     {
                                         air_action_consumed = true;
-                                        self.states[index].mark_tick_judged(ti, total_ticks);
+                                        self.states[index].mark_tick_judged(ti);
                                         let (j, detail) = evaluate_tier(td, &windows.air_action);
                                         self.record_tick_judge(
                                             tick.lane + tick.width * 0.5,

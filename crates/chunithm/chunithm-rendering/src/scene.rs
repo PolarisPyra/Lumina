@@ -140,7 +140,7 @@ pub fn render_scene(
     paint_chunithm_combo(framebuffer, &playfield, Some(&models), engine, settings);
 
     let mut visible = std::mem::take(&mut framebuffer.visible_scratch);
-    collect_visible_notes(&frame, f64::from(database.draw_offset_frames), &mut visible);
+    collect_visible_notes(&frame, f64::from(database.default_judge_timing.offsets.draw), &mut visible);
     paint_ground_layers(framebuffer, &frame, &visible, settings);
     paint_air_layers(framebuffer, &frame, effect, &visible);
     if let Some(effect) = effect {

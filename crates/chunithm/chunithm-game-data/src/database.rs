@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use crate::installation::ChunithmRoots;
+use crate::judge_timing::{JudgeTiming, scan_judge_timing_variants};
 
 // -----------------------------------------------------------------------------
 // Low-level little-endian cursor for SEGA `App/data/db/*TableRecord.bin`
@@ -465,10 +466,10 @@ pub struct ChunithmDatabase {
     pub judge_positions: Vec<JudgePositionRecord>,
     pub field_wall_positions: Vec<FieldWallPositionRecord>,
     pub play_option_speeds: Vec<PlayOptionSpeedRecord>,
-    /// `[OFFSET] DRAW` of `App/bin/JudgeTiming.ini`, in 60 fps frames: the game adds it to every
-    /// note's remaining time before placing the note (`chusanApp.exe:0x00b53d00`, field `+0x3ac`).
-    /// `0.0` in the retail file, and `0.0` when the key is absent (`0x004e1c04`).
-    pub draw_offset_frames: f32,
+    /// `App/bin/JudgeTiming.ini`; [`Self::judge_timing`] picks between it and the variants.
+    pub default_judge_timing: JudgeTiming,
+    /// The timings of `A000/iniFile` by ID, for skills that change the judgment.
+    pub judge_timing_variants: BTreeMap<u32, JudgeTiming>,
     pub score_ranks: Vec<ScoreRankRecord>,
     pub gauge_blocks: Vec<ScoreGaugeBlockRecord>,
     pub rating_score_points: Vec<RatingScorePoint>,
@@ -509,11 +510,12 @@ impl ChunithmDatabase {
             play_option_speeds: parse_play_option_speed_table(&database_directory.join("PlayOptionSpeedTableRecord.bin"))
                 .filter(|rows| !rows.is_empty())
                 .unwrap_or_else(retail_play_option_speeds),
-            draw_offset_frames: roots
+            default_judge_timing: roots
                 .data_directory
                 .parent()
-                .and_then(|app| parse_judge_timing_draw_offset(&app.join("bin/JudgeTiming.ini")))
-                .unwrap_or(0.0),
+                .and_then(|app| JudgeTiming::read(&app.join("bin/JudgeTiming.ini")))
+                .unwrap_or_default(),
+            judge_timing_variants: BTreeMap::new(),
             score_ranks: parse_score_rank_table(&database_directory.join("ScoreRankTableRecord.bin")).unwrap_or_default(),
             gauge_blocks: parse_score_gauge_table(&database_directory.join("ScoreGaugeNumTableRecord.bin")).unwrap_or_default(),
             rating_score_points: parse_rating_calculation_table(&database_directory.join("RatingCalcTblTableRecord.bin"))
@@ -532,6 +534,7 @@ impl ChunithmDatabase {
         for pack in &roots.packs {
             scan_game_tables(pack, &mut database.game_tables);
             scan_gauge_sets(pack, &mut database.gauge_sets);
+            scan_judge_timing_variants(pack, &mut database.judge_timing_variants);
         }
         database
     }
@@ -608,11 +611,17 @@ impl ChunithmDatabase {
         (CHUNITHM_JUDGE_Z_CABINET - z_cabinet) / CHUNITHM_FIELD_SPAN_CABINET
     }
 
-    /// Seconds to subtract from the visual clock so every note sits `draw_offset_frames` further
-    /// from the judgment line, as the game's `[OFFSET] DRAW` does.
+    /// The judgment timing in force: the `iniFile` a skill switches to, or `JudgeTiming.ini`.
+    #[must_use]
+    pub fn judge_timing(&self, variant: Option<u32>) -> &JudgeTiming {
+        variant.and_then(|id| self.judge_timing_variants.get(&id)).unwrap_or(&self.default_judge_timing)
+    }
+
+    /// Seconds to subtract from the visual clock for `[OFFSET] DRAW` of `JudgeTiming.ini`: the game
+    /// adds it to every note's remaining time before placing the note (`chusanApp.exe:0xb53d00`).
     #[must_use]
     pub fn draw_offset_seconds(&self) -> f64 {
-        f64::from(self.draw_offset_frames) / CHUNITHM_FRAMES_PER_SECOND
+        f64::from(self.default_judge_timing.offsets.draw) / CHUNITHM_FRAMES_PER_SECOND
     }
 
     /// Returns whether note effect index `record_id` uses `EF_AirAction_text` (`26`) vs
@@ -1060,22 +1069,6 @@ fn retail_field_wall_positions() -> Vec<FieldWallPositionRecord> {
         .collect()
 }
 
-/// Reads `[OFFSET] DRAW` from `JudgeTiming.ini` (Shift-JIS text; the keys are ASCII).
-fn parse_judge_timing_draw_offset(path: &Path) -> Option<f32> {
-    let raw = std::fs::read(path).ok()?;
-    let text = String::from_utf8_lossy(&raw);
-    let mut in_offset = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if let Some(section) = line.strip_prefix('[') {
-            in_offset = section.trim_end_matches(']').trim() == "OFFSET";
-        } else if in_offset && let Some((key, value)) = line.split_once('=') && key.trim() == "DRAW" {
-            return value.trim().parse().ok();
-        }
-    }
-    None
-}
-
 /// The `62` rows of the retail (Mate Plus) `PlayOptionSpeedTableRecord.bin`, for an install whose
 /// copy is missing or unreadable, so the scroll rate is still the game's.
 fn retail_play_option_speeds() -> Vec<PlayOptionSpeedRecord> {
@@ -1367,27 +1360,12 @@ fn scan_gauge_sets(pack: &Path, out: &mut BTreeMap<u32, GaugeSet>) {
 mod tests {
     use super::*;
     use crate::installation::resolve_chunithm_roots;
-
-    #[test]
-    fn judge_timing_draw_offset_reads_the_offset_section_only() {
-        let directory = std::env::temp_dir().join(format!("lumina_judge_timing_{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("JudgeTiming.ini");
-        std::fs::write(&path, "[AIR.LADDER]\r\nOFFSET = 0.0\r\nDRAW = 9\r\n\r\n[OFFSET]\r\nMUSIC = 0.0\r\nDRAW = -1.5\r\nJUDGE = 0.0\r\n")
-            .unwrap();
-        assert_eq!(parse_judge_timing_draw_offset(&path), Some(-1.5));
-        std::fs::write(&path, "[OFFSET]\r\nMUSIC = 0.0\r\n").unwrap();
-        assert_eq!(parse_judge_timing_draw_offset(&path), None);
-        std::fs::remove_dir_all(&directory).unwrap();
-        assert_eq!(parse_judge_timing_draw_offset(&path), None);
-    }
+    use crate::test_support::game_folder;
 
     #[test]
     fn loads_real_chunithm_database_game_tables_and_gauge_sets() {
-        let root = Path::new("/home/polaris/Documents/Chunithm Mate Plus");
-        let Some(roots) = resolve_chunithm_roots(root) else {
-            return;
-        };
+        let Some(folder) = game_folder() else { return };
+        let roots = resolve_chunithm_roots(&folder).expect("a CHUNITHM folder");
         let database = ChunithmDatabase::load(&roots);
         assert_eq!(database.acroarts.len(), 64);
         assert_eq!(database.acroarts_file("CountScoreS"), Some("chu_count_score_s.afb"));
@@ -1413,7 +1391,6 @@ mod tests {
         assert!((database.field_wall_progress(16) - (-9.8 / 400.0)).abs() < 1e-12);
         assert!((ChunithmDatabase::default().field_wall_progress(0) - 0.9875).abs() < 1e-12);
         // `App/bin/JudgeTiming.ini` `[OFFSET] DRAW = 0.0`.
-        assert_eq!(database.draw_offset_frames, 0.0);
         assert_eq!(database.draw_offset_seconds(), 0.0);
         assert_eq!(database.score_ranks.len(), 14);
         assert_eq!(database.gauge_blocks.len(), 20);

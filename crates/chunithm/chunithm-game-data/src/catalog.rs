@@ -422,10 +422,8 @@ mod tests {
 
     #[test]
     fn scans_real_chunithm_skills_and_maps_legacy_ids() {
-        let root = Path::new("/home/polaris/Documents/Chunithm Mate Plus");
-        let Some(roots) = resolve_chunithm_roots(root) else {
-            return;
-        };
+        let Some(folder) = crate::test_support::game_folder() else { return };
+        let roots = resolve_chunithm_roots(&folder).expect("a CHUNITHM folder");
         let catalog = ChunithmCatalog::scan(&roots);
         assert!(catalog.skills.len() >= 10, "expected real skills from A000/skill, got {}", catalog.skills.len());
         assert_eq!(catalog.skills[0].id, "skill000000");

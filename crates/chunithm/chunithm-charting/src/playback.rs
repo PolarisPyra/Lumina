@@ -97,6 +97,16 @@ pub enum AirCrushAxis {
     Trace,
 }
 
+/// What an AIR note sits on, which decides the movement it asks for (`0xc559e0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AirSeat {
+    /// A TAP, an EXTAP, or nothing.
+    Tap,
+    /// The end of a HOLD or SLIDE.
+    Long,
+    Flick,
+}
+
 /// Kind of a compiled single/head/node note.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayNoteKind {
@@ -110,7 +120,7 @@ pub enum PlayNoteKind {
         down: bool,
         direction: Direction,
         inverted: bool,
-        on_flick: bool,
+        seat: AirSeat,
         /// `gw`: an AIR-HOLD/AIR-SLIDE starts on this AIR note (its judge popup is drawn behind).
         chains_air_long: bool,
     },
@@ -753,7 +763,11 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
                     down,
                     direction,
                     inverted,
-                    on_flick: parent_kind == Some(NoteKind::Flick),
+                    seat: match parent_kind {
+                        Some(NoteKind::Hold | NoteKind::Slide) => AirSeat::Long,
+                        Some(NoteKind::Flick) => AirSeat::Flick,
+                        _ => AirSeat::Tap,
+                    },
                     chains_air_long,
                 },
                 tick: note.tick.0,

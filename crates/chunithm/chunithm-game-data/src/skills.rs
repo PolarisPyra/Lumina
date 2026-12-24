@@ -31,6 +31,7 @@ pub mod judge_tier {
 mod substance_type {
     pub(super) const GAUGE_ASSIST: u32 = 0;
     pub(super) const DEATH_PENALTY: u32 = 3;
+    pub(super) const CHANGE_JUDGE_TIMING: u32 = 4;
 }
 
 /// Numbers of the player skills this crate knows by name (`skill104000` and so on).
@@ -106,6 +107,8 @@ pub struct SkillDeathPenaltyRule {
 pub struct SkillRules {
     pub gauge_assists: Vec<SkillGaugeAssistRule>,
     pub death_penalty: Option<SkillDeathPenaltyRule>,
+    /// The `iniFile` whose judgment timing replaces `JudgeTiming.ini` (`changeJudgeIni`).
+    pub judge_timing: Option<u32>,
 }
 
 /// One discovered CHUNITHM skill from `skill/skill*/Skill.xml` + `infoTxtFile`.
@@ -206,6 +209,11 @@ fn parse_skill_rules(xml: &str) -> SkillRules {
                         });
                     }
                 }
+            }
+            substance_type::CHANGE_JUDGE_TIMING => {
+                rules.judge_timing = extract_tag(block, "changeJudgeIni")
+                    .and_then(|change| extract_nested_tag(change, "iniFileName", "id"))
+                    .and_then(|id| id.parse().ok());
             }
             _ => {}
         }
@@ -324,6 +332,7 @@ pub(crate) fn default_skill_catalog() -> Vec<SkillEntry> {
             rate_add_percent: percent,
         }],
         death_penalty: skill_death_penalty_rule,
+        judge_timing: None,
     };
     let jc_bonus = |points: f64, skill_death_penalty_rule: Option<SkillDeathPenaltyRule>| SkillRules {
         gauge_assists: vec![SkillGaugeAssistRule {
@@ -336,6 +345,7 @@ pub(crate) fn default_skill_catalog() -> Vec<SkillEntry> {
             rate_add_percent: 0.0,
         }],
         death_penalty: skill_death_penalty_rule,
+        judge_timing: None,
     };
     vec![
         make("none", 0, "None", None, 0, false, 0, "", SkillRules::default()),
@@ -360,6 +370,7 @@ pub(crate) fn default_skill_catalog() -> Vec<SkillEntry> {
                     rate_add_percent: 0.0,
                 }],
                 death_penalty: None,
+                judge_timing: None,
             },
         ),
         make(
