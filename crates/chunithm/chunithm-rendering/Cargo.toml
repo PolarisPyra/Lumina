@@ -1,0 +1,24 @@
+[package]
+name = "chunithm-rendering"
+description = "CHUNITHM playfield rendering: stage, notes, hit effects and play interface from the game files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chunithm-avatar.workspace = true
+chunithm-charting.workspace = true
+chunithm-game-data.workspace = true
+chunithm-gameplay.workspace = true
+chunithm-interface.workspace = true
+chunithm-movies.workspace = true
+chunithm-scenes.workspace = true
+chunithm-surfride.workspace = true
+lumina-graphics.workspace = true
+lumina-play-settings.workspace = true
+
+[dev-dependencies]
+gpui.workspace = true
+
+[lints]
+workspace = true

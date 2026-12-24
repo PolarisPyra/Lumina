@@ -1,0 +1,31 @@
+[package]
+name = "lumina-game-view"
+description = "Game view pane: picks the renderer for the active skin and presents its frames"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chunithm-charting.workspace = true
+chunithm-gameplay.workspace = true
+chunithm-interface.workspace = true
+chunithm-rendering.workspace = true
+gpui.workspace = true
+lumina-graphics.workspace = true
+lumina-play-settings.workspace = true
+umiguri-rendering.workspace = true
+
+[dev-dependencies]
+chunithm-avatar.workspace = true
+chunithm-game-data.workspace = true
+chunithm-movies.workspace = true
+chunithm-scenes.workspace = true
+chunithm-surfride.workspace = true
+flate2.workspace = true
+
+[[example]]
+name = "verify_notes"
+path = "../../umiguri/examples/verify_notes.rs"
+
+[lints]
+workspace = true

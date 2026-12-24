@@ -47,7 +47,7 @@ const SUBPIXEL_SHADERS: &str = concat!(
     include_str!("shaders_subpixel.wgsl"),
 );
 
-/// Retained-mesh shader (margrete mesh patch). Its own module, the same for every backend.
+/// Retained-mesh shader (lumina mesh patch). Its own module, the same for every backend.
 const MESH_SHADER: &str = include_str!("mesh.wgsl");
 /// GPU-resident SEGA TeaGFX `.svo` 3D mesh shader.
 const SVO_SHADER: &str = include_str!("svo.wgsl");
@@ -363,9 +363,9 @@ pub struct WgpuSurfaceConfig {
 
 struct WgpuPipelines {
     quads: wgpu::RenderPipeline,
-    /// Quads with `invert_background()`: `src * (1 - dst)` (margrete invert patch).
+    /// Quads with `invert_background()`: `src * (1 - dst)` (lumina invert patch).
     invert_quads: wgpu::RenderPipeline,
-    /// Retained meshes with `MeshBlend::Alpha` / `AlphaDepthTest`, also used for cover draws (margrete mesh patch).
+    /// Retained meshes with `MeshBlend::Alpha` / `AlphaDepthTest`, also used for cover draws (lumina mesh patch).
     mesh_alpha: wgpu::RenderPipeline,
     /// Retained meshes with `MeshBlend::AlphaDepthWrite` (3D depth test + write).
     mesh_alpha_depth_write: wgpu::RenderPipeline,

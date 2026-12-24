@@ -1,4 +1,4 @@
-// Retained-mesh shader (margrete patch, see vendor/README.md). Compiled as its own module for
+// Retained-mesh shader (lumina patch, see vendor/README.md). Compiled as its own module for
 // every backend, including WebGL2: vertices come from a vertex buffer, not a storage buffer.
 // Bind group 0 (globals) is shared with the other pipelines but unused here. The pipeline's
 // viewport pins depth to the batch's draw order, so `z` is always 0.

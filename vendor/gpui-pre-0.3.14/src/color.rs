@@ -850,7 +850,7 @@ pub fn checkerboard(color: impl Into<Hsla>, size: f32) -> Background {
 }
 
 /// Creates a background that inverts every color channel of what is under it
-/// (`255 - value`), like GDI's `PATINVERT` with a white brush (margrete patch,
+/// (`255 - value`), like GDI's `PATINVERT` with a white brush (lumina patch,
 /// see `vendor/README.md`).
 ///
 /// Only the wgpu renderer (Linux, web) inverts; Metal and DirectX paint it as

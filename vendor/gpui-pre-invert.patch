@@ -23,7 +23,7 @@ index 3bd893f..8298028 100644
  }
  
 +/// Creates a background that inverts every color channel of what is under it
-+/// (`255 - value`), like GDI's `PATINVERT` with a white brush (margrete patch,
++/// (`255 - value`), like GDI's `PATINVERT` with a white brush (lumina patch,
 +/// see `vendor/README.md`).
 +///
 +/// Only the wgpu renderer (Linux, web) inverts; Metal and DirectX paint it as
@@ -77,7 +77,7 @@ index 8dd2d02..3d7ceac 100644
  
      out.border_color = hsla_to_rgba(quad.border_color);
 -    let simple = !is_shaped(quad) && quad.background.tag == 0u;
-+    // Tag 4 is `invert_background()` (margrete patch): an unshaped opaque white quad that
++    // Tag 4 is `invert_background()` (lumina patch): an unshaped opaque white quad that
 +    // the `invert_quads` pipeline blends as `src * (1 - dst)`, ignoring borders, corners,
 +    // and opacity.
 +    let invert = quad.background.tag == 4u;
@@ -97,9 +97,9 @@ index c710218..3e50d5d 100644
  
  struct WgpuPipelines {
      quads: wgpu::RenderPipeline,
-+    /// Quads with `invert_background()`: `src * (1 - dst)` (margrete invert patch).
++    /// Quads with `invert_background()`: `src * (1 - dst)` (lumina invert patch).
 +    invert_quads: wgpu::RenderPipeline,
-     /// Retained meshes with `MeshBlend::Alpha`, also used for cover draws (margrete mesh patch).
+     /// Retained meshes with `MeshBlend::Alpha`, also used for cover draws (lumina mesh patch).
      mesh_alpha: wgpu::RenderPipeline,
      /// Retained meshes with `MeshBlend::Additive`.
 @@ -1034,6 +1036,36 @@ impl WgpuRendererCore {

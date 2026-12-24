@@ -1,0 +1,12 @@
+[package]
+name = "chunithm-game-data"
+description = "CHUNITHM game folder metadata: installation layout, catalogs, database tables and the player profile."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chunithm-charting.workspace = true
+
+[lints]
+workspace = true

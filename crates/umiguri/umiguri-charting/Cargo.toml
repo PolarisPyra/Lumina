@@ -1,0 +1,12 @@
+[package]
+name = "umiguri-charting"
+description = "UMIGURI chart files: readers and writers for .mgxc, MGCF0, .ugc, .sus and .ugr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chunithm-charting.workspace = true
+
+[lints]
+workspace = true

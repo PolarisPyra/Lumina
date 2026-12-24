@@ -585,7 +585,7 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     out.position.z = quad_depth(instance_id);
 
     out.border_color = hsla_to_rgba(quad.border_color);
-    // Tag 4 is `invert_background()` (margrete patch): an unshaped opaque white quad that
+    // Tag 4 is `invert_background()` (lumina patch): an unshaped opaque white quad that
     // the `invert_quads` pipeline blends as `src * (1 - dst)`, ignoring borders, corners,
     // and opacity.
     let invert = quad.background.tag == 4u;

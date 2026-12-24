@@ -8,11 +8,14 @@
 # Local helper scripts
 /scripts/
 
-# Sample charts and extensions
+# Sample charts
 /samples/
 
 # Design notes
 /docs/
+
+# Patchwork worktrees
+/.patchwork/
 
 # Editor and OS clutter
 .idea/
@@ -22,7 +25,7 @@
 .DS_Store
 
 # Community chart fixtures (fan-made charts of copyrighted songs); kept local only
-/crates/margrete-sekai/testdata/*.json
+/crates/sekai/test-data/*.json
 
 # Android packages
 *.apk

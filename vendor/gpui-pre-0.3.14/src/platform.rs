@@ -3188,7 +3188,7 @@ pub enum CursorStyle {
     /// corresponds to the CSS cursor value `context-menu`
     ContextualMenu,
 
-    /// An image registered with [`register_cursor_image`] (margrete patch, see
+    /// An image registered with [`register_cursor_image`] (lumina patch, see
     /// `vendor/README.md`). Only the Linux platforms show it; the others show the arrow.
     #[strum(disabled)]
     Image(CursorImageId),

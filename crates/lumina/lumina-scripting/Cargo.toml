@@ -1,0 +1,12 @@
+[package]
+name = "lumina-scripting"
+description = "Lua script SLIDE support for Lumina: script headers, the script catalog and the runner."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mlua.workspace = true
+
+[lints]
+workspace = true

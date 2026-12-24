@@ -1,0 +1,46 @@
+//! The sounds gameplay asks for.
+
+use crate::score::Rank;
+
+/// Sound effect emitted by the gameplay engine for the audio layer to play.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SoundEvent {
+    Guide,
+    Tap,
+    ExTap,
+    Flick,
+    HoldStep,
+    SlideStep,
+    AirUp,
+    AirDown,
+    AirHold,
+    AirAction,
+    AirCrush,
+    Attack,
+    Miss,
+    Damage,
+    JudgeAlert,
+    Metronome,
+    SkillIn,
+    ResultFullCombo,
+    ResultPerfect,
+    ResultSuccess,
+    ResultFailed,
+    ResultBgmStart,
+    ResultBgmStop,
+    ResultScore,
+    ResultRankS,
+    ResultRankSPlus,
+    ResultRankSS,
+    ResultRankSSPlus,
+    ResultRankSSS,
+    ResultRankSSSPlus,
+    ResultDetail,
+    ResultRatingEffect,
+    ResultRatingEffectRainbow,
+    ResultWindow,
+    VoiceFullCombo,
+    VoiceAllJustice,
+    VoiceNewRecord,
+    VoiceRank(Rank),
+}

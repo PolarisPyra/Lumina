@@ -24,7 +24,7 @@ index 0000000..7ac4553
 --- /dev/null
 +++ b/gpui-pre-0.3.14/src/mesh.rs
 @@ -0,0 +1,160 @@
-+//! Retained triangle meshes drawn by the GPU renderer (margrete patch, see `vendor/README.md`).
++//! Retained triangle meshes drawn by the GPU renderer (lumina patch, see `vendor/README.md`).
 +//!
 +//! A [`MeshData`] is a list of clip-space vertices plus draw ranges. Each draw picks a shading mode, a
 +//! blend mode, and optionally a [`MeshTexture`] whose pixels are produced lazily by a loader closure the
@@ -350,7 +350,7 @@ index cccc924..0625e87 100644
      }
  }
  
-+/// A [`MeshData`] painted into `bounds` (margrete patch, see `vendor/README.md`).
++/// A [`MeshData`] painted into `bounds` (lumina patch, see `vendor/README.md`).
 +///
 +/// The mesh's clip space `(-1, -1)..(1, 1)` maps onto `bounds`, and the renderer
 +/// clips its fragments to `bounds` intersected with `content_mask`.
@@ -386,7 +386,7 @@ index 775021f..ff007a0 100644
 +    /// Paints a retained [`crate::MeshData`] stretched over `bounds`, clipped to the current content mask.
 +    ///
 +    /// The mesh's clip space `(-1, -1)..(1, 1)` maps onto `bounds`. Neither the bounds nor the mask
-+    /// are snapped to device pixels. Renderers without mesh support skip it (margrete patch, see
++    /// are snapped to device pixels. Renderers without mesh support skip it (lumina patch, see
 +    /// `vendor/README.md`).
 +    ///
 +    /// This method should only be called as part of the paint phase of element drawing.
@@ -428,7 +428,7 @@ index 0000000..57cec5d
 --- /dev/null
 +++ b/gpui-pre-wgpu-0.3.14/src/mesh.wgsl
 @@ -0,0 +1,184 @@
-+// Retained-mesh shader (margrete patch, see vendor/README.md). Compiled as its own module for
++// Retained-mesh shader (lumina patch, see vendor/README.md). Compiled as its own module for
 +// every backend, including WebGL2: vertices come from a vertex buffer, not a storage buffer.
 +// Bind group 0 (globals) is shared with the other pipelines but unused here. The pipeline's
 +// viewport pins depth to the batch's draw order, so `z` is always 0.
@@ -632,7 +632,7 @@ index 41be0d3..c710218 100644
      include_str!("shaders_subpixel.wgsl"),
  );
  
-+/// Retained-mesh shader (margrete mesh patch). Its own module, the same for every backend.
++/// Retained-mesh shader (lumina mesh patch). Its own module, the same for every backend.
 +const MESH_SHADER: &str = include_str!("mesh.wgsl");
 +
 +const _: () = assert!(std::mem::size_of::<MeshVertex>() == 80);
@@ -805,7 +805,7 @@ index 41be0d3..c710218 100644
  
  struct WgpuPipelines {
      quads: wgpu::RenderPipeline,
-+    /// Retained meshes with `MeshBlend::Alpha`, also used for cover draws (margrete mesh patch).
++    /// Retained meshes with `MeshBlend::Alpha`, also used for cover draws (lumina mesh patch).
 +    mesh_alpha: wgpu::RenderPipeline,
 +    /// Retained meshes with `MeshBlend::Additive`.
 +    mesh_additive: wgpu::RenderPipeline,

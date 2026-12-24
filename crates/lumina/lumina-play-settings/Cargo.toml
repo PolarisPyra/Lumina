@@ -1,0 +1,9 @@
+[package]
+name = "lumina-play-settings"
+description = "Play options shared by the UMIGURI and CHUNITHM skins."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

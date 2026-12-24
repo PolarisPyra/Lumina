@@ -1,4 +1,4 @@
-//! Retained triangle meshes drawn by the GPU renderer (margrete patch, see `vendor/README.md`).
+//! Retained triangle meshes drawn by the GPU renderer (lumina patch, see `vendor/README.md`).
 //!
 //! A [`MeshData`] is a list of clip-space vertices plus draw ranges. Each draw picks a shading mode, a
 //! blend mode, and optionally a [`MeshTexture`] whose pixels are produced lazily by a loader closure the

@@ -1,0 +1,13 @@
+[package]
+name = "lumina-editing"
+description = "Chart editing operations: selection, undo, clipboard, transforms and curves, without any UI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chunithm-charting.workspace = true
+umiguri-charting.workspace = true
+
+[lints]
+workspace = true

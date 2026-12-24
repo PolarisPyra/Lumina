@@ -1,0 +1,12 @@
+[package]
+name = "lumina-graphics"
+description = "Mesh recorder, 2D and 3D drawing, textures and the playfield camera shared by every engine crate."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gpui.workspace = true
+
+[lints]
+workspace = true

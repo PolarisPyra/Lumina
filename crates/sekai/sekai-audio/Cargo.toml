@@ -1,0 +1,13 @@
+[package]
+name = "sekai-audio"
+description = "Project SEKAI audio engine: the music and the hit sounds of a level."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lumina-audio.workspace = true
+sekai-charting.workspace = true
+
+[lints]
+workspace = true

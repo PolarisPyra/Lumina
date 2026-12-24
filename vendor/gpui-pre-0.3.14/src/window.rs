@@ -5661,7 +5661,7 @@ impl Window {
     /// Paints a retained [`crate::MeshData`] stretched over `bounds`, clipped to the current content mask.
     ///
     /// The mesh's clip space `(-1, -1)..(1, 1)` maps onto `bounds`. Neither the bounds nor the mask
-    /// are snapped to device pixels. Renderers without mesh support skip it (margrete patch, see
+    /// are snapped to device pixels. Renderers without mesh support skip it (lumina patch, see
     /// `vendor/README.md`).
     ///
     /// This method should only be called as part of the paint phase of element drawing.

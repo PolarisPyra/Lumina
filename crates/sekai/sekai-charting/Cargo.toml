@@ -1,0 +1,12 @@
+[package]
+name = "sekai-charting"
+description = "Project SEKAI chart support: the lossless level-document model, the timing engine, easing, slide and camera interpolation."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sonolus-levels.workspace = true

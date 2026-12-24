@@ -1,0 +1,18 @@
+[package]
+name = "lumina-chart-image"
+description = "File > Convert Chart to Image for Lumina: draws a whole chart in columns and encodes it as PNG."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chunithm-charting.workspace = true
+tiny-skia.workspace = true
+swash.workspace = true
+
+[dev-dependencies]
+tiny-skia.workspace = true
+umiguri-charting.workspace = true
+
+[lints]
+workspace = true

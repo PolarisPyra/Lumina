@@ -1217,7 +1217,7 @@ impl From<PaintSurface> for Primitive {
     }
 }
 
-/// A [`MeshData`] painted into `bounds` (margrete patch, see `vendor/README.md`).
+/// A [`MeshData`] painted into `bounds` (lumina patch, see `vendor/README.md`).
 ///
 /// The mesh's clip space `(-1, -1)..(1, 1)` maps onto `bounds`, and the renderer
 /// clips its fragments to `bounds` intersected with `content_mask`.

@@ -1,0 +1,16 @@
+[package]
+name = "umiguri-rendering"
+description = "UMIGURI playfield rendering: background, notes, hit effects and play header"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chunithm-charting.workspace = true
+chunithm-gameplay.workspace = true
+gpui.workspace = true
+lumina-graphics.workspace = true
+lumina-play-settings.workspace = true
+
+[lints]
+workspace = true

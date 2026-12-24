@@ -1,0 +1,21 @@
+[package]
+name = "lumina-playback"
+description = "Chart playback for Lumina: the schedule of sounds and status changes, its clock, and the engines that sound it."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chunithm-audio.workspace = true
+chunithm-charting.workspace = true
+chunithm-gameplay.workspace = true
+lumina-audio.workspace = true
+lumina-play-settings.workspace = true
+umiguri-audio.workspace = true
+
+[[example]]
+name = "output_probe"
+path = "../examples/output_probe.rs"
+
+[lints]
+workspace = true

@@ -1,0 +1,12 @@
+[package]
+name = "umiguri-audio"
+description = "UMIGURI audio engine: its gameplay sound effects."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lumina-audio.workspace = true
+
+[lints]
+workspace = true

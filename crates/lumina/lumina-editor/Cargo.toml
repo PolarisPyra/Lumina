@@ -1,0 +1,50 @@
+[package]
+name = "lumina-editor"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "lumina"
+path = "src/main.rs"
+
+[dependencies]
+chunithm-audio.workspace = true
+chunithm-avatar.workspace = true
+chunithm-charting.workspace = true
+chunithm-game-data.workspace = true
+chunithm-gameplay.workspace = true
+chunithm-interface.workspace = true
+chunithm-movies.workspace = true
+chunithm-rendering.workspace = true
+chunithm-scenes.workspace = true
+chunithm-surfride.workspace = true
+flate2.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+image = "0.25"
+lumina-audio.workspace = true
+lumina-chart-image.workspace = true
+lumina-editing.workspace = true
+lumina-game-view.workspace = true
+lumina-graphics.workspace = true
+lumina-play-settings.workspace = true
+lumina-playback.workspace = true
+lumina-scripting.workspace = true
+resvg = { version = "0.45", default-features = false }
+rust-embed.workspace = true
+sekai-audio.workspace = true
+sekai-charting.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+sonolus-levels.workspace = true
+umiguri-audio.workspace = true
+umiguri-charting.workspace = true
+unicode-segmentation.workspace = true
+ureq = "3"
+uuid = { version = "1.29.2", features = ["v4"] }
+
+[lints]
+workspace = true
+
+[build-dependencies]
+embed-resource = "3"

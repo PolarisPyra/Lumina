@@ -1,6 +1,6 @@
 # Vendored crates
 
-Margrete uses gpui-pre 0.3.14 directly. Seven gpui-pre crates are
+Lumina uses gpui-pre 0.3.14 directly. Seven gpui-pre crates are
 vendored here with five patches applied, and all seven are patched in through
 `[patch.crates-io]` in the workspace `Cargo.toml`:
 
@@ -65,7 +65,7 @@ Only the wgpu renderer knows the tag; the Metal and DirectX renderers draw such 
 
 ## `gpui-pre-cursor-image.patch`
 
-Adds cursors from images, which the chart views need for Margrete's own cursors and for fading
+Adds cursors from images, which the chart views need for their own cursors and for fading
 between cursors (`docs/rendering.md`, Cursors). `gpui::register_cursor_image(CursorImage)`
 stores a premultiplied BGRA image with its hotspot and scale, and returns a
 `CursorStyle::Image` that shows it. The size and hotspot must be multiples of the scale, which a

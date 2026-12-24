@@ -1,0 +1,12 @@
+[package]
+name = "chunithm-audio"
+description = "CHUNITHM's audio engine: CRI Atom sound banks, voice pool, envelopes and ducking."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lumina-audio.workspace = true
+
+[lints]
+workspace = true
