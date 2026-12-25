@@ -22,6 +22,8 @@ mod menu {
     pub const MAX_WINDOW_SHARE: f32 = 0.7;
     pub const PADDING: f32 = 6.0;
     pub const ITEM_PADDING: f32 = 10.0;
+    /// Vertical space between menu items so adjacent highlights never touch.
+    pub const ITEM_GAP: f32 = 4.0;
     /// Distance from the trigger.
     pub const TRIGGER_GAP: f32 = 4.0;
     /// Order the menu is painted in, among the deferred elements.
@@ -389,6 +391,9 @@ fn choice_list(
         .max_h(height)
         .overflow_y_scroll()
         .track_scroll(&popup.scroll)
+        .flex()
+        .flex_col()
+        .gap(px(menu::ITEM_GAP))
         .bg(ui().overlay)
         .border_1()
         .border_color(ui().border_strong)
@@ -402,8 +407,10 @@ fn choice_list(
         .children(rows.into_iter().enumerate().map(|(i, row)| {
             let handler = Rc::clone(pick);
             let popup = state.clone();
+            let is_selected = Some(i) == current;
             div()
                 .id(("choice", i))
+                .flex_none()
                 .flex()
                 .items_center()
                 .gap_2()
@@ -411,13 +418,13 @@ fn choice_list(
                 .h(px(size::FIELD))
                 .rounded(item_radius)
                 .whitespace_nowrap()
-                .when(Some(i) == current, |e| {
+                .when(is_selected, |e| {
                     e.bg(ui().accent_container)
                         .text_color(ui().on_accent_container)
                 })
-                .when(i == cursor && Some(i) != current, |e| e.bg(ui().selected))
-                .hover(|e| e.bg(ui().hover))
-                .child(div().size_4().when(Some(i) == current, |e| {
+                .when(i == cursor && !is_selected, |e| e.bg(ui().selected))
+                .when(!is_selected, |e| e.hover(|e| e.bg(ui().hover)))
+                .child(div().size_4().when(is_selected, |e| {
                     e.child(
                         gpui::svg()
                             .path(IconName::Check.path())
