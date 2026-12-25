@@ -1,11 +1,7 @@
-//! The preferences Margrete keeps between runs, and its list of recent files.
+//! The preferences Lumina keeps between runs, and its list of recent files.
 //!
-//! Margrete reads them from the registry under `HKCU\Software\inonote\Margrete2_<lang>` when it
-//! starts (`FUN_1400bf290`, called from `InitInstance`) and writes them back when its main
-//! window closes (`FUN_1400be0b0`, the `SaveState` override). The port keeps the same keys and
-//! values in an INI file, [`profile_file`], in Margrete's data folder (see [`data_directory`]): the
-//! registry keys become sections, integers are written in decimal, strings as they are and
-//! binary values as hex. See `docs/editing.md` (Preferences) for what each key does.
+//! Settings are stored as an INI file ([`profile_file`], `config.ini`) in Lumina's config folder
+//! (`$XDG_CONFIG_HOME/lumina`, or `~/.config/lumina`, see [`data_directory`]).
 
 // Rust guideline compliant 2026-10-09
 
@@ -14,10 +10,12 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::{env, fs, io};
 
-/// The file of the profile in the data folder: Margrete's registry key name,
-/// `"Margrete2_" + lang` with the code of the display language ([`crate::i18n::code`]).
-pub(crate) fn profile_file() -> String {
-    format!("Margrete2_{}.ini", crate::i18n::code())
+/// The configuration file name in [`data_directory`].
+pub(crate) const CONFIG_FILE: &str = "config.ini";
+
+/// The file of the profile in the data folder (`config.ini`).
+pub(crate) const fn profile_file() -> &'static str {
+    CONFIG_FILE
 }
 
 /// The registry key of the preferences.
@@ -537,26 +535,80 @@ fn abbreviate(path: &str, max: usize) -> String {
     format!("{head}/...{tail}")
 }
 
-/// Margrete's data folder: `%APPDATA%\inonote\Margrete`, or the `config` folder next to the
-/// program when Windows has no application data folder (`InitInstance`, `FUN_1400bd390`).
-///
-/// The port uses `$XDG_CONFIG_HOME/inonote/Margrete`, with `~/.config` when the variable is not
-/// set, and the `config` folder next to the program when neither is known.
-pub(crate) fn data_directory() -> PathBuf {
-    let base = env::var_os("XDG_CONFIG_HOME")
+/// Base XDG config folder (`$XDG_CONFIG_HOME`, or `~/.config` when unset).
+fn xdg_config_home() -> Option<PathBuf> {
+    env::var_os("XDG_CONFIG_HOME")
         .filter(|directory| !directory.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
             env::var_os("HOME")
                 .filter(|directory| !directory.is_empty())
                 .map(|home| PathBuf::from(home).join(".config"))
-        });
-    match base {
-        Some(base) => base.join("inonote").join("Margrete"),
+        })
+}
+
+/// Lumina's config folder: `$XDG_CONFIG_HOME/lumina` (falling back to `~/.config/lumina`), or
+/// the `config` folder next to the program when neither environment variable is set.
+pub(crate) fn data_directory() -> PathBuf {
+    match xdg_config_home() {
+        Some(base) => base.join("lumina"),
         None => env::current_exe()
             .ok()
             .and_then(|executable| executable.parent().map(|directory| directory.join("config")))
             .unwrap_or_default(),
+    }
+}
+
+/// One-time migration from the legacy `$XDG_CONFIG_HOME/inonote/Margrete` folder into `target`.
+///
+/// Only runs when `target/config.ini` does not exist yet so existing Lumina configs are never
+/// overwritten.
+pub(crate) fn migrate_legacy_config(target: &Path) {
+    let Some(base) = xdg_config_home() else {
+        return;
+    };
+    let legacy = base.join("inonote").join("Margrete");
+    migrate_legacy_from(&legacy, target);
+}
+
+fn migrate_legacy_from(legacy: &Path, target: &Path) {
+    if legacy == target || !legacy.is_dir() || target.join(CONFIG_FILE).exists() {
+        return;
+    }
+    // Prefer the language-matched or en_US INI, otherwise the most recently modified Margrete2_*.ini.
+    let legacy_ini = [
+        legacy.join(format!("Margrete2_{}.ini", crate::i18n::code())),
+        legacy.join("Margrete2_en_US.ini"),
+    ]
+    .into_iter()
+    .find(|path| path.is_file())
+    .or_else(|| {
+        fs::read_dir(legacy)
+            .ok()?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.is_file()
+                    && path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("Margrete2_") && name.ends_with(".ini"))
+            })
+            .max_by_key(|path| fs::metadata(path).and_then(|meta| meta.modified()).ok())
+    });
+    let Some(source_ini) = legacy_ini else {
+        return;
+    };
+    if fs::create_dir_all(target).is_err() {
+        return;
+    }
+    fs::copy(&source_ini, target.join(CONFIG_FILE)).ok();
+    for auxiliary in ["chart_browser_library.json", "conf", "update_channel"] {
+        let source = legacy.join(auxiliary);
+        let destination = target.join(auxiliary);
+        if source.is_file() && !destination.exists() {
+            fs::copy(source, destination).ok();
+        }
     }
 }
 
@@ -657,7 +709,10 @@ fn from_hex(text: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Settings, abbreviate, find_app_directory, profile_file, recent_file_label};
+    use super::{
+        CONFIG_FILE, Settings, abbreviate, data_directory, find_app_directory, migrate_legacy_from,
+        profile_file, recent_file_label,
+    };
 
     #[test]
     fn an_empty_profile_gives_margretes_defaults() {
@@ -806,6 +861,46 @@ mod tests {
         std::fs::create_dir_all(&nested).expect("create nested dir");
         std::fs::write(root.join("data/tap.wav"), b"RIFF").expect("write marker");
         assert_eq!(find_app_directory(&nested), Some(root.clone()));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn config_uses_xdg_lumina_config_ini_and_migrates_legacy_once() {
+        assert_eq!(profile_file(), "config.ini");
+        assert_eq!(
+            data_directory().file_name().and_then(|name| name.to_str()),
+            Some("lumina")
+        );
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../target/test-scratch/settings-migrate");
+        let legacy = root.join("legacy");
+        let target = root.join("lumina");
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::create_dir_all(&legacy).expect("create legacy dir");
+        std::fs::write(
+            legacy.join("Margrete2_en_US.ini"),
+            "[Umiguri]\nChunithmDataDir=/games/chuni\n",
+        )
+        .expect("write legacy ini");
+
+        migrate_legacy_from(&legacy, &target);
+        assert!(target.join(CONFIG_FILE).is_file());
+        let loaded = Settings::load(&target).expect("loads migrated config");
+        assert_eq!(loaded.umiguri.chunithm_data_directory, "/games/chuni");
+
+        // Never overwrites an already-migrated config.ini.
+        let updated = Settings {
+            umiguri: lumina_play_settings::PlaySettings {
+                chunithm_data_directory: "/games/new-chuni".into(),
+                ..lumina_play_settings::PlaySettings::default()
+            },
+            ..loaded
+        };
+        updated.save(&target).expect("saves updated config");
+        migrate_legacy_from(&legacy, &target);
+        let reloaded = Settings::load(&target).expect("reloads updated config");
+        assert_eq!(reloaded.umiguri.chunithm_data_directory, "/games/new-chuni");
         std::fs::remove_dir_all(&root).ok();
     }
 }

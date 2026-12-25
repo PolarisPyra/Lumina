@@ -1405,6 +1405,7 @@ impl Shell {
         if game == Game::Chunithm {
             self.ensure_chunithm_sounds(context);
         }
+        self.save_settings();
         match game {
             Game::Chunithm | Game::Umiguri => window.focus(&self.focus, context),
             Game::Sekai | Game::Sonolus => window.focus(&self.sekai.focus_handle(context), context),
@@ -1432,6 +1433,7 @@ impl Shell {
         then: impl FnOnce(&mut Window, &mut App) + 'static,
     ) {
         Self::close_document(window, context, move |this, window, context| {
+            this.save_settings();
             this.sekai.update(context, |sekai, context| {
                 sekai.settle(window, context, move |_, window, context| then(window, context));
             });
@@ -2199,8 +2201,9 @@ impl Shell {
 
     /// Whether the window may close now. A modified chart first asks whether to save it, and
     /// the window closes once that is settled (MFC's `CFrameWnd::OnClose`).
-    pub fn should_close(&self, window: &Window, context: &Context<Self>) -> bool {
+    pub fn should_close(&mut self, window: &Window, context: &Context<Self>) -> bool {
         if !self.history.is_modified() && !self.sekai.read(context).is_dirty() {
+            self.save_settings();
             return true;
         }
         Self::close_all(window, context, |window, _| window.remove_window());
@@ -2450,6 +2453,7 @@ impl Shell {
             Command::SetTheme(mode) => {
                 self.settings.theme = mode.setting();
                 crate::design::set_mode(mode);
+                self.save_settings();
                 context.refresh_windows();
                 context.notify();
             }

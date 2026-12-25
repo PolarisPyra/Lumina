@@ -108,8 +108,11 @@ fn main() {
             if let Err(error) = fonts::load(context) {
                 eprintln!("Cannot load the Inter font: {error}");
             }
+            // Migrate legacy Margrete config once before reading theme or shell settings.
+            let config_directory = settings::data_directory();
+            settings::migrate_legacy_config(&config_directory);
             // The theme the last run was left in, before anything is drawn.
-            let theme = settings::Settings::load(&settings::data_directory())
+            let theme = settings::Settings::load(&config_directory)
                 .map_or(0, |settings| settings.theme);
             design::set_mode(design::Mode::from_setting(theme));
             context.set_prompt_builder(shell::prompt::build);

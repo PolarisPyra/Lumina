@@ -5,8 +5,8 @@
 //!
 //! Volume sliders update the audio engine live as they move (`Shell::apply_volumes`); Cancel,
 //! Escape or closing the dialog puts the volumes back, and OK commits every change into
-//! `Shell::settings` (persisted on exit to `Margrete2_<lang>.ini`). It is a centred panel
-//! dialog: a tab bar, a scrolling body of grouped settings and a footer that stays in view.
+//! `Shell::settings` and saves `config.ini` immediately. It is a centred panel
+//! dialog: a navigation rail, a scrolling body of grouped settings and a footer that stays in view.
 
 // Rust guideline compliant 2026-11-28
 
@@ -2734,7 +2734,7 @@ impl Shell {
         self.apply_volumes();
     }
 
-    /// Commits edited preferences and updates live playback volumes.
+    /// Commits edited preferences, persists them to `config.ini`, and updates live playback volumes.
     pub(super) fn apply_preferences(&mut self, settings: Settings, context: &mut Context<Self>) {
         self.settings = settings;
         crate::sekai::skin::configure(
@@ -2744,6 +2744,7 @@ impl Shell {
         self.game.apply_skin(&mut self.settings);
         self.apply_volumes();
         self.ensure_chunithm_sounds(context);
+        self.save_settings();
     }
 }
 
