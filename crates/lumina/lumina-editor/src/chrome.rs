@@ -2,7 +2,7 @@
 
 // Rust guideline compliant 2026-10-09
 
-use gpui::{AnyView, App, Div, Window, div, prelude::*, px};
+use gpui::{AnyView, App, Div, SharedString, Window, div, prelude::*, px};
 
 use crate::design::{TypeScale as _, radius, ui};
 
@@ -31,7 +31,7 @@ pub(crate) fn footer() -> Div {
     row().w_full().flex_none().justify_end().gap_2()
 }
 
-struct Hint(&'static str, Option<&'static str>);
+struct Hint(SharedString, Option<&'static str>);
 
 impl Render for Hint {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -46,7 +46,7 @@ impl Render for Hint {
             .py_1()
             .flex()
             .gap_2()
-            .child(self.0)
+            .child(self.0.clone())
             .children(
                 self.1
                     .map(|key| div().text_color(ui().on_inverse.opacity(HINT_KEY_OPACITY)).child(key)),
@@ -54,12 +54,13 @@ impl Render for Hint {
     }
 }
 
-pub(crate) fn hint(label: &'static str, context: &mut App) -> AnyView {
+pub(crate) fn hint(label: impl Into<SharedString>, context: &mut App) -> AnyView {
+    let label = label.into();
     context.new(|_| Hint(label, None)).into()
 }
 
 pub(crate) fn key_hint(label: &'static str, key: Option<&'static str>, context: &mut App) -> AnyView {
-    context.new(|_| Hint(label, key)).into()
+    context.new(|_| Hint(label.into(), key)).into()
 }
 
 pub(crate) fn activity(id: &'static str) -> impl IntoElement {

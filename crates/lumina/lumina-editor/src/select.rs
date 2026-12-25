@@ -190,6 +190,8 @@ impl Select {
         }
     }
     /// Material 3 Expressive pill filter-chip trigger with a leading checkmark when active.
+    /// Shows only the category label when inactive (avoiding redundant "All" stutter) and the
+    /// active value with a checkmark when selected.
     pub(crate) fn expressive_chip(
         mut self,
         prefix: impl Into<SharedString>,
@@ -199,6 +201,13 @@ impl Select {
         let palette = ui();
         let prefix = prefix.into();
         let value = value.into();
+        let display_label = if active {
+            if value.is_empty() { prefix } else { value }
+        } else if prefix.is_empty() {
+            value
+        } else {
+            prefix
+        };
         self.trigger_style = TriggerStyle::ExpressiveChip;
         self.compact_active = active;
         self.trigger = Some(
@@ -216,19 +225,6 @@ impl Select {
                             .text_color(palette.on_accent_container),
                     )
                 })
-                .when(!prefix.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .type_metadata()
-                            .text_color(if active {
-                                palette.on_accent_container
-                            } else {
-                                palette.text_muted
-                            })
-                            .whitespace_nowrap()
-                            .child(prefix),
-                    )
-                })
                 .child(
                     div()
                         .type_metadata()
@@ -240,10 +236,10 @@ impl Select {
                         .text_color(if active {
                             palette.on_accent_container
                         } else {
-                            palette.text
+                            palette.text_secondary
                         })
                         .truncate()
-                        .child(value),
+                        .child(display_label),
                 )
                 .into_any_element(),
         );
@@ -449,12 +445,12 @@ fn styled_trigger(
     let chip_background = if active {
         palette.accent_container
     } else {
-        palette.raised
+        palette.interactive
     };
     let chip_hover = if active {
         palette.selected
     } else {
-        palette.hover
+        palette.focus
     };
 
     div()
@@ -488,8 +484,8 @@ fn styled_trigger(
                 .px(px(connected::PADDING))
                 .rounded_l_full()
                 .rounded_r(px(radius::XS))
-                .bg(palette.raised)
-                .hover(move |s| s.bg(palette.hover))
+                .bg(palette.interactive)
+                .hover(move |s| s.bg(palette.focus))
         })
         .when(style == TriggerStyle::Standard && !full, |element| {
             element.rounded(px(radius::CONTROL))

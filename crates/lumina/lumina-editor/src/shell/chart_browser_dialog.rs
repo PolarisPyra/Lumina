@@ -33,7 +33,7 @@ use chunithm_game_data::{ChunithmCatalog, music::{FumenEntry, MusicEntry}};
 use super::Shell;
 use super::panes::decode_jacket_texture;
 use crate::button::Button;
-use crate::design::{DialogSpecification, TypeScale as _, empty_state, radius, size, ui};
+use crate::design::{DialogSpecification, Mode, TypeScale as _, empty_state, mode, radius, size, ui};
 use crate::i18n;
 use crate::icons::IconName;
 use crate::input::{Input, InputEvent, InputState};
@@ -42,13 +42,13 @@ use crate::select::Select;
 const DIALOG_WIDTH: f32 = 1280.0;
 const SIDEBAR_WIDTH: f32 = 212.0;
 const INSPECTOR_WIDTH: f32 = 332.0;
-const ROW_HEIGHT: f32 = 72.0;
-const DIFFICULTY_PILL_WIDTH: f32 = 56.0;
+const ROW_HEIGHT: f32 = 64.0;
+const DIFFICULTY_PILL_WIDTH: f32 = 40.0;
 const DIFFICULTY_PILL_HEIGHT: f32 = 26.0;
-const DIFFICULTY_PILL_GAP: f32 = 5.0;
+const DIFFICULTY_PILL_GAP: f32 = 4.0;
 const DIFFICULTY_GRID_WIDTH: f32 = DIFFICULTY_PILL_WIDTH * 5.0 + DIFFICULTY_PILL_GAP * 4.0;
 const JACKET_DECODE_PX: u32 = 160;
-const JACKET_ROW_PX: f32 = 48.0;
+const JACKET_ROW_PX: f32 = 46.0;
 const JACKET_INSPECTOR_PX: f32 = 104.0;
 /// Inner padding of the Material 3 Expressive inset sheets (`ui().base` with `radius::OVERLAY`).
 const SHEET_PADDING: f32 = 16.0;
@@ -58,8 +58,6 @@ const JACKET_EXTENSIONS: &[&str] = &["dds", "png", "jpg", "jpeg", "webp"];
 const MAX_LOCAL_RECENT: usize = 30;
 const MAX_LOCAL_SCAN: usize = 5000;
 const HEADER_READ_BYTES: usize = 8192;
-/// Pure white: the text on a coloured badge or pill.
-const BADGE_TEXT_COLOR: u32 = 0xff_ffff;
 /// Badge colour of a CHUNITHM song without a jacket image.
 const CHUNITHM_BADGE_COLOR: u32 = 0x25_63eb;
 /// Gold of a favourite's star.
@@ -153,7 +151,7 @@ mod browser_layout {
 
 /// The search bar, in pixels.
 mod search_bar {
-    pub const HEIGHT: f32 = 44.0;
+    pub const HEIGHT: f32 = 42.0;
     pub const SIDE_PADDING: f32 = 16.0;
 }
 
@@ -205,25 +203,27 @@ mod chip {
     pub const SPACING: f32 = 8.0;
 }
 
-/// Space above and below the card of a list row, in pixels.
-const ROW_CARD_MARGIN: f32 = 3.0;
+/// Space above and below a list row, in pixels.
+const ROW_CARD_MARGIN: f32 = 2.0;
 
-/// The card of a list row, in pixels.
+/// The layout of a list row, in pixels.
 mod row_card {
-    pub const LEFT_PADDING: f32 = 10.0;
-    pub const RIGHT_PADDING: f32 = 14.0;
-    /// Between the star, the jacket, the text and the pills.
-    pub const GAP: f32 = 10.0;
+    pub const LEFT_PADDING: f32 = 8.0;
+    pub const RIGHT_PADDING: f32 = 8.0;
+    /// Between the jacket, the text, the level strip and the trailing star.
+    pub const GAP: f32 = 12.0;
     /// Between the title and the line under it.
     pub const TEXT_GAP: f32 = 2.0;
     /// Between the pin indicator and the title.
     pub const TITLE_GAP: f32 = 6.0;
-    /// Between the pills at the end of the row.
+    /// Between the pills at the end of a WIP/local row.
     pub const PILL_GAP: f32 = 6.0;
-    /// Diameter of the round button that plays the song.
-    pub const PREVIEW_BUTTON_SIZE: f32 = 34.0;
-    /// Diameter of the star's round button.
-    pub const STAR_BUTTON_SIZE: f32 = 34.0;
+    /// Diameter of the trailing favorite button.
+    pub const STAR_BUTTON_SIZE: f32 = 32.0;
+    /// Opacity of an unfavorited star until hovered.
+    pub const IDLE_STAR_OPACITY: f32 = 0.35;
+    /// Scrim opacity on the jacket hover/active preview overlay.
+    pub const PREVIEW_SCRIM_OPACITY: f32 = 0.56;
 }
 
 /// Side padding of the pills in a row, in pixels; their height is DIFFICULTY_PILL_HEIGHT.
@@ -233,12 +233,9 @@ mod pill_padding {
     pub const LEVEL: f32 = 10.0;
     pub const STATUS: f32 = 10.0;
     pub const FORMAT: f32 = 10.0;
-    pub const PINNED_SIDE: f32 = 7.0;
+    pub const PINNED_SIDE: f32 = 6.0;
     pub const PINNED_VERTICAL: f32 = 2.0;
 }
-
-/// Opacity of a difficulty pill under the pointer.
-const PILL_HOVER_OPACITY: f32 = 0.86;
 
 /// The cards and groups of the inspector, in pixels.
 mod inspector {
@@ -331,18 +328,6 @@ mod status_color {
     pub const CHARTING: u32 = 0x25_63eb;
     pub const PLAYTEST: u32 = 0xc4_6808;
     pub const READY: u32 = 0x1c_8c46;
-}
-
-/// Badge colours of the difficulties.
-mod difficulty_color {
-    pub const BASIC: u32 = 0x1c_8c46;
-    pub const ADVANCED: u32 = 0xc4_6808;
-    pub const EXPERT: u32 = 0xc8_2848;
-    pub const MASTER: u32 = 0x7e_28cc;
-    pub const ULTIMA: u32 = 0x1f_1f26;
-    /// Outline of the dark ULTIMA badge.
-    pub const ULTIMA_ACCENT: u32 = 0xe1_1d48;
-    pub const WORLDS_END: u32 = 0x1a_73d9;
 }
 
 /// Badge colours of the chart file formats.
@@ -2200,7 +2185,7 @@ impl ChartBrowserDialog {
                 .map_or_else(|| "All levels".to_owned(), LevelBucket::label);
             let current_level_short = self
                 .level_filter
-                .map_or_else(|| "All".to_owned(), LevelBucket::label);
+                .map_or_else(|| "All".to_owned(), |b| format!("Lv {}", b.label()));
             let e_level = entity.clone();
             bar = bar.child(
                 Select::dropdown(
@@ -2584,16 +2569,17 @@ impl ChartBrowserDialog {
                 .into_any_element();
         }
 
+        let show_difficulty_columns = self.collection == BrowserCollection::Catalog;
         let list = uniform_list(
             "chart-browser-unified-list",
             count,
             context.processor(|this, range: std::ops::Range<usize>, _window, context| {
                 this.queue_jackets_for_range(range.clone(), context);
                 let palette = ui();
-                let unselected_background = palette.raised;
-                let unselected_hover = m3_tonal_hover(palette.raised);
-                let selected_background = palette.accent_container;
-                let selected_hover = m3_tonal_hover(palette.accent_container);
+                let unselected_background = gpui::transparent_black();
+                let unselected_hover = palette.hover;
+                let selected_background = palette.selected;
+                let selected_hover = m3_tonal_hover(palette.interactive);
                 range
                     .map(|row_index| {
                         let row = this.rows[row_index].clone();
@@ -2603,6 +2589,7 @@ impl ChartBrowserDialog {
                         } else {
                             unselected_background
                         };
+                        let row_group: gpui::SharedString = format!("cb-row-grp-{row_index}").into();
 
                         match row {
                             ListRow::Chunithm(song_index) => {
@@ -2622,8 +2609,8 @@ impl ChartBrowserDialog {
                                     .and_then(Option::as_ref)
                                     .cloned();
 
-                                // Align standard difficulties into 5 fixed columns (`BAS`, `ADV`, `EXP`, `MAS`, `ULT`)
-                                // so pills line up vertically across every row; World's End sits cleanly right-aligned.
+                                // Align standard difficulties into 5 compact tonal columns (`BAS`..`ULT`)
+                                // so level numbers line up cleanly under the column header without repeating prefixes.
                                 let is_we_only = song.fumens.iter().all(|f| f.difficulty == Difficulty::WorldsEnd);
                                 let difficulty_row = if is_we_only {
                                     let pills: Vec<_> = song
@@ -2634,9 +2621,14 @@ impl ChartBrowserDialog {
                                             let s = song.clone();
                                             let f = fumen.clone();
                                             let label = if song.we_tag.is_empty() {
-                                                format!("WE ★{}", fumen.level_text)
+                                                format!("★{}", fumen.level_text)
                                             } else {
-                                                format!("WE {} ★{}", song.we_tag, fumen.level_text)
+                                                format!("★{} {}", fumen.level_text, song.we_tag)
+                                            };
+                                            let tip: gpui::SharedString = if song.we_tag.is_empty() {
+                                                format!("Open WORLD'S END ★{}", fumen.level_text).into()
+                                            } else {
+                                                format!("Open WORLD'S END ★{} {}", fumen.level_text, song.we_tag).into()
                                             };
                                             difficulty_pill_button(
                                                 ("cb-fumen", row_index * PILL_IDS_PER_ROW + fi),
@@ -2645,6 +2637,7 @@ impl ChartBrowserDialog {
                                                 None,
                                             )
                                             .px(px(pill_padding::WORLDS_END))
+                                            .tooltip(move |_, context| crate::chrome::hint(tip.clone(), context))
                                             .on_click(context.listener(
                                                 move |this, _, window, context| {
                                                     context.stop_propagation();
@@ -2676,14 +2669,19 @@ impl ChartBrowserDialog {
                                             if let Some(fumen) = song.fumens.iter().find(|f| f.difficulty == target) {
                                                 let s = song.clone();
                                                 let f = fumen.clone();
-                                                let label =
-                                                    format!("{} {}", difficulty_short(fumen.difficulty), fumen.level_text);
+                                                let tip: gpui::SharedString = format!(
+                                                    "Open {} {}",
+                                                    difficulty_full(fumen.difficulty),
+                                                    fumen.level_text
+                                                )
+                                                .into();
                                                 difficulty_pill_button(
                                                     ("cb-fumen", row_index * PILL_IDS_PER_ROW + slot_index),
                                                     fumen.difficulty,
-                                                    label,
+                                                    fumen.level_text.clone(),
                                                     Some(DIFFICULTY_PILL_WIDTH),
                                                 )
+                                                .tooltip(move |_, context| crate::chrome::hint(tip.clone(), context))
                                                 .on_click(context.listener(move |this, _, window, context| {
                                                     context.stop_propagation();
                                                     this.open_fumen(&s, &f, window, context);
@@ -2713,6 +2711,22 @@ impl ChartBrowserDialog {
                                     format!("{} · {}", song.artist, song.genre)
                                 };
 
+                                let preview_active = is_playing || is_loading_audio;
+                                let preview_icon = if is_playing {
+                                    IconName::Square
+                                } else if is_loading_audio {
+                                    IconName::CircleNotch
+                                } else {
+                                    IconName::Play
+                                };
+                                let preview_tip: &'static str = if is_playing {
+                                    "Stop preview"
+                                } else {
+                                    "Preview audio"
+                                };
+                                let thumb_overlay_group = row_group.clone();
+                                let star_hover_group = row_group.clone();
+
                                 div()
                                     .w_full()
                                     .h(px(ROW_HEIGHT))
@@ -2720,11 +2734,12 @@ impl ChartBrowserDialog {
                                     .child(
                                         div()
                                             .id(("cb-row", row_index))
+                                            .group(row_group)
                                             .relative()
                                             .size_full()
                                             .pl(px(row_card::LEFT_PADDING))
                                             .pr(px(row_card::RIGHT_PADDING))
-                                            .rounded(px(radius::CARD))
+                                            .rounded(px(radius::CONTROL))
                                             .bg(card_background)
                                             .flex()
                                             .items_center()
@@ -2745,56 +2760,46 @@ impl ChartBrowserDialog {
                                                     context.notify();
                                                 }
                                             }))
-                                            .child(favorite_star(("cb-fav", row_index), is_favorite).on_click(context.listener(
-                                                move |this, _, window, context| {
-                                                    context.stop_propagation();
-                                                    this.toggle_chunithm_favorite(song_id, window, context);
-                                                },
-                                            )))
                                             .child(
                                                 div()
                                                     .id(("cb-prev", row_index))
+                                                    .relative()
                                                     .flex_none()
-                                                    .size(px(row_card::PREVIEW_BUTTON_SIZE))
-                                                    .rounded_full()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .cursor_pointer()
-                                                    .bg(if is_playing { palette.accent } else { palette.interactive })
-                                                    .hover(|s| {
-                                                        if is_playing {
-                                                            s.bg(palette.accent_hover)
-                                                        } else {
-                                                            s.bg(palette.focus)
-                                                        }
+                                                    .w(px(JACKET_ROW_PX))
+                                                    .h(px(JACKET_ROW_PX))
+                                                    .rounded(px(radius::SMALL))
+                                                    .overflow_hidden()
+                                                    .when(preview_active, |d| {
+                                                        d.border_2().border_color(palette.accent)
                                                     })
+                                                    .cursor_pointer()
+                                                    .tooltip(move |_, context| crate::chrome::hint(preview_tip, context))
                                                     .on_click(context.listener(move |this, _, _, context| {
                                                         context.stop_propagation();
                                                         this.toggle_preview(song_id, cue_id, context);
                                                     }))
+                                                    .child(row_thumb(jacket, "CHU", CHUNITHM_BADGE_COLOR))
                                                     .child(
-                                                        svg()
-                                                            .path(
-                                                                if is_playing {
-                                                                    IconName::Square
-                                                                } else if is_loading_audio {
-                                                                    IconName::CircleNotch
-                                                                } else {
-                                                                    IconName::Play
-                                                                }
-                                                                .path(),
-                                                            )
-                                                            .size(px(size::ICON))
-                                                            .flex_none()
-                                                            .text_color(if is_playing {
-                                                                palette.on_accent
-                                                            } else {
-                                                                palette.text
-                                                            }),
+                                                        div()
+                                                            .absolute()
+                                                            .inset_0()
+                                                            .bg(gpui::black().opacity(row_card::PREVIEW_SCRIM_OPACITY))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .when(!preview_active, |d| {
+                                                                d.opacity(0.0)
+                                                                    .group_hover(thumb_overlay_group, |s| s.opacity(1.0))
+                                                            })
+                                                            .child(
+                                                                svg()
+                                                                    .path(preview_icon.path())
+                                                                    .size(px(size::ICON))
+                                                                    .flex_none()
+                                                                    .text_color(gpui::white()),
+                                                            ),
                                                     ),
                                             )
-                                            .child(row_thumb(jacket, "CHU", CHUNITHM_BADGE_COLOR))
                                             .child(
                                                 div()
                                                     .flex_1()
@@ -2806,17 +2811,30 @@ impl ChartBrowserDialog {
                                                         div()
                                                             .type_body()
                                                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                            .text_color(if is_selected {
-                                                                palette.on_accent_container
+                                                            .text_color(if is_playing {
+                                                                palette.accent
                                                             } else {
                                                                 palette.text
                                                             })
                                                             .truncate()
                                                             .child(song.title),
                                                     )
-                                                    .child(div().type_metadata().truncate().child(subtitle)),
+                                                    .child(
+                                                        div()
+                                                            .type_metadata()
+                                                            .text_color(palette.text_muted)
+                                                            .truncate()
+                                                            .child(subtitle),
+                                                    ),
                                             )
-                                            .child(difficulty_row),
+                                            .child(difficulty_row)
+                                            .child(
+                                                favorite_star(("cb-fav", row_index), is_favorite, star_hover_group)
+                                                    .on_click(context.listener(move |this, _, window, context| {
+                                                        context.stop_propagation();
+                                                        this.toggle_chunithm_favorite(song_id, window, context);
+                                                    })),
+                                            ),
                                     )
                                     .into_any_element()
                             }
@@ -2832,6 +2850,8 @@ impl ChartBrowserDialog {
                                     .and_then(Option::as_ref)
                                     .cloned();
                                 let subtitle = format_work_in_progress_subtitle(&work_in_progress);
+                                let (status_bg, status_fg) = tonal_badge_colors(work_in_progress.status.color());
+                                let star_hover_group = row_group.clone();
 
                                 div()
                                     .w_full()
@@ -2840,11 +2860,12 @@ impl ChartBrowserDialog {
                                     .child(
                                         div()
                                             .id(("cb-row", row_index))
+                                            .group(row_group)
                                             .relative()
                                             .size_full()
                                             .pl(px(row_card::LEFT_PADDING))
                                             .pr(px(row_card::RIGHT_PADDING))
-                                            .rounded(px(radius::CARD))
+                                            .rounded(px(radius::CONTROL))
                                             .bg(card_background)
                                             .flex()
                                             .items_center()
@@ -2865,12 +2886,6 @@ impl ChartBrowserDialog {
                                                     context.notify();
                                                 }
                                             }))
-                                            .child(favorite_star(("cb-fav", row_index), is_favorite).on_click(context.listener(
-                                                move |this, _, _, context| {
-                                                    context.stop_propagation();
-                                                    this.toggle_local_favorite(&path_favorite, context);
-                                                },
-                                            )))
                                             .child(row_thumb(jacket, "WIP", work_in_progress.status.color()))
                                             .child(
                                                 div()
@@ -2893,7 +2908,6 @@ impl ChartBrowserDialog {
                                                                         .bg(palette.interactive)
                                                                         .flex()
                                                                         .items_center()
-                                                                        .gap_1()
                                                                         .child(
                                                                             svg()
                                                                                 .path(IconName::PushPin.path())
@@ -2907,16 +2921,18 @@ impl ChartBrowserDialog {
                                                                 div()
                                                                     .type_body()
                                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                                    .text_color(if is_selected {
-                                                                        palette.on_accent_container
-                                                                    } else {
-                                                                        palette.text
-                                                                    })
+                                                                    .text_color(palette.text)
                                                                     .truncate()
                                                                     .child(work_in_progress.title),
                                                             ),
                                                     )
-                                                    .child(div().type_metadata().truncate().child(subtitle)),
+                                                    .child(
+                                                        div()
+                                                            .type_metadata()
+                                                            .text_color(palette.text_muted)
+                                                            .truncate()
+                                                            .child(subtitle),
+                                                    ),
                                             )
                                             .child(
                                                 div()
@@ -2929,13 +2945,13 @@ impl ChartBrowserDialog {
                                                             div()
                                                                 .h(px(DIFFICULTY_PILL_HEIGHT))
                                                                 .px(px(pill_padding::LEVEL))
-                                                                .rounded_full()
+                                                                .rounded(px(radius::SMALL))
                                                                 .bg(palette.interactive)
                                                                 .flex()
                                                                 .items_center()
                                                                 .type_caption()
                                                                 .tabular()
-                                                                .text_color(palette.text)
+                                                                .text_color(palette.text_secondary)
                                                                 .child(
                                                                     format!("{} {}", work_in_progress.difficulty, work_in_progress.level)
                                                                         .trim()
@@ -2947,15 +2963,22 @@ impl ChartBrowserDialog {
                                                         div()
                                                             .h(px(DIFFICULTY_PILL_HEIGHT))
                                                             .px(px(pill_padding::STATUS))
-                                                            .rounded_full()
-                                                            .bg(rgb(work_in_progress.status.color()))
+                                                            .rounded(px(radius::SMALL))
+                                                            .bg(status_bg)
                                                             .flex()
                                                             .items_center()
                                                             .type_caption()
                                                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                            .text_color(rgb(BADGE_TEXT_COLOR))
+                                                            .text_color(status_fg)
                                                             .child(work_in_progress.status.label()),
                                                     ),
+                                            )
+                                            .child(
+                                                favorite_star(("cb-fav", row_index), is_favorite, star_hover_group)
+                                                    .on_click(context.listener(move |this, _, _, context| {
+                                                        context.stop_propagation();
+                                                        this.toggle_local_favorite(&path_favorite, context);
+                                                    })),
                                             ),
                                     )
                                     .into_any_element()
@@ -2973,6 +2996,8 @@ impl ChartBrowserDialog {
                                     .cloned();
                                 let extension_upper = entry.extension.to_ascii_uppercase();
                                 let subtitle = format_local_subtitle(&entry);
+                                let (ext_bg, ext_fg) = tonal_badge_colors(extension_badge_color(&entry.extension));
+                                let star_hover_group = row_group.clone();
 
                                 div()
                                     .w_full()
@@ -2981,11 +3006,12 @@ impl ChartBrowserDialog {
                                     .child(
                                         div()
                                             .id(("cb-row", row_index))
+                                            .group(row_group)
                                             .relative()
                                             .size_full()
                                             .pl(px(row_card::LEFT_PADDING))
                                             .pr(px(row_card::RIGHT_PADDING))
-                                            .rounded(px(radius::CARD))
+                                            .rounded(px(radius::CONTROL))
                                             .bg(card_background)
                                             .flex()
                                             .items_center()
@@ -3006,12 +3032,6 @@ impl ChartBrowserDialog {
                                                     context.notify();
                                                 }
                                             }))
-                                            .child(favorite_star(("cb-fav", row_index), is_favorite).on_click(context.listener(
-                                                move |this, _, _, context| {
-                                                    context.stop_propagation();
-                                                    this.toggle_local_favorite(&path_favorite, context);
-                                                },
-                                            )))
                                             .child(row_thumb(jacket, &extension_upper, extension_badge_color(&entry.extension)))
                                             .child(
                                                 div()
@@ -3024,15 +3044,17 @@ impl ChartBrowserDialog {
                                                         div()
                                                             .type_body()
                                                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                            .text_color(if is_selected {
-                                                                palette.on_accent_container
-                                                            } else {
-                                                                palette.text
-                                                            })
+                                                            .text_color(palette.text)
                                                             .truncate()
                                                             .child(entry.title),
                                                     )
-                                                    .child(div().type_metadata().truncate().child(subtitle)),
+                                                    .child(
+                                                        div()
+                                                            .type_metadata()
+                                                            .text_color(palette.text_muted)
+                                                            .truncate()
+                                                            .child(subtitle),
+                                                    ),
                                             )
                                             .child(
                                                 div()
@@ -3045,13 +3067,13 @@ impl ChartBrowserDialog {
                                                             div()
                                                                 .h(px(DIFFICULTY_PILL_HEIGHT))
                                                                 .px(px(pill_padding::LEVEL))
-                                                                .rounded_full()
+                                                                .rounded(px(radius::SMALL))
                                                                 .bg(palette.interactive)
                                                                 .flex()
                                                                 .items_center()
                                                                 .type_caption()
                                                                 .tabular()
-                                                                .text_color(palette.text)
+                                                                .text_color(palette.text_secondary)
                                                                 .child(
                                                                     format!("{} {}", entry.difficulty, entry.level)
                                                                         .trim()
@@ -3063,15 +3085,22 @@ impl ChartBrowserDialog {
                                                         div()
                                                             .h(px(DIFFICULTY_PILL_HEIGHT))
                                                             .px(px(pill_padding::FORMAT))
-                                                            .rounded_full()
-                                                            .bg(rgb(extension_badge_color(&entry.extension)))
+                                                            .rounded(px(radius::SMALL))
+                                                            .bg(ext_bg)
                                                             .flex()
                                                             .items_center()
                                                             .type_caption()
                                                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                            .text_color(rgb(BADGE_TEXT_COLOR))
+                                                            .text_color(ext_fg)
                                                             .child(extension_upper),
                                                     ),
+                                            )
+                                            .child(
+                                                favorite_star(("cb-fav", row_index), is_favorite, star_hover_group)
+                                                    .on_click(context.listener(move |this, _, _, context| {
+                                                        context.stop_propagation();
+                                                        this.toggle_local_favorite(&path_favorite, context);
+                                                    })),
                                             ),
                                     )
                                     .into_any_element()
@@ -3083,6 +3112,7 @@ impl ChartBrowserDialog {
                                 let path_selection = path.clone();
                                 let path_favorite = path.clone();
                                 let is_favorite = this.library.is_local_favorite(&path);
+                                let star_hover_group = row_group.clone();
 
                                 div()
                                     .w_full()
@@ -3091,11 +3121,12 @@ impl ChartBrowserDialog {
                                     .child(
                                         div()
                                             .id(("cb-row", row_index))
+                                            .group(row_group)
                                             .relative()
                                             .size_full()
                                             .pl(px(row_card::LEFT_PADDING))
                                             .pr(px(row_card::RIGHT_PADDING))
-                                            .rounded(px(radius::CARD))
+                                            .rounded(px(radius::CONTROL))
                                             .bg(card_background)
                                             .flex()
                                             .items_center()
@@ -3116,12 +3147,6 @@ impl ChartBrowserDialog {
                                                     context.notify();
                                                 }
                                             }))
-                                            .child(favorite_star(("cb-fav", row_index), is_favorite).on_click(context.listener(
-                                                move |this, _, _, context| {
-                                                    context.stop_propagation();
-                                                    this.toggle_local_favorite(&path_favorite, context);
-                                                },
-                                            )))
                                             .child(row_thumb(None, &extension.to_ascii_uppercase(), extension_badge_color(&extension)))
                                             .child(
                                                 div()
@@ -3134,15 +3159,24 @@ impl ChartBrowserDialog {
                                                         div()
                                                             .type_body()
                                                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                            .text_color(if is_selected {
-                                                                palette.on_accent_container
-                                                            } else {
-                                                                palette.text
-                                                            })
+                                                            .text_color(palette.text)
                                                             .truncate()
                                                             .child(name),
                                                     )
-                                                    .child(div().type_metadata().truncate().child(path)),
+                                                    .child(
+                                                        div()
+                                                            .type_metadata()
+                                                            .text_color(palette.text_muted)
+                                                            .truncate()
+                                                            .child(path),
+                                                    ),
+                                            )
+                                            .child(
+                                                favorite_star(("cb-fav", row_index), is_favorite, star_hover_group)
+                                                    .on_click(context.listener(move |this, _, _, context| {
+                                                        context.stop_propagation();
+                                                        this.toggle_local_favorite(&path_favorite, context);
+                                                    })),
                                             ),
                                     )
                                     .into_any_element()
@@ -3155,32 +3189,88 @@ impl ChartBrowserDialog {
         .track_scroll(&self.scroll)
         .size_full();
 
+        let palette = ui();
         let base_scroll = self.scroll.0.borrow().base_handle.clone();
+        let column_header = show_difficulty_columns.then(|| {
+            let columns = ["BAS", "ADV", "EXP", "MAS", "ULT"];
+            div()
+                .flex_none()
+                .w_full()
+                .pl(px(row_card::LEFT_PADDING))
+                .pr(px(row_card::RIGHT_PADDING + size::SCROLLBAR + 4.0))
+                .pb_1()
+                .border_b_1()
+                .border_color(palette.border)
+                .flex()
+                .items_center()
+                .gap(px(row_card::GAP))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .type_caption()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(palette.text_muted)
+                        .child(i18n::ui("Song", "楽曲")),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(DIFFICULTY_GRID_WIDTH))
+                        .flex()
+                        .items_center()
+                        .gap(px(DIFFICULTY_PILL_GAP))
+                        .children(columns.into_iter().map(|label| {
+                            div()
+                                .flex_none()
+                                .w(px(DIFFICULTY_PILL_WIDTH))
+                                .flex()
+                                .justify_center()
+                                .type_caption()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(palette.text_muted)
+                                .child(label)
+                        })),
+                )
+                .child(div().flex_none().w(px(row_card::STAR_BUTTON_SIZE)))
+        });
+
         div()
             .flex_1()
             .min_h_0()
             .w_full()
             .overflow_hidden()
             .flex()
-            .flex_row()
+            .flex_col()
             .gap_1()
+            .children(column_header)
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
-                    .h_full()
+                    .min_h_0()
+                    .w_full()
                     .overflow_hidden()
-                    .child(list),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .h_full()
-                    .py_1()
-                    .child(crate::scroll_frame::VerticalScrollbar::new(
-                        "cb-list-scrollbar",
-                        base_scroll,
-                    )),
+                    .flex()
+                    .flex_row()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_hidden()
+                            .child(list),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .h_full()
+                            .py_1()
+                            .child(crate::scroll_frame::VerticalScrollbar::new(
+                                "cb-list-scrollbar",
+                                base_scroll,
+                            )),
+                    ),
             )
             .into_any_element()
     }
@@ -3241,7 +3331,7 @@ impl ChartBrowserDialog {
                     let f_open = fumen.clone();
                     let s_fork = song.clone();
                     let f_fork = fumen.clone();
-                    let color = rgb(difficulty_accent_color(fumen.difficulty));
+                    let color = difficulty_bar_color(fumen.difficulty);
                     let difficulty_title = if fumen.difficulty == Difficulty::WorldsEnd {
                         if song.we_tag.is_empty() {
                             format!("WORLD'S END ★{}", fumen.level_text)
@@ -3271,13 +3361,13 @@ impl ChartBrowserDialog {
                         .py(px(difficulty_card::VERTICAL_PADDING))
                         .rounded_t(if first { outer_r } else { inner_r })
                         .rounded_b(if last { outer_r } else { inner_r })
-                        .bg(palette.raised)
+                        .bg(palette.interactive)
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap(px(difficulty_card::BUTTON_GAP))
                         .cursor_pointer()
-                        .hover(move |s| s.bg(m3_tonal_hover(palette.raised)))
+                        .hover(move |s| s.bg(m3_tonal_hover(palette.interactive)))
                         .on_click(context.listener(move |this, _, window, context| {
                             this.open_fumen(&s_open, &f_open, window, context);
                         }))
@@ -3326,7 +3416,7 @@ impl ChartBrowserDialog {
                                 .h(px(fork_button::HEIGHT))
                                 .px(px(fork_button::SIDE_PADDING))
                                 .rounded_full()
-                                .bg(palette.interactive)
+                                .bg(palette.focus)
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -3379,7 +3469,7 @@ impl ChartBrowserDialog {
                             .w_full()
                             .p(px(inspector::CARD_PADDING))
                             .rounded(px(radius::CARD))
-                            .bg(palette.raised)
+                            .bg(palette.interactive)
                             .flex()
                             .items_start()
                             .gap(px(inspector::COVER_GAP))
@@ -3500,9 +3590,9 @@ impl ChartBrowserDialog {
                         .justify_center()
                         .cursor_pointer()
                         .bg(if active {
-                            rgb(work_in_progress_status.color()).into()
+                            tonal_badge_colors(work_in_progress_status.color()).0
                         } else {
-                            palette.raised
+                            palette.interactive
                         })
                         .type_caption()
                         .font_weight(if active {
@@ -3511,7 +3601,7 @@ impl ChartBrowserDialog {
                             gpui::FontWeight::MEDIUM
                         })
                         .text_color(if active {
-                            rgb(BADGE_TEXT_COLOR).into()
+                            tonal_badge_colors(work_in_progress_status.color()).1
                         } else {
                             palette.text_secondary
                         })
@@ -3519,7 +3609,7 @@ impl ChartBrowserDialog {
                             if active {
                                 s
                             } else {
-                                s.bg(m3_tonal_hover(palette.raised)).text_color(palette.text)
+                                s.bg(m3_tonal_hover(palette.interactive)).text_color(palette.text)
                             }
                         })
                         .on_click(
@@ -3556,7 +3646,7 @@ impl ChartBrowserDialog {
                             .w_full()
                             .p(px(inspector::CARD_PADDING))
                             .rounded(px(radius::CARD))
-                            .bg(palette.raised)
+                            .bg(palette.interactive)
                             .flex()
                             .items_start()
                             .gap(px(inspector::COVER_GAP))
@@ -3672,7 +3762,7 @@ impl ChartBrowserDialog {
                             .w_full()
                             .p(px(inspector::CARD_PADDING))
                             .rounded(px(radius::CARD))
-                            .bg(palette.raised)
+                            .bg(palette.interactive)
                             .flex()
                             .flex_col()
                             .gap(px(inspector::DETAILS_GAP))
@@ -3809,7 +3899,7 @@ impl ChartBrowserDialog {
                             .w_full()
                             .p(px(inspector::CARD_PADDING))
                             .rounded(px(radius::CARD))
-                            .bg(palette.raised)
+                            .bg(palette.interactive)
                             .flex()
                             .items_start()
                             .gap(px(inspector::COVER_GAP))
@@ -3921,7 +4011,7 @@ impl ChartBrowserDialog {
                             .w_full()
                             .p(px(inspector::CARD_PADDING))
                             .rounded(px(radius::CARD))
-                            .bg(palette.raised)
+                            .bg(palette.interactive)
                             .flex()
                             .flex_col()
                             .gap(px(inspector::DETAILS_GAP))
@@ -3958,7 +4048,7 @@ impl ChartBrowserDialog {
                         div()
                             .size(px(inspector::EMPTY_BADGE_SIZE))
                             .rounded_full()
-                            .bg(palette.raised)
+                            .bg(palette.interactive)
                             .flex()
                             .items_center()
                             .justify_center()
@@ -3991,7 +4081,7 @@ impl ChartBrowserDialog {
                     .w_full()
                     .p(px(inspector::CARD_PADDING))
                     .rounded(px(radius::CARD))
-                    .bg(palette.raised)
+                    .bg(palette.interactive)
                     .flex()
                     .flex_col()
                     .gap(px(inspector::DETAILS_GAP))
@@ -4147,7 +4237,7 @@ impl Render for ChartBrowserDialog {
                                                     .flex_none()
                                                     .size(px(browser_layout::HEADER_BADGE_SIZE))
                                                     .rounded_full()
-                                                    .bg(palette.raised)
+                                                    .bg(palette.interactive)
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
@@ -4197,12 +4287,12 @@ impl Render for ChartBrowserDialog {
                                                     .px(px(sort_direction_button::SIDE_PADDING))
                                                     .rounded_l(px(radius::XS))
                                                     .rounded_r_full()
-                                                    .bg(palette.raised)
+                                                    .bg(palette.interactive)
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(sort_direction_button::GAP))
                                                     .cursor_pointer()
-                                                    .hover(|s| s.bg(palette.hover))
+                                                    .hover(|s| s.bg(palette.focus))
                                                     .on_click(context.listener(move |this, _, _, context| {
                                                         if use_local_sort {
                                                             this.local_sort_direction =
@@ -4248,7 +4338,7 @@ impl Render for ChartBrowserDialog {
                                     .px(px(search_bar::SIDE_PADDING))
                                     .gap_2()
                                     .rounded_full()
-                                    .bg(palette.raised)
+                                    .bg(palette.interactive)
                                     .border_0(),
                             )
                             .child(self.render_filters(context))
@@ -4354,7 +4444,7 @@ fn m3_tonal_pill_button(
         .bg(if active {
             palette.accent
         } else {
-            palette.raised
+            palette.interactive
         })
         .flex()
         .items_center()
@@ -4365,7 +4455,7 @@ fn m3_tonal_pill_button(
             if active {
                 s.bg(palette.accent_hover)
             } else {
-                s.bg(m3_tonal_hover(palette.raised))
+                s.bg(m3_tonal_hover(palette.interactive))
             }
         })
         .active(move |s| {
@@ -4413,12 +4503,12 @@ fn m3_icon_circle_button(
         .flex_none()
         .size(diameter)
         .rounded_full()
-        .bg(palette.raised)
+        .bg(palette.interactive)
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .hover(move |s| s.bg(m3_tonal_hover(palette.raised)))
+        .hover(move |s| s.bg(m3_tonal_hover(palette.interactive)))
         .active(|s| s.bg(palette.pressed))
         .child(
             svg()
@@ -4438,7 +4528,7 @@ fn m3_favorite_circle_button(
     let base_bg = if is_favorite {
         palette.accent_container
     } else {
-        palette.raised
+        palette.interactive
     };
     div()
         .id(id)
@@ -4486,7 +4576,7 @@ fn m3_filter_chip(
         .bg(if active {
             palette.accent_container
         } else {
-            palette.raised
+            palette.interactive
         })
         .flex()
         .items_center()
@@ -4507,7 +4597,7 @@ fn m3_filter_chip(
             if active {
                 s.bg(active_hover)
             } else {
-                s.bg(palette.hover).text_color(palette.text)
+                s.bg(palette.focus).text_color(palette.text)
             }
         })
         .when(active, |d| {
@@ -4536,14 +4626,14 @@ fn m3_action_chip(
         .when(has_label, |d| d.px(px(chip::SIDE_PADDING)))
         .when(!has_label, |d| d.w(px(chip::ICON_ONLY_WIDTH)))
         .rounded_full()
-        .bg(palette.raised)
+        .bg(palette.interactive)
         .flex()
         .items_center()
         .justify_center()
         .gap(px(chip::CONTENT_GAP))
         .when(disabled, |d| d.opacity(DISABLED_OPACITY))
         .when(!disabled, |d| {
-            d.cursor_pointer().hover(|s| s.bg(palette.hover))
+            d.cursor_pointer().hover(|s| s.bg(palette.focus))
         })
         .child(
             svg()
@@ -4578,7 +4668,7 @@ fn shortcut_row(keys: &str, action: &str) -> gpui::Div {
                 .px(px(shortcut::KEY_SIDE_PADDING))
                 .py(px(shortcut::KEY_VERTICAL_PADDING))
                 .rounded(px(radius::SMALL))
-                .bg(palette.interactive)
+                .bg(palette.focus)
                 .type_caption()
                 .text_color(palette.text)
                 .child(keys.to_owned()),
@@ -4596,7 +4686,11 @@ fn section_label(text: &'static str) -> gpui::Div {
         .child(text)
 }
 
-fn favorite_star(id: impl Into<gpui::ElementId>, is_favorite: bool) -> gpui::Stateful<gpui::Div> {
+fn favorite_star(
+    id: impl Into<gpui::ElementId>,
+    is_favorite: bool,
+    row_group: gpui::SharedString,
+) -> gpui::Stateful<gpui::Div> {
     let palette = ui();
     div()
         .id(id)
@@ -4607,7 +4701,11 @@ fn favorite_star(id: impl Into<gpui::ElementId>, is_favorite: bool) -> gpui::Sta
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .hover(|s| s.bg(palette.hover))
+        .when(!is_favorite, |d| {
+            d.opacity(row_card::IDLE_STAR_OPACITY)
+                .group_hover(row_group, |s| s.opacity(1.0))
+        })
+        .hover(|s| s.bg(palette.hover).opacity(1.0))
         .child(
             svg()
                 .path(
@@ -4623,7 +4721,7 @@ fn favorite_star(id: impl Into<gpui::ElementId>, is_favorite: bool) -> gpui::Sta
                 .text_color(if is_favorite {
                     rgb(FAVORITE_COLOR).into()
                 } else {
-                    palette.text_muted
+                    palette.text_secondary
                 }),
         )
 }
@@ -4634,19 +4732,15 @@ fn difficulty_pill_button(
     label: String,
     fixed_width: Option<f32>,
 ) -> gpui::Stateful<gpui::Div> {
-    let is_ultima = difficulty == Difficulty::Ultima;
-    let background = rgb(difficulty_badge_color(difficulty));
+    let (bg, bg_hover, fg, border) = difficulty_tonal_palette(difficulty);
     div()
         .id(id)
         .flex_none()
         .when_some(fixed_width, |d, w| d.w(px(w)))
         .h(px(DIFFICULTY_PILL_HEIGHT))
-        .rounded_full()
-        .bg(background)
-        .when(is_ultima, |d| {
-            d.border_1()
-                .border_color(rgb(difficulty_accent_color(difficulty)))
-        })
+        .rounded(px(radius::SMALL))
+        .bg(bg)
+        .when_some(border, |d, b| d.border_1().border_color(b))
         .flex()
         .items_center()
         .justify_center()
@@ -4654,9 +4748,9 @@ fn difficulty_pill_button(
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .tabular()
         .whitespace_nowrap()
-        .text_color(rgb(BADGE_TEXT_COLOR))
+        .text_color(fg)
         .cursor_pointer()
-        .hover(|style| style.opacity(PILL_HOVER_OPACITY))
+        .hover(move |style| style.bg(bg_hover))
         .child(label)
 }
 
@@ -4669,11 +4763,12 @@ fn this_jacket(
 
 fn row_thumb(jacket: Option<Arc<RenderImage>>, fallback: &str, fallback_color: u32) -> gpui::Div {
     let palette = ui();
+    let (badge_bg, badge_fg) = tonal_badge_colors(fallback_color);
     let mut box_element = div()
         .flex_none()
         .w(px(JACKET_ROW_PX))
         .h(px(JACKET_ROW_PX))
-        .rounded(px(radius::CONTROL))
+        .rounded(px(radius::SMALL))
         .overflow_hidden()
         .bg(palette.interactive)
         .flex()
@@ -4682,11 +4777,11 @@ fn row_thumb(jacket: Option<Arc<RenderImage>>, fallback: &str, fallback_color: u
     if let Some(image) = jacket {
         box_element = box_element.child(img(image).size_full());
     } else {
-        box_element = box_element.bg(rgb(fallback_color)).child(
+        box_element = box_element.bg(badge_bg).child(
             div()
                 .type_caption()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(rgb(BADGE_TEXT_COLOR))
+                .text_color(badge_fg)
                 .child(fallback.to_owned()),
         );
     }
@@ -4695,24 +4790,25 @@ fn row_thumb(jacket: Option<Arc<RenderImage>>, fallback: &str, fallback_color: u
 
 fn inspector_cover(jacket: Option<Arc<RenderImage>>, badge: &str, badge_color: u32) -> gpui::Div {
     let palette = ui();
+    let (badge_bg, badge_fg) = tonal_badge_colors(badge_color);
     let mut frame = div()
         .flex_none()
         .w(px(JACKET_INSPECTOR_PX))
         .h(px(JACKET_INSPECTOR_PX))
         .rounded(px(radius::CARD))
         .overflow_hidden()
-        .bg(palette.interactive)
+        .bg(palette.focus)
         .flex()
         .items_center()
         .justify_center();
     if let Some(image) = jacket {
         frame = frame.child(img(image).size_full());
     } else {
-        frame = frame.bg(rgb(badge_color)).child(
+        frame = frame.bg(badge_bg).child(
             div()
                 .type_section()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(rgb(BADGE_TEXT_COLOR))
+                .text_color(badge_fg)
                 .child(badge.to_owned()),
         );
     }
@@ -4737,21 +4833,79 @@ fn kv_row(key: &str, value: &str) -> gpui::Div {
         )
 }
 
-fn difficulty_badge_color(difficulty: Difficulty) -> u32 {
+/// Calm tonal palette for a difficulty badge: `(bg, bg_hover, text, optional_border)`.
+/// Avoids saturated neon fills while keeping each CHUNITHM difficulty immediately distinguishable
+/// in both dark and light themes.
+fn difficulty_tonal_palette(
+    difficulty: Difficulty,
+) -> (gpui::Hsla, gpui::Hsla, gpui::Hsla, Option<gpui::Hsla>) {
+    let is_light = mode() == Mode::Light;
     match difficulty {
-        Difficulty::Basic => difficulty_color::BASIC,
-        Difficulty::Advanced => difficulty_color::ADVANCED,
-        Difficulty::Expert => difficulty_color::EXPERT,
-        Difficulty::Master => difficulty_color::MASTER,
-        Difficulty::Ultima => difficulty_color::ULTIMA,
-        Difficulty::WorldsEnd => difficulty_color::WORLDS_END,
+        Difficulty::Basic => {
+            let tint: gpui::Hsla = rgb(if is_light { 0x16_a34a } else { 0x34_d399 }).into();
+            let fg: gpui::Hsla = rgb(if is_light { 0x15_803d } else { 0x6e_e7b7 }).into();
+            (tint.opacity(if is_light { 0.11 } else { 0.13 }), tint.opacity(if is_light { 0.20 } else { 0.24 }), fg, None)
+        }
+        Difficulty::Advanced => {
+            let tint: gpui::Hsla = rgb(if is_light { 0xd9_7706 } else { 0xfb_bf24 }).into();
+            let fg: gpui::Hsla = rgb(if is_light { 0xb4_5309 } else { 0xfc_d34d }).into();
+            (tint.opacity(if is_light { 0.11 } else { 0.13 }), tint.opacity(if is_light { 0.20 } else { 0.24 }), fg, None)
+        }
+        Difficulty::Expert => {
+            let tint: gpui::Hsla = rgb(if is_light { 0xe1_1d48 } else { 0xfb_7185 }).into();
+            let fg: gpui::Hsla = rgb(if is_light { 0xbe_123c } else { 0xfd_a4af }).into();
+            (tint.opacity(if is_light { 0.11 } else { 0.14 }), tint.opacity(if is_light { 0.20 } else { 0.25 }), fg, None)
+        }
+        Difficulty::Master => {
+            let tint: gpui::Hsla = rgb(if is_light { 0x93_33ea } else { 0xc0_84fc }).into();
+            let fg: gpui::Hsla = rgb(if is_light { 0x7e_22ce } else { 0xd8_b4fe }).into();
+            (tint.opacity(if is_light { 0.11 } else { 0.15 }), tint.opacity(if is_light { 0.20 } else { 0.26 }), fg, None)
+        }
+        Difficulty::Ultima => {
+            let bg: gpui::Hsla = rgb(if is_light { 0x23_2329 } else { 0x11_1116 }).into();
+            let bg_hover: gpui::Hsla = rgb(if is_light { 0x32_323b } else { 0x1e_1e26 }).into();
+            let fg: gpui::Hsla = rgb(0xf4_f4f5).into();
+            let border: gpui::Hsla = rgb(0xf4_3f5e).into();
+            (bg, bg_hover, fg, Some(border.opacity(if is_light { 0.45 } else { 0.35 })))
+        }
+        Difficulty::WorldsEnd => {
+            let tint: gpui::Hsla = rgb(if is_light { 0x25_63eb } else { 0x60_a5fa }).into();
+            let fg: gpui::Hsla = rgb(if is_light { 0x1d_4ed8 } else { 0x93_c5fd }).into();
+            (tint.opacity(if is_light { 0.11 } else { 0.14 }), tint.opacity(if is_light { 0.20 } else { 0.25 }), fg, None)
+        }
     }
 }
 
-fn difficulty_accent_color(difficulty: Difficulty) -> u32 {
-    match difficulty {
-        Difficulty::Ultima => difficulty_color::ULTIMA_ACCENT,
-        _ => difficulty_badge_color(difficulty),
+/// Calm accent bar colour for the inspector's difficulty tiles.
+fn difficulty_bar_color(difficulty: Difficulty) -> gpui::Hsla {
+    let is_light = mode() == Mode::Light;
+    let hex = match difficulty {
+        Difficulty::Basic => if is_light { 0x16_a34a } else { 0x4a_de80 },
+        Difficulty::Advanced => if is_light { 0xd9_7706 } else { 0xfb_bf24 },
+        Difficulty::Expert => if is_light { 0xe1_1d48 } else { 0xfb_7185 },
+        Difficulty::Master => if is_light { 0x93_33ea } else { 0xc0_84fc },
+        Difficulty::Ultima => if is_light { 0xbe_123c } else { 0xf4_3f5e },
+        Difficulty::WorldsEnd => if is_light { 0x25_63eb } else { 0x60_a5fa },
+    };
+    rgb(hex).into()
+}
+
+/// Soft tonal `(bg, fg)` pair derived from a semantic hex colour for status and format chips.
+fn tonal_badge_colors(hex: u32) -> (gpui::Hsla, gpui::Hsla) {
+    let base: gpui::Hsla = rgb(hex).into();
+    if mode() == Mode::Light {
+        let fg = gpui::Hsla {
+            l: base.l.min(0.36),
+            ..base
+        };
+        (base.opacity(0.12), fg)
+    } else {
+        let fg = gpui::Hsla {
+            s: (base.s * 0.85).min(0.85),
+            l: base.l.max(0.76),
+            ..base
+        };
+        (base.opacity(0.16), fg)
     }
 }
 
