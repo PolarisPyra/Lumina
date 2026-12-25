@@ -325,11 +325,6 @@ impl Shell {
                     ),
                     Row::Separator,
                     entry(
-                        i18n::ui("Preferences...", "環境設定..."),
-                        None,
-                        Command::Preferences,
-                    ),
-                    entry(
                         i18n::ui("About Lumina...", "Lumina について..."),
                         None,
                         Command::About,
@@ -372,6 +367,20 @@ impl Shell {
                         command: Some(Command::ExportChartVideo),
                         nested: None,
                     }));
+                }
+                // Place Preferences in the File menu directly above Quit.
+                Item::Command { id: super::QUIT_ID, .. } => {
+                    rows.push(Row::Entry(Entry {
+                        label: i18n::ui("Preferences...", "環境設定...").into(),
+                        shortcut: None,
+                        icon: None,
+                        mark: Mark::None,
+                        enabled: self.is_enabled(Command::Preferences, context),
+                        command: Some(Command::Preferences),
+                        nested: None,
+                    }));
+                    rows.push(Row::Separator);
+                    rows.push(self.row(item, context));
                 }
                 _ => rows.push(self.row(item, context)),
             }

@@ -111,7 +111,7 @@ const EXPORT_SUCCEEDED: u16 = 384;
 /// Status bar text while nothing else is reported (string 57345).
 const READY: u16 = 57345;
 /// File > Quit (`ID_APP_EXIT`).
-const QUIT_ID: u16 = 57665;
+pub(super) const QUIT_ID: u16 = 57665;
 /// Title line of the Calculate Combo report (string 387).
 const COMBO_REPORT: u16 = 387;
 /// The notice after View > Language chooses another language; Margrete has it in English only,
