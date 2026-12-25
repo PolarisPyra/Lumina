@@ -1328,7 +1328,7 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .child(self.sekai.update(context, |sekai, context| sekai.library(context))),
-                PaneKind::SekaiPreview => div().flex().child(self.sekai.read(context).preview()),
+                PaneKind::SekaiPreview => self.render_sekai_preview(context),
                 PaneKind::SekaiInspector => div()
                     .flex()
                     .flex_col()
@@ -2564,6 +2564,58 @@ impl Shell {
             .flex_col()
             .child(game.flex_1().min_h_0())
             .when(self.panes.umiguri_controls_shown, |d| d.child(controls))
+    }
+
+    fn render_sekai_preview(&self, context: &mut Context<Self>) -> Div {
+        if self.game == Game::Sekai && !crate::sekai::skin::current().has_sprites() {
+            let configured = self.settings.sekai_data_directory.trim();
+            let (heading, description) = if configured.is_empty() {
+                (
+                    i18n::ui(
+                        "Set Project SEKAI game assets",
+                        "プロジェクトセカイのゲームアセットを設定",
+                    )
+                    .to_owned(),
+                    i18n::ui(
+                        "Extract a Project SEKAI .xapk / .apk or choose an extracted assets folder in Settings to render game art and HUD. Sonolus mode uses the built-in skin.",
+                        "設定でプロジェクトセカイの .xapk / .apk を抽出するか、抽出済みアセットフォルダを指定すると、ゲームアートと HUD で再生できます。Sonolus モードは内蔵スキンを使用します。",
+                    )
+                    .to_owned(),
+                )
+            } else {
+                (
+                    i18n::ui(
+                        "Project SEKAI game assets not found",
+                        "プロジェクトセカイのゲームアセットが見つかりません",
+                    )
+                    .to_owned(),
+                    format!(
+                        "Could not find extracted playfield textures at \"{configured}\". Extract a .xapk / .apk or choose your assets folder in Settings."
+                    ),
+                )
+            };
+            let action = Button::new("sekai-open-settings")
+                .primary()
+                .action()
+                .icon(IconName::Settings)
+                .label(i18n::ui(
+                    "Open Project Sekai Settings",
+                    "プロジェクトセカイ設定を開く",
+                ))
+                .on_click(context.listener(|this, _, window, context| {
+                    this.open_sekai_preferences(window, context);
+                }))
+                .into_any_element();
+            return div().size_full().flex().bg(ui().raised).child(
+                crate::design::empty_state(
+                    IconName::FolderOpen,
+                    heading,
+                    description,
+                    Some(action),
+                ),
+            );
+        }
+        div().flex().child(self.sekai.read(context).preview())
     }
 
     /// Adds a point under the Front View pointer `position` at the cursor and starts dragging

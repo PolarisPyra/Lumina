@@ -127,7 +127,6 @@ pub(crate) struct Settings {
     pub chart_browser_favorites: Vec<u32>,
     pub chart_browser_recent: Vec<u32>,
     pub chart_browser_local_directory: String,
-    pub sekai_skin_mode: i32,
     pub sekai_data_directory: String,
 }
 
@@ -170,7 +169,6 @@ impl Default for Settings {
             chart_browser_favorites: Vec::new(),
             chart_browser_recent: Vec::new(),
             chart_browser_local_directory: String::new(),
-            sekai_skin_mode: 0,
             sekai_data_directory: String::new(),
         }
     }
@@ -300,7 +298,6 @@ impl Settings {
             chart_browser_favorites: parse_u32_list(&string("ChartBrowserFavorites")),
             chart_browser_recent: parse_u32_list(&string("ChartBrowserRecent")),
             chart_browser_local_directory: string("ChartBrowserLocalDir"),
-            sekai_skin_mode: integer("SekaiSkinMode", defaults.sekai_skin_mode),
             sekai_data_directory: string("SekaiDataDir"),
         }
     }
@@ -416,8 +413,6 @@ impl Settings {
             )
             .expect("writing to a String cannot fail");
         }
-        writeln!(text, "SekaiSkinMode={}", self.sekai_skin_mode)
-            .expect("writing to a String cannot fail");
         if !self.sekai_data_directory.is_empty() {
             writeln!(text, "SekaiDataDir={}", self.sekai_data_directory)
                 .expect("writing to a String cannot fail");

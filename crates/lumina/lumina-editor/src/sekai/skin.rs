@@ -11,26 +11,6 @@ pub(crate) enum SekaiSkinMode {
     GameData,
 }
 
-impl SekaiSkinMode {
-    pub(crate) const ALL: [Self; 2] = [Self::Default, Self::GameData];
-
-    #[must_use]
-    pub(crate) const fn from_i32(v: i32) -> Self {
-        match v {
-            1 => Self::GameData,
-            _ => Self::Default,
-        }
-    }
-
-    #[must_use]
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Default => "Lumina Custom (Default)",
-            Self::GameData => "Project SEKAI Game Assets (External)",
-        }
-    }
-}
-
 /// Offset basis of the 64-bit FNV-1a hash.
 pub(super) const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 /// Prime of the 64-bit FNV-1a hash.
@@ -323,6 +303,10 @@ impl SekaiSkin {
         }
     }
 
+    pub(crate) fn has_sprites(&self) -> bool {
+        !self.sprites.is_empty()
+    }
+
     pub(super) fn get(&self, key: &str) -> Option<&Arc<Sprite>> {
         self.sprites.get(key)
     }
@@ -545,9 +529,17 @@ pub(crate) fn extract_xapk(source: &Path, destination: &Path) -> Result<(usize, 
 }
 
 pub(crate) fn configure(mode: SekaiSkinMode, directory: &str) {
+    configure_inner(mode, directory, false);
+}
+
+pub(crate) fn reload(mode: SekaiSkinMode, directory: &str) {
+    configure_inner(mode, directory, true);
+}
+
+fn configure_inner(mode: SekaiSkinMode, directory: &str, force: bool) {
     let resolved = effective_data_directory(directory);
     let resolved_text = resolved.to_string_lossy().into_owned();
-    {
+    if !force {
         let guard = ACTIVE.read().expect("sekai skin lock is never poisoned");
         if guard.mode == mode && guard.directory == resolved_text {
             return;

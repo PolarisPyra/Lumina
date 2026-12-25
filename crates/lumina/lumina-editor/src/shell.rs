@@ -980,20 +980,30 @@ impl Game {
     }
 
     pub(super) fn apply_skin(self, settings: &mut Settings) {
+        self.apply_skin_inner(settings, false);
+    }
+
+    pub(super) fn reload_skin(self, settings: &mut Settings) {
+        self.apply_skin_inner(settings, true);
+    }
+
+    fn apply_skin_inner(self, settings: &mut Settings, force_reload: bool) {
+        use crate::sekai::skin::SekaiSkinMode;
         use lumina_play_settings::SkinMode;
         match self {
             Self::Umiguri => settings.umiguri.skin_mode = SkinMode::Umiguri,
             Self::Chunithm => settings.umiguri.skin_mode = SkinMode::ChunithmData,
             Self::Sonolus | Self::Sekai => {
                 let mode = if self == Self::Sonolus {
-                    0
+                    SekaiSkinMode::Default
                 } else {
-                    settings.sekai_skin_mode
+                    SekaiSkinMode::GameData
                 };
-                crate::sekai::skin::configure(
-                    crate::sekai::skin::SekaiSkinMode::from_i32(mode),
-                    &settings.sekai_data_directory,
-                );
+                if force_reload {
+                    crate::sekai::skin::reload(mode, &settings.sekai_data_directory);
+                } else {
+                    crate::sekai::skin::configure(mode, &settings.sekai_data_directory);
+                }
             }
         }
     }
@@ -1203,10 +1213,6 @@ impl Shell {
             Ok(settings) => (settings, None),
             Err(error) => (Settings::default(), Some(error)),
         };
-        crate::sekai::skin::configure(
-            crate::sekai::skin::SekaiSkinMode::from_i32(settings.sekai_skin_mode),
-            &settings.sekai_data_directory,
-        );
         // Margrete writes its preferences when its main window closes (`FUN_1400be0b0`). The
         // window may be gone before the program quits, so both write them.
         // The window sees no key going up while another one is active.
