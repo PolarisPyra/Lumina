@@ -1716,7 +1716,7 @@ fn coordinate_world(
         }
         // The parent's `EscMotion` clock as its draw reads it this frame.
         let clock = frame.map(|(f, fraction)| f.nodes.get(p).and_then(|o| o.uv.led(fraction).motion[0]));
-        let uvc_animation = model_clip(scene, &specification.uvc_animations, clock, time_seconds);
+        let uvc_animation = model_clip(scene, &specification.uvc_animations, clock, time_seconds, true);
         let (mut resolved, mut matrices, mut clamped_visibility) = (Vec::new(), Vec::new(), Vec::new());
         compute_svo_node_worlds_into(svo, IDENTITY, uvc_animation, &mut resolved, &mut matrices, &mut clamped_visibility);
         matrices.get(bi).copied()
@@ -2921,8 +2921,10 @@ fn paint_svo_model(
     let Some(svo) = scene.svo(specification.svo_index) else {
         return;
     };
-    let uvc_animation = model_clip(scene, &specification.uvc_animations, animation_uv.map(|u| u.motion[0]), time_seconds);
-    let uvc_uv = model_clip(scene, &specification.uvc_uvs, animation_uv.map(|u| u.motion[1]), time_seconds);
+    // `ObjModel::update` (`chusanApp.exe:0x012f0110`): `EscMotion` (`400`) gates its layer on
+    // flag `0x20` (`off`), while `EscMaterialMotion` (`402`) never checks `off`.
+    let uvc_animation = model_clip(scene, &specification.uvc_animations, animation_uv.map(|u| u.motion[0]), time_seconds, true);
+    let uvc_uv = model_clip(scene, &specification.uvc_uvs, animation_uv.map(|u| u.motion[1]), time_seconds, false);
     let override_textures: Vec<(&str, &GpuTexture)> =
         texture_swaps.iter().filter_map(|s| scene.dds(s.texture_index).map(|(texture, _)| (s.name.as_str(), texture))).collect();
     paint_svo_direct(
@@ -3115,7 +3117,7 @@ fn paint_svo_direct(
         (uv_scale, uv1_scale, [uv_scroll[0] * frames, uv_scroll[1] * frames], [uv1_scroll[0] * frames, uv1_scroll[1] * frames])
     };
 
-    let mut uploaded_bones: Option<(u32, u32)> = None;
+    let mut uploaded_bones: Option<(&[Option<usize>], u32, u32)> = None;
     let (z_clip_enabled, z_clip_min, z_clip_max) = match z_clip {
         Some((mn, mx)) => (true, mn, mx),
         None => (false, 0.0, 0.0),
@@ -3147,28 +3149,38 @@ fn paint_svo_direct(
                 .map_or([0.0, 0.0], |(u, c)| c.sample_uv(u, "", &material.texture1_name));
             let uv1_offset = [uvc_offset1[0] + t403_offset1[0], uvc_offset1[1] + t403_offset1[1]];
 
-            let use_skinning = batch.is_skinned && !svo.bone_node_indices.is_empty();
+            let bone_palette: &[Option<usize>] = if batch.bone_palette.is_empty() {
+                &svo.bone_node_indices
+            } else {
+                &batch.bone_palette
+            };
+            let use_skinning = batch.is_skinned && !bone_palette.is_empty();
             let (bone_offset, bone_count, model_matrix) = if use_skinning {
-                let (bo, bc) = *uploaded_bones.get_or_insert_with(|| {
-                    scratch.bone_gpu.clear();
-                    scratch.bone_gpu.reserve(svo.bone_node_indices.len());
-                    for &option_ni in &svo.bone_node_indices {
-                        let blend_mode = match option_ni {
-                            None => IDENTITY,
-                            Some(bni) => {
-                                let bw = scratch.world_matrices[bni];
-                                match svo.nodes[bni].inverse_bind {
-                                    Some(inverse_bind) => matrix4_multiply(bw, inverse_bind),
-                                    None => bw,
+                let (bo, bc) = match uploaded_bones {
+                    Some((prev_palette, bo, bc)) if prev_palette == bone_palette => (bo, bc),
+                    _ => {
+                        scratch.bone_gpu.clear();
+                        scratch.bone_gpu.reserve(bone_palette.len());
+                        for &option_ni in bone_palette {
+                            let blend_mode = match option_ni {
+                                None => IDENTITY,
+                                Some(bni) => {
+                                    let bw = scratch.world_matrices[bni];
+                                    match svo.nodes[bni].inverse_bind {
+                                        Some(inverse_bind) => matrix4_multiply(bw, inverse_bind),
+                                        None => bw,
+                                    }
                                 }
-                            }
-                        };
-                        scratch.bone_gpu.push(gpui::SvoBoneGpu {
-                            rows: [blend_mode[0], blend_mode[1], blend_mode[2]],
-                        });
+                            };
+                            scratch.bone_gpu.push(gpui::SvoBoneGpu {
+                                rows: [blend_mode[0], blend_mode[1], blend_mode[2]],
+                            });
+                        }
+                        let (bo, bc) = framebuffer.push_svo_bones(&scratch.bone_gpu);
+                        uploaded_bones = Some((bone_palette, bo, bc));
+                        (bo, bc)
                     }
-                    framebuffer.push_svo_bones(&scratch.bone_gpu)
-                });
+                };
                 (bo, bc, node_world)
             } else {
                 (0, 0, matrix4_multiply(node_world, local_m))
@@ -3393,14 +3405,21 @@ impl UvcClock {
 }
 
 /// The clip a model's `400` (or `402`) layer plays. With a Mom frame (`clock` is `Some`) it
-/// is the exe's: the modifier's current resource at its clock, nothing without the modifier
-/// or while the layer is off. Without one, the first resource loops on the node clock.
+/// is the exe's (`0x012f0110`): `400` (`respect_off = true`) disables its layer while `off` is
+/// set, whereas `402` (`respect_off = false`) ignores `off`. Without a Mom frame, the first
+/// resource loops on the node clock.
 #[allow(clippy::option_option, reason = "no Mom frame, a frame without the modifier, a clock")]
-fn model_clip<'a>(scene: &'a AfncScene, list: &[Option<usize>], clock: Option<Option<animation_tracks::EscapeClock>>, time_seconds: f32) -> Option<(&'a UvcAnimation, UvcClock)> {
+fn model_clip<'a>(
+    scene: &'a AfncScene,
+    list: &[Option<usize>],
+    clock: Option<Option<animation_tracks::EscapeClock>>,
+    time_seconds: f32,
+    respect_off: bool,
+) -> Option<(&'a UvcAnimation, UvcClock)> {
     let Some(clock) = clock else {
         return list.first().copied().flatten().and_then(|i| scene.uvc(i)).map(|u| (u.as_ref(), UvcClock::Looping(time_seconds)));
     };
-    let c = clock.filter(|c| !c.off)?;
+    let c = clock.filter(|c| !respect_off || !c.off)?;
     let u = list.get(c.motion.checked_rem(list.len())?).copied().flatten().and_then(|i| scene.uvc(i))?;
     Some((u.as_ref(), UvcClock::Frame(u.layer_frame(c.time))))
 }
@@ -4196,4 +4215,34 @@ mod tests {
         assert_eq!(exe_camera_up([0.0, 57.0, 44.0], [0.0, 3.0, -146.5], 0.0), [0.0, 1.0, 0.0]);
     }
 
+    #[test]
+    fn model_clip_respects_off_for_esc_motion_only() {
+        use crate::afnc::{AfncScene, AfrcResource};
+        use crate::animation_tracks::EscapeClock;
+        use crate::uvc::UvcAnimation;
+        use std::sync::Arc;
+
+        let scene = AfncScene {
+            resources: vec![AfrcResource::Uvc(Arc::new(UvcAnimation::for_test(60)))],
+            nodes: Vec::new(),
+            root_index: 0,
+            camera_eye: [0.0; 3],
+            camera_target: [0.0, 0.0, -1.0],
+            camera_fov: 60.0,
+            camera_near: 1.0,
+            camera_far: 1000.0,
+            duration_seconds: 1.0,
+            uid: 0,
+        };
+        let list = [Some(0)];
+        let off_clock = Some(Some(EscapeClock { motion: 0, time: 12.0, off: true, ..EscapeClock::default() }));
+        assert!(
+            model_clip(&scene, &list, off_clock, 0.0, true).is_none(),
+            "EscMotion (400) disables layer when off is set (0x012f0110)"
+        );
+        assert!(
+            model_clip(&scene, &list, off_clock, 0.0, false).is_some(),
+            "EscMaterialMotion (402) ignores off flag (0x012f0110)"
+        );
+    }
 }

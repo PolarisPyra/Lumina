@@ -10,15 +10,21 @@
 use std::collections::HashSet;
 use std::fmt;
 
+use chunithm_notes::{
+    LongTickKind, generate_air_long_ticks, generate_ground_long_ticks, has_air_child, progress_judge_step_ticks,
+};
+
 use crate::model::{Chart, DEFAULT_BPM, LongAttribute, Note, NoteKind, TICKS_PER_BEAT, Tick};
 
-/// Which of Margrete's two builders to use.
+/// Which combo-counting rule set to use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rules {
-    /// The compatibility-mode builder (`FUN_14004b1e0`).
+    /// Margrete's compatibility-mode builder (`FUN_14004b1e0`).
     Legacy,
-    /// The UMIGURI NEXT builder (`FUN_14004beb0`).
+    /// Margrete's UMIGURI NEXT builder (`FUN_14004beb0`).
     Current,
+    /// Exact retail `chusanApp.exe` `ProgJudge` builder (`0x0122b7e0`, `0x01234160`, `0x012354b0`).
+    Chunithm,
 }
 
 impl Rules {
@@ -137,14 +143,16 @@ impl ComboCount {
             match point.kind {
                 NoteKind::Tap | NoteKind::ExTap | NoteKind::Damage => count.tap += 1,
                 NoteKind::Flick => count.flick += 1,
-                NoteKind::Hold | NoteKind::Slide if point.long_attribute == LongAttribute::Begin => count.tap += 1,
-                NoteKind::Hold => count.hold += 1,
+                NoteKind::Hold | NoteKind::HeavenHold | NoteKind::Slide if point.long_attribute == LongAttribute::Begin => {
+                    count.tap += 1;
+                }
+                NoteKind::Hold | NoteKind::HeavenHold => count.hold += 1,
                 NoteKind::Slide => count.slide += 1,
                 NoteKind::Air | NoteKind::AirHold | NoteKind::AirSlide | NoteKind::AirCrush => count.air += 1,
-                NoteKind::Click | NoteKind::Reserved12 | NoteKind::Reserved13 => {}
+                NoteKind::Click | NoteKind::AirString | NoteKind::Reserved12 | NoteKind::Reserved13 => {}
             }
             match point.kind {
-                NoteKind::Hold => count.hold_injected += injected,
+                NoteKind::Hold | NoteKind::HeavenHold => count.hold_injected += injected,
                 NoteKind::Slide => count.slide_injected += injected,
                 NoteKind::AirHold | NoteKind::AirSlide | NoteKind::AirCrush => count.air_injected += injected,
                 _ => {}
@@ -203,17 +211,19 @@ impl Builder<'_> {
             match note.kind {
                 NoteKind::Tap | NoteKind::Flick | NoteKind::Damage | NoteKind::Air => self.note(note),
                 NoteKind::ExTap => {
-                    if !self.merges_ex_tap(note, list, &mut available_holds) {
+                    if self.rules == Rules::Chunithm || !self.merges_ex_tap(note, list, &mut available_holds) {
                         self.note(note);
                     }
                 }
-                NoteKind::Hold | NoteKind::Slide if is_begin(note) => match self.rules {
+                NoteKind::Hold | NoteKind::HeavenHold | NoteKind::Slide if is_begin(note) => match self.rules {
                     Rules::Legacy => self.legacy_hold(note),
                     Rules::Current => self.current_hold(note),
+                    Rules::Chunithm => self.chunithm_hold(note),
                 },
                 NoteKind::AirHold | NoteKind::AirSlide if is_begin(note) => match self.rules {
                     Rules::Legacy => self.legacy_air_hold(note),
                     Rules::Current => self.current_air_hold(note),
+                    Rules::Chunithm => self.chunithm_air_hold(note),
                 },
                 NoteKind::AirCrush if is_begin(note) => self.air_crush(note),
                 _ => {}
@@ -331,6 +341,119 @@ impl Builder<'_> {
             previous = child.tick.0;
         }
         self.add_air_ticks(begin, ticks);
+    }
+
+    /// HOLD, HEAVEN-HOLD, or SLIDE under exact retail `chusanApp.exe` `ProgJudge` rules
+    /// (`0x0122b8c3`, `0x0122c303`, `0x0122d572..0x0122d7b7`).
+    fn chunithm_hold(&mut self, begin: &Note) {
+        self.note(begin);
+        let mut anchors: Vec<&Note> = Vec::with_capacity(begin.children.len() + 1);
+        anchors.push(begin);
+        for child in &begin.children {
+            if child.kind == begin.kind && child.long_attribute != LongAttribute::CurveControl {
+                anchors.push(child);
+            }
+        }
+        let Some(end) = anchors.last().copied() else {
+            return;
+        };
+        let end_has_air = has_air_child(end);
+        let pj_bpm = self.chart.metadata.progress_judge_bpm;
+        let pj_aer = self.chart.metadata.progress_judge_aer;
+        let judges = generate_ground_long_ticks(
+            &anchors,
+            end_has_air,
+            self.chart.metadata.tutorial,
+            pj_bpm,
+            pj_aer,
+            |t| progress_judge_step_ticks(self.bpm_at(t.0), pj_bpm),
+            |t| self.bpm_at(t.0),
+            |tl, t| self.is_strictly_stopped_for_tutorial(tl, t.0),
+        );
+        for pt in judges.counted {
+            match pt.kind {
+                LongTickKind::SustainTick => self.out.push(Point {
+                    tick: pt.tick,
+                    kind: begin.kind,
+                    long_attribute: LongAttribute::None,
+                    injected: true,
+                }),
+                LongTickKind::SlideRelay => self.out.push(Point {
+                    tick: pt.tick,
+                    kind: begin.kind,
+                    long_attribute: LongAttribute::Step,
+                    injected: false,
+                }),
+                LongTickKind::GroundTail => self.out.push(Point {
+                    tick: pt.tick,
+                    kind: begin.kind,
+                    long_attribute: LongAttribute::End,
+                    injected: false,
+                }),
+                _ => {}
+            }
+        }
+    }
+
+    /// AIR-HOLD or AIR-SLIDE under exact retail `chusanApp.exe` `ProgJudge` rules
+    /// (`0x0122c9f1`, `0x0122d065`, `0x012354b0`).
+    fn chunithm_air_hold(&mut self, begin: &Note) {
+        let mut anchors: Vec<&Note> = Vec::with_capacity(begin.children.len() + 1);
+        anchors.push(begin);
+        for child in &begin.children {
+            if child.kind == begin.kind && child.long_attribute != LongAttribute::CurveControl {
+                anchors.push(child);
+            }
+        }
+        let pj_bpm = self.chart.metadata.progress_judge_bpm;
+        let pj_aer = self.chart.metadata.progress_judge_aer;
+        let ticks = generate_air_long_ticks(
+            &anchors,
+            self.chart.metadata.tutorial,
+            pj_bpm,
+            pj_aer,
+            |t| progress_judge_step_ticks(self.bpm_at(t.0), pj_bpm),
+            |t| self.bpm_at(t.0),
+            |tl, t| self.is_strictly_stopped_for_tutorial(tl, t.0),
+        );
+        for pt in ticks {
+            match pt.kind {
+                LongTickKind::SustainTick => self.out.push(Point {
+                    tick: pt.tick,
+                    kind: begin.kind,
+                    long_attribute: LongAttribute::None,
+                    injected: true,
+                }),
+                LongTickKind::AirAction => self.out.push(Point {
+                    tick: pt.tick,
+                    kind: begin.kind,
+                    long_attribute: LongAttribute::Step,
+                    injected: false,
+                }),
+                LongTickKind::AirActionEnd => self.out.push(Point {
+                    tick: pt.tick,
+                    kind: begin.kind,
+                    long_attribute: LongAttribute::End,
+                    injected: false,
+                }),
+                _ => {}
+            }
+        }
+    }
+
+    /// Exact `chusanApp.exe:0x01235500`: tutorial sustain ticks are suppressed ONLY strictly
+    /// inside a zero-speed `SFL` interval (`start < tick < end`), never at the start boundary.
+    fn is_strictly_stopped_for_tutorial(&self, timeline: i32, tick: i32) -> bool {
+        let mut speed = 1.0;
+        let mut start_tick = i32::MIN;
+        for change in self.chart.events.scroll_speeds.iter().filter(|change| change.timeline == timeline) {
+            if tick < change.tick.0 {
+                break;
+            }
+            speed = change.speed;
+            start_tick = change.tick.0;
+        }
+        speed == 0.0 && tick > start_tick
     }
 
     /// Adds the ticks of an air hold. Tutorial charts skip ticks where its timeline is stopped.

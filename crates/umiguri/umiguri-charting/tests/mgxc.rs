@@ -35,7 +35,7 @@ fn sample_chart() -> Chart {
     events.time_signatures.push(TimeSignature { id: ObjectId::new(), bar: 4, numerator: 7, denominator: 8 });
     events.bpm_changes.push(BpmChange { id: ObjectId::new(), tick: Tick(100_000), bpm: 187.5 });
     events.scroll_speeds.push(ScrollSpeedChange { id: ObjectId::new(), timeline: 1, tick: Tick(480), speed: 0.5 });
-    events.note_speeds.push(NoteSpeedChange { id: ObjectId::new(), tick: Tick(240), speed: 2.0 });
+    events.note_speeds.push(NoteSpeedChange { id: ObjectId::new(), tick: Tick(240), duration: 0, speed: 2.0 });
 
     // TAP carrying an AIR that heads an AIR-HOLD (begin -> step -> end).
     let mut tap = note(NoteKind::Tap, LongAttribute::None, 0, 3, 4);

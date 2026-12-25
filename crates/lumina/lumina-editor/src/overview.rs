@@ -159,11 +159,11 @@ pub(crate) fn kind_color(kind: NoteKind) -> Option<u32> {
         NoteKind::ExTap => palette::EX_TAP,
         NoteKind::Flick => palette::FLICK,
         NoteKind::Damage => palette::DAMAGE,
-        NoteKind::Hold => palette::HOLD,
+        NoteKind::Hold | NoteKind::HeavenHold => palette::HOLD,
         NoteKind::Slide => palette::SLIDE,
         NoteKind::AirHold => palette::AIR_HOLD,
         NoteKind::AirSlide => palette::AIR_SLIDE,
-        NoteKind::AirCrush => palette::AIR_CRUSH,
+        NoteKind::AirCrush | NoteKind::AirString => palette::AIR_CRUSH,
         NoteKind::Air => palette::AIR_UP,
         NoteKind::Click | NoteKind::Reserved12 | NoteKind::Reserved13 => return None,
     })

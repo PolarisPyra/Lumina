@@ -32,8 +32,6 @@ pub(super) enum Evaluation {
     /// Before the window.
     #[default]
     Outside,
-    /// Inside the window, but not a hit yet.
-    Waiting,
     FastMiss,
     FastAttack,
     FastJustice,
@@ -52,7 +50,6 @@ impl Evaluation {
     pub(super) const fn priority(self) -> u8 {
         match self {
             Self::Outside => 0,
-            Self::Waiting => 1,
             Self::Expired => 2,
             Self::LateMiss => 3,
             Self::FastMiss => 4,
@@ -67,12 +64,12 @@ impl Evaluation {
     }
 
     pub(super) const fn is_hit(self) -> bool {
-        !matches!(self, Self::Outside | Self::Waiting)
+        !matches!(self, Self::Outside)
     }
 
     pub(super) const fn grade(self) -> Grade {
         match self {
-            Self::Outside | Self::Waiting | Self::FastMiss | Self::LateMiss | Self::Expired => Grade::Miss,
+            Self::Outside | Self::FastMiss | Self::LateMiss | Self::Expired => Grade::Miss,
             Self::FastAttack | Self::LateAttack => Grade::Attack,
             Self::FastJustice | Self::LateJustice => Grade::Justice,
             Self::FastJusticeCritical | Self::LateJusticeCritical => Grade::JusticeCritical,

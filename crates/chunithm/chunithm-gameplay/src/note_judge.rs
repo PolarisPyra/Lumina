@@ -7,6 +7,8 @@ use lumina_play_settings::PlaySettings;
 
 use crate::engine::GameEngine;
 use crate::input::InputState;
+use crate::judgment::Judgment;
+use crate::sound_event::SoundEvent;
 
 
 /// One frame a judge has to work through.
@@ -45,8 +47,15 @@ pub trait NoteJudge: fmt::Debug + Send + Sync {
     /// Starts over from the note states the engine has just set up for a new time.
     fn seek(&mut self, engine: &GameEngine, chart: &CompiledChart);
 
-    /// Judges one frame.
-    fn step(&mut self, engine: &mut GameEngine, frame: &JudgeFrame<'_>, sounds: &mut Vec<JudgeSound>);
+    /// Judges one frame, emitting structured [`JudgeSound`]s and any engine-level [`SoundEvent`]s
+    /// (such as `JudgeAlert`, `SkillIn`, or `ResultFailed`).
+    fn step(
+        &mut self,
+        engine: &mut GameEngine,
+        frame: &JudgeFrame<'_>,
+        sounds: &mut Vec<JudgeSound>,
+        engine_sounds: &mut Vec<SoundEvent>,
+    );
 }
 
 impl Clone for Box<dyn NoteJudge> {
@@ -54,8 +63,6 @@ impl Clone for Box<dyn NoteJudge> {
         self.clone_box()
     }
 }
-
-use crate::judgment::Judgment;
 
 /// What was judged, as far as its sound goes (`0x195ac90`). Each has one cue for every grade.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,4 +101,60 @@ pub enum JudgeSound {
     LongEnd { note: u32 },
     Damage,
     ExTap,
+}
+
+impl JudgeSound {
+    /// Converts a structured CHUNITHM judge cue into Lumina's one-shot [`SoundEvent`] stream.
+    #[must_use]
+    pub const fn to_sound_event(self) -> Option<SoundEvent> {
+        match self {
+            Self::Graded(cue, judgment) => match cue {
+                JudgeCue::Tap => match judgment {
+                    Judgment::JusticeCritical | Judgment::Justice => Some(SoundEvent::Tap),
+                    Judgment::Attack => Some(SoundEvent::Attack),
+                    Judgment::Miss => Some(SoundEvent::Miss),
+                },
+                JudgeCue::Flick => match judgment {
+                    Judgment::JusticeCritical | Judgment::Justice => Some(SoundEvent::Flick),
+                    Judgment::Attack => Some(SoundEvent::Attack),
+                    Judgment::Miss => Some(SoundEvent::Miss),
+                },
+                JudgeCue::HoldStep => match judgment {
+                    Judgment::Miss => None,
+                    _ => Some(SoundEvent::HoldStep),
+                },
+                JudgeCue::SlideStep => match judgment {
+                    Judgment::Miss => None,
+                    _ => Some(SoundEvent::SlideStep),
+                },
+                JudgeCue::AirUp | JudgeCue::AirHoldIn => match judgment {
+                    Judgment::Miss => None,
+                    _ => Some(SoundEvent::AirUp),
+                },
+                JudgeCue::AirDown => match judgment {
+                    Judgment::Miss => None,
+                    _ => Some(SoundEvent::AirDown),
+                },
+                JudgeCue::AirAction => match judgment {
+                    Judgment::Miss => None,
+                    _ => Some(SoundEvent::AirAction),
+                },
+                JudgeCue::Ladder => match judgment {
+                    Judgment::Miss => None,
+                    _ => Some(SoundEvent::AirCrush),
+                },
+            },
+            Self::LongStart { cue, judgment, .. } => match cue {
+                LoopCue::AirHold => Some(SoundEvent::AirHold),
+                LoopCue::Hold | LoopCue::Slide => match judgment {
+                    Judgment::JusticeCritical | Judgment::Justice => Some(SoundEvent::Tap),
+                    Judgment::Attack => Some(SoundEvent::Attack),
+                    Judgment::Miss => None,
+                },
+            },
+            Self::LongHeld { .. } | Self::LongEnd { .. } => None,
+            Self::Damage => Some(SoundEvent::Damage),
+            Self::ExTap => Some(SoundEvent::ExTap),
+        }
+    }
 }

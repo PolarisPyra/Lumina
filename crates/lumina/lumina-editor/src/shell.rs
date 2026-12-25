@@ -8371,6 +8371,7 @@ mod tests {
         chart.events.note_speeds.push(NoteSpeedChange {
             id: ObjectId::new(),
             tick: Tick(480),
+            duration: 0,
             speed: 1.25,
         });
 

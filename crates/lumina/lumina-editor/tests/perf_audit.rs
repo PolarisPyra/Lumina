@@ -177,6 +177,7 @@ fn build_rich_chart(note_groups: i32, with_bpm: bool, with_scroll_modifiers: boo
         chart.events.note_speeds.push(NoteSpeedChange {
             id: ObjectId::new(),
             tick: Tick(1920),
+            duration: 0,
             speed: 1.25,
         });
     }

@@ -141,6 +141,18 @@ impl InputState {
     pub fn air_move(&self) -> bool {
         self.air_held() && self.previous_air_held && self.air_edge()
     }
+
+    /// 6-bit mask of currently interrupted AIR infrared beams (`bit 0` = lowest beam, `bit 5` = highest).
+    #[must_use]
+    pub fn air_beams(&self) -> u8 {
+        let mut beams = 0u8;
+        for beam in 0..AIR_SENSOR_COUNT {
+            if self.held(GROUND_SENSOR_COUNT + beam) {
+                beams |= 1u8 << beam;
+            }
+        }
+        beams
+    }
 }
 
 #[cfg(test)]

@@ -129,6 +129,7 @@ impl Reader {
                 tags::SMOD => events.note_speeds.push(NoteSpeedChange {
                     id: ObjectId::new(),
                     tick: Tick(cursor.field_int("smod tick")?),
+                    duration: 0,
                     speed: cursor.field_float("smod speed")?,
                 }),
                 tags::TIL => events.scroll_speeds.push(ScrollSpeedChange {

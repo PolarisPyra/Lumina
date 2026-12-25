@@ -2,11 +2,10 @@
 
 // Rust guideline compliant 2026-10-09
 
+use chunithm_notes::{Note, ObjectId, Tick};
+
 use crate::model::event::{BpmChange, Events, ScrollSpeedChange, TimeSignature};
-use crate::model::id::ObjectId;
 use crate::model::metadata::{ChartMetadata, DEFAULT_BPM, EX_VERSION_NEXT, UNTITLED_TITLE};
-use crate::model::note::Note;
-use crate::model::time::Tick;
 
 /// A chart: properties, events and the note forest.
 #[derive(Debug, Default, PartialEq)]

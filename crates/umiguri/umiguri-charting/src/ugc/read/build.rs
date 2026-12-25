@@ -57,7 +57,7 @@ pub(super) fn build(mut importer: Importer) -> Result<Chart, FormatError> {
     }
     sort(&mut events.scroll_speeds, |a, b| a.tick < b.tick);
     for e in &importer.note_speeds {
-        events.note_speeds.push(NoteSpeedChange { id: ObjectId::new(), tick: Tick(conversion.tick(e.position)?), speed: e.value });
+        events.note_speeds.push(NoteSpeedChange { id: ObjectId::new(), tick: Tick(conversion.tick(e.position)?), duration: 0, speed: e.value });
     }
 
     for note in &mut importer.arena {
@@ -298,19 +298,13 @@ fn is_root(arena: &[RawNote], i: usize) -> bool {
 /// Copies a raw note and its subtree into the model, scaling heights.
 fn convert(arena: &[RawNote], i: usize, scale: f64) -> Note {
     let n = &arena[i];
-    Note {
-        id: ObjectId::new(),
-        kind: n.kind,
-        long_attribute: n.attribute,
-        direction: n.direction,
-        ex_attribute: n.ex_attribute,
-        variation: n.variation,
-        x: n.x,
-        width: n.width,
-        height: truncate(scale * f64::from(n.height)),
-        tick: Tick(n.tick),
-        timeline: n.timeline,
-        crush_interval: n.crush_interval,
-        children: n.children.iter().map(|&c| convert(arena, c, scale)).collect(),
-    }
+    let mut note = Note::new(n.kind, n.attribute, Tick(n.tick), n.x, n.width);
+    note.direction = n.direction;
+    note.ex_attribute = n.ex_attribute;
+    note.variation = n.variation;
+    note.height = truncate(scale * f64::from(n.height));
+    note.timeline = n.timeline;
+    note.crush_interval = n.crush_interval;
+    note.children = n.children.iter().map(|&c| convert(arena, c, scale)).collect();
+    note
 }

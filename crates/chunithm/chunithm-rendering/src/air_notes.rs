@@ -162,9 +162,10 @@ pub(crate) fn paint_air_action_ground(
     visual_time: f64,
     high_division: f64,
     wall_progress: f64,
+    near_progress: f64,
     animation_time: f64,
 ) {
-    let progress_min = CHUNITHM_PROGRESS_MIN;
+    let progress_min = near_progress;
 
     for node in note.path.iter().skip(1).rev() {
         if !node.is_action_or_relay || node.hidden_tail || is_air_action_judged(note, note_state, node) {
@@ -401,7 +402,7 @@ pub(crate) fn paint_air_action_boxes(
     wall_progress: f64,
     animation_time: f64,
 ) {
-    let progress_min = CHUNITHM_PROGRESS_MIN;
+    let progress_min = CHUNITHM_PROGRESS_AIR_MIN;
     for node in note.path.iter().skip(1).rev() {
         if !node.is_action_or_relay || node.hidden_tail || is_air_action_judged(note, note_state, node) {
             continue;

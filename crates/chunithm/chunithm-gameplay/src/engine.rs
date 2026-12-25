@@ -3,20 +3,27 @@
 //! The judging order follows UMIGURI (`Ci()`, `Fi()`, `Ti()`, `Y()`, `Pi()`, `Vt`); the timing leads,
 //! gauge, skills and song-end sequence follow `chusanApp.exe`.
 
+use std::sync::Arc;
+
 use chunithm_charting::playback::{CompiledChart, PlayNoteKind};
 use chunithm_game_data::database::GaugeDifficultySpecification;
+use chunithm_game_data::judge_timing::JudgeTiming;
 use chunithm_game_data::skills::SkillRules;
 use crate::award::AwardTiming;
 use crate::effects::{HitFlash, LaneGlow, LaneGlowKind, PopupEvent};
 use crate::frame_timing::{FRAMES_PER_SECOND, METRONOME_LEAD};
 use crate::input::{InputState, LANE_COUNT};
 use crate::intro::pre_chart_skill_sound_time;
+use crate::judging::ChunithmJudge;
 use crate::judgment_windows::JudgeWindows;
+use crate::note_judge::{JudgeFrame, JudgeSound, NoteJudge};
 use crate::note_state::{NoteState, guide_length, note_is_permanently_done, sustain_state};
 use crate::score::{ALL_JUSTICE_CRITICAL_SCORE, Rank, ScoreSummary};
 use crate::sound_event::SoundEvent;
 use lumina_graphics::camera::{AIR_BASE_Y, air_height_to_y};
-use lumina_play_settings::PlaySettings;
+use lumina_play_settings::{PlaySettings, SkinMode};
+
+pub(crate) use recording::TickHit;
 
 mod autoplay;
 mod clear_gauge;
@@ -200,6 +207,17 @@ pub struct GameEngine {
     skill_end_applied: bool,
     /// Active chart difficulty index (`0..=5`) used for `Gauge.xml` lookup.
     pub chart_difficulty: usize,
+    /// Active CHUNITHM `JudgeTiming.ini` (and skill variant) parameters.
+    judge_timing: Arc<JudgeTiming>,
+    /// Last frame's hi-speed divisor (used by `ChunithmJudge` visibility checks).
+    high_speed_divisor: f64,
+    /// CHUNITHM frame-accurate judge (`chusanApp.exe` parity), used in `SkinMode::ChunithmData`
+    /// or when explicitly enabled via [`GameEngine::new_chunithm`].
+    chunithm_judge: ChunithmJudge,
+    /// Forces `ChunithmJudge` even when `settings.skin_mode` is `SkinMode::Umiguri`.
+    force_chunithm_judge: bool,
+    /// Structured [`JudgeSound`] events emitted during the most recent `ChunithmJudge` step.
+    last_judge_sounds: Vec<JudgeSound>,
 }
 
 impl GameEngine {
@@ -252,7 +270,53 @@ impl GameEngine {
             skill_mid_cutin_age: None,
             skill_end_applied: false,
             chart_difficulty: DEFAULT_CHART_DIFFICULTY,
+            judge_timing: Arc::new(JudgeTiming::default()),
+            high_speed_divisor: PlaySettings::default().high_speed_divisor(),
+            chunithm_judge: ChunithmJudge::default(),
+            force_chunithm_judge: false,
+            last_judge_sounds: Vec::new(),
         }
+    }
+
+    /// Creates a new gameplay engine configured to always use the CHUNITHM judge (`ChunithmJudge`).
+    #[must_use]
+    pub fn new_chunithm(chart: &CompiledChart) -> Self {
+        let mut engine = Self::new(chart);
+        engine.force_chunithm_judge = true;
+        engine
+    }
+
+    /// Explicitly overrides whether [`ChunithmJudge`] is used regardless of [`SkinMode`].
+    pub const fn set_use_chunithm_judge(&mut self, enabled: bool) {
+        self.force_chunithm_judge = enabled;
+    }
+
+    /// Replaces the active CHUNITHM `JudgeTiming` table (used by tests or custom timing profiles).
+    pub fn set_judge_timing(&mut self, timing: Arc<JudgeTiming>) {
+        self.judge_timing = timing;
+    }
+
+    /// Active CHUNITHM `JudgeTiming` table.
+    #[must_use]
+    pub const fn judge_timing(&self) -> &Arc<JudgeTiming> {
+        &self.judge_timing
+    }
+
+    /// Hi-speed divisor observed on the latest frame.
+    #[must_use]
+    pub const fn high_speed_divisor(&self) -> f64 {
+        self.high_speed_divisor
+    }
+
+    /// Structured CHUNITHM [`JudgeSound`] cues emitted on the latest frame.
+    #[must_use]
+    pub fn last_judge_sounds(&self) -> &[JudgeSound] {
+        &self.last_judge_sounds
+    }
+
+    #[inline]
+    const fn uses_chunithm_judge(&self, settings: &PlaySettings) -> bool {
+        self.force_chunithm_judge || matches!(settings.skin_mode, SkinMode::ChunithmData)
     }
 
     #[inline]
@@ -415,7 +479,10 @@ impl GameEngine {
         }
 
         let mut sounds = Vec::new();
+        self.last_judge_sounds.clear();
+        self.high_speed_divisor = settings.high_speed_divisor();
         self.sync_chunithm_rules_if_needed(settings);
+        let use_chunithm = self.uses_chunithm_judge(settings);
         let windows = JudgeWindows::standard(chart.easy_tap);
 
         if let Some(age) = &mut self.skill_mid_cutin_age {
@@ -437,8 +504,13 @@ impl GameEngine {
         }
 
         // 0b. Track-start metronome (`Fumen::createClick` `0x122a6b0`, `se_count`).
+        let metronome_cutoff = if use_chunithm {
+            self.chunithm_judge.click_time(self, time_seconds, settings)
+        } else {
+            time_seconds + METRONOME_LEAD
+        };
         while self.next_metronome < chart.metronome_times.len()
-            && chart.metronome_times[self.next_metronome] - METRONOME_LEAD <= time_seconds
+            && chart.metronome_times[self.next_metronome] <= metronome_cutoff
         {
             self.next_metronome += 1;
             if settings.volume_guide > 0 {
@@ -446,16 +518,38 @@ impl GameEngine {
             }
         }
 
-        // 1. Guide SEs (`Ti()`): fire one frame before the note, just ahead of its hit.
+        // 1. Guide SEs (`Ti()` / `0xb525b0`): fire ahead of the note per active timing model.
         if !self.track_failed && settings.volume_guide > 0 {
-            self.emit_guide_sounds(chart, time_seconds, &mut sounds);
+            if use_chunithm {
+                let click_time = self.chunithm_judge.click_time(self, time_seconds, settings);
+                self.emit_guide_sounds_at(chart, click_time, self.chunithm_judge.layers_clicks(), &mut sounds);
+            } else {
+                self.emit_guide_sounds(chart, time_seconds, &mut sounds);
+            }
         }
 
-        // 2. Auto-play (`Fi()`) or manual gameplay (`Ci()`), halted immediately on forced Track Fail.
-        let judge_time = time_seconds + settings.judge_offset_seconds();
+        // 2. Judging: CHUNITHM frame-accurate judge (`chusanApp.exe`) or UMIGURI judge.
+        let judge_time = if use_chunithm {
+            self.chunithm_judge.judge_time(self, time_seconds, settings)
+        } else {
+            time_seconds + settings.judge_offset_seconds()
+        };
         let air_offset = settings.air_judge_offset_seconds();
         if !self.track_failed {
-            if settings.auto_play {
+            if use_chunithm {
+                let mut judge = std::mem::take(&mut self.chunithm_judge);
+                let mut judge_sounds = std::mem::take(&mut self.last_judge_sounds);
+                let frame = JudgeFrame { chart, time_seconds, delta_time, input, settings };
+                judge.step(self, &frame, &mut judge_sounds, &mut sounds);
+                for &cue in &judge_sounds {
+                    if let Some(event) = cue.to_sound_event() {
+                        sounds.push(event);
+                    }
+                }
+                self.last_judge_sounds = judge_sounds;
+                self.chunithm_judge = judge;
+                self.advance_judge_floor(chart);
+            } else if settings.auto_play {
                 self.step_autoplay(chart, judge_time, air_offset, settings, &mut sounds);
             } else {
                 self.step_manual(chart, judge_time, air_offset, delta_time, input, &windows, settings, &mut sounds);

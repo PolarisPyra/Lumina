@@ -128,7 +128,7 @@ pub(crate) fn put_note_speed(chart: &mut Chart, tick: Tick, speed: f64) -> Optio
             change.speed = speed;
             None
         }
-        None => Some(insert_by(list, NoteSpeedChange { id: ObjectId::new(), tick, speed }, |change| change.tick)),
+        None => Some(insert_by(list, NoteSpeedChange { id: ObjectId::new(), tick, duration: 0, speed }, |change| change.tick)),
     }
 }
 

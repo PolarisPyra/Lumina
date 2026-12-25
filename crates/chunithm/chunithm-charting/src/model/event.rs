@@ -2,9 +2,9 @@
 
 // Rust guideline compliant 2026-10-09
 
-use crate::model::id::ObjectId;
+use chunithm_notes::{ObjectId, TICKS_PER_BAR, Tick};
+
 use crate::model::metadata::DEFAULT_BPM;
-use crate::model::time::{TICKS_PER_BAR, Tick};
 /// One beat is a quarter of a bar.
 const BARS_PER_BEAT: f64 = 0.25;
 /// Tempos are in beats per minute.
@@ -34,13 +34,17 @@ pub struct BpmChange {
     pub bpm: f64,
 }
 
-/// A note-speed change (`SPDMOD`), affecting how fast notes approach.
+/// A note-speed change (`SPDMOD` step change when `duration == 0`, or CHUNITHM `.c2s` `DCM`
+/// interval `[tick, tick + duration)` when `duration > 0`).
 #[derive(Debug, Clone, Copy)]
 pub struct NoteSpeedChange {
     /// Which event this is; see [`ObjectId`].
     pub id: ObjectId,
-    /// Where the change applies.
+    /// Where the change starts.
     pub tick: Tick,
+    /// Interval duration in model ticks (`0` = step change lasting until the next event;
+    /// `> 0` = CHUNITHM `DCM` interval `[tick, tick + duration)` evaluated via `0x012336c0`).
+    pub duration: i32,
     /// Speed multiplier.
     pub speed: f64,
 }
@@ -77,7 +81,7 @@ impl PartialEq for BpmChange {
 /// Equal when the fields are, whatever the ids.
 impl PartialEq for NoteSpeedChange {
     fn eq(&self, other: &Self) -> bool {
-        self.tick == other.tick && self.speed == other.speed
+        self.tick == other.tick && self.duration == other.duration && self.speed == other.speed
     }
 }
 

@@ -156,6 +156,7 @@ fn spdmod_main_timeline_and_field_info_work_accurately() {
     chart.events.note_speeds.push(NoteSpeedChange {
         id: ObjectId::new(),
         tick: Tick(1920), // 2.0s at 120 BPM
+        duration: 0,
         speed: 2.5,
     });
     chart.notes.push(Note::new(NoteKind::Tap, LongAttribute::None, Tick(1920), 4, 4));

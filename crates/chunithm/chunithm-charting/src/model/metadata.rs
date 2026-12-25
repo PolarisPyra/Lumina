@@ -139,6 +139,14 @@ pub struct ChartMetadata {
     pub cursor_tick: i32,
     /// String stored under tag `LXFN`; meaning unknown, preserved verbatim.
     pub lxfn: String,
+    /// Lossless `.c2s` `VERSION` pair `(tool_version, format_version)` when parsed from `.c2s`.
+    pub c2s_version: Option<(String, String)>,
+    /// Lossless `.c2s` `MUSIC` id when parsed from `.c2s`.
+    pub c2s_music_id: Option<i32>,
+    /// Lossless `.c2s` `SEQUENCEID` when parsed from `.c2s`.
+    pub c2s_sequence_id: Option<i32>,
+    /// Lossless `.c2s` `BPM_DEF` 4-column tuple `[main, min, max, initial]` when parsed from `.c2s`.
+    pub c2s_bpm_def: Option<[f64; 4]>,
 }
 
 impl Default for ChartMetadata {
@@ -186,6 +194,10 @@ impl Default for ChartMetadata {
             comment: String::new(),
             cursor_tick: 0,
             lxfn: String::new(),
+            c2s_version: None,
+            c2s_music_id: None,
+            c2s_sequence_id: None,
+            c2s_bpm_def: None,
         }
     }
 }

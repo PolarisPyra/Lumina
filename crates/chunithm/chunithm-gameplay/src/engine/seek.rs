@@ -6,6 +6,7 @@ use crate::effects::LaneGlow;
 use crate::frame_timing::FRAMES_PER_SECOND;
 use crate::input::LANE_COUNT;
 use crate::judgment::Judgment;
+use crate::note_judge::NoteJudge;
 use crate::note_state::{NoteState, guide_length, head_counts, last_autoplay_judgment_time, sustain_state};
 use crate::score::ScoreSummary;
 use lumina_graphics::camera::air_height_to_y;
@@ -137,7 +138,15 @@ impl GameEngine {
         self.clear_reached_age = (gb >= required_blocks).then_some(LONG_AGO_SECONDS);
         let all_judged = self.summary.total_notes > 0
             && self.summary.judged >= self.summary.total_notes;
-        let last_judgment = last_autoplay_judgment_time(chart);
+        let last_judgment = if self.force_chunithm_judge || self.chunithm_gauge_active {
+            self.chunithm_judge.last_autoplay_judgment(self, chart)
+        } else {
+            last_autoplay_judgment_time(chart)
+        };
+        let mut judge = std::mem::take(&mut self.chunithm_judge);
+        judge.seek(self, chart);
+        self.chunithm_judge = judge;
+        self.last_judge_sounds.clear();
         self.song_finish_age = all_judged.then_some((time_seconds - last_judgment).max(0.0));
         let award_end = last_judgment + self.award_timing().result_start;
         let result_start = self.bgm_end_seconds.map_or(award_end, |end| end.max(award_end));

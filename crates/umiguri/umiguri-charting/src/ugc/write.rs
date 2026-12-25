@@ -235,7 +235,7 @@ impl Writer<'_> {
             NoteKind::Flick => {
                 let _ = writeln!(self.out, "#{at}:f{x}{w}{}", flick_direction(note.direction));
             }
-            NoteKind::Hold => match (note.long_attribute, parent) {
+            NoteKind::Hold | NoteKind::HeavenHold => match (note.long_attribute, parent) {
                 (LongAttribute::Begin, _) => {
                     let _ = writeln!(self.out, "#{at}:h{x}{w}");
                 }
@@ -272,7 +272,7 @@ impl Writer<'_> {
             NoteKind::Click => {
                 let _ = writeln!(self.out, "#{at}:c");
             }
-            NoteKind::Slide | NoteKind::AirSlide | NoteKind::AirCrush | NoteKind::Reserved12 | NoteKind::Reserved13 => {}
+            NoteKind::Slide | NoteKind::AirSlide | NoteKind::AirCrush | NoteKind::AirString | NoteKind::Reserved12 | NoteKind::Reserved13 => {}
         }
     }
 

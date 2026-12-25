@@ -23,6 +23,7 @@ chunithm-game-data = { path = "crates/chunithm/chunithm-game-data" }
 chunithm-gameplay = { path = "crates/chunithm/chunithm-gameplay" }
 chunithm-interface = { path = "crates/chunithm/chunithm-interface" }
 chunithm-movies = { path = "crates/chunithm/chunithm-movies" }
+chunithm-notes = { path = "crates/chunithm/chunithm-notes" }
 chunithm-rendering = { path = "crates/chunithm/chunithm-rendering" }
 chunithm-scenes = { path = "crates/chunithm/chunithm-scenes" }
 chunithm-surfride = { path = "crates/chunithm/chunithm-surfride" }
@@ -115,6 +116,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.chunithm-movies]
+opt-level = 3
+
+[profile.dev.package.chunithm-notes]
 opt-level = 3
 
 [profile.dev.package.chunithm-rendering]

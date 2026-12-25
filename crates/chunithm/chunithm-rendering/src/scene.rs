@@ -29,7 +29,7 @@ use crate::hit_effects::{
     paint_chunithm_extap_background, paint_hit_effects, paint_judge_popups, paint_slide_sustain_effect,
 };
 use crate::play_interface::paint_chunithm_hud;
-use crate::scroll_range::CHUNITHM_PROGRESS_AIR_MIN;
+use crate::scroll_range::{CHUNITHM_PROGRESS_AIR_MIN, CHUNITHM_PROGRESS_MIN};
 
 /// `BgStageObject` loads `st_` at load state 3 (`0x00d8653f`) and starts it at state 4
 /// (`0x00d8656b`) with vfn `0xc0(-1)`, the file's default motion. Nothing calls setMotion on
@@ -140,9 +140,12 @@ pub fn render_scene(
     paint_chunithm_combo(framebuffer, &playfield, Some(&models), engine, settings);
 
     let mut visible = std::mem::take(&mut framebuffer.visible_scratch);
-    collect_visible_notes(&frame, f64::from(database.default_judge_timing.offsets.draw), &mut visible);
-    paint_ground_layers(framebuffer, &frame, &visible, settings);
-    paint_air_layers(framebuffer, &frame, effect, &visible);
+    let draw_offset_frames = f64::from(database.default_judge_timing.offsets.draw);
+    let (tail_progress, _) = cull_window(frame.high_division, draw_offset_frames);
+    let near_progress = tail_progress.min(CHUNITHM_PROGRESS_MIN);
+    collect_visible_notes(&frame, draw_offset_frames, &mut visible);
+    paint_ground_layers(framebuffer, &frame, &visible, near_progress, settings);
+    paint_air_layers(framebuffer, &frame, effect, &visible, near_progress);
     if let Some(effect) = effect {
         paint_slide_sustain_effect(framebuffer, effect, chart, engine, &visible, frame.visual_time);
     }
@@ -361,7 +364,13 @@ fn collect_visible_notes(frame: &NoteFrame, draw_offset_frames: f64, visible: &m
 }
 
 /// HOLD bodies, SLIDE bodies, then note caps.
-fn paint_ground_layers(framebuffer: &mut Framebuffer, frame: &NoteFrame, visible: &[usize], settings: &PlaySettings) {
+fn paint_ground_layers(
+    framebuffer: &mut Framebuffer,
+    frame: &NoteFrame,
+    visible: &[usize],
+    near_progress: f64,
+    settings: &PlaySettings,
+) {
     let NoteFrame { chart, engine, playfield, models, visual_time, high_division, wall_progress } = *frame;
     for body_kind in [PlayNoteKind::Hold, PlayNoteKind::Slide] {
         for &index in visible {
@@ -384,6 +393,7 @@ fn paint_ground_layers(framebuffer: &mut Framebuffer, frame: &NoteFrame, visible
         visual_time,
         high_division,
         wall_progress,
+        near_progress,
         settings.extap_effect_off,
         engine.animation_time as f32,
     );
@@ -392,7 +402,13 @@ fn paint_ground_layers(framebuffer: &mut Framebuffer, frame: &NoteFrame, visible
 /// AIR notes back to front, in `LayerTableRecord.bin` order: `AirNotesShadow` (layer 22, prio 28),
 /// `AirNotesLeg` (layer 23, prio 29), `AirNotes` (layer 24, prio 30), `AirNotesRing` (layer 25,
 /// prio 31).
-fn paint_air_layers(framebuffer: &mut Framebuffer, frame: &NoteFrame, effect: Option<&ChunithmEffectPack>, visible: &[usize]) {
+fn paint_air_layers(
+    framebuffer: &mut Framebuffer,
+    frame: &NoteFrame,
+    effect: Option<&ChunithmEffectPack>,
+    visible: &[usize],
+    near_progress: f64,
+) {
     let NoteFrame { chart, engine, playfield, models, visual_time, high_division, wall_progress } = *frame;
     let mut air_order = std::mem::take(&mut framebuffer.sort_scratch);
     air_order.clear();
@@ -412,7 +428,7 @@ fn paint_air_layers(framebuffer: &mut Framebuffer, frame: &NoteFrame, effect: Op
         paint_air_slide_shadows(framebuffer, playfield, chart, note, visual_time, high_division, wall_progress);
     }
     for (note, state) in long_notes() {
-        paint_air_action_ground(framebuffer, models, chart, note, state, visual_time, high_division, wall_progress, engine.animation_time);
+        paint_air_action_ground(framebuffer, models, chart, note, state, visual_time, high_division, wall_progress, near_progress, engine.animation_time);
     }
     for (note, state) in long_notes() {
         paint_air_long_post(framebuffer, playfield, chart, note, state.long_state, visual_time, high_division, wall_progress);

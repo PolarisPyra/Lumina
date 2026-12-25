@@ -21,12 +21,12 @@ const ATTACK_FLASH_COLOR: u32 = 0x28_D440;
 const DAMAGE_FLASH_COLOR: u32 = 0xFF_3880;
 /// Where a judged note or long-note tick sits on the field.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct TickHit {
-    pub(super) lane_center: f64,
-    pub(super) width: f64,
-    pub(super) height: i32,
-    pub(super) is_air: bool,
-    pub(super) note_category: u8,
+pub(crate) struct TickHit {
+    pub(crate) lane_center: f64,
+    pub(crate) width: f64,
+    pub(crate) height: i32,
+    pub(crate) is_air: bool,
+    pub(crate) note_category: u8,
 }
 
 impl GameEngine {
@@ -44,7 +44,7 @@ impl GameEngine {
         }
     }
 
-    pub(super) fn set_lane_glow(&mut self, lane: i32, width: i32, kind: LaneGlowKind) {
+    pub(crate) fn set_lane_glow(&mut self, lane: i32, width: i32, kind: LaneGlowKind) {
         let start = lane.clamp(0, FIELD_LANES) as usize;
         let end = (lane + width).clamp(0, FIELD_LANES) as usize;
         if start < end {
@@ -56,7 +56,7 @@ impl GameEngine {
     }
 
     #[expect(clippy::too_many_arguments, reason = "forwards note geometry, judgment, and hit effect kind")]
-    pub(super) fn record_judge(
+    pub(crate) fn record_judge(
         &mut self,
         note: &CompiledNote,
         j: Judgment,
@@ -83,7 +83,7 @@ impl GameEngine {
     }
 
     #[expect(clippy::too_many_arguments, reason = "records judgment counters, popup, flash, and alert SE")]
-    pub(super) fn record_tick_judge(
+    pub(crate) fn record_tick_judge(
         &mut self,
         lane_center: f64,
         width: f64,
@@ -108,7 +108,7 @@ impl GameEngine {
     }
 
     #[expect(clippy::too_many_arguments, reason = "records judgment counters, popup, flash, and alert SE")]
-    pub(super) fn record_hit(
+    pub(crate) fn record_hit(
         &mut self,
         hit: TickHit,
         j: Judgment,

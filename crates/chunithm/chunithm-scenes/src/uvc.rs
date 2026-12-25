@@ -538,12 +538,32 @@ impl UvcAnimation {
             || !track.channels[channel::ROTATION_Z].is_empty()
             || !track.channels[channel::ROTATION_W].is_empty();
         let (rotation_quaternion, rotation_euler) = if self.use_quaternion {
-            let q = normalize_quaternion([
-                evaluate_curve(&track.channels[channel::ROTATION_X], frame, track.default_quaternion[0]),
-                evaluate_curve(&track.channels[channel::ROTATION_Y], frame, track.default_quaternion[1]),
-                evaluate_curve(&track.channels[channel::ROTATION_Z], frame, track.default_quaternion[2]),
-                evaluate_curve(&track.channels[channel::ROTATION_W], frame, track.default_quaternion[3]),
-            ]);
+            // `chusanApp.exe:0x00e92250`: evaluate quaternion channels at integer frames
+            // `f0 = floor(frame)` and `f1 = (frame + 1 >= frame_number) ? 0 : f0 + 1`, SLERP
+            // across fractional frames, and canonicalize to `w >= 0`.
+            let eval_quat_at = |at_frame: f32| {
+                normalize_quaternion([
+                    evaluate_curve(&track.channels[channel::ROTATION_X], at_frame, track.default_quaternion[0]),
+                    evaluate_curve(&track.channels[channel::ROTATION_Y], at_frame, track.default_quaternion[1]),
+                    evaluate_curve(&track.channels[channel::ROTATION_Z], at_frame, track.default_quaternion[2]),
+                    evaluate_curve(&track.channels[channel::ROTATION_W], at_frame, track.default_quaternion[3]),
+                ])
+            };
+            let q = if has_r {
+                let f0 = frame.floor();
+                let frac = frame - f0;
+                let q0 = eval_quat_at(f0);
+                let interpolated = if frac > QUATERNION_SLERP_EPSILON {
+                    let f1 = if frame + 1.0 >= self.frame_number as f32 { 0.0 } else { f0 + 1.0 };
+                    let q1 = eval_quat_at(f1);
+                    slerp_quaternion(q0, q1, frac)
+                } else {
+                    q0
+                };
+                canonicalize_quaternion(interpolated)
+            } else {
+                canonicalize_quaternion(normalize_quaternion(track.default_quaternion))
+            };
             (Some(q), None)
         } else {
             let r = [
@@ -554,10 +574,11 @@ impl UvcAnimation {
             (None, has_r.then_some(r))
         };
 
+        // `chusanApp.exe:0x00718270`: visibility samples `floor(frame)` with strict `val > 0.5`.
         let visible = if track.channels[channel::VISIBILITY].is_empty() {
             true
         } else {
-            evaluate_curve(&track.channels[channel::VISIBILITY], frame, 1.0) >= VISIBLE_THRESHOLD
+            evaluate_curve(&track.channels[channel::VISIBILITY], frame.floor(), 1.0) > VISIBLE_THRESHOLD
         };
 
         Some(UvcNodeSample {
@@ -750,6 +771,46 @@ fn evaluate_curve(keys: &[UvcKey], frame: f32, default_value: f32) -> f32 {
     }
 }
 
+/// Fractional frame threshold above which `0x00e92250` SLERPs between integer frames.
+const QUATERNION_SLERP_EPSILON: f32 = 1e-6;
+/// Dot-product threshold above which SLERP falls back to normalized linear interpolation.
+const SLERP_LINEAR_DOT_THRESHOLD: f32 = 0.9995;
+
+fn canonicalize_quaternion(q: [f32; 4]) -> [f32; 4] {
+    if q[3] < 0.0 {
+        [-q[0], -q[1], -q[2], -q[3]]
+    } else {
+        q
+    }
+}
+
+fn slerp_quaternion(q0: [f32; 4], mut q1: [f32; 4], t: f32) -> [f32; 4] {
+    let mut dot = q0[0] * q1[0] + q0[1] * q1[1] + q0[2] * q1[2] + q0[3] * q1[3];
+    if dot < 0.0 {
+        dot = -dot;
+        q1 = [-q1[0], -q1[1], -q1[2], -q1[3]];
+    }
+    if dot > SLERP_LINEAR_DOT_THRESHOLD {
+        return normalize_quaternion([
+            q0[0] + (q1[0] - q0[0]) * t,
+            q0[1] + (q1[1] - q0[1]) * t,
+            q0[2] + (q1[2] - q0[2]) * t,
+            q0[3] + (q1[3] - q0[3]) * t,
+        ]);
+    }
+    let theta_0 = dot.clamp(-1.0, 1.0).acos();
+    let sin_theta_0 = theta_0.sin();
+    let theta = theta_0 * t;
+    let s0 = (theta_0 - theta).sin() / sin_theta_0;
+    let s1 = theta.sin() / sin_theta_0;
+    normalize_quaternion([
+        q0[0] * s0 + q1[0] * s1,
+        q0[1] * s0 + q1[1] * s1,
+        q0[2] * s0 + q1[2] * s1,
+        q0[3] * s0 + q1[3] * s1,
+    ])
+}
+
 fn normalize_quaternion(q: [f32; 4]) -> [f32; 4] {
     let length_squared = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
     if length_squared < MINIMUM_QUATERNION_LENGTH_SQUARED || !length_squared.is_finite() {
@@ -778,4 +839,72 @@ fn read_u32(data: &[u8], offset: usize) -> u32 {
 #[inline]
 fn read_f32(data: &[u8], offset: usize) -> f32 {
     f32::from_le_bytes([data[offset], data[offset + 1], data[offset + 2], data[offset + 3]])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        TRANSFORM_CHANNEL_COUNT, UvcAnimation, UvcKey, UvcTransformTrack, channel,
+    };
+    use std::collections::HashMap;
+
+    #[test]
+    fn quaternion_uses_integer_frame_slerp_and_strict_visibility() {
+        // Frame 0: identity `(0, 0, 0, 1)`; Frame 1: antipodal 90 deg around Y `-(0, sin45, 0, cos45)`.
+        // Componentwise interpolation across antipodal quats collapses toward zero, whereas
+        // `0x00e92250` integer-frame SLERP takes the shortest arc to 45 deg (`sin 22.5, cos 22.5`).
+        let s45 = std::f32::consts::FRAC_1_SQRT_2;
+        let mut channels: [Vec<UvcKey>; TRANSFORM_CHANNEL_COUNT] = std::array::from_fn(|_| Vec::new());
+        channels[channel::ROTATION_X] = vec![
+            UvcKey { frame: 0.0, value: 0.0, slope: 0.0, step: false },
+            UvcKey { frame: 1.0, value: 0.0, slope: 0.0, step: false },
+        ];
+        channels[channel::ROTATION_Y] = vec![
+            UvcKey { frame: 0.0, value: 0.0, slope: 0.0, step: false },
+            UvcKey { frame: 1.0, value: -s45, slope: 0.0, step: false },
+        ];
+        channels[channel::ROTATION_Z] = vec![
+            UvcKey { frame: 0.0, value: 0.0, slope: 0.0, step: false },
+            UvcKey { frame: 1.0, value: 0.0, slope: 0.0, step: false },
+        ];
+        channels[channel::ROTATION_W] = vec![
+            UvcKey { frame: 0.0, value: 1.0, slope: 0.0, step: false },
+            UvcKey { frame: 1.0, value: -s45, slope: 0.0, step: false },
+        ];
+        channels[channel::VISIBILITY] = vec![
+            UvcKey { frame: 0.0, value: 0.5, slope: 0.0, step: false },
+            UvcKey { frame: 1.0, value: 1.0, slope: 0.0, step: false },
+        ];
+        let mut node_lookup = HashMap::new();
+        node_lookup.insert(String::from("bone0"), 0);
+        let clip = UvcAnimation {
+            name: String::from("test"),
+            frame_count: 2.0,
+            frame_number: 2,
+            use_quaternion: true,
+            uv_tracks: Vec::new(),
+            transform_tracks: vec![UvcTransformTrack {
+                node_name: String::from("bone0"),
+                default_translation: [0.0; 3],
+                default_scale: [1.0; 3],
+                default_quaternion: [0.0, 0.0, 0.0, 1.0],
+                channels,
+            }],
+            transform_node_names: vec![String::from("bone0")],
+            node_lookup,
+        };
+
+        let sample = clip.sample_node_transform_at_frame("bone0", 0.5).unwrap();
+        let q = sample.rotation_quaternion.unwrap();
+        let expected_y = (std::f32::consts::FRAC_PI_8).sin();
+        let expected_w = (std::f32::consts::FRAC_PI_8).cos();
+        assert!((q[1] - expected_y).abs() < 1e-4, "expected y={expected_y}, got {q:?}");
+        assert!((q[3] - expected_w).abs() < 1e-4, "expected w={expected_w}, got {q:?}");
+        assert!(!sample.visible, "visibility at floor(0.5)=0 is 0.5, which is not strictly > 0.5");
+
+        let sample1 = clip.sample_node_transform_at_frame("bone0", 1.0).unwrap();
+        assert!(sample1.visible, "visibility at frame 1 is 1.0 > 0.5");
+        let q1 = sample1.rotation_quaternion.unwrap();
+        assert!(q1[3] >= 0.0, "canonicalized quaternion must have w >= 0");
+    }
 }

@@ -1,7 +1,10 @@
 //! The clear gauge and the equipped skill's effect on it.
 
+use std::sync::Arc;
+
 use chunithm_game_data::GameData;
 use chunithm_game_data::database::GaugeDifficultySpecification;
+use chunithm_game_data::judge_timing::JudgeTiming;
 use chunithm_game_data::skills::{SkillRules, assist_scene, judge_range, judge_tier};
 use crate::judgment::Judgment;
 use crate::sound_event::SoundEvent;
@@ -43,6 +46,7 @@ impl GameEngine {
                 self.chunithm_gauge_active = false;
                 self.skill_rules = None;
                 self.skill_remaining_limit = None;
+                self.judge_timing = Arc::new(JudgeTiming::default());
                 self.active_rule_key = (String::new(), 0, usize::MAX);
             }
             return;
@@ -57,10 +61,17 @@ impl GameEngine {
         let gauge_specification = game_data.database.gauge_specification(settings.gauge_set_id, self.chart_difficulty);
         let block_caps: [f64; GAUGE_BLOCK_COUNT] = std::array::from_fn(|i| game_data.database.gauge_block_points(i));
         let skill_rules = game_data.catalog.find_skill(&settings.skill_id).map(|s| s.rules.clone());
+        let judge_timing = Arc::new(
+            game_data
+                .database
+                .judge_timing(skill_rules.as_ref().and_then(|r| r.judge_timing))
+                .clone(),
+        );
         self.active_rule_key = key;
         self.chunithm_gauge_active = true;
         self.gauge_specification = gauge_specification;
         self.gauge_block_caps = block_caps;
+        self.judge_timing = judge_timing;
         if self.summary.judged == 0 {
             self.skill_remaining_limit = skill_rules
                 .as_ref()

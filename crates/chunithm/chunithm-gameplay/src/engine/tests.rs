@@ -347,8 +347,8 @@ fn judged_air_crush_emits_step_sfx_and_activates_air_line_and_dcm_spans_duration
 
     // DCM range `[480, 960)` at `2.0x` should apply to both tick 480 and tick 720, resetting at 960.
     let mut chart = Chart { notes: vec![crush], ..Chart::default() };
-    chart.events.note_speeds.push(NoteSpeedChange { id: ObjectId::new(), tick: Tick(480), speed: 2.0 });
-    chart.events.note_speeds.push(NoteSpeedChange { id: ObjectId::new(), tick: Tick(960), speed: 1.0 });
+    chart.events.note_speeds.push(NoteSpeedChange { id: ObjectId::new(), tick: Tick(480), duration: 0, speed: 2.0 });
+    chart.events.note_speeds.push(NoteSpeedChange { id: ObjectId::new(), tick: Tick(960), duration: 0, speed: 1.0 });
 
     let compiled = CompiledChart::compile(&chart, false, true);
     assert_eq!(compiled.total_notes, 3, "head + 2 interval ticks = 3 judged steps");

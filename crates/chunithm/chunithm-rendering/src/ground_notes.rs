@@ -5,8 +5,8 @@ use chunithm_gameplay::{GameEngine, sustain_state};
 use chunithm_scenes::paint_svo_model_at;
 use crate::assets::note_models::{ChunithmNoteModels, WIDEST_NOTE_LANES, cap_sprite};
 use crate::assets::playfield_textures::ChunithmPlayfieldTexture;
-use crate::field::{CHUNITHM_FIELD_Z_SPAN, PLAYFIELD_UNITS_PER_CABINET_UNIT, chunithm_note_z_clip};
-use crate::scroll_range::{CHUNITHM_PROGRESS_AIR_MIN, CHUNITHM_PROGRESS_MIN};
+use crate::field::{CHUNITHM_FIELD_Z_NEAR, CHUNITHM_FIELD_Z_SPAN, PLAYFIELD_UNITS_PER_CABINET_UNIT, chunithm_note_z_clip};
+use crate::scroll_range::CHUNITHM_PROGRESS_AIR_MIN;
 use lumina_graphics::camera::{lane_center_x, lane_left_x};
 use lumina_graphics::dds::WrapMode;
 use lumina_graphics::raster::{BlendMode, Framebuffer, GpuTexture, Vertex};
@@ -15,8 +15,8 @@ pub(crate) const NOTE_HALF_Z: f32 = 54.0;
 /// Height of a note cap over the field, in playfield units.
 const CAP_HEIGHT: f32 = 0.8;
 
-/// Smallest scroll progress a relay span is divided by for its texture V.
-const SMALLEST_SPAN_PROGRESS: f64 = 1e-5;
+/// Smallest raw span duration (`1e-5` 60 fps frames in `0x00c46f10`) a relay span is divided by for its texture V.
+const SMALLEST_SPAN_SECONDS: f64 = 1e-5 / 60.0;
 
 /// Brightness of a missed HOLD/SLIDE body, of 255 (`0.4`).
 const MISSED_BODY_BRIGHTNESS: f32 = 102.0_f32;
@@ -131,10 +131,11 @@ pub(crate) fn paint_ground_long_body(
     // Exact `chusanApp.exe` `JointHold` (`0x00c3fa35..0xc462c8`) & `JointSlide`
     // (`0x00c3fb78..0xc48660`):
     // - Mesh 0 (`chu_notes_{hold,slide}joint_v10.dds`): `BlendMode::Additive` (mode 4),
-    //   `WrapMode::Clamp` U/V, per-relay-span `V ∈ [0.0, 1.0]` proportional to `|dpg|`,
-    //   normal/active RGBA `(1,1,1,1)` or missed `(0.4,0.4,0.4,1)`, active brightness pulse
-    //   `1.5 + 0.25 * sin(2π * fract(animation_time * 3.0))` (`1.25..1.75`), and 3-strip X
-    //   subdivision `[-hw, -0.7*hw, +0.7*hw, +hw]` (`U = 0, 0.15, 0.85, 1.0`) for Slide.
+    //   `WrapMode::Clamp` U/V, per-relay-span `V ∈ [0.0, 1.0]` proportional to raw time
+    //   `|t_b - t_a|` (`0x00c46f10`), normal/active RGBA `(1,1,1,1)` or missed `(0.4,0.4,0.4,1)`,
+    //   active brightness pulse `1.5 + 0.25 * sin(2π * fract(animation_time * 3.0))`
+    //   (`1.25..1.75`), and 3-strip X subdivision `[-hw, -0.7*hw, +0.7*hw, +hw]`
+    //   (`U = 0, 0.15, 0.85, 1.0`) for Slide.
     // - Mesh 1 (`chu_notes_slide_line_v10.dds`, skipped if `note.no_line`): `BlendMode::Alpha`
     //   (mode 3), `hw = 32.0`, `U ∈ [0, 1]`, `V = span V`, `[1; 4]`.
     // - Mesh 2 (`chu_notes_slidejoint_effect_v10.dds`, active only): `BlendMode::Alpha`
@@ -148,24 +149,16 @@ pub(crate) fn paint_ground_long_body(
     for segment_index in 0..segment_count {
         let is_span_end = segment_index + 1 == segment_count || note.path[segment_index + 1].is_action_or_relay;
         if is_span_end {
-            let mut total_dpg = 0.0_f64;
+            let mut total_dt = 0.0_f64;
             for k in span_start..=segment_index {
-                let a = note.path[k];
-                let b = note.path[k + 1];
-                let progress_a = chart.note_progress(a.timeline, a.note_speed, visual_time, a.time, high_division);
-                let progress_b = chart.note_progress(b.timeline, b.note_speed, visual_time, b.time, high_division);
-                total_dpg += (progress_b - progress_a).abs();
+                total_dt += (note.path[k + 1].time - note.path[k].time).abs();
             }
-            let inverse_total = 1.0 / total_dpg.max(SMALLEST_SPAN_PROGRESS);
+            let inverse_total = 1.0 / total_dt.max(SMALLEST_SPAN_SECONDS);
             let mut cumulative = 0.0_f64;
             for (offset, uv_slot) in segment_uvs[span_start..=segment_index].iter_mut().enumerate() {
                 let k = span_start + offset;
-                let a = note.path[k];
-                let b = note.path[k + 1];
-                let progress_a = chart.note_progress(a.timeline, a.note_speed, visual_time, a.time, high_division);
-                let progress_b = chart.note_progress(b.timeline, b.note_speed, visual_time, b.time, high_division);
                 let v0 = (cumulative * inverse_total).clamp(0.0, 1.0);
-                cumulative += (progress_b - progress_a).abs();
+                cumulative += (note.path[k + 1].time - note.path[k].time).abs();
                 let v1 = (cumulative * inverse_total).clamp(0.0, 1.0);
                 *uv_slot = (v0, v1);
             }
@@ -333,11 +326,15 @@ pub(crate) fn paint_ground_notes(
     visual_time: f64,
     high_division: f64,
     wall_progress: f64,
+    near_progress: f64,
     extap_effect_off: bool,
     animation_time: f32,
 ) {
     // Collect visible ground caps with exact `k.$l()` layer priority (0..7), width (16..1), and sub-order.
-    let progress_min = CHUNITHM_PROGRESS_MIN;
+    // Near cull uses the `chusanApp.exe:0x00b53a00` tail (`near_progress`) while `chunithm_note_z_clip`
+    // smoothly clips 3D `.svo` cap meshes at the deck near edge (`Z = +240`), preventing premature pop-out
+    // and allowing reverse-scrolling caps to approach cleanly from behind the judgment line.
+    let progress_min = near_progress;
     let mut caps = std::mem::take(&mut framebuffer.caps_scratch);
     caps.clear();
     for &index in visible {
@@ -350,7 +347,7 @@ pub(crate) fn paint_ground_notes(
                 {
                     let pg = chart.note_progress(last.timeline, last.note_speed, visual_time, last.time, high_division);
                     if last.has_air_child {
-                        if (0.0..=wall_progress).contains(&pg) {
+                        if visual_time <= last.time && pg > progress_min && pg <= wall_progress {
                             caps.push((cap_layer::AIR_END, last.width.round() as i32, 0, last.lane, last.width, pg, TapSprite::AirEnd as u8));
                         }
                     } else if pg > progress_min && pg <= wall_progress {
@@ -373,20 +370,17 @@ pub(crate) fn paint_ground_notes(
                         }
                         // Intermediate relay caps (`!node.is_end`) disappear once passed at the
                         // judgment line; end caps stay visible until `note_state.long_state == 5` (or
-                        // `pg < 0` when `has_air_child`), matching `chusanApp.exe` `SlideNote::v[8]`
-                        // (`0xc4b0b0..0xc4b195`) even when `note.ticks` is empty or stripped near
-                        // an AIR child (`chart.rs`).
+                        // `visual_time > node.time` when `has_air_child`), matching `chusanApp.exe`
+                        // `SlideNote::update` (`0x00c4b9e0`).
                         if !node.is_end && visual_time > node.time {
                             continue;
                         }
                         let pg = chart.note_progress(node.timeline, node.note_speed, visual_time, node.time, high_division);
                         if node.has_air_child {
-                            if (0.0..=wall_progress).contains(&pg) {
+                            if visual_time <= node.time && pg > progress_min && pg <= wall_progress {
                                 caps.push((cap_layer::AIR_END, node.width.round() as i32, 0, node.lane, node.width, pg, TapSprite::AirEnd as u8));
                             }
-                        } else if (node.is_end && pg > progress_min && pg <= wall_progress)
-                            || (!node.is_end && (0.0..=wall_progress).contains(&pg))
-                        {
+                        } else if pg > progress_min && pg <= wall_progress {
                             caps.push((cap_layer::SLIDE_RELAY, node.width.round() as i32, 0, node.lane, node.width, pg, TapSprite::SlideRelay as u8));
                         }
                     }
@@ -507,6 +501,12 @@ pub(crate) fn draw_chunithm_tap_cap(
         _ => playfield.damage.as_ref(),
     };
     let Some(texture) = texture else { return false };
+    let z_far_edge = z - NOTE_HALF_Z;
+    let z_near_edge = (z + NOTE_HALF_Z).min(CHUNITHM_FIELD_Z_NEAR);
+    if z_far_edge >= z_near_edge {
+        return false;
+    }
+    let v_near = ((z_near_edge - z_far_edge) / (2.0 * NOTE_HALF_Z)).clamp(0.0, 1.0);
 
     let x0 = lane_left_x(lane) as f32;
     let x1 = lane_left_x(lane + width) as f32;
@@ -524,10 +524,10 @@ pub(crate) fn draw_chunithm_tap_cap(
             continue;
         }
         let quad = [
-            Vertex::new([xa, CAP_HEIGHT, z - NOTE_HALF_Z], [u0, 0.0]),
-            Vertex::new([xb, CAP_HEIGHT, z - NOTE_HALF_Z], [u1, 0.0]),
-            Vertex::new([xb, CAP_HEIGHT, z + NOTE_HALF_Z], [u1, 1.0]),
-            Vertex::new([xa, CAP_HEIGHT, z + NOTE_HALF_Z], [u0, 1.0]),
+            Vertex::new([xa, CAP_HEIGHT, z_far_edge], [u0, 0.0]),
+            Vertex::new([xb, CAP_HEIGHT, z_far_edge], [u1, 0.0]),
+            Vertex::new([xb, CAP_HEIGHT, z_near_edge], [u1, v_near]),
+            Vertex::new([xa, CAP_HEIGHT, z_near_edge], [u0, v_near]),
         ];
         framebuffer.draw_quad_textured(quad, texture, clamp, BlendMode::Alpha, [1.0; 4]);
     }

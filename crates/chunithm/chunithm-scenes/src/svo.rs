@@ -163,8 +163,8 @@ const PRIMITIVE_TYPE_TRIANGLE_STRIP: u32 = 4;
 
 /// A shorter node quaternion is ignored.
 const MINIMUM_QUATERNION_LENGTH_SQUARED: f32 = 1e-6;
-/// Bone palette indices are below this.
-const BLEND_INDEX_LIMIT: u32 = 255;
+/// Bone palette indices above this are treated as invalid/unset (`0xffff_ffff` is unset).
+const MAXIMUM_BONE_INDEX: u32 = 4096;
 /// Bytes of the 3x4 `f32` matrix read by [`decode_matrix3x4_bytes`].
 const MATRIX_3X4_SIZE: usize = 48;
 /// Deepest parent chain that is followed.
@@ -247,6 +247,9 @@ pub struct SvoBatch {
     pub gpu_mesh: Arc<gpui::SvoMesh>,
     /// True when the source VBO carried skeletal blend weights/indices (`_semantics == 1`).
     pub is_skinned: bool,
+    /// Per-shape bone palette decoded from `stevia::Shape._blendTargetName`, mapping each
+    /// vertex blend index slot to its index in [`SvoModel::nodes`].
+    pub bone_palette: Vec<Option<usize>>,
 }
 
 /// One node in the `stevia::Tree` hierarchy.
@@ -261,7 +264,7 @@ pub struct SvoNode {
     pub quaternion: Option<[f32; 4]>,
     pub scale: [f32; 3],
     /// Bone palette index from `stevia::Node._blendIndex` (`None` when `0xffff_ffff`).
-    pub blend_index: Option<u8>,
+    pub blend_index: Option<u32>,
     /// Row-major 4x4 inverse bind matrix decoded from `stevia::Node._mtxBind` (3x4 floats).
     pub inverse_bind: Option<[[f32; 4]; 4]>,
     /// Indices into [`SvoModel::batches`] attached to this node.
@@ -802,6 +805,23 @@ impl SvoModel {
             });
         }
 
+        // Pre-index `stevia::Node` names so each `stevia::Shape._blendTargetName` palette
+        // resolves directly to its exact node indices (retail multi-batch skinned models like
+        // `st_00011_starpattern.svo` exceed 255 global bones and address bones per shape).
+        let raw_nodes: Vec<_> = yabx_database.by_class("stevia::Node").collect();
+        let mut full_name_to_node_index: HashMap<&str, usize> = HashMap::with_capacity(raw_nodes.len());
+        let mut name_to_node_index: HashMap<&str, usize> = HashMap::with_capacity(raw_nodes.len());
+        for (i, n) in raw_nodes.iter().enumerate() {
+            let full_name = n.string_field("_fullName");
+            if !full_name.is_empty() {
+                full_name_to_node_index.entry(full_name).or_insert(i);
+            }
+            let short_name = n.string_field("_name");
+            if !short_name.is_empty() {
+                name_to_node_index.entry(short_name).or_insert(i);
+            }
+        }
+
         // Decode shapes -> batches.
         let mut shape_to_batch: HashMap<u16, usize> = HashMap::new();
         let mut batches: Vec<SvoBatch> = Vec::new();
@@ -1064,17 +1084,32 @@ impl SvoModel {
                 *index = new_index;
             }
 
+            let bone_palette = shape
+                .get("_blendTargetName")
+                .map(|v| {
+                    decode_blend_target_names(v)
+                        .into_iter()
+                        .map(|target| {
+                            full_name_to_node_index
+                                .get(target.as_str())
+                                .or_else(|| name_to_node_index.get(target.as_str()))
+                                .copied()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
             let batch_index = batches.len();
             batches.push(SvoBatch {
                 material_index,
                 gpu_mesh: Arc::new(gpui::SvoMesh::new(vertices, triangle_indices, is_skinned)),
                 is_skinned,
+                bone_palette,
             });
             shape_to_batch.insert(shape.id, batch_index);
         }
 
         // Decode nodes (`stevia::Node`).
-        let raw_nodes: Vec<_> = yabx_database.by_class("stevia::Node").collect();
         let mut id_to_index: HashMap<u16, usize> = HashMap::with_capacity(raw_nodes.len());
         for (i, n) in raw_nodes.iter().enumerate() {
             id_to_index.insert(n.id, i);
@@ -1095,9 +1130,9 @@ impl SvoModel {
             });
             let scale = n.get("_scale").and_then(YabxValue::as_vector3).unwrap_or([1.0; 3]);
             let raw_blend_index = n.get("_blendIndex").and_then(YabxValue::as_u32).unwrap_or(u32::MAX);
-            let blend_index = (raw_blend_index < BLEND_INDEX_LIMIT).then_some(raw_blend_index as u8);
+            let blend_index = (raw_blend_index < MAXIMUM_BONE_INDEX).then_some(raw_blend_index);
             if let Some(bi) = blend_index {
-                let bi_usize = usize::from(bi);
+                let bi_usize = bi as usize;
                 if bone_node_indices.len() <= bi_usize {
                     bone_node_indices.resize(bi_usize + 1, None);
                 }
@@ -1304,6 +1339,35 @@ fn compute_rest_bounds(nodes: &[SvoNode], batches: &[SvoBatch]) -> ([f32; 3], [f
     (centroid, var_xyz)
 }
 
+/// Decodes `stevia::Shape._blendTargetName` (`u32` count followed by `count` entries of
+/// `u16` byte length including trailing NUL + ASCII/UTF-8 node full name).
+fn decode_blend_target_names(value: &YabxValue) -> Vec<String> {
+    let YabxValue::Bytes(bytes) = value else {
+        return Vec::new();
+    };
+    if bytes.len() < 4 {
+        return Vec::new();
+    }
+    let count = read_u32(bytes, 0) as usize;
+    let mut cursor = 4usize;
+    let mut out = Vec::with_capacity(count.min(256));
+    for _ in 0..count {
+        if cursor + 2 > bytes.len() {
+            break;
+        }
+        let len = usize::from(u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]));
+        cursor += 2;
+        if cursor + len > bytes.len() {
+            break;
+        }
+        let raw = &bytes[cursor..cursor + len];
+        cursor += len;
+        let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        out.push(String::from_utf8_lossy(&raw[..nul]).into_owned());
+    }
+    out
+}
+
 fn decode_matrix3x4_bytes(value: &YabxValue) -> Option<[[f32; 4]; 4]> {
     let YabxValue::Bytes(bytes) = value else {
         return None;
@@ -1341,4 +1405,82 @@ fn read_u32(data: &[u8], offset: usize) -> u32 {
 #[inline]
 fn read_f32(data: &[u8], offset: usize) -> f32 {
     f32::from_le_bytes([data[offset], data[offset + 1], data[offset + 2], data[offset + 3]])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_blend_target_names;
+    use crate::yabx::YabxValue;
+
+    #[test]
+    fn decode_blend_target_names_parses_counted_length_prefixed_strings() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&2_u32.to_le_bytes());
+        for s in ["|root|bone_a_01\0", "|root|bone_b_02\0"] {
+            raw.extend_from_slice(&(s.len() as u16).to_le_bytes());
+            raw.extend_from_slice(s.as_bytes());
+        }
+        let names = decode_blend_target_names(&YabxValue::Bytes(raw));
+        assert_eq!(names, vec!["|root|bone_a_01", "|root|bone_b_02"]);
+    }
+
+    #[test]
+    #[ignore = "needs CHUNITHM data"]
+    fn retail_stages_resolve_all_skinned_bone_palettes() {
+        let Ok(root) = std::env::var("LUMINA_CHUSAN_DATA") else { return };
+        let mut stack = vec![std::path::PathBuf::from(root)];
+        let mut skinned_batches = 0usize;
+        let mut max_global_bones = 0usize;
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("afb")) {
+                    let Ok(bytes) = std::fs::read(&path) else { continue };
+                    let Some(scene) = crate::afnc::AfncScene::parse(&bytes) else { continue };
+                    for res in &scene.resources {
+                        if let crate::afnc::AfrcResource::Svo(svo) = res {
+                            max_global_bones = max_global_bones.max(svo.bone_node_indices.len());
+                            for (bi, batch) in svo.batches.iter().enumerate() {
+                                if !batch.is_skinned {
+                                    continue;
+                                }
+                                skinned_batches += 1;
+                                assert!(
+                                    !batch.bone_palette.is_empty(),
+                                    "{}: {} batch {bi} missing bone palette",
+                                    path.display(),
+                                    svo.name
+                                );
+                                assert!(
+                                    batch.bone_palette.iter().all(Option::is_some),
+                                    "{}: {} batch {bi} has unresolved bone palette entry",
+                                    path.display(),
+                                    svo.name
+                                );
+                                let max_idx = batch.bone_palette.len();
+                                for v in &batch.gpu_mesh.vertices {
+                                    for k in 0..4 {
+                                        if v.blend_weights[k] > 0.0 {
+                                            assert!(
+                                                usize::from(v.blend_indices[k]) < max_idx,
+                                                "{}: {} batch {bi} vertex bone index {} >= palette len {max_idx}",
+                                                path.display(),
+                                                svo.name,
+                                                v.blend_indices[k]
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(skinned_batches >= 250, "expected >= 250 skinned retail batches, got {skinned_batches}");
+        assert!(max_global_bones > 255, "expected retail models with >255 bones (e.g. st_00011_starpattern), got {max_global_bones}");
+    }
 }

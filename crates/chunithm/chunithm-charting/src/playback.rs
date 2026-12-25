@@ -14,11 +14,20 @@
 
 mod segment_split;
 
+pub use chunithm_notes::{AirCrushAxis, AirSeat, LongTickKind};
 pub use segment_split::{SplitSegment, split_path_segment_at_judge};
+
+use std::collections::HashMap;
+
+use chunithm_notes::{
+    DEFAULT_AIR_LONG_HEIGHT, SlideLineStyle, build_ex_promotion_map, default_air_long_height, evaluate_bezier_1d,
+    evaluate_bezier_2d, generate_air_long_ticks, generate_ground_long_ticks, mirror_direction, mirror_lane,
+    progress_judge_step_ticks, promoted_ex_direction,
+};
 
 use crate::combo::Rules;
 use crate::model::{
-    Chart, DEFAULT_AIR_LONG_HEIGHT, DEFAULT_BPM, Difficulty, Direction, Events, ExAttribute, FIELD_LANES, LongAttribute, Note, NoteKind,
+    Chart, DEFAULT_BPM, Difficulty, Direction, Events, ExAttribute, FIELD_LANES, LongAttribute, Note, NoteKind,
     TICKS_PER_BAR, TICKS_PER_BEAT, Tick,
 };
 /// Times closer than this count as the same moment, in seconds.
@@ -29,14 +38,6 @@ const END_PADDING_SECONDS: f64 = 2.0;
 const TRAILING_BARS: i32 = 4;
 /// Every chart gets measure lines up to this bar at least.
 const MINIMUM_LAST_BAR: i32 = 16;
-/// Interval `ProgJudge` starts from before halving it, in `.c2s` ticks: one bar.
-const PROGRESS_JUDGE_LONGEST_STEP: i32 = 384_i32;
-/// Tempos below this are raised to it, so `ProgJudge` can double them.
-const MINIMUM_BPM: f64 = 1e-6;
-/// The `ProgJudge` interval is halved while the doubled tempo is below `PROGJUDGE_BPM` times this.
-const PROGRESS_JUDGE_THRESHOLD_SCALE: f64 = 4.0;
-/// Model ticks (1920 a bar) in one `.c2s` tick (384 a bar).
-const MODEL_TICKS_PER_C2S_TICK: i32 = 5;
 /// Combo interval of a chart in compatibility mode, in model ticks: one beat.
 const LEGACY_COMBO_STEP_TICKS: i32 = 480;
 /// UMIGURI samples a curved segment once for this many model ticks.
@@ -81,30 +82,6 @@ impl TimelineTrack {
         let (segment_start, segment_int, speed) = self.segments[index];
         segment_int + (time - segment_start) * speed
     }
-}
-
-/// Axis orientation for AIR-CRUSH (`ALD`) trace ribbons (`chusanApp.exe:0x01c75f60`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum AirCrushAxis {
-    /// Horizontal `±X` ribbon (`DEF`, `0x00c41a5c`).
-    #[default]
-    Default,
-    /// Vertical `±Y` ribbon (`AxisY`, `0x00c41b85`).
-    AxisY,
-    /// Depth-aligned `±Z` ribbon with `3.0x` half-width (`AxisZ`, `0x00c41ae6`).
-    AxisZ,
-    /// Thin camera-facing trace ribbon (`Trace`, `0x00c41629`, `hw = 0.5` cabinet units).
-    Trace,
-}
-
-/// What an AIR note sits on, which decides the movement it asks for (`0xc559e0`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AirSeat {
-    /// A TAP, an EXTAP, or nothing.
-    Tap,
-    /// The end of a HOLD or SLIDE.
-    Long,
-    Flick,
 }
 
 /// Kind of a compiled single/head/node note.
@@ -161,23 +138,6 @@ pub struct LongTick {
     pub note_speed: f64,
     /// Whether this sub-event is a relay/tail/action (plays SE) vs an internal combo tick (`c0`).
     pub kind: LongTickKind,
-}
-
-/// Sub-type of a judged point inside a long note.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LongTickKind {
-    /// Internal sustain tick (`c0` on HOLD/SLIDE/AIR-HOLD/AIR-SLIDE).
-    SustainTick,
-    /// SLIDE visible relay (`jn`).
-    SlideRelay,
-    /// HOLD or SLIDE end (`Un` / `Jn`).
-    GroundTail,
-    /// AIR-HOLD or AIR-SLIDE intermediate action (`Wn`, `e0`).
-    AirAction,
-    /// AIR-HOLD or AIR-SLIDE final end action (`Vn`, `i0`) — triggers radial `fxAirActionEnd`.
-    AirActionEnd,
-    /// AIR-CRUSH interval hit (`l0`).
-    AirCrushTick,
 }
 
 /// A compiled playable note (single note or complete long-note chain).
@@ -251,6 +211,9 @@ pub struct CompiledChart {
     /// Whether any inverted-colour AIR / AIR-HOLD / AIR-SLIDE exists.
     pub has_inverted_air: bool,
     tracks: Vec<TimelineTrack>,
+    /// Dynamic CHUNITHM `DCM` intervals `(start_ms, end_ms, speed)` sorted by `start_ms`
+    /// (`chusanApp.exe:0x012336c0`, queried by `0x00b52aa0` only when `soflan_dt > 0`).
+    dcm_intervals: Vec<(f64, f64, f64)>,
     default_timeline: i32,
 }
 
@@ -265,14 +228,15 @@ impl CompiledChart {
 
         let rules = Rules::for_chart(chart, force_fixed_judgment);
         let easy_tap = matches!(chart.metadata.difficulty, Difficulty::Basic | Difficulty::Advanced);
+        // Step-change `SPDMOD` (`duration == 0`) bakes into per-note `note_speed`, whereas timed
+        // CHUNITHM `DCM` intervals (`duration > 0`) are evaluated dynamically at `visual_time + soflan_dt`
+        // (`chusanApp.exe:0x00b52aa0` -> `0x012336c0`).
         let mut sorted_note_speeds: Vec<(Tick, usize, f64)> = chart
             .events
             .note_speeds
             .iter()
             .enumerate()
-            // `chusanApp.exe:0x012336c0` passes over a `DCM` entry whose speed is `0`, so such an
-            // entry leaves the note speed as it was instead of pinning notes to the judgment line.
-            .filter(|(_, s)| s.speed != 0.0)
+            .filter(|(_, s)| s.duration == 0 && s.speed != 0.0)
             .map(|(i, s)| (s.tick, i, s.speed))
             .collect();
         sorted_note_speeds.sort_by_key(|&(t, i, _)| (t, i));
@@ -280,6 +244,23 @@ impl CompiledChart {
             let index = sorted_note_speeds.partition_point(|&(t, _, _)| t <= tick);
             if index == 0 { 1.0 } else { sorted_note_speeds[index - 1].2 }
         };
+
+        let mut dcm_intervals: Vec<(f64, f64, f64)> = chart
+            .events
+            .note_speeds
+            .iter()
+            .filter(|s| s.duration > 0)
+            .map(|s| {
+                let start_ms = chart.events.seconds_at(s.tick) * 1000.0;
+                let end_ms = chart.events.seconds_at(Tick(s.tick.0 + s.duration)) * 1000.0;
+                (start_ms, end_ms, s.speed)
+            })
+            .collect();
+        dcm_intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        // Exact `chusanApp.exe:0x0122f280` (`ExPromote`): non-Ex Tap/Hold/HeavenHold/Slide heads
+        // completely covered by an ExTap / Ex-long head at the same tick are promoted to Ex.
+        let ex_coverage = build_ex_promotion_map(&chart.notes);
 
         let mut notes = Vec::new();
         let mut next_id = 0usize;
@@ -296,6 +277,7 @@ impl CompiledChart {
                 None,
                 mirror,
                 rules,
+                &ex_coverage,
                 &note_speed_at,
                 &mut next_id,
                 &mut notes,
@@ -440,8 +422,23 @@ impl CompiledChart {
             has_air_down,
             has_inverted_air,
             tracks,
+            dcm_intervals,
             default_timeline,
         }
+    }
+
+    /// Evaluates `chusanApp.exe:0x012336c0` (`DCM` speed multiplier at `query_ms`).
+    #[inline]
+    fn dcm_multiplier_at_ms(&self, query_ms: f64) -> f64 {
+        for &(start_ms, end_ms, speed) in &self.dcm_intervals {
+            if query_ms + 1.0 < start_ms {
+                break;
+            }
+            if query_ms + 1.0 < end_ms && speed != 0.0 {
+                return speed;
+            }
+        }
+        1.0
     }
 
     /// Returns the minimal contiguous index range `low..hi` containing every note with
@@ -469,18 +466,24 @@ impl CompiledChart {
     }
 
     /// Computes normalized scroll progress `Pg` (for future notes `note_time >= visual_time`)
-    /// or `Og` (for past notes `note_time < visual_time`), matching `game_pretty.js` lines 8623–8627, 9453, 9465.
+    /// or `Og` (for past notes `note_time < visual_time`), matching `chusanApp.exe:0x00b52aa0`
+    /// (`DCM` queried at `(visual_time + soflan_dt) * 1000.0` ms only when `soflan_dt > 0.0`)
+    /// and `game_pretty.js` lines 8623–8627, 9453, 9465.
     #[inline]
     #[must_use]
     pub fn progress(&self, note_time: f64, timeline: i32, note_speed: f64, visual_time: f64, high_speed_division: f64) -> f64 {
         if note_time >= visual_time {
-            if self.tracks.is_empty() {
-                ((note_time - visual_time) * note_speed) / high_speed_division
+            let soflan_dt = if self.tracks.is_empty() {
+                note_time - visual_time
             } else {
-                let t_note = self.integrated_time(note_time, timeline);
-                let t_now = self.integrated_time(visual_time, timeline);
-                ((t_note - t_now) * note_speed) / high_speed_division
-            }
+                self.integrated_time(note_time, timeline) - self.integrated_time(visual_time, timeline)
+            };
+            let dcm = if !self.dcm_intervals.is_empty() && soflan_dt > 0.0 {
+                self.dcm_multiplier_at_ms((visual_time + soflan_dt) * 1000.0)
+            } else {
+                1.0
+            };
+            (soflan_dt * note_speed * dcm) / high_speed_division
         } else {
             (note_time - visual_time) / high_speed_division
         }
@@ -505,12 +508,11 @@ impl CompiledChart {
         self.progress(note_time, timeline, 1.0, visual_time, high_speed_division)
     }
 
-    /// Progress of a measure bar line on the chart's default timeline (`game_pretty.js` line 9451).
+    /// Progress of a measure bar line on the chart's default timeline, matching
+    /// `chusanApp.exe:0x00b53940` (`apply_past = 0`) + `0x00b52aa0` (`DCM`).
     #[must_use]
     pub fn bar_progress(&self, bar_time: f64, visual_time: f64, high_speed_division: f64) -> f64 {
-        let t_bar = self.integrated_time(bar_time, self.default_timeline);
-        let t_now = self.integrated_time(visual_time, self.default_timeline);
-        (t_bar - t_now) / high_speed_division
+        self.progress(bar_time, self.default_timeline, 1.0, visual_time, high_speed_division)
     }
 
     /// Interpolates `(lane, width, height)` of a long note at `time` along its path.
@@ -545,28 +547,6 @@ impl CompiledNote {
     }
 }
 
-/// Mirror helper (`ou = 16 - Le - ou`, `game_pretty.js` line 10906).
-fn mirror_lane(lane: i32, width: i32, mirror: bool) -> i32 {
-    if mirror { FIELD_LANES - width - lane } else { lane }
-}
-
-fn mirror_direction(direction: Direction, mirror: bool) -> Direction {
-    if !mirror {
-        return direction;
-    }
-    match direction {
-        Direction::UpLeft => Direction::UpRight,
-        Direction::UpRight => Direction::UpLeft,
-        Direction::DownLeft => Direction::DownRight,
-        Direction::DownRight => Direction::DownLeft,
-        Direction::Left => Direction::Right,
-        Direction::Right => Direction::Left,
-        Direction::RotateLeft => Direction::RotateRight,
-        Direction::RotateRight => Direction::RotateLeft,
-        other => other,
-    }
-}
-
 fn bpm_at(events: &Events, tick: Tick) -> f64 {
     let index = events.bpm_changes.partition_point(|b| b.tick <= tick);
     if index == 0 { DEFAULT_BPM } else { events.bpm_changes[index - 1].bpm }
@@ -587,30 +567,12 @@ fn is_strictly_stopped_for_tutorial(events: &Events, timeline: i32, tick: i32) -
     speed == 0.0 && tick > start_tick
 }
 
-/// Exact `chusanApp.exe:0x01234160` `ProgJudge` step in 384-tick resolution.
-fn progress_judge_step_384(bpm: f64, progress_judge_bpm: f64) -> i32 {
-    let mut s = PROGRESS_JUDGE_LONGEST_STEP;
-    let mut b = bpm.max(MINIMUM_BPM);
-    let threshold = progress_judge_bpm.max(MINIMUM_BPM) * PROGRESS_JUDGE_THRESHOLD_SCALE;
-    while threshold > b && s > 1 {
-        b += b;
-        s >>= 1;
-    }
-    s.max(1)
-}
-
 /// Combo tick interval in model (1920/bar) ticks.
 fn combo_step_ticks(bpm: f64, progress_judge_bpm: f64, rules: Rules) -> i32 {
     if matches!(rules, Rules::Legacy) {
         return LEGACY_COMBO_STEP_TICKS;
     }
-    progress_judge_step_384(bpm, progress_judge_bpm) * MODEL_TICKS_PER_C2S_TICK
-}
-
-/// Exact `chusanApp.exe:0x0122d6cd..0x0122d79e` `PROGJUDGE_AER` cutoff margin in 1920-tick units.
-fn aer_margin_ticks(bpm: f64, progress_judge_bpm: f64, progress_judge_aer: f64) -> i32 {
-    let step_384 = progress_judge_step_384(bpm, progress_judge_bpm);
-    (f64::from(step_384) * progress_judge_aer).floor() as i32 * MODEL_TICKS_PER_C2S_TICK
+    progress_judge_step_ticks(bpm, progress_judge_bpm)
 }
 
 #[expect(clippy::too_many_arguments, reason = "recursive chart note compiler")]
@@ -621,6 +583,7 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
     parent_kind: Option<NoteKind>,
     mirror: bool,
     rules: Rules,
+    ex_coverage: &HashMap<(Tick, i32), Direction>,
     note_speed_at: &F,
     next_id: &mut usize,
     out: &mut Vec<CompiledNote>,
@@ -631,13 +594,17 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
     let speed = note_speed_at(note.timeline, note.tick);
 
     match note.kind {
-        NoteKind::Click | NoteKind::Reserved12 | NoteKind::Reserved13 => {}
+        NoteKind::Click | NoteKind::AirString | NoteKind::Reserved12 | NoteKind::Reserved13 => {}
         NoteKind::Tap => {
             let id = *next_id;
             *next_id += 1;
+            let kind = match promoted_ex_direction(ex_coverage, note) {
+                Some(dir) => PlayNoteKind::ExTap(mirror_direction(dir, mirror)),
+                None => PlayNoteKind::Tap,
+            };
             out.push(CompiledNote {
                 id,
-                kind: PlayNoteKind::Tap,
+                kind,
                 tick: note.tick.0,
                 time,
                 lane,
@@ -655,7 +622,7 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
                 end_time: time,
             });
             for child in &note.children {
-                compile_note_tree(chart, child, Some(NoteKind::Tap), mirror, rules, note_speed_at, next_id, out);
+                compile_note_tree(chart, child, Some(NoteKind::Tap), mirror, rules, ex_coverage, note_speed_at, next_id, out);
             }
         }
         NoteKind::ExTap => {
@@ -681,7 +648,7 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
                 end_time: time,
             });
             for child in &note.children {
-                compile_note_tree(chart, child, Some(NoteKind::ExTap), mirror, rules, note_speed_at, next_id, out);
+                compile_note_tree(chart, child, Some(NoteKind::ExTap), mirror, rules, ex_coverage, note_speed_at, next_id, out);
             }
         }
         NoteKind::Flick => {
@@ -707,7 +674,7 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
                 end_time: time,
             });
             for child in &note.children {
-                compile_note_tree(chart, child, Some(NoteKind::Flick), mirror, rules, note_speed_at, next_id, out);
+                compile_note_tree(chart, child, Some(NoteKind::Flick), mirror, rules, ex_coverage, note_speed_at, next_id, out);
             }
         }
         NoteKind::Damage => {
@@ -733,12 +700,12 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
                 end_time: time,
             });
             for child in &note.children {
-                compile_note_tree(chart, child, Some(NoteKind::Damage), mirror, rules, note_speed_at, next_id, out);
+                compile_note_tree(chart, child, Some(NoteKind::Damage), mirror, rules, ex_coverage, note_speed_at, next_id, out);
             }
         }
         NoteKind::Air => {
-            let down = matches!(note.direction, Direction::Down | Direction::DownLeft | Direction::DownRight);
-            let inverted = note.ex_attribute == ExAttribute::Invert;
+            let down = note.is_air_down();
+            let inverted = note.is_air_inverted();
             let direction = mirror_direction(note.direction, mirror);
             let air_long_child = note
                 .children
@@ -764,7 +731,7 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
                     direction,
                     inverted,
                     seat: match parent_kind {
-                        Some(NoteKind::Hold | NoteKind::Slide) => AirSeat::Long,
+                        Some(NoteKind::Hold | NoteKind::HeavenHold | NoteKind::Slide) => AirSeat::Long,
                         Some(NoteKind::Flick) => AirSeat::Flick,
                         _ => AirSeat::Tap,
                     },
@@ -787,16 +754,22 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
                 end_time: time,
             });
             for child in &note.children {
-                compile_note_tree(chart, child, Some(NoteKind::Air), mirror, rules, note_speed_at, next_id, out);
+                compile_note_tree(chart, child, Some(NoteKind::Air), mirror, rules, ex_coverage, note_speed_at, next_id, out);
             }
         }
-        NoteKind::Hold | NoteKind::Slide => {
+        NoteKind::Hold | NoteKind::HeavenHold | NoteKind::Slide => {
             if note.long_attribute != LongAttribute::Begin {
                 return;
             }
             let is_slide = note.kind == NoteKind::Slide;
-            let ex_head = note.ex_attribute == ExAttribute::ExJudge;
-            let no_line = is_slide && note.variation == crate::model::CRUSH_COLOUR_NONE;
+            let (ex_head, raw_ex_dir) = if note.ex_attribute == ExAttribute::ExJudge {
+                (true, note.direction)
+            } else if let Some(dir) = promoted_ex_direction(ex_coverage, note) {
+                (true, dir)
+            } else {
+                (false, Direction::Up)
+            };
+            let no_line = is_slide && note.slide_line_style() == SlideLineStyle::NoCenterLine;
 
             // Separate same-kind chain nodes from attached AIR/etc. children.
             let mut chain: Vec<&Note> = vec![note];
@@ -902,101 +875,51 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
                 index += 1;
             }
 
-            let end_tick = path.last().map_or(note.tick.0, |p| p.tick);
             let end_time = path.last().map_or(time, |p| p.time);
             let end_has_air_child = path.last().is_some_and(|p| p.has_air_child);
             let progress_judge_bpm = chart.metadata.progress_judge_bpm;
             let progress_judge_aer = chart.metadata.progress_judge_aer;
 
-            // Exact `chusanApp.exe:0x0122b8c3` / `0x0122c303` (`ProgJudge`) tick generation:
-            // - Segment 0 starts at `start + step(bpm_at(start))`.
-            // - On a `Step` relay (`SLD`/`SXD`), emit `SlideRelay` and reset `cur = seg_start + step(...)`.
-            // - On a `Control`/`CurveControl` vertex (`SLC`/`SXC`), keep `cur` running without resetting.
-            // - Final node emits `GroundTail`.
-            // - If an Air is attached to the end (`0x0122d572..0x0122d7b7`), drop all ticks in
-            //   `TUTORIAL` mode or any tick with `tick + floor(step_384 * aer) * 5 >= end_tick`.
-            let mut raw_ticks: Vec<(i32, LongTick)> = Vec::new();
+            // Exact `chusanApp.exe:0x0122b8c3` / `0x0122c303` (`ProgJudge`) via `chunithm-notes`.
             let anchors: Vec<&Note> = chain.iter().copied().filter(|n| n.long_attribute != LongAttribute::CurveControl).collect();
-            if anchors.len() >= 2 {
-                let mut current_tick = anchors[0].tick.0 + combo_step_ticks(bpm_at(&chart.events, anchors[0].tick), progress_judge_bpm, rules);
-                for segment_index in 0..anchors.len() - 1 {
-                    let segment_start = anchors[segment_index];
-                    let segment_end = anchors[segment_index + 1];
-                    if segment_index > 0 && segment_start.long_attribute == LongAttribute::Step {
-                        let r_time = chart.events.seconds_at(segment_start.tick);
-                        raw_ticks.push((
-                            segment_start.tick.0,
-                            LongTick {
-                                time: r_time,
-                                lane: f64::from(mirror_lane(segment_start.x, segment_start.width, mirror)),
-                                width: f64::from(segment_start.width.clamp(1, FIELD_LANES)),
-                                height: 0,
-                                timeline: segment_start.timeline,
-                                note_speed: note_speed_at(segment_start.timeline, segment_start.tick),
-                                kind: LongTickKind::SlideRelay,
-                            },
-                        ));
-                        current_tick = segment_start.tick.0 + combo_step_ticks(bpm_at(&chart.events, segment_start.tick), progress_judge_bpm, rules);
-                    }
-                    while current_tick < segment_end.tick.0 {
-                        let tutorial_stopped =
-                            chart.metadata.tutorial && is_strictly_stopped_for_tutorial(&chart.events, note.timeline, current_tick);
-                        if !tutorial_stopped {
-                            let t_seconds = chart.events.seconds_at(Tick(current_tick));
-                            if let Some((sl, sw, _)) = CompiledChart::sample_long_at(&path, t_seconds) {
-                                raw_ticks.push((
-                                    current_tick,
-                                    LongTick {
-                                        time: t_seconds,
-                                        lane: sl,
-                                        width: sw,
-                                        height: 0,
-                                        timeline: note.timeline,
-                                        note_speed: note_speed_at(note.timeline, Tick(current_tick)),
-                                        kind: LongTickKind::SustainTick,
-                                    },
-                                ));
-                            }
-                        }
-                        let step = combo_step_ticks(bpm_at(&chart.events, Tick(current_tick)), progress_judge_bpm, rules);
-                        current_tick += step;
-                    }
-                }
-                if let Some(end_node) = anchors.last() {
-                    raw_ticks.push((
-                        end_node.tick.0,
-                        LongTick {
-                            time: chart.events.seconds_at(end_node.tick),
-                            lane: f64::from(mirror_lane(end_node.x, end_node.width, mirror)),
-                            width: f64::from(end_node.width.clamp(1, FIELD_LANES)),
-                            height: 0,
-                            timeline: end_node.timeline,
-                            note_speed: note_speed_at(end_node.timeline, end_node.tick),
-                            kind: LongTickKind::GroundTail,
-                        },
-                    ));
+            let generated = generate_ground_long_ticks(
+                &anchors,
+                end_has_air_child,
+                chart.metadata.tutorial,
+                progress_judge_bpm,
+                progress_judge_aer,
+                |t| combo_step_ticks(bpm_at(&chart.events, t), progress_judge_bpm, rules),
+                |t| bpm_at(&chart.events, t),
+                |tl, t| is_strictly_stopped_for_tutorial(&chart.events, tl, t.0),
+            );
+            let step_times: Vec<f64> = generated.step_ticks.into_iter().map(|t| chart.events.seconds_at(t)).collect();
+            let uncounted_ticks: Vec<f64> = generated.uncounted.into_iter().map(|t| chart.events.seconds_at(t)).collect();
+            let mut ticks: Vec<LongTick> = Vec::with_capacity(generated.counted.len());
+            for pt in generated.counted {
+                let t_seconds = chart.events.seconds_at(pt.tick);
+                if let Some(anchor_idx) = pt.anchor_index {
+                    let anchor = anchors[anchor_idx];
+                    ticks.push(LongTick {
+                        time: t_seconds,
+                        lane: f64::from(mirror_lane(anchor.x, anchor.width, mirror)),
+                        width: f64::from(anchor.width.clamp(1, FIELD_LANES)),
+                        height: 0,
+                        timeline: anchor.timeline,
+                        note_speed: note_speed_at(anchor.timeline, anchor.tick),
+                        kind: pt.kind,
+                    });
+                } else if let Some((sl, sw, _)) = CompiledChart::sample_long_at(&path, t_seconds) {
+                    ticks.push(LongTick {
+                        time: t_seconds,
+                        lane: sl,
+                        width: sw,
+                        height: 0,
+                        timeline: note.timeline,
+                        note_speed: note_speed_at(note.timeline, pt.tick),
+                        kind: pt.kind,
+                    });
                 }
             }
-            let mut step_times: Vec<f64> = raw_ticks
-                .iter()
-                .filter(|(_, long_tick)| matches!(long_tick.kind, LongTickKind::SlideRelay | LongTickKind::GroundTail))
-                .map(|(_, long_tick)| long_tick.time)
-                .collect();
-            step_times.sort_by(f64::total_cmp);
-            let mut uncounted_ticks = Vec::new();
-            if end_has_air_child {
-                raw_ticks.retain(|&(tick, ref long_tick)| {
-                    let counted = !chart.metadata.tutorial
-                        && (progress_judge_aer < 0.0
-                            || tick + aer_margin_ticks(bpm_at(&chart.events, Tick(tick)), progress_judge_bpm, progress_judge_aer) < end_tick);
-                    if !counted {
-                        uncounted_ticks.push(long_tick.time);
-                    }
-                    counted
-                });
-                uncounted_ticks.sort_by(f64::total_cmp);
-            }
-            let mut ticks: Vec<LongTick> = raw_ticks.into_iter().map(|(_, long_tick)| long_tick).collect();
             ticks.sort_by(|a, b| a.time.total_cmp(&b.time));
 
             let id = *next_id;
@@ -1012,7 +935,7 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
                 timeline: note.timeline,
                 note_speed: speed,
                 ex_head,
-                ex_direction: if ex_head { mirror_direction(note.direction, mirror) } else { Direction::Up },
+                ex_direction: if ex_head { mirror_direction(raw_ex_dir, mirror) } else { Direction::Up },
                 no_line,
                 path,
                 ticks,
@@ -1023,11 +946,11 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
 
             // Compile attached AIR/etc. notes on the head or end of the hold/slide.
             for child in attached {
-                compile_note_tree(chart, child, Some(note.kind), mirror, rules, note_speed_at, next_id, out);
+                compile_note_tree(chart, child, Some(note.kind), mirror, rules, ex_coverage, note_speed_at, next_id, out);
             }
             for node_child in &chain[1..] {
                 for sub in &node_child.children {
-                    compile_note_tree(chart, sub, Some(note.kind), mirror, rules, note_speed_at, next_id, out);
+                    compile_note_tree(chart, sub, Some(note.kind), mirror, rules, ex_coverage, note_speed_at, next_id, out);
                 }
             }
         }
@@ -1035,7 +958,7 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
             if note.long_attribute != LongAttribute::Begin {
                 return;
             }
-            let inverted = note.ex_attribute == ExAttribute::Invert;
+            let inverted = note.is_air_inverted();
 
             let mut path = Vec::new();
             let mut action_nodes = Vec::new();
@@ -1144,99 +1067,47 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
                 index += 1;
             }
 
-            let end_tick = path.last().map_or(note.tick.0, |p| p.tick);
             let end_time = path.last().map_or(time, |p| p.time);
-            let end_no_action = path.last().is_some_and(|p| p.hidden_tail);
             let progress_judge_bpm = chart.metadata.progress_judge_bpm;
             let progress_judge_aer = chart.metadata.progress_judge_aer;
 
-            // Exact `chusanApp.exe:0x0122c9f1` / `0x0122d065` (`ProgJudge`) for AirHold/AirSlide:
-            // - Segment 0 starts with `skip_first = true`, `cur = seg0_start + step(bpm_at(seg0_start))`.
-            // - On a `Step` action node (`AHD`/`ASD`), emit `AirAction`, reset `cur = segment_start + step(...)`,
-            //   and reset `skip_first = true`.
-            // - On a `Control`/`CurveControl` node (`AHX`/`ASC`/`ASX`), keep `cur` and `skip_first` running.
-            // - Tutorial charts drop sustain ticks where scroll speed is `0.0` (`0x012354b0`).
-            // - Final `End` emits `AirActionEnd`; `EndNoAction` omits it and applies `PROGJUDGE_AER` cutoff.
-            let mut raw_ticks: Vec<(i32, LongTick)> = Vec::new();
+            // Exact `chusanApp.exe:0x0122c9f1` / `0x0122d065` (`ProgJudge`) via `chunithm-notes`.
             let anchors: Vec<&Note> = chain.iter().copied().filter(|n| n.long_attribute != LongAttribute::CurveControl).collect();
-            if anchors.len() >= 2 {
-                let mut current_tick = anchors[0].tick.0 + combo_step_ticks(bpm_at(&chart.events, anchors[0].tick), progress_judge_bpm, rules);
-                let mut skip_first = true;
-                for segment_index in 0..anchors.len() - 1 {
-                    let segment_start = anchors[segment_index];
-                    let segment_end = anchors[segment_index + 1];
-                    if segment_index > 0 && segment_start.long_attribute == LongAttribute::Step {
-                        let a_time = chart.events.seconds_at(segment_start.tick);
-                        raw_ticks.push((
-                            segment_start.tick.0,
-                            LongTick {
-                                time: a_time,
-                                lane: f64::from(mirror_lane(segment_start.x, segment_start.width, mirror)),
-                                width: f64::from(segment_start.width.clamp(1, FIELD_LANES)),
-                                height: default_air_long_height(segment_start.height),
-                                timeline: segment_start.timeline,
-                                note_speed: note_speed_at(segment_start.timeline, segment_start.tick),
-                                kind: LongTickKind::AirAction,
-                            },
-                        ));
-                        current_tick = segment_start.tick.0 + combo_step_ticks(bpm_at(&chart.events, segment_start.tick), progress_judge_bpm, rules);
-                        skip_first = true;
-                    }
-                    while current_tick < segment_end.tick.0 {
-                        if !skip_first {
-                            let tutorial_stopped = chart.metadata.tutorial
-                                && is_strictly_stopped_for_tutorial(&chart.events, note.timeline, current_tick);
-                            if !tutorial_stopped {
-                                let t_seconds = chart.events.seconds_at(Tick(current_tick));
-                                if let Some((sl, sw, sh)) = CompiledChart::sample_long_at(&path, t_seconds) {
-                                    raw_ticks.push((
-                                        current_tick,
-                                        LongTick {
-                                            time: t_seconds,
-                                            lane: sl,
-                                            width: sw,
-                                            height: sh.round() as i32,
-                                            timeline: note.timeline,
-                                            note_speed: note_speed_at(note.timeline, Tick(current_tick)),
-                                            kind: LongTickKind::SustainTick,
-                                        },
-                                    ));
-                                }
-                            }
-                        }
-                        skip_first = false;
-                        let step = combo_step_ticks(bpm_at(&chart.events, Tick(current_tick)), progress_judge_bpm, rules);
-                        current_tick += step;
-                    }
-                }
-                if let Some(end_node) = anchors.last()
-                    && end_node.long_attribute == LongAttribute::End
-                {
-                    raw_ticks.push((
-                        end_node.tick.0,
-                        LongTick {
-                            time: chart.events.seconds_at(end_node.tick),
-                            lane: f64::from(mirror_lane(end_node.x, end_node.width, mirror)),
-                            width: f64::from(end_node.width.clamp(1, FIELD_LANES)),
-                            height: default_air_long_height(end_node.height),
-                            timeline: end_node.timeline,
-                            note_speed: note_speed_at(end_node.timeline, end_node.tick),
-                            kind: LongTickKind::AirActionEnd,
-                        },
-                    ));
+            let generated = generate_air_long_ticks(
+                &anchors,
+                chart.metadata.tutorial,
+                progress_judge_bpm,
+                progress_judge_aer,
+                |t| combo_step_ticks(bpm_at(&chart.events, t), progress_judge_bpm, rules),
+                |t| bpm_at(&chart.events, t),
+                |tl, t| is_strictly_stopped_for_tutorial(&chart.events, tl, t.0),
+            );
+            let mut ticks: Vec<LongTick> = Vec::with_capacity(generated.len());
+            for pt in generated {
+                let t_seconds = chart.events.seconds_at(pt.tick);
+                if let Some(anchor_idx) = pt.anchor_index {
+                    let anchor = anchors[anchor_idx];
+                    ticks.push(LongTick {
+                        time: t_seconds,
+                        lane: f64::from(mirror_lane(anchor.x, anchor.width, mirror)),
+                        width: f64::from(anchor.width.clamp(1, FIELD_LANES)),
+                        height: default_air_long_height(anchor.height),
+                        timeline: anchor.timeline,
+                        note_speed: note_speed_at(anchor.timeline, anchor.tick),
+                        kind: pt.kind,
+                    });
+                } else if let Some((sl, sw, sh)) = CompiledChart::sample_long_at(&path, t_seconds) {
+                    ticks.push(LongTick {
+                        time: t_seconds,
+                        lane: sl,
+                        width: sw,
+                        height: sh.round() as i32,
+                        timeline: note.timeline,
+                        note_speed: note_speed_at(note.timeline, pt.tick),
+                        kind: pt.kind,
+                    });
                 }
             }
-            if end_no_action && progress_judge_aer >= 0.0 {
-                // Matches `chusanApp.exe:0x0122d01c` / `0x0122d813`: `PROGJUDGE_AER` cutoff only
-                // removes `SustainTick`s before the `AHX`/`ASC`/`ASX` tail, never `AirAction`s.
-                raw_ticks.retain(|&(tick, ref long_tick)| {
-                    long_tick.kind != LongTickKind::SustainTick || {
-                        let margin = aer_margin_ticks(bpm_at(&chart.events, Tick(tick)), progress_judge_bpm, progress_judge_aer);
-                        tick + margin < end_tick
-                    }
-                });
-            }
-            let mut ticks: Vec<LongTick> = raw_ticks.into_iter().map(|(_, long_tick)| long_tick).collect();
             ticks.sort_by(|a, b| a.time.total_cmp(&b.time));
 
             let id = *next_id;
@@ -1351,51 +1222,6 @@ fn compile_note_tree<F: Fn(i32, Tick) -> f64>(
     }
 }
 
-/// Maps unset (`0`) AIR-HOLD / AIR-SLIDE heights to Margrete's standard `80` (`G0 = 8` -> `y = 233`).
-#[inline]
-const fn default_air_long_height(h: i32) -> i32 {
-    if h == 0 { DEFAULT_AIR_LONG_HEIGHT } else { h }
-}
-
-/// Evaluates a 1D Bezier curve of arbitrary degree via De Casteljau's algorithm.
-fn evaluate_bezier_1d(points: &[f64], t: f64) -> f64 {
-    if points.is_empty() {
-        return 0.0;
-    }
-    if points.len() == 1 {
-        return points[0];
-    }
-    let mut work = points.to_vec();
-    let mut n = work.len();
-    while n > 1 {
-        for i in 0..n - 1 {
-            work[i] += (work[i + 1] - work[i]) * t;
-        }
-        n -= 1;
-    }
-    work[0]
-}
-
-/// Evaluates a 2D Bezier curve `(x, t_norm)` of arbitrary degree via De Casteljau's algorithm.
-fn evaluate_bezier_2d(points: &[[f64; 2]], t: f64) -> [f64; 2] {
-    if points.is_empty() {
-        return [0.0, 0.0];
-    }
-    if points.len() == 1 {
-        return points[0];
-    }
-    let mut work = points.to_vec();
-    let mut n = work.len();
-    while n > 1 {
-        for i in 0..n - 1 {
-            work[i][0] += (work[i + 1][0] - work[i][0]) * t;
-            work[i][1] += (work[i + 1][1] - work[i][1]) * t;
-        }
-        n -= 1;
-    }
-    work[0]
-}
-
 #[cfg(test)]
 mod tests {
     use crate::model::{NoteSpeedChange, ObjectId, ScrollSpeedChange};
@@ -1422,7 +1248,7 @@ mod tests {
     fn zero_note_speed_entry_is_skipped_like_the_game() {
         let mut chart = Chart::default();
         for (tick, speed) in [(0, 2.0), (960, 0.0), (1920, 0.5)] {
-            chart.events.note_speeds.push(NoteSpeedChange { id: ObjectId::new(), tick: Tick(tick), speed });
+            chart.events.note_speeds.push(NoteSpeedChange { id: ObjectId::new(), tick: Tick(tick), duration: 0, speed });
         }
         for tick in [480, 1440, 2400] {
             chart.notes.push(Note::new(NoteKind::Tap, LongAttribute::None, Tick(tick), 0, 4));
@@ -1553,5 +1379,63 @@ mod tests {
                 .expect("compiled Air");
             assert_eq!(compiled_air.height, expected_height, "raw_h={raw_height}");
         }
+    }
+
+    #[test]
+    fn ex_promote_upgrades_slide_head_to_extap_when_paired_with_chr() {
+        // `chusanApp.exe:0x0122f280`: a CHR overlapping a Slide head promotes the Slide head to Ex.
+        let text = "\
+VERSION\t1.15.00\t1.15.00
+BPM_DEF\t120.000\t120.000\t120.000\t120.000
+MET_DEF\t4\t4
+RESOLUTION\t384
+BPM\t0\t0\t120.000
+MET\t0\t0\t4\t4
+CHR\t1\t0\t4\t4\tLC
+SLD\t1\t0\t4\t4\t192\t8\t4\tSLD
+";
+        let chart = crate::c2s::parse(text).expect("parse");
+        let compiled = CompiledChart::compile(&chart, false, true);
+        let slide = compiled
+            .notes
+            .iter()
+            .find(|n| matches!(n.kind, PlayNoteKind::Slide))
+            .expect("compiled slide");
+        assert!(slide.ex_head, "SLD head paired with CHR should be promoted by ExPromote");
+        assert_eq!(slide.ex_direction, Direction::RotateLeft);
+    }
+
+    #[test]
+    fn dynamic_dcm_scales_scroll_progress_only_before_judge_line() {
+        // `chusanApp.exe:0x00b52aa0` + `0x012336c0`: DCM evaluates at `visual_time + soflan_dt`
+        // only when `soflan_dt > 0`.
+        let text = "\
+VERSION\t1.15.00\t1.15.00
+BPM_DEF\t120.000\t120.000\t120.000\t120.000
+MET_DEF\t4\t4
+RESOLUTION\t384
+BPM\t0\t0\t120.000
+MET\t0\t0\t4\t4
+DCM\t1\t0\t384\t2.0000
+TAP\t1\t192\t4\t4
+";
+        let chart = crate::c2s::parse(text).expect("parse");
+        let compiled = CompiledChart::compile(&chart, false, true);
+        let note = &compiled.notes[0];
+        // Note is at 1:192 = 3.0s; DCM covers [2.0s, 4.0s) with factor 2.0.
+        // At visual_time = 2.5s, soflan_dt = +0.5s -> eval_time = 3.0s (inside DCM) -> scaled by 2.0!
+        let pg_before = compiled.progress(note.time, 0, 1.0, 2.5, 1.0);
+        let pg_unscaled = note.time - 2.5;
+        assert!(
+            (pg_before - pg_unscaled * 2.0).abs() < 1e-6,
+            "expected DCM x2 before judge line: got {pg_before}, base {pg_unscaled}"
+        );
+        // At visual_time = 3.5s, soflan_dt = -0.5s (past judge line) -> DCM must NOT scale.
+        let pg_after = compiled.progress(note.time, 0, 1.0, 3.5, 1.0);
+        let pg_after_unscaled = note.time - 3.5;
+        assert!(
+            (pg_after - pg_after_unscaled).abs() < 1e-6,
+            "expected no DCM past judge line: got {pg_after}, base {pg_after_unscaled}"
+        );
     }
 }

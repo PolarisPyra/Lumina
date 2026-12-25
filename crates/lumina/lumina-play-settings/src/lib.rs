@@ -966,6 +966,28 @@ impl PlaySettings {
         }
     }
 
+    /// Play timing offset A (`jdgTimingA`) in 60 FPS frames (`-2.0..=+2.0`, or `0.0` in AutoPlay).
+    /// Matches `chusanApp.exe:0xb55890`, which subtracts offset A from the 60 FPS chart clock.
+    #[must_use]
+    pub fn play_timing_offset_frames(&self) -> f32 {
+        if self.auto_play {
+            0.0
+        } else {
+            f32::from(self.judgment_timing_a) / HUNDREDTHS as f32
+        }
+    }
+
+    /// Judge timing offset B (`jdgTimingB`) in 60 FPS frames (`-2.0..=+2.0`, or `0.0` in AutoPlay).
+    /// Shifts judgment windows relative to visuals (`chusanApp.exe:0xb55890`).
+    #[must_use]
+    pub fn judge_timing_offset_frames(&self) -> f32 {
+        if self.auto_play {
+            0.0
+        } else {
+            f32::from(self.judgment_timing_b) / HUNDREDTHS as f32
+        }
+    }
+
     /// Ground judgment offset `U.I1` in seconds (`-(jdgTimingA + jdgTimingB) / 6000 - 1/60`, or `0` in AutoPlay).
     #[must_use]
     pub fn judge_offset_seconds(&self) -> f64 {

@@ -246,7 +246,7 @@ impl GameEngine {
 
     /// An AIR-HOLD / AIR-SLIDE that ends without an AIR-ACTION still closes with the
     /// cabinet's end splash; it adds no judgment, only the visual at the path's last node.
-    pub(super) fn push_air_hold_end_flash(&mut self, note: &CompiledNote) {
+    pub(crate) fn push_air_hold_end_flash(&mut self, note: &CompiledNote) {
         if !matches!(note.kind, PlayNoteKind::AirHold { .. } | PlayNoteKind::AirSlide { .. }) {
             return;
         }

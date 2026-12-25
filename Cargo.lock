@@ -809,6 +809,9 @@ dependencies = [
 [[package]]
 name = "chunithm-charting"
 version = "0.0.0"
+dependencies = [
+ "chunithm-notes",
+]
 
 [[package]]
 name = "chunithm-game-data"
@@ -848,6 +851,10 @@ version = "0.0.0"
 dependencies = [
  "lumina-graphics",
 ]
+
+[[package]]
+name = "chunithm-notes"
+version = "0.0.0"
 
 [[package]]
 name = "chunithm-rendering"

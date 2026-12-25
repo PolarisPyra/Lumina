@@ -577,7 +577,7 @@ impl Notes<'_> {
                     sprite_row::SLIDE_NODE
                 }
             }
-            NoteKind::Hold => {
+            NoteKind::Hold | NoteKind::HeavenHold => {
                 if begin {
                     sprite_row::HOLD_HEAD
                 } else {
@@ -585,7 +585,7 @@ impl Notes<'_> {
                 }
             }
             NoteKind::AirHold | NoteKind::AirSlide => sprite_row::AIR_NODE,
-            NoteKind::AirCrush => {
+            NoteKind::AirCrush | NoteKind::AirString => {
                 if begin {
                     sprite_row::AIR_CRUSH_HEAD
                 } else {

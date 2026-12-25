@@ -223,7 +223,7 @@ fn clipboard_chart() -> chunithm_charting::model::Chart {
     events.time_signatures.push(TimeSignature { id: ObjectId::new(), bar: 0, numerator: 7, denominator: 8 });
     events.bpm_changes.push(BpmChange { id: ObjectId::new(), tick: Tick(0), bpm: 182.25 });
     events.scroll_speeds.push(ScrollSpeedChange { id: ObjectId::new(), timeline: 1, tick: Tick(960), speed: -0.5 });
-    events.note_speeds.push(NoteSpeedChange { id: ObjectId::new(), tick: Tick(480), speed: 2.0 });
+    events.note_speeds.push(NoteSpeedChange { id: ObjectId::new(), tick: Tick(480), duration: 0, speed: 2.0 });
 
     let mut slide = Note::new(NoteKind::Slide, LongAttribute::Begin, Tick(0), 2, 4);
     slide.children.push(Note::new(NoteKind::Slide, LongAttribute::CurveControl, Tick(240), 4, 4));

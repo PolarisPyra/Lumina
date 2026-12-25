@@ -246,7 +246,7 @@ fn header(chart: &mut Chart, token: &[&str]) {
             speed: lexer::float(speed),
         }),
         ["SPDMOD", tick, speed, ..] => {
-            events.note_speeds.push(NoteSpeedChange { id: ObjectId::new(), tick: Tick(lexer::integer(tick)), speed: lexer::float(speed) });
+            events.note_speeds.push(NoteSpeedChange { id: ObjectId::new(), tick: Tick(lexer::integer(tick)), duration: 0, speed: lexer::float(speed) });
         }
         _ => {}
     }

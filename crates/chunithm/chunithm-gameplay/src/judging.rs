@@ -14,9 +14,9 @@ use crate::effects::{HitEffectKind, glow_for_judge};
 use crate::engine::{GameEngine, TickHit};
 use crate::frame_timing::FRAMES_PER_SECOND;
 use crate::judgment::{Judgment, TimingDetail};
-use crate::note_judge::{JudgeFrame, NoteJudge};
+use crate::note_judge::{JudgeCue, JudgeFrame, JudgeSound, LoopCue, NoteJudge};
 use crate::note_state::{note_is_permanently_done, sustain_state};
-use crate::note_judge::{JudgeCue, LoopCue, JudgeSound};
+use crate::sound_event::SoundEvent;
 
 mod air;
 mod air_long;
@@ -85,6 +85,7 @@ impl Frame<'_> {
 struct Report<'a> {
     engine: &'a mut GameEngine,
     sounds: &'a mut Vec<JudgeSound>,
+    engine_sounds: &'a mut Vec<SoundEvent>,
     settings: &'a PlaySettings,
 }
 
@@ -92,7 +93,7 @@ impl Report<'_> {
     /// The judgment of a note, or of the head of a long.
     fn judge(&mut self, note: &CompiledNote, evaluation: Evaluation, is_air: bool, effect: HitEffectKind) {
         let judgment = evaluation.grade().judgment();
-        self.engine.record_judge(note, judgment, evaluation.detail(), is_air, effect, self.settings, self.sounds);
+        self.engine.record_judge(note, judgment, evaluation.detail(), is_air, effect, self.settings, self.engine_sounds);
     }
 
     /// The judgment of one tick of a long.
@@ -107,14 +108,14 @@ impl Report<'_> {
             detail,
             effect,
             self.settings,
-            self.sounds,
+            self.engine_sounds,
         );
     }
 
     /// The judgment of a ground note that shows at `lane_center` instead of in its middle.
     fn hit_at(&mut self, note: &CompiledNote, lane_center: f64, note_category: u8, effect: HitEffectKind, judgment: Judgment) {
         let hit = TickHit { lane_center, width: f64::from(note.width), height: note.height, is_air: false, note_category };
-        self.engine.record_hit(hit, judgment, TimingDetail::Exact, effect, false, self.settings, self.sounds);
+        self.engine.record_hit(hit, judgment, TimingDetail::Exact, effect, false, self.settings, self.engine_sounds);
     }
 
     fn sound(&mut self, cue: JudgeCue, grade: Grade) {
@@ -197,7 +198,9 @@ impl ChunithmJudge {
     fn prepare(&mut self, engine: &GameEngine, chart: &CompiledChart, judge_offset: f32) {
         let timing = engine.judge_timing();
         let is_current = self.prepared.as_ref().is_some_and(|prepared| {
-            Arc::ptr_eq(&prepared.timing, timing) && prepared.judge_offset == judge_offset && prepared.note_count == chart.notes.len()
+            Arc::ptr_eq(&prepared.timing, timing)
+                && prepared.judge_offset.to_bits() == judge_offset.to_bits()
+                && prepared.note_count == chart.notes.len()
         });
         if is_current {
             return;
@@ -384,7 +387,13 @@ impl NoteJudge for ChunithmJudge {
         self.restart(chart);
     }
 
-    fn step(&mut self, engine: &mut GameEngine, frame: &JudgeFrame<'_>, sounds: &mut Vec<JudgeSound>) {
+    fn step(
+        &mut self,
+        engine: &mut GameEngine,
+        frame: &JudgeFrame<'_>,
+        sounds: &mut Vec<JudgeSound>,
+        engine_sounds: &mut Vec<SoundEvent>,
+    ) {
         let judge_offset = frame.settings.judge_timing_offset_frames();
         self.prepare(engine, frame.chart, judge_offset);
         let Some(PreparedPlan { timing, windows, .. }) = self.prepared.take() else { return };
@@ -400,7 +409,7 @@ impl NoteJudge for ChunithmJudge {
             judge_offset,
             auto_play: frame.settings.auto_play,
         };
-        let mut report = Report { engine, sounds, settings: frame.settings };
+        let mut report = Report { engine, sounds, engine_sounds, settings: frame.settings };
         self.start_notes(&now, &mut report);
         self.step_notes(&now, &mut report);
         self.prepared = Some(PreparedPlan { timing, judge_offset, note_count: frame.chart.notes.len(), windows });

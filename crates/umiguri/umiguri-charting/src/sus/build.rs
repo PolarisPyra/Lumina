@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 
 use chunithm_charting::model::{
-    BpmChange, Chart, Direction, ExAttribute, LongAttribute, Note, NoteKind, ObjectId, ScrollSpeedChange, TICKS_PER_BAR, Tick,
+    BpmChange, Chart, Direction, LongAttribute, Note, NoteKind, ObjectId, ScrollSpeedChange, TICKS_PER_BAR, Tick,
     TimeSignature,
 };
 
@@ -195,19 +195,10 @@ fn is_root(arena: &[RawNote], i: usize) -> bool {
 /// Copies a raw note and its subtree into the model.
 fn convert(arena: &[RawNote], i: usize) -> Note {
     let n = &arena[i];
-    Note {
-        id: ObjectId::new(),
-        kind: n.kind,
-        long_attribute: n.attribute,
-        direction: n.direction,
-        ex_attribute: ExAttribute::None,
-        variation: 0,
-        x: n.x,
-        width: n.width,
-        height: NOTE_HEIGHT,
-        tick: Tick(n.tick),
-        timeline: n.timeline,
-        crush_interval: 0,
-        children: n.children.iter().map(|&c| convert(arena, c)).collect(),
-    }
+    let mut note = Note::new(n.kind, n.attribute, Tick(n.tick), n.x, n.width);
+    note.direction = n.direction;
+    note.height = NOTE_HEIGHT;
+    note.timeline = n.timeline;
+    note.children = n.children.iter().map(|&c| convert(arena, c)).collect();
+    note
 }

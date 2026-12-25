@@ -1114,24 +1114,37 @@ impl AnimationProgram {
         }
     }
 
-    /// True when the Mom tracks can change the node's matrix after frame 0.
+    /// True when the Mom tracks can change the node's matrix, material, UVs, textures, motion
+    /// clip, or parameters after frame 0.
     #[must_use]
     pub fn is_time_varying(&self) -> bool {
         fn track_varies(t: &AnimationTrack) -> bool {
             match t {
                 AnimationTrack::Matrix(m) => m.channels.iter().any(|c| c.mode != 0 || c.random_mode == MATRIX_RANDOM_EVERY_FRAME),
-                AnimationTrack::Goal(_) | AnimationTrack::ChangeState(_) | AnimationTrack::TurnCamera(_) | AnimationTrack::MultiCoordinate(_) | AnimationTrack::Coordinate(_) => true,
-                AnimationTrack::PlaceIndividual(p) => p.mode > PLACE_MODE_ROLL_ONCE,
-                AnimationTrack::TimeRate(_) | AnimationTrack::PlaceLinear(_) | AnimationTrack::PlaceFan(_) | AnimationTrack::MatrixErase(_) | AnimationTrack::MatrixErase2(_)
-                | AnimationTrack::UvScroll(_)
-                | AnimationTrack::UvSet(_)
-                | AnimationTrack::Pattern(_)
-                | AnimationTrack::Material(_)
+                AnimationTrack::Goal(_)
+                | AnimationTrack::ChangeState(_)
+                | AnimationTrack::TurnCamera(_)
+                | AnimationTrack::MultiCoordinate(_)
+                | AnimationTrack::Coordinate(_)
                 | AnimationTrack::MotionSet(_)
-                | AnimationTrack::EssenceSet(_)
-                | AnimationTrack::MaterialInterlocked(_)
-                | AnimationTrack::ModelTextureChange(_)
-                | AnimationTrack::SendParameter(_)
+                | AnimationTrack::MaterialInterlocked(_) => true,
+                AnimationTrack::PlaceIndividual(p) => p.mode > PLACE_MODE_ROLL_ONCE,
+                AnimationTrack::UvScroll(u) => u.mode != 0 && u.mode != 3,
+                AnimationTrack::UvSet(u) => u.mode != 0,
+                AnimationTrack::Pattern(p) => p.frames_per_cell >= 0.0,
+                AnimationTrack::Material(m) => {
+                    m.keys.len() > 1
+                        || m.secondary.is_some()
+                        || m.keys.iter().any(|k| k.source == 4 || k.source == 5)
+                }
+                AnimationTrack::EssenceSet(e) => e.mode == 2,
+                AnimationTrack::ModelTextureChange(c) => c.end >= 0 && c.end != c.start,
+                AnimationTrack::SendParameter(p) => p.keys.len() > 1 || p.keys.iter().any(|k| k.kind != 0),
+                AnimationTrack::TimeRate(_)
+                | AnimationTrack::PlaceLinear(_)
+                | AnimationTrack::PlaceFan(_)
+                | AnimationTrack::MatrixErase(_)
+                | AnimationTrack::MatrixErase2(_)
                 | AnimationTrack::Other(_) => false,
             }
         }
@@ -1254,6 +1267,22 @@ impl AfncNode {
         }
         let p = i32::from(self.draw_priority) + draw_rank::PRIORITY_BIAS;
         let within = if self.translucent { draw_rank::FIRST_TRANSLUCENT + p } else { draw_rank::LAST_OPAQUE - p };
+        Some(self.draw_layer as u32 * draw_rank::RANKS_PER_LAYER + within as u32)
+    }
+
+    /// Highest possible runtime draw rank of this node: equals [`Self::draw_rank`] unless
+    /// `translucent_from_flag` allows the node to move into the translucent pass of its layer.
+    #[must_use]
+    pub fn max_draw_rank(&self) -> Option<u32> {
+        if !self.sort_registered() || !(0..DRAW_LAYER_COUNT).contains(&self.draw_layer) {
+            return None;
+        }
+        let p = i32::from(self.draw_priority) + draw_rank::PRIORITY_BIAS;
+        let within = if self.translucent || self.translucent_from_flag {
+            draw_rank::FIRST_TRANSLUCENT + p
+        } else {
+            draw_rank::LAST_OPAQUE - p
+        };
         Some(self.draw_layer as u32 * draw_rank::RANKS_PER_LAYER + within as u32)
     }
 }
@@ -1416,7 +1445,7 @@ impl StageStaticSplit {
     /// Whether `node` draws in the cached start of the draw order (before every dynamic rank).
     #[must_use]
     pub fn is_static_slot(&self, node: &AfncNode) -> bool {
-        match (node.draw_rank(), self.dynamic_from) {
+        match (node.max_draw_rank(), self.dynamic_from) {
             (Some(r), Some(from)) => r < from,
             (_, None) => true,
             (None, Some(_)) => false,
@@ -5209,7 +5238,22 @@ mod tests {
         n.draw_layer = 5;
         n.flags = 1;
         assert!(split.is_static_slot(&n), "opaque layer 5 draws before translucent layer 5");
+        n.translucent_from_flag = true;
+        assert!(!split.is_static_slot(&n), "translucent_from_flag node may flip into translucent pass at or after dynamic_from");
+        n.translucent_from_flag = false;
         n.draw_layer = 6;
         assert!(!split.is_static_slot(&n), "layer 6 draws after the first dynamic node");
+
+        // Verify `AnimationProgram::is_time_varying` catches UV/material/motion tracks.
+        let mut prog = AnimationProgram::default();
+        assert!(!prog.is_time_varying());
+        prog.initial.push(crate::afnc::AnimationTrack::UvScroll(crate::afnc::AnimationUvScrollTrack { mode: 1, uv: [0.01, 0.0], ..Default::default() }));
+        assert!(prog.is_time_varying(), "scrolling UV track must mark node time-varying");
+        prog.initial.clear();
+        prog.initial.push(crate::afnc::AnimationTrack::UvScroll(crate::afnc::AnimationUvScrollTrack { mode: 0, uv: [0.5, 0.0], ..Default::default() }));
+        assert!(!prog.is_time_varying(), "constant set UV track is static");
+        prog.initial.clear();
+        prog.initial.push(crate::afnc::AnimationTrack::MotionSet(crate::afnc::AnimationMotionSetTrack::default()));
+        assert!(prog.is_time_varying(), "MotionSet track must mark node time-varying");
     }
 }
