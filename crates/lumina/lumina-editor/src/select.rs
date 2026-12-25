@@ -31,21 +31,18 @@ mod menu {
 /// Space between a trigger's content and its arrow, in pixels.
 const TRIGGER_GAP: f32 = 6.0;
 
-/// The filter-chip trigger. Opacities are of the accent colour, on an active chip.
+/// The filter-chip trigger, in pixels.
 mod chip {
-    pub const HEIGHT: f32 = 32.0;
-    pub const PADDING: f32 = 12.0;
-    pub const CONTENT_GAP: f32 = 5.0;
-    pub const BACKGROUND_OPACITY: f32 = 0.18;
-    pub const HOVER_OPACITY: f32 = 0.26;
-    pub const BORDER_OPACITY: f32 = 0.56;
+    pub const HEIGHT: f32 = 34.0;
+    pub const PADDING: f32 = 14.0;
+    pub const CONTENT_GAP: f32 = 6.0;
 }
 
-/// The trigger that is the left part of a button group, in pixels.
+/// The trigger that is the left part of a connected button group, in pixels.
 mod connected {
-    pub const HEIGHT: f32 = 40.0;
-    pub const PADDING: f32 = 16.0;
-    pub const CONTENT_GAP: f32 = 5.0;
+    pub const HEIGHT: f32 = 38.0;
+    pub const PADDING: f32 = 14.0;
+    pub const CONTENT_GAP: f32 = 6.0;
 }
 
 pub(crate) trait SelectItem: 'static {
@@ -216,7 +213,7 @@ impl Select {
                             .path(IconName::Check.path())
                             .size(px(size::ICON_SM))
                             .flex_none()
-                            .text_color(palette.text),
+                            .text_color(palette.on_accent_container),
                     )
                 })
                 .when(!prefix.is_empty(), |d| {
@@ -224,7 +221,7 @@ impl Select {
                         div()
                             .type_metadata()
                             .text_color(if active {
-                                palette.text_secondary
+                                palette.on_accent_container
                             } else {
                                 palette.text_muted
                             })
@@ -240,7 +237,11 @@ impl Select {
                         } else {
                             gpui::FontWeight::MEDIUM
                         })
-                        .text_color(palette.text)
+                        .text_color(if active {
+                            palette.on_accent_container
+                        } else {
+                            palette.text
+                        })
                         .truncate()
                         .child(value),
                 )
@@ -284,10 +285,6 @@ impl Select {
                 )
                 .into_any_element(),
         );
-        self
-    }
-    pub(crate) fn with_rows(mut self, rows: Vec<AnyElement>) -> Self {
-        self.rows = rows;
         self
     }
     pub(crate) fn disabled(mut self, disabled: bool) -> Self {
@@ -382,11 +379,10 @@ fn choice_list(
     cursor: usize,
     state: &Entity<Popup>,
     pick: &Rc<Pick>,
-    (width, height, expressive): (Pixels, Pixels, bool),
+    (width, height): (Pixels, Pixels),
     context: &App,
 ) -> impl IntoElement + use<> {
     let popup = state.read(context);
-    // Every menu is a Material 3 Expressive menu; `expressive` only tints the check.
     let menu_radius = px(radius::CARD);
     let item_radius = px(radius::CONTROL);
     div()
@@ -430,11 +426,7 @@ fn choice_list(
                         gpui::svg()
                             .path(IconName::Check.path())
                             .size_4()
-                            .text_color(if expressive {
-                                ui().accent_hover
-                            } else {
-                                ui().on_accent_container
-                            }),
+                            .text_color(ui().on_accent_container),
                     )
                 }))
                 .child(row)
@@ -455,28 +447,14 @@ fn styled_trigger(
     let palette = ui();
     let full = trigger.is_some() && style == TriggerStyle::Standard;
     let chip_background = if active {
-        gpui::Hsla {
-            a: chip::BACKGROUND_OPACITY,
-            ..palette.accent
-        }
+        palette.accent_container
     } else {
-        palette.interactive
+        palette.raised
     };
     let chip_hover = if active {
-        gpui::Hsla {
-            a: chip::HOVER_OPACITY,
-            ..palette.accent
-        }
+        palette.selected
     } else {
         palette.hover
-    };
-    let chip_border = if active {
-        gpui::Hsla {
-            a: chip::BORDER_OPACITY,
-            ..palette.accent
-        }
-    } else {
-        palette.border_strong
     };
 
     div()
@@ -503,18 +481,14 @@ fn styled_trigger(
                 .px(px(chip::PADDING))
                 .rounded_full()
                 .bg(chip_background)
-                .border_1()
-                .border_color(chip_border)
                 .hover(move |s| s.bg(chip_hover))
         })
         .when(style == TriggerStyle::ConnectedLeft, |element| {
             element.h(px(connected::HEIGHT))
                 .px(px(connected::PADDING))
                 .rounded_l_full()
-                .rounded_r(px(radius::SMALL))
-                .bg(palette.interactive)
-                .border_1()
-                .border_color(palette.border_strong)
+                .rounded_r(px(radius::XS))
+                .bg(palette.raised)
                 .hover(move |s| s.bg(palette.hover))
         })
         .when(style == TriggerStyle::Standard && !full, |element| {
@@ -525,7 +499,7 @@ fn styled_trigger(
             gpui::svg()
                 .path(IconName::ChevronDown.path())
                 .text_color(if active {
-                    palette.accent_hover
+                    palette.on_accent_container
                 } else {
                     palette.text_secondary
                 })
@@ -546,7 +520,6 @@ impl RenderOnce for Select {
         let popup = state.read(context);
         let focus = popup.focus.clone();
         let full = self.trigger.is_some() && self.trigger_style == TriggerStyle::Standard;
-        let is_expressive = self.trigger_style != TriggerStyle::Standard;
         let disabled = self.disabled || self.labels.is_empty();
         let mut button = styled_trigger(
             self.id,
@@ -567,7 +540,6 @@ impl RenderOnce for Select {
                 (
                     self.width,
                     self.height.min(window.viewport_size().height * menu::MAX_WINDOW_SHARE),
-                    is_expressive,
                 ),
                 context,
             );

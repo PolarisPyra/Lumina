@@ -143,6 +143,7 @@ enum Access {
 pub(crate) struct Input {
     state: Entity<InputState>,
     frame: Div,
+    prefix: Option<AnyElement>,
     suffix: Option<AnyElement>,
     cleanable: bool,
     access: Access,
@@ -171,6 +172,7 @@ impl Input {
                 .px_2()
                 .gap_1()
                 .type_body(),
+            prefix: None,
             suffix: None,
             access: Access::Edit,
             cleanable: false,
@@ -197,6 +199,10 @@ impl Input {
     }
     pub(crate) fn cleanable(mut self, value: bool) -> Self {
         self.cleanable = value;
+        self
+    }
+    pub(crate) fn prefix(mut self, prefix: impl IntoElement) -> Self {
+        self.prefix = Some(prefix.into_any_element());
         self
     }
     pub(crate) fn suffix(mut self, suffix: impl IntoElement) -> Self {
@@ -295,6 +301,7 @@ impl RenderOnce for Input {
         let field = text_surface(&state, self.access, context);
         self.frame
             .id(ElementId::View(state.entity_id()))
+            .children(self.prefix)
             .child(field)
             .when(self.access == Access::Disabled, |element| element.opacity(0.5))
             .when(self.access != Access::Disabled, |element| {
