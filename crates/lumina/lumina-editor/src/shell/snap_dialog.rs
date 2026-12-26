@@ -313,6 +313,7 @@ impl FractionDialog {
         shell: WeakEntity<Shell>,
         kind: Kind,
         event: Option<TimeSignature>,
+        custom_snap: (String, String),
         window: &mut Window,
         context: &mut Context<Self>,
     ) -> Self {
@@ -320,14 +321,7 @@ impl FractionDialog {
             (Kind::TimeSignature, Some(event)) => {
                 (event.numerator.to_string(), event.denominator.to_string())
             }
-            (Kind::Snap, _) => shell
-                .read_with(context, |shell, _| {
-                    (
-                        shell.settings.custom_snap_numerator.clone(),
-                        shell.settings.custom_snap_denominator.clone(),
-                    )
-                })
-                .unwrap_or_else(|_| (SNAP_FIRST.0.to_owned(), SNAP_FIRST.1.to_owned())),
+            (Kind::Snap, _) => custom_snap,
             (Kind::AirCrushInterval, _) => (SNAP_FIRST.0.to_owned(), SNAP_FIRST.1.to_owned()),
             (Kind::TimeSignature, None) => (BEAT_FIRST.0.to_owned(), BEAT_FIRST.1.to_owned()),
         };
@@ -681,8 +675,12 @@ impl Shell {
         window: &mut Window,
         context: &mut Context<Self>,
     ) {
+        let custom_snap = (
+            self.settings.custom_snap_numerator.clone(),
+            self.settings.custom_snap_denominator.clone(),
+        );
         self.show_fraction_dialog(kind, window, context, move |shell, window, context| {
-            FractionDialog::new(shell, kind, event, window, context)
+            FractionDialog::new(shell, kind, event, custom_snap, window, context)
         });
     }
 

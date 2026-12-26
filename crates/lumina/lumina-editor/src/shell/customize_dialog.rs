@@ -46,21 +46,14 @@ pub(super) struct CustomizeDialog {
 }
 
 impl CustomizeDialog {
-    fn new(shell: WeakEntity<Shell>, window: &mut Window, context: &mut Context<Self>) -> Self {
-        let unbound = (
-            [true; TOOLBAR_COUNT],
-            [false; PaneKind::ALL.len()],
-            false,
-        );
-        let (toolbars, panes, locked) = shell.upgrade().map_or(unbound, |shell| {
-            let shell = shell.read(context);
-            let panes = PaneKind::ALL.map(|pane| shell.panes.is_shown(pane));
-            (
-                shell.settings.toolbars_shown,
-                panes,
-                shell.settings.lock_toolbars,
-            )
-        });
+    fn new(
+        shell: WeakEntity<Shell>,
+        toolbars: [bool; TOOLBAR_COUNT],
+        panes: [bool; PaneKind::ALL.len()],
+        locked: bool,
+        window: &mut Window,
+        context: &mut Context<Self>,
+    ) -> Self {
         window.focus(&context.focus_handle(), context);
         Self {
             shell,
@@ -212,11 +205,18 @@ impl Shell {
     /// Opens the Customize dialog over `window`.
     pub(super) fn open_customize_dialog(&mut self, window: &mut Window, context: &mut Context<Self>) {
         let shell = context.entity().downgrade();
+        let toolbars = self.settings.toolbars_shown;
+        let panes = PaneKind::ALL.map(|pane| self.panes.is_shown(pane));
+        let locked = self.settings.lock_toolbars;
         self.open_dialog(
             DialogSpecification::modal(title(), size::DIALOG_MD),
             window,
             context,
-            |window, context| context.new(|context| CustomizeDialog::new(shell, window, context)),
+            move |window, context| {
+                context.new(|context| {
+                    CustomizeDialog::new(shell, toolbars, panes, locked, window, context)
+                })
+            },
         );
     }
 }
