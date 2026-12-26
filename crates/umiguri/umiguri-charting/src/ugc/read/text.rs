@@ -5,7 +5,7 @@
 
 // Rust guideline compliant 2026-10-09
 
-use chunithm_charting::format_error::FormatError;
+use chunithm_fumen::format_error::FormatError;
 use crate::mgcf::lexer;
 
 /// UTF-16 text of one line or field.

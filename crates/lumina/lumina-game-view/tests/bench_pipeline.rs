@@ -7,15 +7,15 @@
 
 use std::time::Instant;
 
-use chunithm_charting::model::{
+use chunithm_fumen::model::{
     BpmChange, Chart, Direction, LongAttribute, Note, NoteKind, NoteSpeedChange, ObjectId, ScrollSpeedChange, Tick,
 };
 use lumina_graphics::raster::Framebuffer;
 use lumina_game_view::render_3d_scene;
-use chunithm_charting::playback::CompiledChart;
-use chunithm_gameplay::{GameEngine, InputState};
+use chunithm_fumen::playback::CompiledChart;
+use chunithm_play::{PlaySession, InputState};
 use lumina_play_settings::{FieldInfo, PlaySettings};
-use chunithm_gameplay::ChartInformation;
+use chunithm_play::ChartInformation;
 
 fn build_chart_with_notes(note_groups: i32, with_bpm_changes: bool) -> Chart {
     let mut chart = Chart::default();
@@ -59,7 +59,7 @@ fn build_chart_with_notes(note_groups: i32, with_bpm_changes: bool) -> Chart {
 
 fn bench_scenario(label: &str, chart: &Chart, w: u32, h: u32, frames: usize, finish_frame: bool) -> (f64, f64, f64) {
     let compiled = CompiledChart::compile(chart, false, true);
-    let mut engine = GameEngine::new(&compiled);
+    let mut engine = PlaySession::new(&compiled);
     let settings = PlaySettings::default();
     let input = InputState::default();
     let metadata = ChartInformation::default();
@@ -121,7 +121,7 @@ fn timing_is_deterministic_across_30_60_120_fps() {
     let input = InputState::default();
 
     let run_at_fps = |fps: usize| {
-        let mut engine = GameEngine::new(&compiled);
+        let mut engine = PlaySession::new(&compiled);
         let delta_time = 1.0 / fps as f64;
         let total_frames = fps * 8; // 8.0 seconds exact
         for frame in 1..=total_frames {
@@ -177,7 +177,7 @@ fn spdmod_main_timeline_and_field_info_work_accurately() {
     assert!(progress_at.abs() < 1e-9, "SPDMOD note must hit Pg=0 at exact note time, got {progress_at}");
 
     // Verify all FieldInfo modes render cleanly and produce non-empty output.
-    let mut engine = GameEngine::new(&compiled);
+    let mut engine = PlaySession::new(&compiled);
     engine.summary.combo = 42;
     engine.summary.score = 1_008_500;
     engine.summary.forecast_score = 1_009_200;
@@ -230,7 +230,7 @@ fn verify_all_note_types_render() {
     chart.notes.push(air_hold);
 
     let compiled = CompiledChart::compile(&chart, false, true);
-    let mut engine = GameEngine::new(&compiled);
+    let mut engine = PlaySession::new(&compiled);
     let settings = PlaySettings::default();
     let input = InputState::default();
     let metadata = ChartInformation::default();
@@ -259,14 +259,14 @@ fn benchmark_chunithm_data_pipeline() {
     }
 
     let c2s_text = std::fs::read_to_string(&chart_path).expect("read 2869_03.c2s");
-    let chart = chunithm_charting::c2s::parse(&c2s_text).expect("parse 2869_03.c2s");
+    let chart = chunithm_fumen::c2s::parse(&c2s_text).expect("parse 2869_03.c2s");
     let compiled = CompiledChart::compile(&chart, false, true);
-    let mut engine = GameEngine::new(&compiled);
+    let mut engine = PlaySession::new(&compiled);
     let input = InputState::default();
     let metadata = ChartInformation {
         title: "OUTRAGE".to_owned(),
         artist: "USAO vs DJ Myosuke".to_owned(),
-        difficulty: chunithm_charting::model::Difficulty::Master,
+        difficulty: chunithm_fumen::model::Difficulty::Master,
         level: "15".to_owned(),
         ..ChartInformation::default()
     };
@@ -292,8 +292,8 @@ fn benchmark_chunithm_data_pipeline() {
 
         let mut framebuffer = Framebuffer::new(w, h);
         // Prewarm pack & assets so we measure steady-state playback, not disk I/O.
-        if let Some(pack) = chunithm_rendering::get_or_load_pack(&settings.chunithm_data_directory) {
-            let plan = chunithm_rendering::assets::prewarm_plan::collect_chart_prewarm_plan(&compiled);
+        if let Some(pack) = chunithm_field::get_or_load_pack(&settings.chunithm_data_directory) {
+            let plan = chunithm_field::assets::prewarm_plan::collect_chart_prewarm_plan(&compiled);
             pack.prewarm_plan(&plan);
             let _ = pack.load_stage(&settings.stage_id);
             let _ = pack.hud();
@@ -359,7 +359,7 @@ fn verify_out_of_bounds_clipping_and_extended_field_charts() {
 
     // 1. Standard chart (`music2869` OUTRAGE): must NOT enable extended_field and every compiled
     // note/segment lane must stay inside `[0, 16]`.
-    let c2869 = chunithm_charting::c2s::parse(&std::fs::read_to_string(&chart_2869).expect("read 2869"))
+    let c2869 = chunithm_fumen::c2s::parse(&std::fs::read_to_string(&chart_2869).expect("read 2869"))
         .expect("parse 2869");
     assert!(!c2869.metadata.extended_field, "2869_03.c2s is a standard 16-lane chart");
     let compiled_2869 = CompiledChart::compile(&c2869, false, true);
@@ -390,7 +390,7 @@ fn verify_out_of_bounds_clipping_and_extended_field_charts() {
         ..PlaySettings::default()
     };
     settings.scroll_speed = 1000;
-    let mut engine = GameEngine::new(&compiled_2869);
+    let mut engine = PlaySession::new(&compiled_2869);
     let input = InputState::default();
     let metadata = ChartInformation::default();
     let mut framebuffer = Framebuffer::new(1920, 1080);
@@ -406,7 +406,7 @@ fn verify_out_of_bounds_clipping_and_extended_field_charts() {
     }
 
     // 2. Extended-field chart (`music2999` Melodqin): must preserve extended_field and OOB lanes.
-    let c2999 = chunithm_charting::c2s::parse(&std::fs::read_to_string(&chart_2999).expect("read 2999"))
+    let c2999 = chunithm_fumen::c2s::parse(&std::fs::read_to_string(&chart_2999).expect("read 2999"))
         .expect("parse 2999");
     assert!(c2999.metadata.extended_field, "2999_04.c2s (Melodqin) must set extended_field");
     let compiled_2999 = CompiledChart::compile(&c2999, false, true);
@@ -427,7 +427,7 @@ fn verify_official_combo_countup_uvc_and_stage_split() {
 
     // Verify official `chu_mark_number_countup_v10.uvc` (`ct == 2` dense f32 keys, 11 frames @ 60fps).
     let raw = std::fs::read(&uvc_path).expect("read chu_mark_number_countup_v10.uvc");
-    let animation = chunithm_scenes::uvc::UvcAnimation::parse(&raw).expect("parse combo countup uvc");
+    let animation = chunithm_acroarts::uvc::UvcAnimation::parse(&raw).expect("parse combo countup uvc");
     assert!((animation.frame_count - 11.0).abs() < 1e-4, "expected 11 frames, got {}", animation.frame_count);
 
     let s0 = animation
@@ -448,7 +448,7 @@ fn verify_official_combo_countup_uvc_and_stage_split() {
     assert!((s10.scale.unwrap()[0] - 1.0).abs() < 1e-4);
 
     // Verify `stage000012` separates static geometry into a GPU-cacheable layer.
-    let pack = chunithm_rendering::get_or_load_pack(&data_directory.to_string_lossy()).expect("load pack");
+    let pack = chunithm_field::get_or_load_pack(&data_directory.to_string_lossy()).expect("load pack");
     let loaded_stage = pack.load_stage("stage000012").expect("load stage000012");
     assert!(loaded_stage.stage_split().can_split, "stage000012 should support static/dynamic split");
 }

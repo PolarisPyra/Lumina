@@ -13,8 +13,8 @@ use lumina_audio::{Decoder, resample_to_stereo};
 /// The file cannot be read, or its format is not known.
 pub fn open_audio_file(path: &Path) -> io::Result<Decoder> {
     let bytes = std::fs::read(path)?;
-    if chunithm_audio::is_music_stream(&bytes) {
-        chunithm_audio::open_music_stream(bytes)
+    if chunithm_sound::is_music_stream(&bytes) {
+        chunithm_sound::open_music_stream(bytes)
     } else {
         Decoder::from_bytes(bytes)
     }

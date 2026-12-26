@@ -8,15 +8,15 @@ name = "lumina"
 path = "src/main.rs"
 
 [dependencies]
-chunithm-audio.workspace = true
+chunithm-sound.workspace = true
 chunithm-avatar.workspace = true
-chunithm-charting.workspace = true
-chunithm-game-data.workspace = true
-chunithm-gameplay.workspace = true
-chunithm-interface.workspace = true
-chunithm-movies.workspace = true
-chunithm-rendering.workspace = true
-chunithm-scenes.workspace = true
+chunithm-fumen.workspace = true
+chunithm-data.workspace = true
+chunithm-play.workspace = true
+chunithm-hud.workspace = true
+chunithm-movie.workspace = true
+chunithm-field.workspace = true
+chunithm-acroarts.workspace = true
 chunithm-surfride.workspace = true
 flate2.workspace = true
 gpui.workspace = true

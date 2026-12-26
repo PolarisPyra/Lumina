@@ -11,14 +11,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use chunithm_charting::model::{
+use chunithm_fumen::model::{
     CRUSH_COLOUR_NONE, Chart, Difficulty, Direction, ExAttribute, LongAttribute, Note, NoteKind, Tick,
 };
 use lumina_graphics::raster::Framebuffer;
-use chunithm_gameplay::ChartInformation;
+use chunithm_play::ChartInformation;
 use lumina_game_view::render_3d_scene;
-use chunithm_charting::playback::CompiledChart;
-use chunithm_gameplay::{GameEngine, InputState};
+use chunithm_fumen::playback::CompiledChart;
+use chunithm_play::{PlaySession, InputState};
 use lumina_graphics::dds::Texture;
 use lumina_play_settings::{FieldBackgroundTheme, FieldLineColor, FieldLines, PlaySettings, SkinMode};
 
@@ -682,7 +682,7 @@ fn rasterize_mesh_png(mesh: &gpui::MeshData, width: u32, height: u32, path: &Pat
 }
 
 fn step_engine_to(
-    engine: &mut GameEngine,
+    engine: &mut PlaySession,
     chart: &CompiledChart,
     target_time: f64,
     input: &InputState,
@@ -710,7 +710,7 @@ fn run_benchmark(
     const FRAMES_F64: f64 = 120.0;
     const DELTA_TIME: f64 = 1.0 / 120.0;
 
-    let mut engine = GameEngine::new(chart);
+    let mut engine = PlaySession::new(chart);
     let input = InputState::default();
     step_engine_to(&mut engine, chart, 1.60, &input, settings);
 
@@ -756,7 +756,7 @@ fn capture_effect_scenes(framebuffer: &mut Framebuffer, input: &InputState, sett
         level: String::from("14"),
         ..ChartInformation::default()
     };
-    let mut effect_engine = GameEngine::new(&effect_chart);
+    let mut effect_engine = PlaySession::new(&effect_chart);
 
     let effect_captures: &[(&str, f64, &str)] = &[
         (
@@ -849,7 +849,7 @@ fn capture_playfield_scenes(input: &InputState, out_directory: &Path) {
             field_lines,
             ..PlaySettings::default()
         };
-        let mut engine = GameEngine::new(&compiled);
+        let mut engine = PlaySession::new(&compiled);
         step_engine_to(&mut engine, &compiled, 1.50, input, &settings);
         let mut framebuffer = Framebuffer::new(w, h);
         render_3d_scene(&mut framebuffer, &compiled, &metadata, &engine, input, &settings);
@@ -902,7 +902,7 @@ fn capture_parity_scenes(showcase: &CompiledChart, input: &InputState, out_direc
         level: String::from("15"),
         ..ChartInformation::default()
     };
-    let mut seek_engine = GameEngine::new(showcase);
+    let mut seek_engine = PlaySession::new(showcase);
     seek_engine.seek(showcase, 3.20);
     let mut seek_framebuffer = Framebuffer::new(WIDTH, HEIGHT);
     seek_framebuffer.set_jacket(Some(make_test_jacket()), 0x1234_5678);
@@ -918,7 +918,7 @@ fn capture_parity_scenes(showcase: &CompiledChart, input: &InputState, out_direc
     // 15b: CHUNITHM HUD counter check — mid-combo (CHAIN digits) and score digits.
     let hud_path = out_directory.join("15b_hud_chunithm_counters.png");
     {
-        let mut hud_engine = GameEngine::new(showcase);
+        let mut hud_engine = PlaySession::new(showcase);
         hud_engine.seek(showcase, 3.20);
         let mut hud_framebuffer = Framebuffer::new(WIDTH, HEIGHT);
         render_3d_scene(&mut hud_framebuffer, showcase, &seek_metadata, &hud_engine, input, &seek_settings);
@@ -975,7 +975,7 @@ fn capture_parity_scenes(showcase: &CompiledChart, input: &InputState, out_direc
         ..ChartInformation::default()
     };
     let effect_settings = PlaySettings { auto_play: true, scroll_speed: 600, ..PlaySettings::default() };
-    let mut effect_engine = GameEngine::new(&compiled_effect);
+    let mut effect_engine = PlaySession::new(&compiled_effect);
     step_engine_to(&mut effect_engine, &compiled_effect, 1.07, input, &effect_settings);
     let mut effect_framebuffer = Framebuffer::new(WIDTH, HEIGHT);
     render_3d_scene(&mut effect_framebuffer, &compiled_effect, &effect_metadata, &effect_engine, input, &effect_settings);
@@ -1083,7 +1083,7 @@ fn capture_air_shape_presets(input: &InputState, out_directory: &Path) {
             level: String::from("14"),
             ..ChartInformation::default()
         };
-        let mut engine = GameEngine::new(&compiled);
+        let mut engine = PlaySession::new(&compiled);
         // Position shape cleanly mid-foreground below top HUD (~0.10s before tick 960 = 1.00s).
         step_engine_to(&mut engine, &compiled, 0.90, input, &settings);
         let mut framebuffer = Framebuffer::new(WIDTH, HEIGHT);
@@ -1111,7 +1111,7 @@ fn capture_all_chunithm_stages(
             scroll_speed: 650,
             ..PlaySettings::default()
         };
-        let mut engine = GameEngine::new(showcase);
+        let mut engine = PlaySession::new(showcase);
         step_engine_to(&mut engine, showcase, 3.20, input, &settings);
         render_3d_scene(&mut framebuffer, showcase, metadata, &engine, input, &settings);
         let path = out_directory.join("00_umiguri_default.png");
@@ -1129,7 +1129,7 @@ fn capture_all_chunithm_stages(
         ("06_chunithm_notes_approach.png", "stage000001", "frame00000001", "namePlate00030005", "", "", "chara000020", "brave", FieldLines::Division4, 1.12),
         ("07_chunithm_hit_vfx.png", "stage027001", "frame00000005", "namePlate00010338", "trophy010925", "trophy010905", "chara025270", "unlimited", FieldLines::Division8, 1.32),
     ];
-    let pack = chunithm_rendering::get_or_load_pack(chunithm_directory)
+    let pack = chunithm_field::get_or_load_pack(chunithm_directory)
         .expect("Pass a valid game folder with --chunithm-dir");
     assert!(pack.hud().is_some(), "External HUD failed to load");
     if let Ok(sweep) = std::env::var("LUMINA_SWEEP_STAGE") {
@@ -1158,7 +1158,7 @@ fn capture_all_chunithm_stages(
                 },
                 ..PlaySettings::default()
             };
-            let mut engine = GameEngine::new(showcase);
+            let mut engine = PlaySession::new(showcase);
             step_engine_to(&mut engine, showcase, ts, input, &settings);
             render_3d_scene(&mut framebuffer, showcase, metadata, &engine, input, &settings);
             let path = sweep_directory.join(format!("{sweep}_{i:02}.png"));
@@ -1186,7 +1186,7 @@ fn capture_all_chunithm_stages(
             acroarts_effect_enabled: true,
             ..PlaySettings::default()
         };
-        let mut engine = GameEngine::new(showcase);
+        let mut engine = PlaySession::new(showcase);
         step_engine_to(&mut engine, showcase, ts, input, &settings);
         render_3d_scene(&mut framebuffer, showcase, metadata, &engine, input, &settings);
         let path = out_directory.join(filename);
@@ -1242,7 +1242,7 @@ fn main() {
 
     let settings = PlaySettings { auto_play: true, scroll_speed: 600, ..PlaySettings::default() };
 
-    let mut engine = GameEngine::new(&showcase);
+    let mut engine = PlaySession::new(&showcase);
     let mut framebuffer = Framebuffer::new(WIDTH, HEIGHT);
 
     let captures: &[(&str, f64, &str)] = &[

@@ -3,7 +3,7 @@
 
 // Rust guideline compliant 2026-10-09
 
-use chunithm_charting::model::{
+use chunithm_fumen::model::{
     CRUSH_COLOUR_NONE, CRUSH_HEAD_ONLY, Direction, ExAttribute, LongAttribute, Note, NoteKind, PathPoint, slide_path,
 };
 use tiny_skia::Pixmap;

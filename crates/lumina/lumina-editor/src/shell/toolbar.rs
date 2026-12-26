@@ -22,6 +22,7 @@
 
 // Rust guideline compliant 2026-11-28
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -31,7 +32,7 @@ use gpui::{
     App, Div, Image, ImageFormat, MouseButton, MouseDownEvent, Pixels, Point, ScrollDelta,
     ScrollEvent, Stateful, Window, deferred, div, prelude::*, px,
 };
-use chunithm_charting::model::{TICKS_PER_BAR, TICKS_PER_BEAT, Tick};
+use chunithm_fumen::model::{Chart, Note, TICKS_PER_BAR, TICKS_PER_BEAT, Tick};
 
 use super::playback::{VOLUME_RANGE, volume_position};
 use super::snap_dialog::{FractionDialog, Kind};
@@ -101,8 +102,11 @@ impl ToolbarId {
 const SLIDER_THUMB: f32 = 12.0;
 const SLIDER_TRACK_WIDTH: f32 = 64.0;
 const SLIDER_TRAVEL: i32 = 64 - 12;
-/// Entries of the timeline combo box, `TIL 0` to `TIL 15` (`FUN_1400e8ad0`).
+/// Base entries of the timeline combo box, `TIL 0` to `TIL 15` (`FUN_1400e8ad0`); charts that
+/// use higher timelines (`SLA` / `SLP`, e.g. `TIL 20`, `TIL 21`) extend the list dynamically.
 const TIMELINES: usize = 16;
+/// Tallest height of an open combo drop-down before it scrolls vertically.
+const LIST_MAX_HEIGHT: f32 = 360.0;
 /// The motion tokens `duration_fast` and `duration_normal`, in seconds.
 const DURATION_FAST: f32 = 0.15;
 const DURATION_NORMAL: f32 = 0.2;
@@ -547,6 +551,34 @@ impl Control {
 /// The string table entry of the Division list's last entry, "Custom".
 const CUSTOM: u16 = 345;
 
+/// Collects every timeline id present in `chart` (notes, children, and scroll-speed events), and
+/// builds the sorted selectable timeline list: `0..16`, every used timeline, and `current`.
+pub(super) fn chart_timelines(chart: &Chart, current: i32) -> (Vec<i32>, BTreeSet<i32>) {
+    fn walk_note(note: &Note, used: &mut BTreeSet<i32>) {
+        if note.timeline >= 0 {
+            used.insert(note.timeline);
+        }
+        for child in &note.children {
+            walk_note(child, used);
+        }
+    }
+    let mut used = BTreeSet::new();
+    for note in &chart.notes {
+        walk_note(note, &mut used);
+    }
+    for speed in &chart.events.scroll_speeds {
+        if speed.timeline >= 0 {
+            used.insert(speed.timeline);
+        }
+    }
+    let mut all: BTreeSet<i32> = (0..TIMELINES as i32).collect();
+    all.extend(used.iter().copied());
+    if current >= 0 {
+        all.insert(current);
+    }
+    (all.into_iter().collect(), used)
+}
+
 /// Text of the `index`th entry of `control`'s list (`FUN_1400e8ad0`): the snap as a fraction of a
 /// bar, `1/n` as the status bar shows it, then "Custom" (string 345); or `TIL n`.
 ///
@@ -681,7 +713,12 @@ const NOTE_GROUPS: [&[u16]; 5] = [
     &[command_id::NOTE_SLIDE_CONTROL, command_id::NOTE_SLIDE_STEP, command_id::NOTE_HOLD],
     &[command_id::NOTE_AIR_UP, command_id::NOTE_AIR_UP_LEFT, command_id::NOTE_AIR_UP_RIGHT, command_id::NOTE_AIR_DOWN, command_id::NOTE_AIR_DOWN_LEFT, command_id::NOTE_AIR_DOWN_RIGHT],
     &[command_id::NOTE_AIR_HOLD, command_id::NOTE_AIR_SLIDE_STEP, command_id::NOTE_AIR_SLIDE_CONTROL],
-    &[command_id::NOTE_AIR_CRUSH_INTERVAL, command_id::NOTE_AIR_CRUSH_CONTROL, command_id::NOTE_DAMAGE],
+    &[
+        command_id::NOTE_AIR_CRUSH_INTERVAL,
+        command_id::NOTE_AIR_CRUSH_CONTROL,
+        command_id::NOTE_DAMAGE,
+        command_id::NOTE_CLICK,
+    ],
 ];
 
 /// Play command id for the transport capsule.
@@ -1086,7 +1123,7 @@ impl Shell {
         let shown = self.shown_game();
         let segments = Game::ALL
             .into_iter()
-            .zip(["Chunithm", "Project Sekai", "UMIGURI", "Sonolus"])
+            .zip(["Chunithm", "Project Sekai"])
             .into_iter()
             .enumerate()
             .map(|(index, (game, label))| {
@@ -1212,8 +1249,8 @@ impl Shell {
     fn render_play_button(&self, context: &mut Context<Self>) -> Stateful<Div> {
         let command = Command::from_id(PLAY_CURSOR_ID);
         let playing = match self.game {
-            Game::Chunithm | Game::Umiguri => self.playing(),
-            Game::Sekai | Game::Sonolus => self.sekai.read(context).is_playing(),
+            Game::Chunithm => self.playing(),
+            Game::Sekai => self.sekai.read(context).is_playing(),
         };
         icon_button(
             PLAY_CURSOR_ID,
@@ -1461,6 +1498,17 @@ impl Shell {
             .update(context, |sekai, context| sekai.set_speed(start + delta, context));
     }
 
+    /// Number of entries in `control`'s drop-down list for the current chart.
+    pub(super) fn combo_entries(&self, control: Control) -> usize {
+        match control {
+            Control::Timeline => {
+                let (timelines, _) = chart_timelines(&self.chart, self.timeline);
+                timelines.len() + 1
+            }
+            _ => control.entries(),
+        }
+    }
+
     /// The entry of `control`'s list the combo box shows.
     pub(super) fn combo_selected(&self, control: Control, context: &App) -> usize {
         let snap_dialog = self
@@ -1486,8 +1534,20 @@ impl Shell {
                     .unwrap_or(0)
             }
             Control::Timeline | Control::Speed | Control::Volume => {
-                usize::try_from(self.timeline).unwrap_or(0)
+                let (timelines, _) = chart_timelines(&self.chart, self.timeline);
+                timelines
+                    .iter()
+                    .position(|&tl| tl == self.timeline)
+                    .unwrap_or(0)
             }
+        }
+    }
+
+    /// Label shown on `control`'s closed trigger button.
+    fn combo_trigger_text(&self, control: Control, selected: usize) -> String {
+        match control {
+            Control::Timeline => format!("TIL {}", self.timeline),
+            _ => entry_text(control, selected),
         }
     }
 
@@ -1506,7 +1566,7 @@ impl Shell {
             .combo
             .filter(|list| list.control == control)
             .map(|list| {
-                deferred(Self::render_list(list, selected, width, popup_t, context)).with_priority(1)
+                deferred(self.render_list(list, selected, width, popup_t, context)).with_priority(1)
             });
 
         // The list opens on press (not on click) and swallows the press, as the Win32 combo box
@@ -1545,7 +1605,7 @@ impl Shell {
                     .whitespace_nowrap()
                     .type_body()
                     .tabular()
-                    .child(entry_text(control, selected)),
+                    .child(self.combo_trigger_text(control, selected)),
             )
             // The caret sits in a well of its own behind a hairline, like a native drop-down button.
             .child(
@@ -1595,15 +1655,37 @@ impl Shell {
     /// The drop-down list of a selector: an overlay surface of [`size::ROW`] rows with a check
     /// column. Up, Down, Enter and Esc work on it (`Shell::list_key`).
     fn render_list(
+        &self,
         list: ComboList,
         selected: usize,
         width: f32,
         popup_t: f32,
         context: &mut Context<Self>,
     ) -> impl IntoElement {
-        let entries = (0..list.control.entries()).map(|index| {
+        let timeline_data = (list.control == Control::Timeline)
+            .then(|| chart_timelines(&self.chart, self.timeline));
+        let count = timeline_data
+            .as_ref()
+            .map_or_else(|| list.control.entries(), |(timelines, _)| timelines.len() + 1);
+        let entries = (0..count).map(|index| {
             let hot = index == list.hot;
             let chosen = index == selected;
+            let (label, active_dot) = if let Some((timelines, used)) = &timeline_data {
+                if let Some(&tl) = timelines.get(index) {
+                    (format!("TIL {tl}"), used.contains(&tl))
+                } else {
+                    let next = timelines.last().copied().unwrap_or(0) + 1;
+                    (
+                        format!(
+                            "+ {} (TIL {next})",
+                            i18n::ui("New Timeline", "新規タイムライン")
+                        ),
+                        false,
+                    )
+                }
+            } else {
+                (entry_text(list.control, index), false)
+            };
             let check = div()
                 .flex_none()
                 .size(px(size::ICON))
@@ -1622,6 +1704,7 @@ impl Shell {
                 .px_2()
                 .flex()
                 .items_center()
+                .justify_between()
                 .gap_2()
                 .rounded(px(radius::CONTROL))
                 .cursor_pointer()
@@ -1630,8 +1713,21 @@ impl Shell {
                 .type_body()
                 .tabular()
                 .when(hot, |entry| entry.bg(ui().hover))
-                .child(check)
-                .child(entry_text(list.control, index))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(check)
+                        .child(label),
+                )
+                .children(active_dot.then(|| {
+                    div()
+                        .flex_none()
+                        .size(px(6.0))
+                        .rounded_full()
+                        .bg(ui().accent)
+                }))
                 .on_hover(context.listener(move |this, &entered, _, context| {
                     if let Some(open) = this.combo.as_mut().filter(|_| entered) {
                         open.hot = index;
@@ -1653,6 +1749,8 @@ impl Shell {
             .left_0()
             .top(px(FIELD_HEIGHT + LIST_GAP - popup_entrance::SLIDE * (1.0 - popup_t)))
             .min_w(px(width.max(LIST_MIN_WIDTH)))
+            .max_h(px(LIST_MAX_HEIGHT))
+            .overflow_y_scroll()
             .p_1()
             .rounded(px(radius::OVERLAY))
             .border_1()
@@ -1705,7 +1803,11 @@ impl Shell {
                 }
             }
             Control::Timeline | Control::Speed | Control::Volume => {
-                self.timeline = i32::try_from(index).unwrap_or(0);
+                let (timelines, _) = chart_timelines(&self.chart, self.timeline);
+                self.timeline = timelines
+                    .get(index)
+                    .copied()
+                    .unwrap_or_else(|| timelines.last().copied().unwrap_or(0) + 1);
             }
         }
     }
@@ -1743,10 +1845,10 @@ impl Shell {
                 .child(text)
         };
         let status_message = match self.game {
-            Game::Chunithm | Game::Umiguri => {
+            Game::Chunithm => {
                 (self.message.as_ref() != i18n::string(super::READY)).then(|| self.message.clone())
             }
-            Game::Sekai | Game::Sonolus => Some(self.sekai.read(context).status()),
+            Game::Sekai => Some(self.sekai.read(context).status()),
         };
         let right_side = if let Some(export) = &self.video_export {
             let fraction = export.progress.fraction().clamp(0.0, 1.0);
@@ -1808,8 +1910,8 @@ impl Shell {
                 )
         } else {
             let items: Vec<Div> = match self.game {
-                Game::Chunithm | Game::Umiguri => self.status_items(item),
-                Game::Sekai | Game::Sonolus => {
+                Game::Chunithm => self.status_items(item),
+                Game::Sekai => {
                     self.sekai.read(context).facts().into_iter().map(item).collect()
                 }
             };
@@ -2119,6 +2221,31 @@ mod tests {
         assert_eq!(Control::Timeline.entries(), 16);
         assert_eq!(entry_text(Control::Timeline, 0), "TIL 0");
         assert_eq!(entry_text(Control::Timeline, 15), "TIL 15");
+    }
+
+    #[test]
+    fn dynamic_chart_timelines_include_high_sla_slp_ids() {
+        use super::chart_timelines;
+        use chunithm_fumen::model::{Chart, LongAttribute, Note, NoteKind, ObjectId, ScrollSpeedChange, Tick};
+
+        let mut chart = Chart::new_default();
+        let mut slide = Note::new(NoteKind::Slide, LongAttribute::Begin, Tick(0), 0, 4);
+        slide.timeline = 20;
+        let mut air = Note::new(NoteKind::AirSlide, LongAttribute::Begin, Tick(0), 8, 4);
+        air.timeline = 21;
+        chart.notes.push(slide);
+        chart.notes.push(air);
+        chart.events.scroll_speeds.push(ScrollSpeedChange {
+            id: ObjectId::new(),
+            timeline: 151,
+            tick: Tick(0),
+            speed: -1000.0,
+        });
+
+        let (all, used) = chart_timelines(&chart, 0);
+        assert!(all.contains(&0) && all.contains(&15));
+        assert!(all.contains(&20) && all.contains(&21) && all.contains(&151));
+        assert!(used.contains(&20) && used.contains(&21) && used.contains(&151));
     }
 
     #[test]

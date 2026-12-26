@@ -1,8 +1,8 @@
 //! AIR CRUSH traces and boxes.
 
-use chunithm_charting::model::CRUSH_COLOUR_NONE;
-use chunithm_charting::playback::{CompiledChart, CompiledNote, split_path_segment_at_judge};
-use chunithm_gameplay::NoteState;
+use chunithm_fumen::model::CRUSH_COLOUR_NONE;
+use chunithm_fumen::playback::{CompiledChart, CompiledNote, split_path_segment_at_judge};
+use chunithm_play::NoteState;
 use crate::assets::UmiguriAssets;
 use crate::scroll_range::{PROGRESS_AIR_MIN, PROGRESS_MIN};
 use lumina_graphics::camera::{FIELD_Z_SPAN, air_height_to_y, lane_center_x, lane_left_x, slant_j};
@@ -84,7 +84,7 @@ pub(crate) fn paint_air_crush_trace(
     chart: &CompiledChart,
     note: &CompiledNote,
     color_index: u8,
-    axis: chunithm_charting::playback::AirCrushAxis,
+    axis: chunithm_fumen::playback::AirCrushAxis,
     visual_time: f64,
     high_division: f64,
     wall_progress: f64,
@@ -106,7 +106,7 @@ pub(crate) fn paint_air_crush_trace(
     // - `AxisY` (`1`): ±Y ribbon, same `hw`.
     // - `AxisZ` (`2`): ±Z ribbon with `3.0x` multiplier (`0x00c41aee`).
     // - `Trace` (`3`): thin camera-facing ribbon, `hw = 0.5` cabinet units (`8.0` Lumina units, `0x00c41629`).
-    let half_width = if axis == chunithm_charting::playback::AirCrushAxis::Trace {
+    let half_width = if axis == chunithm_fumen::playback::AirCrushAxis::Trace {
         trace_half_width::THIN
     } else if color_index == 0 {
         trace_half_width::DEFAULT_COLOR
@@ -114,8 +114,8 @@ pub(crate) fn paint_air_crush_trace(
         trace_half_width::OTHER_COLORS
     };
     let fixed_axis_offset: Option<[f32; 3]> = match axis {
-        chunithm_charting::playback::AirCrushAxis::AxisY => Some([0.0, half_width, 0.0]),
-        chunithm_charting::playback::AirCrushAxis::AxisZ => Some([0.0, 0.0, half_width * trace_half_width::AXIS_Z_FACTOR]),
+        chunithm_fumen::playback::AirCrushAxis::AxisY => Some([0.0, half_width, 0.0]),
+        chunithm_fumen::playback::AirCrushAxis::AxisZ => Some([0.0, 0.0, half_width * trace_half_width::AXIS_Z_FACTOR]),
         _ => None,
     };
     let clip_high = wall_progress;

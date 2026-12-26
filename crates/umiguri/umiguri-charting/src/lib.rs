@@ -6,7 +6,7 @@
 //! - [`sus`]: the `.sus` text format read by File > Import.
 //! - [`ugr`]: the `.ugr` course rule file written by Tools > Create Course.
 //!
-//! All readers take bytes and return a [`Chart`](chunithm_charting::model::Chart); the chart writers
+//! All readers take bytes and return a [`Chart`](chunithm_fumen::model::Chart); the chart writers
 //! take a chart and return bytes or text, so file I/O stays with the caller.
 
 pub mod mgcf;

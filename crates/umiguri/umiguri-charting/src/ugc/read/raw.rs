@@ -5,10 +5,10 @@
 
 // Rust guideline compliant 2026-10-09
 
-use chunithm_charting::model::{Chart, Direction, ExAttribute, LongAttribute, NoteKind};
+use chunithm_fumen::model::{Chart, Direction, ExAttribute, LongAttribute, NoteKind};
 
 use super::text::Position;
-use chunithm_charting::format_error::FormatError;
+use chunithm_fumen::format_error::FormatError;
 
 /// Height of a freshly constructed raw note (`FUN_14008d090`, disassembly at `14008d147`).
 const DEFAULT_HEIGHT: i32 = 80;

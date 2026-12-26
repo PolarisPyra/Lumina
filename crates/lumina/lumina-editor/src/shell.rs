@@ -25,14 +25,14 @@ use gpui::{
 use lumina_audio::MusicTags;
 use lumina_playback::Engine;
 use lumina_editing::adjust::{self, Target};
-use chunithm_charting::combo::{ComboCount, Rules, combo_points};
+use chunithm_fumen::combo::{ComboCount, Rules, combo_points};
 use lumina_editing::long::{self, Joint};
 use lumina_editing::{
     History, NotePath, Object, Selection, attributes, clipboard, events, commands, repeat, transform,
 };
-use chunithm_charting::{FormatError, c2s};
+use chunithm_fumen::{FormatError, c2s};
 use umiguri_charting::{mgcf, mgxc, sus, ugc};
-use chunithm_charting::model::{
+use chunithm_fumen::model::{
     Chart, DEFAULT_BPM, FIELD_LANES, LongAttribute, Note, NoteKind, ObjectId, SONG_ID_PREFIX, Tick,
     UNTITLED_TITLE,
 };
@@ -629,6 +629,8 @@ enum Command {
     ToggleBeginLinking,
     /// Edit > Move Selected Notes to Current Timeline (`Ctrl+T`, 32830).
     MoveToTimeline,
+    /// Switches the active editing timeline to the given `TIL` id (e.g. from a dimmed note's context menu).
+    SwitchTimeline(i32),
     /// Transform > Flip Horizontally (`H`, 32843).
     FlipHorizontally,
     /// Transform > Flip Vertically (`V`, 32844).
@@ -950,19 +952,26 @@ impl Shell {
 pub(crate) enum Game {
     Chunithm,
     Sekai,
-    Umiguri,
-    Sonolus,
 }
 
 impl Game {
-    const ALL: [Self; 4] = [Self::Chunithm, Self::Sekai, Self::Umiguri, Self::Sonolus];
+    const ALL: [Self; 2] = [Self::Chunithm, Self::Sekai];
 
     const fn setting(self) -> i32 {
         self as i32
     }
 
+    /// Maps a persisted `EditorGame` setting (including legacy `2`=UMIGURI and `3`=Sonolus)
+    /// to one of the official game editors.
+    const fn from_setting(value: i32) -> Self {
+        match value {
+            1 | 3 => Self::Sekai,
+            _ => Self::Chunithm,
+        }
+    }
+
     fn is_level(self) -> bool {
-        matches!(self, Self::Sekai | Self::Sonolus)
+        matches!(self, Self::Sekai)
     }
 
     fn for_path(path: &Path) -> Self {
@@ -972,9 +981,8 @@ impl Game {
             .to_string_lossy()
             .to_ascii_lowercase();
         match ext.as_str() {
-            "mgxc" | "mgcf" | "ugc" => Self::Umiguri,
             "usc" => Self::Sekai,
-            _ if crate::sekai::is_level(path) => Self::Sonolus,
+            _ if crate::sekai::is_level(path) => Self::Sekai,
             _ => Self::Chunithm,
         }
     }
@@ -991,14 +999,9 @@ impl Game {
         use crate::sekai::skin::SekaiSkinMode;
         use lumina_play_settings::SkinMode;
         match self {
-            Self::Umiguri => settings.umiguri.skin_mode = SkinMode::Umiguri,
             Self::Chunithm => settings.umiguri.skin_mode = SkinMode::ChunithmData,
-            Self::Sonolus | Self::Sekai => {
-                let mode = if self == Self::Sonolus {
-                    SekaiSkinMode::Default
-                } else {
-                    SekaiSkinMode::GameData
-                };
+            Self::Sekai => {
+                let mode = SekaiSkinMode::GameData;
                 if force_reload {
                     crate::sekai::skin::reload(mode, &settings.sekai_data_directory);
                 } else {
@@ -1265,10 +1268,7 @@ impl Shell {
             Some(_) if sekai && level.is_some() => Game::Sekai,
             Some(path) => Game::for_path(path),
             None if sekai => Game::Sekai,
-            None => Game::ALL
-                .get(settings.editor_game as usize)
-                .copied()
-                .unwrap_or(Game::Chunithm),
+            None => Game::from_setting(settings.editor_game),
         };
         let mut settings = settings;
         game.apply_skin(&mut settings);
@@ -1397,8 +1397,8 @@ impl Shell {
             return;
         }
         match self.game {
-            Game::Chunithm | Game::Umiguri => self.stop_playback(),
-            Game::Sekai | Game::Sonolus => self.sekai.update(context, crate::sekai::Workspace::stop),
+            Game::Chunithm => self.stop_playback(),
+            Game::Sekai => self.sekai.update(context, crate::sekai::Workspace::stop),
         }
         self.close_menus();
         self.combo = None;
@@ -1413,8 +1413,8 @@ impl Shell {
         }
         self.save_settings();
         match game {
-            Game::Chunithm | Game::Umiguri => window.focus(&self.focus, context),
-            Game::Sekai | Game::Sonolus => window.focus(&self.sekai.focus_handle(context), context),
+            Game::Chunithm => window.focus(&self.focus, context),
+            Game::Sekai => window.focus(&self.sekai.focus_handle(context), context),
         }
         context.notify();
     }
@@ -1842,7 +1842,7 @@ impl Shell {
             let path = with_extension(path, "c2s");
             this.update_in(context, |this, window, context| {
                 use crate::design::{Tone, toast};
-                let text = chunithm_charting::c2s::write(&this.chart);
+                let text = chunithm_fumen::c2s::write(&this.chart);
                 match replace_file(&path, text.as_bytes()) {
                     Ok(()) => toast(
                         window,
@@ -2083,13 +2083,10 @@ impl Shell {
             if matches!(format, ImportFormat::Sonolus)
                 || (matches!(format, ImportFormat::Sekai) && crate::sekai::is_level(&path))
             {
-                let game = if matches!(format, ImportFormat::Sonolus) {
-                    Game::Sonolus
-                } else {
-                    Game::Sekai
-                };
-                this.update_in(context, |this, window, context| this.open_level_as(game, path, window, context))
-                    .ok();
+                this.update_in(context, |this, window, context| {
+                    this.open_level_as(Game::Sekai, path, window, context)
+                })
+                .ok();
                 return;
             }
             Self::close_and_load(this, context, false, &path).await;
@@ -2315,6 +2312,7 @@ impl Shell {
             Command::ToggleControlNotes => self.control_notes = !self.control_notes,
             Command::ToggleSlideJudgingArea => self.slide_judging_area = !self.slide_judging_area,
             Command::ToggleBeginLinking => self.unlink_begins = !self.unlink_begins,
+            Command::SwitchTimeline(timeline) => self.timeline = timeline.max(0),
             Command::MoveToTimeline
             | Command::FlipHorizontally
             | Command::FlipVertically
@@ -2967,8 +2965,9 @@ impl Shell {
                 });
             }
             "down" => {
+                let max_index = self.combo_entries(list.control).saturating_sub(1);
                 self.combo = Some(ComboList {
-                    hot: (list.hot + 1).min(list.control.entries() - 1),
+                    hot: (list.hot + 1).min(max_index),
                     ..list
                 });
             }
@@ -3651,6 +3650,15 @@ impl Shell {
         }
         self.close_menus();
         self.combo = None;
+        let hit = self.hit_at(event.position, true);
+        let note_timeline = match hit.as_ref() {
+            Some(Hit::Note(path) | Hit::Body(path) | Hit::SideNode(path) | Hit::SideBody(path)) => {
+                path.get(&self.chart.notes)
+                    .map(|note| note.timeline)
+                    .filter(|&tl| tl != self.timeline)
+            }
+            _ => None,
+        };
         let slide = self
             .slide_under(event.position)
             .and_then(|path| Some(path.get(&self.chart.notes)?.id));
@@ -3659,6 +3667,7 @@ impl Shell {
         self.context_menu = Some(menubar::ContextMenu {
             at: event.position,
             slide,
+            note_timeline,
         });
         context.stop_propagation();
         context.notify();
@@ -3856,7 +3865,7 @@ impl Shell {
                         points,
                         (NoteKind::Slide, LongAttribute::End),
                         timeline,
-                        chunithm_charting::model::ExAttribute::None,
+                        chunithm_fumen::model::ExAttribute::None,
                     );
                 }
             },
@@ -3969,7 +3978,7 @@ impl Shell {
                 variation: 0,
             })
             .collect();
-        self.place_colored_crushes(&colored, what, chunithm_charting::model::ExAttribute::None);
+        self.place_colored_crushes(&colored, what, chunithm_fumen::model::ExAttribute::None);
     }
 
     /// Adds `crushes` with their per-path AIR-CRUSH color `variation` and `ex_attribute` in one undo step,
@@ -3978,7 +3987,7 @@ impl Shell {
         &mut self,
         crushes: &[air_shapes::ColoredCrush],
         what: &str,
-        ex_attribute: chunithm_charting::model::ExAttribute,
+        ex_attribute: chunithm_fumen::model::ExAttribute,
     ) -> std::ops::Range<usize> {
         let timeline = self.timeline;
         let start = self.chart.notes.len();
@@ -4152,9 +4161,9 @@ impl Shell {
         let label = placer.preset.label();
         if is_air {
             let ex_attribute = if matches!(placer.preset, PendingPreset::Imported { flat: true, .. }) {
-                chunithm_charting::model::ExAttribute::AxisY
+                chunithm_fumen::model::ExAttribute::AxisY
             } else {
-                chunithm_charting::model::ExAttribute::None
+                chunithm_fumen::model::ExAttribute::None
             };
             let added = self.place_colored_crushes(&crushes, &label, ex_attribute);
             if matches!(placer.preset, PendingPreset::Imported { .. }) && !added.is_empty() {
@@ -4174,7 +4183,7 @@ impl Shell {
                             &crush.points,
                             (NoteKind::Slide, LongAttribute::End),
                             timeline,
-                            chunithm_charting::model::ExAttribute::None,
+                            chunithm_fumen::model::ExAttribute::None,
                         );
                     }
                 },
@@ -4298,7 +4307,7 @@ impl Shell {
                         slide.elements(),
                         (slide.kind, slide.end_attribute),
                         timeline,
-                        chunithm_charting::model::ExAttribute::None,
+                        chunithm_fumen::model::ExAttribute::None,
                     );
                 }
             },
@@ -4524,7 +4533,7 @@ impl Shell {
                 let note = &before.notes[index];
                 let ghost = timeline::GhostNote {
                     kind: note.kind,
-                    direction: chunithm_charting::model::Direction::None,
+                    direction: chunithm_fumen::model::Direction::None,
                     x: note.x,
                     width: note.width,
                     tick: note.tick.0,
@@ -4717,7 +4726,7 @@ impl Shell {
         kind: NoteKind,
         end_attribute: LongAttribute,
         timeline: i32,
-        ex_attribute: chunithm_charting::model::ExAttribute,
+        ex_attribute: chunithm_fumen::model::ExAttribute,
         end_attachments: Vec<Note>,
     ) -> Option<Note> {
         let [first, rest @ .., last] = points else {
@@ -4768,7 +4777,7 @@ impl Shell {
                         slide.elements(),
                         (slide.kind, slide.end_attribute),
                         default_timeline,
-                        chunithm_charting::model::ExAttribute::None,
+                        chunithm_fumen::model::ExAttribute::None,
                     ) else {
                         continue;
                     };
@@ -4807,8 +4816,8 @@ impl Shell {
         points: &[SampledPoint],
         (kind, end_attribute): (NoteKind, LongAttribute),
         timeline: i32,
-        ex_attribute: chunithm_charting::model::ExAttribute,
-    ) -> Option<(ObjectId, i32, chunithm_charting::model::ExAttribute)> {
+        ex_attribute: chunithm_fumen::model::ExAttribute,
+    ) -> Option<(ObjectId, i32, chunithm_fumen::model::ExAttribute)> {
         if points.len() < 2 {
             return None;
         }
@@ -5056,6 +5065,7 @@ impl Shell {
         let at = |tick| Target {
             tick,
             timeline: self.timeline,
+            duration: 0,
         };
         let (kind, target, value) = match *object {
             Object::Bpm(index) => {
@@ -5073,6 +5083,7 @@ impl Shell {
                     Target {
                         tick: event.tick,
                         timeline: event.timeline,
+                        duration: 0,
                     },
                     event.speed,
                 )
@@ -5081,7 +5092,15 @@ impl Shell {
                 let Some(event) = list.note_speeds.get(index) else {
                     return;
                 };
-                (Kind::NoteSpeed, at(event.tick), event.speed)
+                (
+                    Kind::NoteSpeed,
+                    Target {
+                        tick: event.tick,
+                        timeline: self.timeline,
+                        duration: event.duration,
+                    },
+                    event.speed,
+                )
             }
             Object::TimeSignature(index) => {
                 let event = list.time_signatures.get(index).copied();
@@ -6067,7 +6086,7 @@ impl Shell {
                     n.x,
                     n.width,
                     matches!(n.kind, NoteKind::Slide | NoteKind::AirSlide)
-                        && n.long_attribute == chunithm_charting::model::LongAttribute::Begin,
+                        && n.long_attribute == chunithm_fumen::model::LongAttribute::Begin,
                 )
             })
         else {
@@ -7238,7 +7257,7 @@ fn transform_preset_paths(
             point.tick = new_tick;
             previous_tick = Some(new_tick);
             point.height = ((point.height as f32 * scale).round() as i32)
-                .clamp(0, chunithm_charting::model::MAX_AIR_HEIGHT);
+                .clamp(0, chunithm_fumen::model::MAX_AIR_HEIGHT);
         }
     }
     paths
@@ -7369,8 +7388,8 @@ fn brush_blocking(chart: &Chart, stamp: &brush::Stamp) -> BrushBlocking {
 }
 
 /// The kind and AIR direction a brush ghost of `note_type` is drawn as.
-fn ghost_look(note_type: NoteType) -> (NoteKind, chunithm_charting::model::Direction) {
-    use chunithm_charting::model::Direction;
+fn ghost_look(note_type: NoteType) -> (NoteKind, chunithm_fumen::model::Direction) {
+    use chunithm_fumen::model::Direction;
     match note_type {
         NoteType::Tap => (NoteKind::Tap, Direction::None),
         NoteType::ExTap => (NoteKind::ExTap, Direction::None),
@@ -7387,6 +7406,7 @@ fn ghost_look(note_type: NoteType) -> (NoteKind, chunithm_charting::model::Direc
         NoteType::AirSlide | NoteType::AirSlideControl => (NoteKind::AirSlide, Direction::None),
         NoteType::AirCrush | NoteType::AirCrushControl => (NoteKind::AirCrush, Direction::None),
         NoteType::Damage => (NoteKind::Damage, Direction::None),
+        NoteType::Click => (NoteKind::Click, Direction::None),
     }
 }
 
@@ -7497,7 +7517,7 @@ fn hydrate_chart_assets(
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("c2s"))
         && let Some(folder) = directory
-        && let Some(song) = chunithm_game_data::music::parse_music_xml_directory(folder)
+        && let Some(song) = chunithm_data::music::parse_music_xml_directory(folder)
     {
         if title_missing(&chart.metadata.title) {
             chart.metadata.title.clone_from(&song.title);
@@ -7533,15 +7553,15 @@ fn hydrate_chart_assets(
             chart.metadata.jacket = jacket.to_string_lossy().into_owned();
         }
         matched_stage =
-            chunithm_rendering::catalog_for_directory(chunithm_data_directory).and_then(|catalog| {
+            chunithm_field::catalog_for_directory(chunithm_data_directory).and_then(|catalog| {
                 catalog
                     .find_stage_by_number_id(song.stage_number_id)
                     .map(|s| s.id.clone())
             });
         if chart.metadata.bgm_file.is_empty()
             && let Some(roots) =
-                chunithm_game_data::resolve_chunithm_roots(Path::new(chunithm_data_directory))
-            && let Some(awb) = chunithm_game_data::installation::resolve_cue_awb(&roots, song.cue_id)
+                chunithm_data::resolve_chunithm_roots(Path::new(chunithm_data_directory))
+            && let Some(awb) = chunithm_data::installation::resolve_cue_awb(&roots, song.cue_id)
         {
             chart.metadata.bgm_file = awb.to_string_lossy().into_owned();
         }
@@ -7689,7 +7709,7 @@ pub(super) fn stored_bgm_path(chart_path: Option<&Path>, audio_path: &Path) -> S
 /// Writes MusicBrainz Picard / audio metadata `tags` into `metadata`, returning how many fields were
 /// updated. Missing tags leave the existing fields untouched.
 pub(super) fn apply_tags_to_metadata(
-    metadata: &mut chunithm_charting::model::ChartMetadata,
+    metadata: &mut chunithm_fumen::model::ChartMetadata,
     audio_path: Option<&Path>,
     tags: &MusicTags,
     fallback_stem_if_untitled: bool,
@@ -7852,20 +7872,26 @@ mod tests {
     #[test]
     fn game_modes_route_files_and_restore_ids() {
         use super::Game;
+        assert_eq!(Game::ALL, [Game::Chunithm, Game::Sekai]);
         for (file, mode) in [
             ("chart.c2s", Game::Chunithm),
-            ("chart.MGXC", Game::Umiguri),
-            ("chart.ugc", Game::Umiguri),
-            ("chart.mgcf", Game::Umiguri),
+            ("chart.MGXC", Game::Chunithm),
+            ("chart.ugc", Game::Chunithm),
+            ("chart.mgcf", Game::Chunithm),
             ("chart.usc", Game::Sekai),
-            ("chart.json", Game::Sonolus),
-            ("chart.gz", Game::Sonolus),
-            ("chart.scp", Game::Sonolus),
-            ("LevelData", Game::Sonolus),
+            ("chart.json", Game::Sekai),
+            ("chart.gz", Game::Sekai),
+            ("chart.scp", Game::Sekai),
+            ("LevelData", Game::Sekai),
         ] {
             assert_eq!(Game::for_path(Path::new(file)), mode);
             assert_eq!(Game::ALL[mode.setting() as usize], mode);
         }
+        // Legacy INI values 2 (UMIGURI) and 3 (Sonolus) migrate cleanly.
+        assert_eq!(Game::from_setting(0), Game::Chunithm);
+        assert_eq!(Game::from_setting(1), Game::Sekai);
+        assert_eq!(Game::from_setting(2), Game::Chunithm);
+        assert_eq!(Game::from_setting(3), Game::Sekai);
     }
 
     use gpui::{Keystroke, Modifiers};
@@ -8339,7 +8365,7 @@ mod tests {
     #[test]
     fn select_all_selects_notes_only_and_excludes_events() {
         use lumina_editing::Object;
-        use chunithm_charting::model::{
+        use chunithm_fumen::model::{
             BpmChange, LongAttribute, Note, NoteKind, NoteSpeedChange, ObjectId, ScrollSpeedChange,
             Tick, TimeSignature,
         };
@@ -8422,7 +8448,7 @@ mod tests {
 
     #[test]
     fn ghost_look_maps_types() {
-        use chunithm_charting::model::{Direction, NoteKind};
+        use chunithm_fumen::model::{Direction, NoteKind};
 
         use crate::pen::NoteType;
 
@@ -8552,11 +8578,11 @@ mod tests {
         ));
         let _ = std::fs::create_dir_all(&directory);
 
-        let verify_autoplay = |label: &str, chart: &chunithm_charting::model::Chart| {
-            let compiled = chunithm_charting::playback::CompiledChart::compile(chart, false, true);
-            let mut engine = chunithm_gameplay::GameEngine::new(&compiled);
+        let verify_autoplay = |label: &str, chart: &chunithm_fumen::model::Chart| {
+            let compiled = chunithm_fumen::playback::CompiledChart::compile(chart, false, true);
+            let mut engine = chunithm_play::PlaySession::new(&compiled);
             let settings = lumina_play_settings::PlaySettings::default();
-            let input = chunithm_gameplay::InputState::default();
+            let input = chunithm_play::InputState::default();
             let end_time = compiled.prefix_max_end_time.last().copied().unwrap_or(0.0) + 1.0;
             let mut t = -0.1;
             while t <= end_time {
@@ -8740,7 +8766,7 @@ mod tests {
         assert_eq!(c2s_chart.metadata.play_level, "14+");
         assert_eq!(
             c2s_chart.metadata.difficulty,
-            chunithm_charting::model::Difficulty::Master
+            chunithm_fumen::model::Difficulty::Master
         );
         assert_eq!(std::path::Path::new(&c2s_chart.metadata.jacket), dds_path);
         assert_eq!(std::path::Path::new(&c2s_chart.metadata.bgm_file), bgm_path);

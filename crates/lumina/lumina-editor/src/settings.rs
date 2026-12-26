@@ -115,9 +115,7 @@ pub(crate) struct Settings {
     /// `SekaiDockLayout`: the docking layout of the Project SEKAI editor, as `DockLayout` is
     /// written; empty for its default layout (port only).
     pub sekai_dock_layout: String,
-    pub sonolus_dock_layout: String,
-    pub umiguri_dock_layout: String,
-    /// `EditorGame`: the game the chart view edits, 0 for CHUNITHM, 1 for Project SEKAI, 2 for UMIGURI and 3 for Sonolus
+    /// `EditorGame`: the game the chart view edits, 0 for CHUNITHM and 1 for Project SEKAI
     /// (port only).
     pub editor_game: i32,
     /// Which of the four toolbars are shown (`ToolbarsShown`); `LockToolbars` keeps them so.
@@ -161,8 +159,6 @@ impl Default for Settings {
             brush: crate::brush::Brush::default(),
             dock_layout: String::new(),
             sekai_dock_layout: String::new(),
-            sonolus_dock_layout: String::new(),
-            umiguri_dock_layout: String::new(),
             editor_game: 0,
             toolbars_shown: [true; TOOLBARS],
             theme: 0,
@@ -288,8 +284,6 @@ impl Settings {
             },
             dock_layout: string("DockLayout"),
             sekai_dock_layout: string("SekaiDockLayout"),
-            sonolus_dock_layout: string("SonolusDockLayout"),
-            umiguri_dock_layout: string("UmiguriDockLayout"),
             editor_game: integer("EditorGame", defaults.editor_game),
             toolbars_shown: std::array::from_fn(|index| {
                 shown.get(index).is_none_or(|&value| value != 0)
@@ -380,10 +374,6 @@ impl Settings {
             .collect();
         writeln!(text, "DockLayout={}", self.dock_layout).expect("writing to a String cannot fail");
         writeln!(text, "SekaiDockLayout={}", self.sekai_dock_layout)
-            .expect("writing to a String cannot fail");
-        writeln!(text, "SonolusDockLayout={}", self.sonolus_dock_layout)
-            .expect("writing to a String cannot fail");
-        writeln!(text, "UmiguriDockLayout={}", self.umiguri_dock_layout)
             .expect("writing to a String cannot fail");
         writeln!(text, "EditorGame={}", self.editor_game).expect("writing to a String cannot fail");
         writeln!(text, "ToolbarsShown={}", list(&toolbars))

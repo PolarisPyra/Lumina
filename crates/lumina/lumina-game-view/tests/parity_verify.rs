@@ -14,16 +14,16 @@ use std::path::Path;
 
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
-use chunithm_charting::model::{
+use chunithm_fumen::model::{
     Chart, Difficulty, Direction, LongAttribute, Note, NoteKind, ScrollSpeedChange, Tick,
 };
-use chunithm_charting::playback::PlayNoteKind;
+use chunithm_fumen::playback::PlayNoteKind;
 use lumina_graphics::raster::{Framebuffer, draw_text_slots_rgba, rasterize_mesh_rgba};
 use lumina_game_view::render_3d_scene_with_text;
-use chunithm_charting::playback::CompiledChart;
-use chunithm_gameplay::{GameEngine, InputState, Rank, SoundEvent};
+use chunithm_fumen::playback::CompiledChart;
+use chunithm_play::{PlaySession, InputState, Rank, SoundEvent};
 use lumina_play_settings::{FieldInfo, PlaySettings, SkinMode};
-use chunithm_gameplay::ChartInformation;
+use chunithm_play::ChartInformation;
 
 const DEFAULT_CHUNITHM_DATA_DIRECTORIES: &[&str] = &[
     "/home/polaris/Documents/Arcade/Chunithm Mate Plus/App/data",
@@ -65,7 +65,7 @@ fn load_c2s(relative_path: &str) -> Option<Chart> {
     let data_dir = chunithm_data_directory();
     let full = format!("{data_dir}/A000/music/{relative_path}");
     let text = std::fs::read_to_string(&full).ok()?;
-    chunithm_charting::c2s::parse(&text).ok()
+    chunithm_fumen::c2s::parse(&text).ok()
 }
 
 fn render_rgba(
@@ -73,7 +73,7 @@ fn render_rgba(
     h: u32,
     compiled: &CompiledChart,
     metadata: &ChartInformation,
-    engine: &GameEngine,
+    engine: &PlaySession,
     input: &InputState,
     settings: &PlaySettings,
 ) -> Vec<u8> {
@@ -183,13 +183,13 @@ fn build_negative_sfl_chart() -> Chart {
     let mut chart = Chart::default();
     // Negative SFL from tick 960 (1.0s) to tick 1920 (2.0s): pushes notes backward smoothly.
     chart.events.scroll_speeds.push(ScrollSpeedChange {
-        id: chunithm_charting::model::ObjectId::new(),
+        id: chunithm_fumen::model::ObjectId::new(),
         timeline: 0,
         tick: Tick(960),
         speed: -1.0,
     });
     chart.events.scroll_speeds.push(ScrollSpeedChange {
-        id: chunithm_charting::model::ObjectId::new(),
+        id: chunithm_fumen::model::ObjectId::new(),
         timeline: 0,
         tick: Tick(1920),
         speed: 1.0,
@@ -214,7 +214,7 @@ fn native_acroarts_counters_combo_score_border() {
     }
     let chart = Chart::default();
     let compiled = CompiledChart::compile(&chart, false, true);
-    let mut engine = GameEngine::new(&compiled);
+    let mut engine = PlaySession::new(&compiled);
     engine.summary.combo = 400;
     engine.summary.max_combo = 400;
     engine.summary.score = 1_008_750;
@@ -251,7 +251,7 @@ fn hud_title_marquee_and_clip_no_bleed() {
     }
     let chart = Chart::default();
     let compiled = CompiledChart::compile(&chart, false, true);
-    let mut engine = GameEngine::new(&compiled);
+    let mut engine = PlaySession::new(&compiled);
     let input = InputState::default();
     let settings = chunithm_settings("stage000001");
     let metadata = ChartInformation {
@@ -311,7 +311,7 @@ fn music0228_bar17_converging_slide_has_green_air_end_cap() {
     // Verify rendering right before the bar-17 slide end draws the green `AirEnd` SVO cap.
     let t_end = converging_slides[0].end_time;
     let t_view = (t_end - 0.16).max(0.0);
-    let mut engine = GameEngine::new(&compiled);
+    let mut engine = PlaySession::new(&compiled);
     engine.seek(&compiled, t_view);
     let settings = chunithm_settings("stage000001");
     let input = InputState::default();
@@ -338,12 +338,12 @@ fn playfield_bounds_missed_notes_negative_sfl_and_field_wall() {
     //    and any note still near Z=+240 must NEVER draw outside the bottom left/right deck rails!
     let empty_chart = Chart::default();
     let empty_compiled = CompiledChart::compile(&empty_chart, false, true);
-    let mut empty_engine = GameEngine::new(&empty_compiled);
+    let mut empty_engine = PlaySession::new(&empty_compiled);
     empty_engine.seek(&empty_compiled, 1.08);
 
     let test_chart = build_all_types_test_chart();
     let test_compiled = CompiledChart::compile(&test_chart, false, true);
-    let mut test_engine = GameEngine::new(&test_compiled);
+    let mut test_engine = PlaySession::new(&test_compiled);
     let mut settings = chunithm_settings("stage000001");
     settings.auto_play = false;
     // Step through t=0..1.08 with zero input so the t=1.0s notes pass the judge line unjudged.
@@ -380,7 +380,7 @@ fn playfield_bounds_missed_notes_negative_sfl_and_field_wall() {
     // 2. Negative SFL chart must render cleanly without dropping reversed ribbons or leaking outside.
     let negative_chart = build_negative_sfl_chart();
     let negative_compiled = CompiledChart::compile(&negative_chart, false, true);
-    let mut negative_engine = GameEngine::new(&negative_compiled);
+    let mut negative_engine = PlaySession::new(&negative_compiled);
     negative_engine.seek(&negative_compiled, 1.35);
     settings.auto_play = true;
     let negative_rgba = render_rgba(640, 360, &negative_compiled, &metadata, &negative_engine, &input, &settings);
@@ -389,12 +389,12 @@ fn playfield_bounds_missed_notes_negative_sfl_and_field_wall() {
     // 3. Field wall (`field_wall = 5` out of `0..=15`): every SVO note draw must have z_clip enabled
     //    (`alpha_clip_fog[2] > 0.5`) with `z_clip_min == -wall_progress * 6400.0` (from `PlayOptionFieldWallPositionTableRecord.bin`).
     settings.field_wall = 5;
-    let wall_progress = chunithm_rendering::get_or_load_pack(&chunithm_data_directory()).map_or_else(
+    let wall_progress = chunithm_field::get_or_load_pack(&chunithm_data_directory()).map_or_else(
         || settings.field_wall_progress_with_max(6960.0 / 6400.0),
         |p| p.game_data.database.field_wall_progress(settings.field_wall),
     );
     let expected_z_far = (-wall_progress * 6400.0) as f32;
-    let mut wall_engine = GameEngine::new(&test_compiled);
+    let mut wall_engine = PlaySession::new(&test_compiled);
     wall_engine.seek(&test_compiled, 0.75);
     let mut framebuffer = Framebuffer::new(640, 360);
     let _ = render_3d_scene_with_text(&mut framebuffer, &test_compiled, &metadata, &wall_engine, &input, &settings);
@@ -418,7 +418,7 @@ fn celebration_and_result_screen_render_and_audio_cues() {
     let mut chart = Chart::default();
     chart.notes.push(Note::new(NoteKind::Tap, LongAttribute::None, Tick(480), 4, 4));
     let compiled = CompiledChart::compile(&chart, false, true);
-    let mut engine = GameEngine::new(&compiled);
+    let mut engine = PlaySession::new(&compiled);
     let mut settings = chunithm_settings("stage000001");
     settings.show_result_overlay = true;
     let input = InputState::default();
@@ -481,7 +481,7 @@ fn dump_visual_parity_pngs() {
             })
             .expect("bar 17 slide in music0228");
         let t_view = (compiled_note.end_time - 0.18).max(0.0);
-        let mut engine = GameEngine::new(&compiled);
+        let mut engine = PlaySession::new(&compiled);
         engine.seek(&compiled, t_view);
         engine.animation_time = 2.6;
         let rgba = render_rgba(w, h, &compiled, &metadata, &engine, &input, &settings);
@@ -522,7 +522,7 @@ fn dump_visual_parity_pngs() {
     {
         let test_chart = build_all_types_test_chart();
         let compiled = CompiledChart::compile(&test_chart, false, true);
-        let mut engine = GameEngine::new(&compiled);
+        let mut engine = PlaySession::new(&compiled);
         let mut settings = chunithm_settings("stage000001");
         settings.auto_play = false;
         let delta_time = 1.0 / 120.0;
@@ -542,7 +542,7 @@ fn dump_visual_parity_pngs() {
             .bar_lines
             .get(132)
             .map_or(100.0, |b| b.time);
-        let mut engine = GameEngine::new(&compiled);
+        let mut engine = PlaySession::new(&compiled);
         engine.seek(&compiled, t_bar132 + 0.1);
         let settings = chunithm_settings("stage000001");
         let rgba = render_rgba(w, h, &compiled, &ChartInformation::default(), &engine, &input, &settings);
@@ -556,7 +556,7 @@ fn dump_visual_parity_pngs() {
             .bar_lines
             .get(65)
             .map_or(60.0, |b| b.time);
-        let mut engine = GameEngine::new(&compiled);
+        let mut engine = PlaySession::new(&compiled);
         engine.seek(&compiled, t_bar65);
         let settings = chunithm_settings("stage000001");
         let rgba = render_rgba(w, h, &compiled, &ChartInformation::default(), &engine, &input, &settings);
@@ -568,7 +568,7 @@ fn dump_visual_parity_pngs() {
         let mut chart = Chart::default();
         chart.notes.push(Note::new(NoteKind::Tap, LongAttribute::None, Tick(480), 4, 4));
         let compiled = CompiledChart::compile(&chart, false, true);
-        let mut engine = GameEngine::new(&compiled);
+        let mut engine = PlaySession::new(&compiled);
         let mut settings = chunithm_settings("stage000001");
         settings.show_result_overlay = true;
         let metadata = ChartInformation {
@@ -612,7 +612,7 @@ fn dump_visual_parity_pngs() {
             let t0 = compiled.bar_lines.get(bar_index).map_or(80.0, |b| b.time);
             let t1 = compiled.bar_lines.get(bar_index + 1).map_or(t0 + 1.5, |b| b.time);
             let t_view = t0 + (t1 - t0) * fraction;
-            let mut engine = GameEngine::new(&compiled);
+            let mut engine = PlaySession::new(&compiled);
             engine.seek(&compiled, (t_view - 0.15).max(0.0));
             let delta_time = 1.0 / 120.0;
             let mut t = (t_view - 0.15).max(0.0);
@@ -635,7 +635,7 @@ fn uvc_triplet_tracks_and_dense_i16_spark_flipbook() {
 
     // 1. `ntt_airup.uvc`: 3 triplets -> `up_00` (UV0), `up_00` (Others), `upa_00` (UV0)
     let airup_bytes = std::fs::read(uvc_directory.join("ntt_airup.uvc")).expect("read ntt_airup.uvc");
-    let airup = chunithm_scenes::uvc::UvcAnimation::parse(&airup_bytes).expect("parse ntt_airup.uvc");
+    let airup = chunithm_acroarts::uvc::UvcAnimation::parse(&airup_bytes).expect("parse ntt_airup.uvc");
     assert_eq!(airup.uv_tracks.len(), 3);
     assert_eq!(airup.uv_tracks[0].target_name, "up_00");
     assert_eq!(airup.uv_tracks[0].slot_name, "UV0");
@@ -653,7 +653,7 @@ fn uvc_triplet_tracks_and_dense_i16_spark_flipbook() {
 
     // 2. `ntt_dmg.uvc`: 8 triplets across 4 materials, including `ct == 3` dense i16 spark flipbook
     let damage_bytes = std::fs::read(uvc_directory.join("ntt_dmg.uvc")).expect("read ntt_dmg.uvc");
-    let damage = chunithm_scenes::uvc::UvcAnimation::parse(&damage_bytes).expect("parse ntt_dmg.uvc");
+    let damage = chunithm_acroarts::uvc::UvcAnimation::parse(&damage_bytes).expect("parse ntt_dmg.uvc");
     assert_eq!(damage.uv_tracks.len(), 8);
     assert_eq!(damage.uv_tracks[0].target_name, "dm_biri");
     assert_eq!(damage.uv_tracks[2].target_name, "dm_biri_add");
@@ -673,7 +673,7 @@ fn uvc_triplet_tracks_and_dense_i16_spark_flipbook() {
 
     // 3. `ntt_ahsdw.uvc` & `ntt_extap_nml.uvc`: 2 triplets each (Others + UV0)
     let extap_bytes = std::fs::read(uvc_directory.join("ntt_extap_nml.uvc")).expect("read ntt_extap_nml.uvc");
-    let extap = chunithm_scenes::uvc::UvcAnimation::parse(&extap_bytes).expect("parse ntt_extap_nml.uvc");
+    let extap = chunithm_acroarts::uvc::UvcAnimation::parse(&extap_bytes).expect("parse ntt_extap_nml.uvc");
     assert_eq!(extap.uv_tracks.len(), 2);
     assert_eq!(extap.uv_tracks[1].target_name, "cha_eff");
     assert_eq!(extap.uv_tracks[1].slot_name, "UV0");
@@ -698,7 +698,7 @@ MET\t0\t0\t4\t4
 
 TAP\t2\t0\t4\t4
 ";
-    let chart_definition = chunithm_charting::c2s::parse(c2s_default).expect("parse c2s_default");
+    let chart_definition = chunithm_fumen::c2s::parse(c2s_default).expect("parse c2s_default");
     let compiled_definition = CompiledChart::compile(&chart_definition, false, true);
     assert_eq!(compiled_definition.metronome_times.len(), 4);
     for (i, &expected) in [0.0, 0.5, 1.0, 1.5].iter().enumerate() {
@@ -725,19 +725,19 @@ CLK\t1\t288
 
 TAP\t2\t0\t4\t4
 ";
-    let chart_expected = chunithm_charting::c2s::parse(c2s_explicit).expect("parse c2s_explicit");
+    let chart_expected = chunithm_fumen::c2s::parse(c2s_explicit).expect("parse c2s_explicit");
     let compiled_expected = CompiledChart::compile(&chart_expected, false, true);
     assert_eq!(compiled_expected.metronome_times.len(), 2);
     assert!((compiled_expected.metronome_times[0] - 2.5).abs() < 1e-6);
     assert!((compiled_expected.metronome_times[1] - 3.5).abs() < 1e-6);
 
-    // 3. `GameEngine` fires `SoundEvent::SkillIn` once during pre-chart intro (`-pre_roll + 0.5s`)
+    // 3. `PlaySession` fires `SoundEvent::SkillIn` once during pre-chart intro (`-pre_roll + 0.5s`)
     //    and `SoundEvent::Metronome` 4 times across bar 0; `skip_entry_animation` suppresses `SkillIn`.
     let input = InputState::default();
     let mut settings = chunithm_settings("000001");
     settings.skip_entry_animation = false;
-    let pre_roll = chunithm_gameplay::pre_chart_intro_seconds(&settings);
-    let mut engine = GameEngine::new(&compiled_definition);
+    let pre_roll = chunithm_play::pre_chart_intro_seconds(&settings);
+    let mut engine = PlaySession::new(&compiled_definition);
     engine.seek(&compiled_definition, -pre_roll);
     let delta_time = 1.0 / 120.0;
     let mut t = -pre_roll;
@@ -746,9 +746,9 @@ TAP\t2\t0\t4\t4
     while t < 2.0 {
         t += delta_time;
         for sound_event in engine.update(&compiled_definition, t, delta_time, &input, &settings, true) {
-            if sound_event == chunithm_gameplay::SoundEvent::SkillIn {
+            if sound_event == chunithm_play::SoundEvent::SkillIn {
                 skill_times.push(t);
-            } else if sound_event == chunithm_gameplay::SoundEvent::Metronome {
+            } else if sound_event == chunithm_play::SoundEvent::Metronome {
                 metro_times.push(t);
             }
         }
@@ -763,14 +763,14 @@ TAP\t2\t0\t4\t4
     }
 
     settings.skip_entry_animation = true;
-    let mut skipped_engine = GameEngine::new(&compiled_definition);
+    let mut skipped_engine = PlaySession::new(&compiled_definition);
     skipped_engine.seek(&compiled_definition, -1.0);
     let mut t2 = -1.0;
     let mut skipped_skill = 0_usize;
     while t2 < 0.5 {
         t2 += delta_time;
         for sound_event in skipped_engine.update(&compiled_definition, t2, delta_time, &input, &settings, true) {
-            if sound_event == chunithm_gameplay::SoundEvent::SkillIn {
+            if sound_event == chunithm_play::SoundEvent::SkillIn {
                 skipped_skill += 1;
             }
         }
@@ -799,11 +799,11 @@ AHD\t1\t0\t0\t4\tTAP\t384
 TAP\t3\t0\t8\t4
 ASC\t3\t0\t8\t4\tTAP\t5.0\t384\t10\t4\t5.0\tDEF
 ";
-    let chart = chunithm_charting::c2s::parse(c2s).expect("parse air hold + air slide");
+    let chart = chunithm_fumen::c2s::parse(c2s).expect("parse air hold + air slide");
     let compiled = CompiledChart::compile(&chart, false, true);
     let input = InputState::default();
     let settings = chunithm_settings("000001");
-    let mut engine = GameEngine::new(&compiled);
+    let mut engine = PlaySession::new(&compiled);
     let delta_time = 1.0 / 120.0;
     let mut t = 0.0;
     let mut saw_hold_tick = false;
@@ -812,10 +812,10 @@ ASC\t3\t0\t8\t4\tTAP\t5.0\t384\t10\t4\t5.0\tDEF
         t += delta_time;
         let _ = engine.update(&compiled, t, delta_time, &input, &settings, true);
         for f in &engine.flashes {
-            if f.kind == chunithm_gameplay::HitEffectKind::AirHoldTick {
+            if f.kind == chunithm_play::HitEffectKind::AirHoldTick {
                 saw_hold_tick = true;
             }
-            if f.kind == chunithm_gameplay::HitEffectKind::AirSlideTick {
+            if f.kind == chunithm_play::HitEffectKind::AirSlideTick {
                 saw_slide_tick = true;
             }
         }
@@ -826,7 +826,7 @@ ASC\t3\t0\t8\t4\tTAP\t5.0\t384\t10\t4\t5.0\tDEF
 
 #[test]
 fn ir_sensor_height_table_matches_chusanapp() {
-    use chunithm_scenes::ir_sensor_bar_flags;
+    use chunithm_acroarts::ir_sensor_bar_flags;
 
     assert_eq!(ir_sensor_bar_flags(0), [false, false, false, false, false]);
     assert_eq!(ir_sensor_bar_flags(50), [false, false, false, false, false]);
@@ -862,7 +862,7 @@ fn melodiniq_air_slide_continuity_ir_bar_and_cyan_slide_parity() {
     let t0 = compiled.bar_lines.get(64).map_or(80.0, |b| b.time);
     let t1 = compiled.bar_lines.get(65).map_or(t0 + 1.5, |b| b.time);
     let t_view = t0 + (t1 - t0) * 0.56;
-    let mut engine = GameEngine::new(&compiled);
+    let mut engine = PlaySession::new(&compiled);
     engine.seek(&compiled, (t_view - 0.15).max(0.0));
     let delta_time = 1.0 / 120.0;
     let mut current_t = (t_view - 0.15).max(0.0);
@@ -929,7 +929,7 @@ fn melodiniq_air_slide_continuity_ir_bar_and_cyan_slide_parity() {
 
 #[test]
 fn remaining_visual_parity_assets_load_and_render() {
-    let Some(pack) = chunithm_rendering::get_or_load_pack(&chunithm_data_directory()) else {
+    let Some(pack) = chunithm_field::get_or_load_pack(&chunithm_data_directory()) else {
         return;
     };
     let playfield = pack.playfield_texture();
@@ -966,7 +966,7 @@ fn remaining_visual_parity_assets_load_and_render() {
 
 #[test]
 fn avatar_7slot_accessory_compositing_changes_rendered_pixels() {
-    let Some(pack) = chunithm_rendering::get_or_load_pack(&chunithm_data_directory()) else {
+    let Some(pack) = chunithm_field::get_or_load_pack(&chunithm_data_directory()) else {
         return;
     };
     for category in AvatarCategory::ALL {
@@ -989,11 +989,11 @@ MET\t0\t0\t4\t4
 
 TAP\t2\t0\t0\t4
 ";
-    let chart = chunithm_charting::c2s::parse(c2s).expect("parse chart");
+    let chart = chunithm_fumen::c2s::parse(c2s).expect("parse chart");
     let compiled = CompiledChart::compile(&chart, false, true);
     let metadata = ChartInformation::default();
     let input = InputState::default();
-    let mut engine = GameEngine::new(&compiled);
+    let mut engine = PlaySession::new(&compiled);
     engine.seek(&compiled, 0.5);
 
     let default_settings = chunithm_settings("stage000012");
@@ -1048,7 +1048,7 @@ TAP\t2\t0\t0\t4
 
 #[test]
 fn skill_boost_death_penalty_track_fail_and_custom_gauge_rules() {
-    let Some(pack) = chunithm_rendering::get_or_load_pack(&chunithm_data_directory()) else {
+    let Some(pack) = chunithm_field::get_or_load_pack(&chunithm_data_directory()) else {
         return;
     };
     let hard = pack.game_data.catalog.find_skill("skill104003").expect("HARD skill104003 must load");
@@ -1068,7 +1068,7 @@ fn skill_boost_death_penalty_track_fail_and_custom_gauge_rules() {
         let tick = (i % 4) * 96;
         let _ = writeln!(c2s, "TAP\t{bar}\t{tick}\t0\t4");
     }
-    let chart = chunithm_charting::c2s::parse(&c2s).expect("parse 15-tap chart");
+    let chart = chunithm_fumen::c2s::parse(&c2s).expect("parse 15-tap chart");
     let compiled = CompiledChart::compile(&chart, false, true);
 
     // 1. AutoPlay with HARD (230%) fills dramatically more gauge points than None (skill000000).
@@ -1078,8 +1078,8 @@ fn skill_boost_death_penalty_track_fail_and_custom_gauge_rules() {
     let mut s_hard = chunithm_settings("stage000012");
     s_hard.skill_id = "skill104003".to_owned();
 
-    let mut engine_none = GameEngine::new(&compiled);
-    let mut engine_hard = GameEngine::new(&compiled);
+    let mut engine_none = PlaySession::new(&compiled);
+    let mut engine_hard = PlaySession::new(&compiled);
     for step in 0..700 {
         let t = f64::from(step) / 60.0;
         let _ = engine_none.update(&compiled, t, 1.0 / 60.0, &input, &s_none, true);
@@ -1095,12 +1095,12 @@ fn skill_boost_death_penalty_track_fail_and_custom_gauge_rules() {
 
     // 2. Manual mode with 0 inputs triggers 10 MISS -> HARD Track Fail (`track_failed == true`).
     s_hard.auto_play = false;
-    let mut engine_fail = GameEngine::new(&compiled);
+    let mut engine_fail = PlaySession::new(&compiled);
     let mut saw_fail_sound_effect = false;
     for step in 0..600 {
         let t = f64::from(step) / 60.0;
         for sound_event in engine_fail.update(&compiled, t, 1.0 / 60.0, &input, &s_hard, true) {
-            if sound_event == chunithm_gameplay::SoundEvent::ResultFailed {
+            if sound_event == chunithm_play::SoundEvent::ResultFailed {
                 saw_fail_sound_effect = true;
             }
         }
@@ -1114,7 +1114,7 @@ fn skill_boost_death_penalty_track_fail_and_custom_gauge_rules() {
 #[test]
 #[expect(clippy::too_many_lines, reason = "verifies all 3 result pages and BGA decoding end-to-end")]
 fn result_pages_0_1_2_and_bga_movie_render_cleanly() {
-    let Some(pack) = chunithm_rendering::get_or_load_pack(&chunithm_data_directory()) else {
+    let Some(pack) = chunithm_field::get_or_load_pack(&chunithm_data_directory()) else {
         return;
     };
     let c2s = "\
@@ -1132,7 +1132,7 @@ TAP\t1\t0\t0\t4
 FLK\t1\t96\t4\t4
 HLD\t1\t192\t8\t4\t192
 ";
-    let chart = chunithm_charting::c2s::parse(c2s).expect("parse result test chart");
+    let chart = chunithm_fumen::c2s::parse(c2s).expect("parse result test chart");
     let compiled = CompiledChart::compile(&chart, false, true);
     let metadata = ChartInformation {
         title: "Melodiniq".to_string(),
@@ -1147,7 +1147,7 @@ HLD\t1\t192\t8\t4\t192
     settings.field_wall = 6;
     settings.field_wall_id = "ddsFieldWall0001".to_owned();
 
-    let mut engine = GameEngine::new(&compiled);
+    let mut engine = PlaySession::new(&compiled);
     for step in 0..900 {
         let t = f64::from(step) / 60.0;
         let _ = engine.update(&compiled, t, 1.0 / 60.0, &input, &settings, true);
@@ -1180,7 +1180,7 @@ HLD\t1\t192\t8\t4\t192
 
     // Verify BGA movie decoding (`MOVIE_Melodiniq.enc` -> real non-black frame via ffmpeg).
     let movie = pack.game_data.catalog.find_movie_for_title("Melodiniq").expect("MOVIE_Melodiniq catalog entry");
-    let bga = chunithm_movies::background_movie::BgaMoviePlayer::open(&movie.usm_path).expect("BGA movie opens");
+    let bga = chunithm_movie::background_movie::BgaMoviePlayer::open(&movie.usm_path).expect("BGA movie opens");
     let mut bga_frame = None;
     for _ in 0..40 {
         if let Some(f) = bga.frame_at(1.0) {
@@ -1204,7 +1204,7 @@ HLD\t1\t192\t8\t4\t192
         );
         let stage510 = pack.load_stage("stage000510").expect("stage000510 loads");
         assert!(stage510.stage_vertex_count > 0, "stage000510 must have 3D stage geometry");
-        let mut melodiniq_engine = GameEngine::new(&melodiniq_compiled);
+        let mut melodiniq_engine = PlaySession::new(&melodiniq_compiled);
         melodiniq_engine.seek(&melodiniq_compiled, 12.0);
         melodiniq_engine.playing = true;
         assert!(melodiniq_engine.result_ready_age.is_none(), "must be in active gameplay, not result screen");
@@ -1241,16 +1241,16 @@ HLD\t1\t192\t8\t4\t192
         );
         // Also dump gameplay frame with ddsFieldWall + BGA movie composited behind highway
         // (sample at t = 12.0s, past MOVIE_Melodiniq's black intro fade-in).
-        let mut play_engine = GameEngine::new(&compiled);
+        let mut play_engine = PlaySession::new(&compiled);
         play_engine.seek(&compiled, 12.0);
         play_engine.playing = true;
         let mut wall_settings = chunithm_settings("stage000012");
         wall_settings.field_wall = 6;
         wall_settings.field_wall_id = "ddsFieldWall0001".to_owned();
         wall_settings.bga_movie_enabled = true;
-        let _ = chunithm_movies::background_movie::sample_global_bga_frame(&movie.usm_path, 0.1);
+        let _ = chunithm_movie::background_movie::sample_global_bga_frame(&movie.usm_path, 0.1);
         for _ in 0..80 {
-            if let Some(texture) = chunithm_movies::background_movie::sample_global_bga_frame(&movie.usm_path, 12.0) {
+            if let Some(texture) = chunithm_movie::background_movie::sample_global_bga_frame(&movie.usm_path, 12.0) {
                 let _ = texture;
                 // Wait until stream catches up to ~12s or has non-black pixels.
                 std::thread::sleep(std::time::Duration::from_millis(30));
@@ -1265,13 +1265,13 @@ HLD\t1\t192\t8\t4\t192
             h,
             &image_bga,
         );
-        chunithm_movies::background_movie::stop_global_bga();
+        chunithm_movie::background_movie::stop_global_bga();
     }
 }
 
 #[test]
 fn note_svo_geometry_stays_within_lane_span() {
-    let Some(pack) = chunithm_rendering::get_or_load_pack(&chunithm_data_directory()) else {
+    let Some(pack) = chunithm_field::get_or_load_pack(&chunithm_data_directory()) else {
         return;
     };
     let models = pack.note_models();
@@ -1279,7 +1279,7 @@ fn note_svo_geometry_stays_within_lane_span() {
     // For every bucketed width 1..=16 across all ground & air note SVOs, the opaque note body's
     // transformed `vertex.x * (16.0 * w / base_width)` around `lane_center_x` must stay strictly
     // within `[lane_left_x(lane), lane_left_x(lane + w)]`.
-    let max_body_abs_x = |svo: &chunithm_scenes::svo::SvoModel| -> f32 {
+    let max_body_abs_x = |svo: &chunithm_acroarts::svo::SvoModel| -> f32 {
         let mut best = 0.0_f32;
         for node in &svo.nodes {
             let mut sx = node.scale[0];
@@ -1308,7 +1308,7 @@ fn note_svo_geometry_stays_within_lane_span() {
         let wi = usize::from(w);
         let wf = f32::from(w);
         let half_lane_span = 32.0 * wf;
-        let check = |label: &str, svo: &chunithm_scenes::svo::SvoModel, bw: u32| {
+        let check = |label: &str, svo: &chunithm_acroarts::svo::SvoModel, bw: u32| {
             let bw_f = f32::from(u16::try_from(bw).expect("base_width fits u16"));
             assert!(bw > 0, "{label} must have positive base_width");
             let scaled_half = max_body_abs_x(svo) * (16.0 * wf / bw_f);
@@ -1342,7 +1342,7 @@ fn note_svo_geometry_stays_within_lane_span() {
 
 #[test]
 fn note_svos_stay_within_playfield_boundaries() {
-    if chunithm_rendering::get_or_load_pack(&chunithm_data_directory()).is_none() {
+    if chunithm_field::get_or_load_pack(&chunithm_data_directory()).is_none() {
         return;
     }
 
@@ -1379,16 +1379,16 @@ AIR\t2\t60\t4\t12
 TAP\t2\t80\t0\t7
 TAP\t2\t100\t9\t7
 ";
-    let bare_compiled = CompiledChart::compile(&chunithm_charting::c2s::parse(bare_c2s).expect("bare"), false, true);
-    let edge_compiled = CompiledChart::compile(&chunithm_charting::c2s::parse(edge_c2s).expect("edge"), false, true);
+    let bare_compiled = CompiledChart::compile(&chunithm_fumen::c2s::parse(bare_c2s).expect("bare"), false, true);
+    let edge_compiled = CompiledChart::compile(&chunithm_fumen::c2s::parse(edge_c2s).expect("edge"), false, true);
     let metadata = ChartInformation::default();
     let input = InputState::default();
     let mut settings = chunithm_settings("stage000012");
     settings.auto_play = false;
     settings.field_info = FieldInfo::Off;
 
-    let mut bare_engine = GameEngine::new(&bare_compiled);
-    let mut edge_engine = GameEngine::new(&edge_compiled);
+    let mut bare_engine = PlaySession::new(&bare_compiled);
+    let mut edge_engine = PlaySession::new(&edge_compiled);
     bare_engine.seek(&bare_compiled, 3.98);
     edge_engine.seek(&edge_compiled, 3.98);
 
@@ -1458,7 +1458,7 @@ TAP\t2\t100\t9\t7
 
 #[test]
 fn hold_sustain_has_no_grey_bar_below_judge_line() {
-    if chunithm_rendering::get_or_load_pack(&chunithm_data_directory()).is_none() {
+    if chunithm_field::get_or_load_pack(&chunithm_data_directory()).is_none() {
         return;
     }
 
@@ -1487,16 +1487,16 @@ MET\t0\t0\t4\t4
 
 HLD\t2\t0\t8\t4\t768
 ";
-    let bare_compiled = CompiledChart::compile(&chunithm_charting::c2s::parse(bare_c2s).expect("bare"), false, true);
-    let hold_compiled = CompiledChart::compile(&chunithm_charting::c2s::parse(hold_c2s).expect("hold"), false, true);
+    let bare_compiled = CompiledChart::compile(&chunithm_fumen::c2s::parse(bare_c2s).expect("bare"), false, true);
+    let hold_compiled = CompiledChart::compile(&chunithm_fumen::c2s::parse(hold_c2s).expect("hold"), false, true);
     let metadata = ChartInformation::default();
     let input = InputState::default();
     let mut settings = chunithm_settings("stage000012");
     settings.auto_play = true;
     settings.field_info = FieldInfo::Off;
 
-    let mut bare_engine = GameEngine::new(&bare_compiled);
-    let mut hold_engine = GameEngine::new(&hold_compiled);
+    let mut bare_engine = PlaySession::new(&bare_compiled);
+    let mut hold_engine = PlaySession::new(&hold_compiled);
     let mut t = 3.90;
     while t < 4.27 {
         t += 1.0 / 60.0;
@@ -1549,7 +1549,7 @@ HLD\t2\t0\t8\t4\t768
 
 #[test]
 fn small_counters_and_stage_effect_use_list_parity() {
-    let Some(pack) = chunithm_rendering::get_or_load_pack(&chunithm_data_directory()) else {
+    let Some(pack) = chunithm_field::get_or_load_pack(&chunithm_data_directory()) else {
         return;
     };
 
@@ -1603,10 +1603,10 @@ CLK_DEF\t0
 BPM\t0\t0\t120.000
 MET\t0\t0\t4\t4
 ";
-    let compiled = CompiledChart::compile(&chunithm_charting::c2s::parse(bare_c2s).expect("bare"), false, true);
+    let compiled = CompiledChart::compile(&chunithm_fumen::c2s::parse(bare_c2s).expect("bare"), false, true);
     let metadata = ChartInformation::default();
     let input = InputState::default();
-    let mut engine = GameEngine::new(&compiled);
+    let mut engine = PlaySession::new(&compiled);
     engine.summary.combo = 1234;
     engine.summary.max_combo = 1234;
     engine.summary.total_notes = 1500;
@@ -1661,5 +1661,121 @@ MET\t0\t0\t4\t4
             vs_normal > 150,
             "small counter {mode:?} must visually differ from full counter (diff={vs_normal})"
         );
+    }
+}
+
+#[test]
+fn alter_ego_slp_spike_and_gimmicks_match_chusan_frame_by_frame() {
+    let Some(chart) = load_c2s("music2978/2978_03.c2s") else {
+        return;
+    };
+    let compiled = CompiledChart::compile(&chart, false, false);
+    let settings = chunithm_settings("stage000012");
+    let input = InputState::default();
+
+    // Locate the timeline-20 Slide spanning bars 65:336..67:288 on lanes 0..3 (`L1496`).
+    let tick_65_336 = 65 * 1920 + 336 * 5;
+    let slide_idx = compiled
+        .notes
+        .iter()
+        .position(|n| n.kind == PlayNoteKind::Slide && n.timeline == 20 && n.tick == tick_65_336)
+        .expect("ALTER EGO bar 65:336 tl=20 Slide");
+
+    let t_64_80 = chart.events.seconds_at(Tick(64 * 1920 + 80 * 5));
+    let t_65_20 = chart.events.seconds_at(Tick(65 * 1920 + 20 * 5));
+    let t_67_120 = chart.events.seconds_at(Tick(67 * 1920 + 120 * 5));
+    let t_68_0 = chart.events.seconds_at(Tick(68 * 1920));
+
+    // Verify zero unintended single-frame flash of `slide_idx` across every phase of 60Hz & 120Hz.
+    for fps in [60.0_f64, 120.0_f64] {
+        let dt = 1.0 / fps;
+        for phase in 0..16 {
+            let mut engine = PlaySession::new(&compiled);
+            engine.seek(&compiled, t_64_80 - dt);
+            engine.update(&compiled, t_64_80 - dt, dt, &input, &settings, true);
+            let mut visible = Vec::new();
+            let mut t = t_64_80 + (f64::from(phase) / 16.0) * dt;
+            while t <= t_65_20 {
+                engine.update(&compiled, t, dt, &input, &settings, true);
+                assert!(engine.chunithm_active_visual_notes(&mut visible));
+                if visible.contains(&slide_idx) {
+                    let note = &compiled.notes[slide_idx];
+                    let high_div = engine.high_speed_divisor();
+                    let min_z = note
+                        .path
+                        .iter()
+                        .map(|p| {
+                            let pg = compiled.note_progress(p.timeline, p.note_speed, t, p.time, high_div);
+                            pg.mul_add(-400.0, -65.0)
+                        })
+                        .fold(f64::INFINITY, f64::min);
+                    assert!(
+                        min_z > 50.0,
+                        "ALTER EGO fps={fps} phase={phase} t={t:.6}: slide updated with Z_cab={min_z:.2} <= +50"
+                    );
+                }
+                t += dt;
+            }
+            while t <= t_67_120 {
+                engine.update(&compiled, t, dt, &input, &settings, true);
+                t += dt;
+            }
+            assert!(engine.chunithm_active_visual_notes(&mut visible));
+            assert!(visible.contains(&slide_idx), "ALTER EGO bar 65:336 slide must be active at bar 67:120");
+            while t <= t_68_0 {
+                engine.update(&compiled, t, dt, &input, &settings, true);
+                t += dt;
+            }
+            assert_eq!(engine.summary.miss, 0);
+        }
+    }
+
+    // Optional visual frame dump when `LUMINA_DUMP_ALTER_EGO_DIR` is set.
+    if let Ok(out_dir) = std::env::var("LUMINA_DUMP_ALTER_EGO_DIR") {
+        let _ = std::fs::create_dir_all(&out_dir);
+        let metadata = ChartInformation {
+            title: "ALTER EGO".to_string(),
+            artist: "Yuta Imai vs Qlarabelle".to_string(),
+            difficulty: Difficulty::Master,
+            level: "15".to_string(),
+            ..ChartInformation::default()
+        };
+        let (w, h) = (960_u32, 540_u32);
+        let dt = 1.0 / 60.0;
+        let t_64_96 = chart.events.seconds_at(Tick(64 * 1920 + 96 * 5));
+
+        // 1. Continuous 60Hz playback across the exact `64:96` spike (`64:96 - 3f .. + 8f`)
+        //    landing directly on the exact millisecond `t_64_96` where the flash previously occurred!
+        let mut engine = PlaySession::new(&compiled);
+        let t_prime = t_64_96 - 10.0 * dt;
+        engine.seek(&compiled, t_prime);
+        for k in 0..=18 {
+            let t = t_prime + f64::from(k) * dt;
+            engine.update(&compiled, t, dt, &input, &settings, true);
+            if (7..=16).contains(&k) {
+                let rgba = render_rgba(w, h, &compiled, &metadata, &engine, &input, &settings);
+                write_png(&format!("{out_dir}/spike_60hz_k{k:02}_dt{:+04}ms.png", ((t - t_64_96) * 1000.0).round() as i32), w, h, &rgba);
+            }
+        }
+
+        // 2. Also capture the 3 main ALTER EGO gimmick moments (gimmick 1 ~bar 13, gimmick 2 ~bar 66:0 decoy & 67:120 slide, gimmick 3 ~bar 88).
+        for (label, tick) in [
+            ("g1_bar13_192", 13 * 1920 + 192 * 5),
+            ("g2_bar66_000", 66 * 1920),
+            ("g2_bar67_120", 67 * 1920 + 120 * 5),
+            ("g3_bar88_192", 88 * 1920 + 192 * 5),
+        ] {
+            let t_target = chart.events.seconds_at(Tick(tick));
+            let mut g_engine = PlaySession::new(&compiled);
+            let t0 = (t_target - 30.0 * dt).max(0.0);
+            g_engine.seek(&compiled, t0);
+            let mut t = t0;
+            while t <= t_target + 1e-6 {
+                g_engine.update(&compiled, t, dt, &input, &settings, true);
+                t += dt;
+            }
+            let rgba = render_rgba(w, h, &compiled, &metadata, &g_engine, &input, &settings);
+            write_png(&format!("{out_dir}/{label}.png"), w, h, &rgba);
+        }
     }
 }

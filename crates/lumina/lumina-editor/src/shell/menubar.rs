@@ -12,7 +12,7 @@ use gpui::{
 };
 use lumina_editing::NotePath;
 use lumina_editing::attributes::{self, Popup};
-use chunithm_charting::model::{NoteKind, ObjectId};
+use chunithm_fumen::model::{NoteKind, ObjectId};
 
 use super::panes::PaneKind;
 use super::toolbar::popup_entrance;
@@ -137,6 +137,8 @@ pub(super) struct ContextMenu {
     pub(super) at: Point<Pixels>,
     /// The `SLIDE` or `AIR-SLIDE` right-clicked on, which Edit Curve (Bézier) lifts.
     pub(super) slide: Option<ObjectId>,
+    /// Timeline id of a right-clicked note when it differs from the active editing timeline.
+    pub(super) note_timeline: Option<i32>,
 }
 
 /// The open popup of Attribute Editing Mode (menu 509), which a click on a note opens at the
@@ -1225,7 +1227,24 @@ impl Shell {
                 let Some(menu) = self.context_menu else {
                     return Vec::new();
                 };
-                let mut rows = self.rows(context_menu(), context);
+                let mut rows = Vec::new();
+                if let Some(tl) = menu.note_timeline {
+                    rows.push(Row::Entry(Entry {
+                        label: format!(
+                            "{} (TIL {tl})",
+                            i18n::ui("Switch to Note Timeline", "ノーツのタイムラインに切り替え")
+                        )
+                        .into(),
+                        shortcut: None,
+                        icon: None,
+                        mark: Mark::None,
+                        enabled: true,
+                        command: Some(Command::SwitchTimeline(tl)),
+                        nested: None,
+                    }));
+                    rows.push(Row::Separator);
+                }
+                rows.extend(self.rows(context_menu(), context));
                 if let Some(id) = menu.slide {
                     rows.push(Row::Separator);
                     rows.extend(self.slide_rows(id));

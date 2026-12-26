@@ -5,7 +5,7 @@
 
 // Rust guideline compliant 2026-10-09
 
-use chunithm_charting::model::{Chart, Direction, FIELD_LANES, LongAttribute, Note, NoteKind, Tick};
+use chunithm_fumen::model::{Chart, Direction, FIELD_LANES, LongAttribute, Note, NoteKind, Tick};
 
 use crate::selection::Selection;
 
@@ -41,7 +41,7 @@ fn mirrored(direction: Direction) -> Direction {
 ///
 /// ```
 /// use lumina_editing::{NotePath, Object, Selection, transform};
-/// use chunithm_charting::model::{Chart, LongAttribute, Note, NoteKind, Tick};
+/// use chunithm_fumen::model::{Chart, LongAttribute, Note, NoteKind, Tick};
 ///
 /// let mut chart = Chart::new_default();
 /// chart.notes.push(Note::new(NoteKind::Tap, LongAttribute::None, Tick(0), 0, 4));
@@ -107,7 +107,7 @@ fn reverse(note: &mut Note, min: i32, max: i32) {
 ///
 /// ```
 /// use lumina_editing::{NotePath, Object, Selection, transform};
-/// use chunithm_charting::model::{Chart, LongAttribute, Note, NoteKind, Tick};
+/// use chunithm_fumen::model::{Chart, LongAttribute, Note, NoteKind, Tick};
 ///
 /// let mut chart = Chart::new_default();
 /// chart.notes.push(Note::new(NoteKind::Tap, LongAttribute::None, Tick(0), 0, 4));
@@ -140,7 +140,7 @@ pub fn flip_vertically(chart: &mut Chart, selection: &Selection) {
 ///
 /// ```
 /// use lumina_editing::{NotePath, Object, Selection, transform};
-/// use chunithm_charting::model::{Chart, LongAttribute, Note, NoteKind, Tick};
+/// use chunithm_fumen::model::{Chart, LongAttribute, Note, NoteKind, Tick};
 ///
 /// let mut chart = Chart::new_default();
 /// chart.notes.push(Note::new(NoteKind::Tap, LongAttribute::None, Tick(480), 0, 4));

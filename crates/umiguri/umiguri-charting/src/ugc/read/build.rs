@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use chunithm_charting::model::{
+use chunithm_fumen::model::{
     BpmChange, Chart, Direction, ExAttribute, LongAttribute, Note, NoteKind, NoteSpeedChange, ObjectId, ScrollSpeedChange, TICKS_PER_BAR,
     Tick, TimeSignature,
 };
@@ -17,7 +17,7 @@ use chunithm_charting::model::{
 use super::raw::{Entry, Importer, RawNote};
 use super::sort::sort;
 use super::text::Position;
-use chunithm_charting::format_error::{ErrorKind, FormatError};
+use chunithm_fumen::format_error::{ErrorKind, FormatError};
 use crate::normalization::prune;
 use crate::ugc::write::truncate;
 

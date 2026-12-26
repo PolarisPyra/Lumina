@@ -1,6 +1,6 @@
 //! Sky, color plates and the 3D tile grid behind the playfield.
 
-use chunithm_charting::model::Difficulty;
+use chunithm_fumen::model::Difficulty;
 use lumina_graphics::raster::{BlendMode, Framebuffer, Vertex};
 use std::f32::consts::PI;
 use std::sync::OnceLock;

@@ -111,8 +111,8 @@ impl Session {
     ///
     /// ```
     /// use lumina_playback::{Schedule, Session};
-    /// use chunithm_charting::combo::Rules;
-    /// use chunithm_charting::model::{Chart, Tick};
+    /// use chunithm_fumen::combo::Rules;
+    /// use chunithm_fumen::model::{Chart, Tick};
     ///
     /// let schedule = Schedule::new(&Chart::new_default(), Tick(0), Rules::Current, None);
     /// let mut session = Session::new(schedule, 1.0, false);
@@ -190,8 +190,8 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use chunithm_charting::combo::Rules;
-    use chunithm_charting::model::{Chart, LongAttribute, Note, NoteKind, Tick};
+    use chunithm_fumen::combo::Rules;
+    use chunithm_fumen::model::{Chart, LongAttribute, Note, NoteKind, Tick};
 
     use super::Session;
     use crate::schedule::{Music, Schedule};
@@ -239,7 +239,7 @@ mod tests {
 
     #[test]
     fn tempo_and_tap_share_a_submillisecond_boundary() {
-        use chunithm_charting::model::{BpmChange, ObjectId};
+        use chunithm_fumen::model::{BpmChange, ObjectId};
         let mut chart = chart_with_taps(&[481, 961]);
         chart.events.bpm_changes.push(BpmChange {
             id: ObjectId::new(),

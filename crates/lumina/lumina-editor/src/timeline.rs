@@ -20,9 +20,10 @@ use gpui::{
     Point, RenderImage, Rgba, ShapedLine, TextRun, Window, fill, font, linear_color_stop,
     linear_gradient, point, px, quad, size,
 };
-use chunithm_charting::model::{
-    CRUSH_COLOUR_NONE, CRUSH_HEAD_ONLY, Chart, Direction, ExAttribute, FIELD_LANES, LongAttribute,
-    MAX_AIR_HEIGHT, Note, NoteKind, ObjectId, PathPoint, TICKS_PER_BAR, Tick, slide_path,
+use chunithm_fumen::model::{
+    AirCrushColor, CRUSH_COLOUR_NONE, CRUSH_HEAD_ONLY, Chart, Direction, ExAttribute, FIELD_LANES,
+    LongAttribute, MAX_AIR_HEIGHT, Note, NoteKind, ObjectId, PathPoint, TICKS_PER_BAR, Tick,
+    slide_path,
 };
 
 use lumina_editing::{Detached, Object, Selection, commands};
@@ -146,8 +147,16 @@ const WIDTH_BUCKETS: usize = 17;
 const WIDEST_BUCKET: usize = 16;
 /// What the pixel width of an AIR arrow is divided by for the most its tip may shift.
 const AIR_TIP_SHIFT_DIVISOR: i32 = 8;
-/// Last AIR-CRUSH variation that has a colour of its own.
-const LAST_CRUSH_COLOR: u8 = 15;
+/// Whether an AIR-CRUSH / AIR-STRING variation byte represents a colorless (invisible-line) note.
+const fn is_crush_colorless(variation: u8) -> bool {
+    variation == CRUSH_COLOUR_NONE || variation == AirCrushColor::None as u8
+}
+
+/// Opacity of a `DCM` (`NoteSpeedChange` with `duration > 0`) span bar along column 2.
+const DCM_SPAN_ALPHA: f32 = 0.65;
+/// Width of the vertical `DCM` span bar and horizontal end caps in pixels.
+const DCM_SPAN_WIDTH: f32 = 3.0;
+const DCM_CAP_WIDTH: f32 = 8.0;
 
 /// Smallest frame around a selection, in pixels, that shows its side and corner handles.
 mod frame_handle {
@@ -402,10 +411,10 @@ impl VisibleBuckets {
                 continue;
             }
             match note.kind {
-                NoteKind::Hold | NoteKind::Slide => {
+                NoteKind::Hold | NoteKind::HeavenHold | NoteKind::Slide => {
                     if (1..=WIDEST_NOTE).contains(&note.width)
                         && note.tick.0 <= top
-                        && last_unhidden(&note.children, hidden)
+                        && last_long_child(note, hidden)
                             .is_some_and(|last| last.tick.0 >= bottom)
                     {
                         long_by_width[note.width as usize].push(index);
@@ -448,6 +457,111 @@ fn last_unhidden<'a>(children: &'a [Note], hidden: &[ObjectId]) -> Option<&'a No
     } else {
         children.iter().rev().find(|c| !hidden.contains(&c.id))
     }
+}
+
+/// Returns the last unhidden child belonging to the same long-note chain (`child.kind == note.kind`),
+/// falling back to [`last_unhidden`] if none share `note.kind`.
+fn last_long_child<'a>(note: &'a Note, hidden: &[ObjectId]) -> Option<&'a Note> {
+    note.children
+        .iter()
+        .rev()
+        .find(|c| c.kind == note.kind && (hidden.is_empty() || !hidden.contains(&c.id)))
+        .or_else(|| last_unhidden(&note.children, hidden))
+}
+
+/// Direction label shown above ExTAP, FLICK, and Ex-head HOLD/HEAVEN-HOLD/SLIDE notes.
+fn ex_direction_label(note: &Note) -> Option<&'static str> {
+    let is_ex_long = matches!(
+        note.kind,
+        NoteKind::Hold | NoteKind::HeavenHold | NoteKind::Slide
+    ) && note.long_attribute == LongAttribute::Begin
+        && note.ex_attribute == ExAttribute::ExJudge;
+    if note.kind == NoteKind::Flick {
+        return match note.direction {
+            Direction::Left => Some("L"),
+            Direction::Right => Some("R"),
+            _ => None,
+        };
+    }
+    if note.kind != NoteKind::ExTap && !is_ex_long {
+        return None;
+    }
+    Some(match note.direction {
+        Direction::Down => "D",
+        Direction::Center => "C",
+        Direction::Left => "L",
+        Direction::Right => "R",
+        Direction::RotateLeft => "RL",
+        Direction::RotateRight => "RR",
+        Direction::InOut => "IO",
+        Direction::OutIn => "OI",
+        _ => "U",
+    })
+}
+
+/// One CHUNITHM `.c2s` barline generated from `c2s_met_events` (`chusanApp.exe:0x0122992c`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct C2sBarLine {
+    tick: i32,
+    bar: i32,
+    signature: Option<(i32, i32)>,
+    beats: Vec<i32>,
+}
+
+/// Generates CHUNITHM `.c2s` barlines and beat ticks from `c2s_met_events` up to `top_tick`,
+/// matching `chusanApp.exe:0x0122992c` (including `MET ... 0` barline suppression and mid-bar resets).
+fn c2s_bar_lines(meters: &[(Tick, i32, i32)], top_tick: i32) -> Vec<C2sBarLine> {
+    let mut out = Vec::new();
+    let end_limit = top_tick.saturating_add(TICKS_PER_BAR);
+    let mut bar = 0_i32;
+    for (index, &(met_tick, numerator, denominator)) in meters.iter().enumerate() {
+        let start_t = met_tick.0.max(0);
+        if start_t > top_tick {
+            break;
+        }
+        let limit_t = meters
+            .get(index + 1)
+            .map_or(end_limit, |&(next_t, _, _)| next_t.0);
+        let emit_beats = |bar_start: i32, num: i32, den: i32, limit: i32| -> Vec<i32> {
+            if num <= 1 || den <= 0 {
+                return Vec::new();
+            }
+            (1..num)
+                .map(|beat| bar_start.saturating_add((i64::from(beat) * i64::from(TICKS_PER_BAR) / i64::from(den)) as i32))
+                .take_while(|&bt| bt < limit && bt <= top_tick)
+                .collect()
+        };
+        let beats = if numerator > 0 && denominator > 0 {
+            emit_beats(start_t, numerator, denominator, limit_t)
+        } else {
+            Vec::new()
+        };
+        out.push(C2sBarLine {
+            tick: start_t,
+            bar,
+            signature: Some((numerator, denominator)),
+            beats,
+        });
+        if numerator > 0 && denominator > 0 {
+            let step = ((i64::from(TICKS_PER_BAR) * i64::from(numerator)) / i64::from(denominator))
+                .max(1) as i32;
+            let mut t = start_t.saturating_add(step);
+            while t < limit_t && t <= top_tick {
+                bar += 1;
+                out.push(C2sBarLine {
+                    tick: t,
+                    bar,
+                    signature: None,
+                    beats: emit_beats(t, numerator, denominator, limit_t),
+                });
+                t = t.saturating_add(step);
+            }
+        }
+        if limit_t > start_t {
+            bar += 1;
+        }
+    }
+    out
 }
 
 /// Paints `chart` and the highlights of `selection` into `bounds`.
@@ -507,6 +621,7 @@ pub fn paint(
             painter.curved_slide(slide);
         }
         painter.direction_labels(chart, &visible);
+        painter.timeline_badges(chart, &visible);
         if let Some(ghost) = options.ghost_note {
             painter.ghost(ghost);
         }
@@ -779,10 +894,12 @@ fn is_long(kind: NoteKind) -> bool {
     matches!(
         kind,
         NoteKind::Hold
+            | NoteKind::HeavenHold
             | NoteKind::Slide
             | NoteKind::AirHold
             | NoteKind::AirSlide
             | NoteKind::AirCrush
+            | NoteKind::AirString
     )
 }
 
@@ -980,6 +1097,63 @@ impl Painter<'_> {
         // Bar lines run from the side view through the whole field.
         let full_left = side.map_or(left, |(l, _)| l);
         let count_in = !chart.metadata.start_offset && chart.metadata.use_click;
+        if !chart.events.c2s_met_events.is_empty() {
+            let bars = c2s_bar_lines(&chart.events.c2s_met_events, self.layout.top_tick());
+            let mut previous_row = None;
+            for (index, entry) in bars.iter().enumerate() {
+                let next_tick = bars
+                    .get(index + 1)
+                    .map_or(self.layout.top_tick().saturating_add(1), |n| n.tick);
+                let y = self.layout.y(entry.tick) as f32;
+                if next_tick >= self.layout.bottom_tick {
+                    if self.layout.shows(entry.tick) {
+                        self.hline(full_left, right, y, color(palette::BAR_LINE));
+                        self.label(
+                            (entry.bar + 1).to_string(),
+                            lanes_left - BAR_NUMBER_GAP,
+                            y,
+                            color(palette::FOREGROUND),
+                        );
+                        if chart.events.breaking_markers.contains(&entry.bar) {
+                            let (width, thickness) = BREAKING_MARKER;
+                            self.rectangle(
+                                lanes_left - width,
+                                y - thickness,
+                                lanes_left,
+                                y,
+                                color(palette::FOREGROUND),
+                            );
+                        }
+                        if let Some((num, den)) = entry.signature {
+                            let text = format!("{num}/{den}");
+                            self.label(
+                                text,
+                                lanes_left - SIGNATURE_GAP,
+                                y,
+                                color(palette::SIGNATURE),
+                            );
+                        }
+                    }
+                    if let (1, true, Some(first)) = (entry.bar, count_in, previous_row) {
+                        self.rectangle(lanes_left, y, lanes_right, first, shade);
+                        if let Some((side_left, side_right)) = side {
+                            self.rectangle(side_left, y, side_right, first, shade);
+                        }
+                    }
+                    for &beat_tick in &entry.beats {
+                        if self.layout.shows(beat_tick) {
+                            let by = self.layout.y(beat_tick) as f32;
+                            self.hline(left, right, by, color(palette::GRID_MAJOR));
+                            if let Some((side_left, side_right)) = side {
+                                self.hline(side_left, side_right, by, color(palette::GRID_MAJOR));
+                            }
+                        }
+                    }
+                }
+                previous_row = Some(y);
+            }
+            return;
+        }
         let mut signatures = chart.events.time_signatures.iter().peekable();
         let (mut numerator, mut denominator) = (4, 4);
         let mut tick = 0;
@@ -1251,6 +1425,29 @@ impl Painter<'_> {
             .chain(bpm_changes.map(|l| (0.0, palette::BPM, l)))
             .collect();
         let lanes_right = self.layout.lanes.1 as f32;
+        // Render timed CHUNITHM `DCM` intervals (`duration > 0`) as vertical span bars in column 2.
+        let (bottom_tick, top_tick) = (layout.bottom_tick, layout.top_tick());
+        let dcm_x = lanes_right + 2.0 * EVENT_COLUMN + 2.0;
+        let dcm_fill = colorref(palette::FOREGROUND, DCM_SPAN_ALPHA);
+        let dcm_cap = color(palette::FOREGROUND);
+        for event in &events.note_speeds {
+            if event.duration <= 0 {
+                continue;
+            }
+            let start = event.tick.0;
+            let end = start.saturating_add(event.duration);
+            if end < bottom_tick || start > top_tick {
+                continue;
+            }
+            let y_bottom = self.layout.y(start.max(bottom_tick)) as f32;
+            let y_top = self.layout.y(end.min(top_tick)) as f32;
+            if y_bottom > y_top {
+                self.rectangle(dcm_x, y_top, dcm_x + DCM_SPAN_WIDTH, y_bottom, dcm_fill);
+            }
+            if layout.shows(end) {
+                self.hline(dcm_x, dcm_x + DCM_CAP_WIDTH, self.layout.y(end) as f32, dcm_cap);
+            }
+        }
         for (column, bgr, (tick, text)) in labels {
             let y = self.layout.y(tick) as f32;
             let left = lanes_right + column * EVENT_COLUMN;
@@ -1287,17 +1484,8 @@ impl Painter<'_> {
             if self.is_hidden(note) || !self.layout.shows(note.tick.0) {
                 continue;
             }
-            let text = match (note.kind, note.direction) {
-                (NoteKind::ExTap, Direction::Down) => "D",
-                (NoteKind::ExTap, Direction::Center) => "C",
-                (NoteKind::ExTap | NoteKind::Flick, Direction::Left) => "L",
-                (NoteKind::ExTap | NoteKind::Flick, Direction::Right) => "R",
-                (NoteKind::ExTap, Direction::RotateLeft) => "RL",
-                (NoteKind::ExTap, Direction::RotateRight) => "RR",
-                (NoteKind::ExTap, Direction::InOut) => "IO",
-                (NoteKind::ExTap, Direction::OutIn) => "OI",
-                (NoteKind::ExTap, _) => "U",
-                _ => continue,
+            let Some(text) = ex_direction_label(note) else {
+                continue;
             };
             let line = self.shape(
                 text.to_owned(),
@@ -1316,6 +1504,66 @@ impl Painter<'_> {
                 self.context,
             )
             .ok();
+        }
+    }
+
+    /// Compact `T{n}` badge drawn on notes belonging to a different timeline than the active
+    /// editing timeline, so dimmed multi-timeline (`SLA`/`SLP`) gimmick notes are immediately
+    /// identifiable.
+    fn timeline_badges(&mut self, chart: &Chart, visible: &[usize]) {
+        let active = self.options.timeline;
+        let hidden = self.hidden;
+        let badge_color = color(palette::SCROLL_SPEED);
+        let draw_badge = |painter: &mut Self, note: &Note| {
+            if note.timeline == active
+                || !painter.layout.shows(note.tick.0)
+                || matches!(
+                    note.long_attribute,
+                    LongAttribute::Step
+                        | LongAttribute::Control
+                        | LongAttribute::CurveControl
+                        | LongAttribute::End
+                        | LongAttribute::EndNoAction
+                )
+            {
+                return;
+            }
+            let text = format!("T{}", note.timeline);
+            let line = painter.shape(text, font(LABEL_FONT), badge_color);
+            let right = painter
+                .layout
+                .x(f64::from(note.x + note.width) / LANES) as f32
+                - 2.0;
+            let origin = painter.at(
+                right - f32::from(line.width),
+                painter.layout.y(note.tick.0) as f32 - LABEL_RISE,
+            );
+            line.paint(
+                origin,
+                px(LABEL_SIZE),
+                gpui::TextAlign::Left,
+                None,
+                painter.window,
+                painter.context,
+            )
+            .ok();
+        };
+        for &index in visible {
+            let root = &chart.notes[index];
+            if self.is_hidden(root) {
+                continue;
+            }
+            draw_badge(self, root);
+            // Also mark attached AIR-HOLD / AIR-SLIDE begins when their timeline differs from root.
+            walk_unhidden(root, hidden, &mut |child| {
+                if !std::ptr::eq(child, root)
+                    && matches!(child.kind, NoteKind::AirHold | NoteKind::AirSlide)
+                    && child.long_attribute == LongAttribute::Begin
+                    && child.timeline != root.timeline
+                {
+                    draw_badge(self, child);
+                }
+            });
         }
     }
 
@@ -1392,25 +1640,38 @@ impl Painter<'_> {
             if self.is_hidden(note) {
                 continue;
             }
-            let Some(last) = last_unhidden(&note.children, self.hidden) else {
+            let Some(last) = last_long_child(note, self.hidden) else {
                 continue;
             };
             if note.tick.0 > self.layout.top_tick() || last.tick.0 < self.layout.bottom_tick {
                 continue;
             }
-            let opacity = self.kind_opacity(note.kind) * palette::BODY_ALPHA;
+            let timeline_alpha = if note.timeline == self.options.timeline {
+                1.0
+            } else {
+                palette::DIMMED_OPACITY
+            };
+            let opacity = self.kind_opacity(note.kind) * palette::BODY_ALPHA * timeline_alpha;
             match note.kind {
-                NoteKind::Hold => {
-                    let left = self.layout.x(f64::from(note.x) / LANES) as i32 as f32 + 1.0;
-                    let right =
+                NoteKind::Hold | NoteKind::HeavenHold => {
+                    let left_head = self.layout.x(f64::from(note.x) / LANES) as i32 as f32 + 1.0;
+                    let right_head =
                         self.layout.x(f64::from(note.x + note.width) / LANES) as i32 as f32 - 1.0;
+                    let left_end = self.layout.x(f64::from(last.x) / LANES) as i32 as f32 + 1.0;
+                    let right_end =
+                        self.layout.x(f64::from(last.x + last.width) / LANES) as i32 as f32 - 1.0;
                     let rows = [
-                        (self.layout.y(note.tick.0) as f32, left, right),
-                        (self.layout.y(last.tick.0) as f32, left, right),
+                        (self.layout.y(note.tick.0) as f32, left_head, right_head),
+                        (self.layout.y(last.tick.0) as f32, left_end, right_end),
                     ];
                     self.body(&rows, palette::HOLD_BODY, opacity);
                 }
                 NoteKind::Slide => {
+                    let body_opacity = if note.no_line || is_crush_colorless(note.variation) {
+                        opacity * palette::AIR_CRUSH_COLORLESS
+                    } else {
+                        opacity
+                    };
                     let samples = self.cached_slide_path(note, chart.metadata.extended_field);
                     if self.options.slide_judging_area {
                         let expand = 1.0_f32 / LANES_SINGLE;
@@ -1426,7 +1687,7 @@ impl Painter<'_> {
                                 )
                             })
                             .collect();
-                        self.body(&judge_rows, palette::SLIDE_BODY, opacity * JUDGING_AREA_OPACITY);
+                        self.body(&judge_rows, palette::SLIDE_BODY, body_opacity * JUDGING_AREA_OPACITY);
                     }
                     let rows: Vec<_> = samples
                         .iter()
@@ -1435,7 +1696,7 @@ impl Painter<'_> {
                             (self.layout.y(p.tick.0) as f32, x(p.left), x(p.right))
                         })
                         .collect();
-                    self.body(&rows, palette::SLIDE_BODY, opacity);
+                    self.body(&rows, palette::SLIDE_BODY, body_opacity);
                 }
                 _ => {}
             }
@@ -1517,7 +1778,7 @@ impl Painter<'_> {
                 continue;
             }
             walk_unhidden(note, hidden, &mut |n| {
-                let Some(last) = last_unhidden(&n.children, hidden) else {
+                let Some(last) = last_long_child(n, hidden) else {
                     return;
                 };
                 if n.long_attribute != LongAttribute::Begin
@@ -1532,10 +1793,10 @@ impl Painter<'_> {
                     _ => {}
                 }
             });
-            // Margrete only draws an AIR-CRUSH that is not attached to another note.
-            let in_view = last_unhidden(&note.children, hidden)
+            // Margrete only draws an AIR-CRUSH / AIR-STRING that is not attached to another note.
+            let in_view = last_long_child(note, hidden)
                 .is_some_and(|last| last.tick.0 >= self.layout.bottom_tick);
-            if note.kind == NoteKind::AirCrush
+            if matches!(note.kind, NoteKind::AirCrush | NoteKind::AirString)
                 && note.long_attribute == LongAttribute::Begin
                 && note.tick.0 <= self.layout.top_tick()
                 && in_view
@@ -1550,7 +1811,12 @@ impl Painter<'_> {
         let center = self.layout.x(center_fraction(note)) as i32 as f32;
         let top = self.layout.y_exact(f64::from(last.tick.0)) as i32 as f32;
         let bottom = self.layout.y_exact(f64::from(note.tick.0)) as i32 as f32;
-        let fill = colorref(palette::AIR_HOLD, self.kind_opacity(NoteKind::AirHold));
+        let bgr = if note.is_air_inverted() {
+            palette::AIR_DOWN
+        } else {
+            palette::AIR_HOLD
+        };
+        let fill = colorref(bgr, self.opacity(note));
         self.rectangle(
             center - AIR_HALF_WIDTH,
             top,
@@ -1588,37 +1854,42 @@ impl Painter<'_> {
         let center = outline(&|l, r| f32::midpoint(l, r) + AIR_HALF_WIDTH, &|l, r| {
             f32::midpoint(l, r) - AIR_HALF_WIDTH
         });
-        let shown = self.kind_opacity(NoteKind::AirSlide);
+        let shown = self.opacity(note);
+        let inverted = note.is_air_inverted();
+        let band_bgr = if inverted {
+            palette::AIR_DOWN
+        } else {
+            palette::AIR_SLIDE_BAND
+        };
+        let side_bgr = if inverted {
+            palette::AIR_DOWN
+        } else {
+            palette::AIR_SLIDE
+        };
         self.polygon(
             &band,
-            colorref(
-                palette::AIR_SLIDE_BAND,
-                palette::AIR_SLIDE_BAND_ALPHA * shown,
-            ),
+            colorref(band_bgr, palette::AIR_SLIDE_BAND_ALPHA * shown),
         );
         self.polygon(&center, colorref(palette::AIR_SLIDE_CENTER, shown));
         // The side-view line's brush (`+0x170`) follows the SLIDE row of the filter.
-        let line = colorref(palette::AIR_SLIDE, self.kind_opacity(NoteKind::Slide));
+        let line = colorref(side_bgr, self.kind_opacity(NoteKind::Slide));
         for pair in path.windows(2) {
             self.side_line(&pair[0], &pair[1], line);
         }
     }
 
-    /// The segments of an AIR-CRUSH and its side-view line (`FUN_140016760`).
+    /// The segments of an AIR-CRUSH / AIR-STRING and its side-view line (`FUN_140016760`).
     fn air_crush_body(&mut self, note: &Note, extended_field: bool) {
-        let colorless = note.variation == CRUSH_COLOUR_NONE;
+        let colorless = is_crush_colorless(note.variation);
         if colorless && !self.options.control_notes {
             return;
         }
-        let bgr = match note.variation {
-            1..=LAST_CRUSH_COLOR => palette::AIR_CRUSH_COLORS[usize::from(note.variation) - 1],
-            _ => palette::AIR_CRUSH,
-        };
+        let bgr = palette::air_crush_color(note.variation);
         // The colorless brush is set to its own opacity for the note and put back after.
         let opacity = if colorless {
             palette::AIR_CRUSH_COLORLESS
         } else {
-            self.kind_opacity(NoteKind::AirCrush)
+            self.opacity(note)
         };
         let brush = colorref(bgr, opacity);
         let path = self.cached_slide_path(note, extended_field);
@@ -1983,7 +2254,7 @@ impl Painter<'_> {
             for &index in visible {
                 let note = &chart.notes[index];
                 walk_unhidden(note, hidden, &mut |head| {
-                    let Some(last) = last_unhidden(&head.children, hidden) else {
+                    let Some(last) = last_long_child(head, hidden) else {
                         return;
                     };
                     if head.kind != kind
@@ -1994,11 +2265,19 @@ impl Painter<'_> {
                         return;
                     }
                     let slide = kind == NoteKind::AirSlide;
+                    // Standalone (`NONE`-parent) AIR-HOLD / AIR-SLIDE has no ground note under
+                    // its head, so draw a head marker at the start tick.
+                    if std::ptr::eq(head, note) && self.layout.shows(head.tick.0) && in_pass(head) {
+                        self.air_node(head);
+                    }
                     if slide && in_pass(head) {
                         self.side_marker(head);
                     }
                     for node in &head.children {
-                        if !self.is_hidden(node) && self.layout.shows(node.tick.0) && in_pass(node)
+                        if node.kind == head.kind
+                            && !self.is_hidden(node)
+                            && self.layout.shows(node.tick.0)
+                            && in_pass(node)
                         {
                             self.air_node(node);
                             if slide {
@@ -2014,10 +2293,10 @@ impl Painter<'_> {
             if self.is_hidden(head) {
                 continue;
             }
-            let Some(last) = last_unhidden(&head.children, hidden) else {
+            let Some(last) = last_long_child(head, hidden) else {
                 continue;
             };
-            if head.kind != NoteKind::AirCrush
+            if !matches!(head.kind, NoteKind::AirCrush | NoteKind::AirString)
                 || head.long_attribute != LongAttribute::Begin
                 || head.tick.0 > self.layout.top_tick()
                 || last.tick.0 < self.layout.bottom_tick
@@ -2035,7 +2314,7 @@ impl Painter<'_> {
             let mut judged = head.tick.0.saturating_add(interval);
             let mut previous = head;
             for node in &head.children {
-                if self.is_hidden(node) {
+                if node.kind != head.kind || self.is_hidden(node) {
                     continue;
                 }
                 while stepped && judged <= node.tick.0 {
@@ -2069,7 +2348,7 @@ impl Painter<'_> {
                 }
             });
         }
-        // Nodes of HOLD and SLIDE, widest first (`FUN_140014f90`).
+        // Nodes of HOLD, HEAVEN-HOLD, and SLIDE, widest first (`FUN_140014f90`).
         for width in (1..=WIDEST_BUCKET).rev() {
             for &index in &buckets.long_by_width[width] {
                 let note = &chart.notes[index];
@@ -2077,7 +2356,11 @@ impl Painter<'_> {
                     self.note(note);
                 }
                 for node in &note.children {
-                    if !self.is_hidden(node) && self.layout.shows(node.tick.0) && in_pass(node) {
+                    if node.kind == note.kind
+                        && !self.is_hidden(node)
+                        && self.layout.shows(node.tick.0)
+                        && in_pass(node)
+                    {
                         self.note(node);
                     }
                 }
@@ -2123,10 +2406,7 @@ impl Painter<'_> {
         let draw_boxes = !preview.is_air || total_points <= preset_preview::MAX_BOXES;
         for crush in &preview.paths {
             let bgr = if preview.is_air {
-                match crush.variation {
-                    1..=LAST_CRUSH_COLOR => palette::AIR_CRUSH_COLORS[usize::from(crush.variation) - 1],
-                    _ => palette::AIR_CRUSH,
-                }
+                palette::air_crush_color(crush.variation)
             } else {
                 palette::SLIDE
             };
@@ -2322,13 +2602,37 @@ impl Painter<'_> {
             return;
         }
 
-        let carries_air = note.children.iter().any(|c| c.kind == NoteKind::Air);
-        let long_color = |bgr: u32| if carries_air { palette::AIR_UP } else { bgr };
+        let attached_air_color = note
+            .children
+            .iter()
+            .find(|c| c.kind == NoteKind::Air)
+            .map(|air| {
+                let down = matches!(
+                    air.direction,
+                    Direction::Down | Direction::DownLeft | Direction::DownRight
+                );
+                if down == (air.ex_attribute == ExAttribute::Invert) {
+                    palette::AIR_UP
+                } else {
+                    palette::AIR_DOWN
+                }
+            });
+        let is_ex_head = note.long_attribute == LongAttribute::Begin
+            && note.ex_attribute == ExAttribute::ExJudge;
+        let long_color = |bgr: u32| {
+            if is_ex_head {
+                palette::EX_TAP
+            } else {
+                attached_air_color.unwrap_or(bgr)
+            }
+        };
         let background = match (note.kind, note.long_attribute) {
             (NoteKind::Tap, _) => Some(palette::TAP),
             (NoteKind::ExTap, _) => Some(palette::EX_TAP),
             (NoteKind::Flick, _) => Some(palette::FLICK),
-            (NoteKind::Hold, LongAttribute::Begin | LongAttribute::End) => Some(long_color(palette::HOLD)),
+            (NoteKind::Hold | NoteKind::HeavenHold, LongAttribute::Begin | LongAttribute::End) => {
+                Some(long_color(palette::HOLD))
+            }
             (NoteKind::Slide, LongAttribute::Begin | LongAttribute::Step | LongAttribute::End) => {
                 Some(long_color(palette::SLIDE))
             }
@@ -2518,11 +2822,17 @@ fn row_at(rows: &[(f32, f32, f32)], y: f32) -> (f32, f32, f32) {
 #[cfg(test)]
 mod tests {
     use lumina_editing::{NotePath, Object};
-    use chunithm_charting::model::ObjectId;
-    use chunithm_charting::model::{BpmChange, Chart, LongAttribute, Note, NoteKind, Tick};
+    use chunithm_fumen::model::{
+        AirCrushColor, BpmChange, CRUSH_COLOUR_NONE, Chart, Direction, ExAttribute, LongAttribute,
+        Note, NoteKind, ObjectId, Tick,
+    };
 
-    use super::{Drag, contrasts_with_white, object_rectangle, row_at};
+    use super::{
+        Drag, c2s_bar_lines, contrasts_with_white, ex_direction_label, is_crush_colorless,
+        last_long_child, object_rectangle, row_at,
+    };
     use crate::layout::{Layout, ViewState};
+    use crate::palette;
 
     #[test]
     fn object_rectangles_follow_the_lanes_and_label_columns() {
@@ -2640,5 +2950,68 @@ mod tests {
         assert_eq!(row_at(&rows, 25.0), (25.0, 40.0, 50.0));
         assert_eq!(row_at(&rows, 100.0), (100.0, 0.0, 10.0));
         assert_eq!(row_at(&rows, 0.0), (0.0, 40.0, 50.0));
+    }
+
+    #[test]
+    fn c2s_bar_lines_respect_met_zero_suppression_and_resets() {
+        let meters = [
+            (Tick(0), 4, 4),
+            (Tick(1920 * 2), 0, 4),
+            (Tick(1920 * 5), 3, 4),
+        ];
+        let bars = c2s_bar_lines(&meters, 1920 * 7);
+        let ticks: Vec<i32> = bars.iter().map(|b| b.tick).collect();
+        // Bar 0 (0), Bar 1 (1920), MET 0/4 start (3840) — suppressed across 5760 & 7680 —
+        // MET 3/4 start (9600), next 3/4 bar (11040), next 3/4 bar (12480).
+        assert_eq!(ticks, vec![0, 1920, 3840, 9600, 11040, 12480]);
+        assert_eq!(bars[0].signature, Some((4, 4)));
+        assert_eq!(bars[0].beats, vec![480, 960, 1440]);
+        assert_eq!(bars[2].signature, Some((0, 4)));
+        assert!(bars[2].beats.is_empty());
+        assert_eq!(bars[3].signature, Some((3, 4)));
+        assert_eq!(bars[3].beats, vec![9600 + 480, 9600 + 960]);
+    }
+
+    #[test]
+    fn ex_direction_label_covers_hxd_sxd_hhx_and_ignores_plain_long_heads() {
+        for kind in [NoteKind::Hold, NoteKind::HeavenHold, NoteKind::Slide] {
+            let mut note = Note::new(kind, LongAttribute::Begin, Tick(0), 0, 4);
+            note.direction = Direction::RotateRight;
+            assert_eq!(ex_direction_label(&note), None);
+            note.ex_attribute = ExAttribute::ExJudge;
+            assert_eq!(ex_direction_label(&note), Some("RR"));
+        }
+        let mut flick = Note::new(NoteKind::Flick, LongAttribute::None, Tick(0), 0, 4);
+        flick.direction = Direction::Left;
+        assert_eq!(ex_direction_label(&flick), Some("L"));
+    }
+
+    #[test]
+    fn last_long_child_ignores_trailing_attached_air_child() {
+        let mut hold = Note::new(NoteKind::Hold, LongAttribute::Begin, Tick(0), 0, 4);
+        hold.children.push(Note::new(NoteKind::Hold, LongAttribute::End, Tick(960), 0, 4));
+        hold.children.push(Note::new(NoteKind::Air, LongAttribute::None, Tick(0), 0, 4));
+        let last = last_long_child(&hold, &[]).expect("end child found");
+        assert_eq!(last.kind, NoteKind::Hold);
+        assert_eq!(last.tick, Tick(960));
+    }
+
+    #[test]
+    fn crush_color_palette_matches_chunithm_table_and_colorless_sentinels() {
+        assert!(is_crush_colorless(CRUSH_COLOUR_NONE));
+        assert!(is_crush_colorless(AirCrushColor::None as u8));
+        assert!(!is_crush_colorless(AirCrushColor::Red as u8));
+        assert_eq!(
+            palette::air_crush_color(AirCrushColor::Red as u8),
+            palette::AIR_CRUSH_COLORS[0]
+        );
+        assert_eq!(
+            palette::air_crush_color(AirCrushColor::Black as u8),
+            palette::AIR_CRUSH_COLORS[13]
+        );
+        assert_eq!(
+            palette::air_crush_color(AirCrushColor::None as u8),
+            palette::AIR_CRUSH
+        );
     }
 }

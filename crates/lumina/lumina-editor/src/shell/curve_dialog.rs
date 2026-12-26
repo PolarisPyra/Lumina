@@ -743,7 +743,7 @@ impl Shell {
     /// Sets the changes of `curve` on the view's timeline from the cursor on, as one step of the
     /// history, and selects them instead of the selection (`FUN_1400df9f0` case `0x8122`).
     fn insert_speed_curve(&mut self, curve: &SpeedCurve) {
-        let (cursor, timeline) = (chunithm_charting::model::Tick(self.cursor), self.timeline);
+        let (cursor, timeline) = (chunithm_fumen::model::Tick(self.cursor), self.timeline);
         let mut inserted = lumina_editing::Selection::default();
         super::record(
             &mut self.history,

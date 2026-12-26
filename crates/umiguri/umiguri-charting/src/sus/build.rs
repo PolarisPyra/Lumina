@@ -9,13 +9,13 @@
 
 use std::collections::HashMap;
 
-use chunithm_charting::model::{
+use chunithm_fumen::model::{
     BpmChange, Chart, Direction, LongAttribute, Note, NoteKind, ObjectId, ScrollSpeedChange, TICKS_PER_BAR, Tick,
     TimeSignature,
 };
 
 use super::{Importer, RawNote};
-use chunithm_charting::format_error::{ErrorKind, FormatError};
+use chunithm_fumen::format_error::{ErrorKind, FormatError};
 use crate::normalization::prune;
 use crate::ugc::read::build::{bar_start, time_signatures};
 use crate::ugc::read::sort::sort;

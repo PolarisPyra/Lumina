@@ -6,7 +6,7 @@
 
 // Rust guideline compliant 2026-10-09
 
-use chunithm_charting::model::{Chart, Direction, ExAttribute, LongAttribute, Note, NoteKind, Tick};
+use chunithm_fumen::model::{Chart, Direction, ExAttribute, LongAttribute, Note, NoteKind, Tick};
 
 use crate::selection::Selection;
 
@@ -96,7 +96,7 @@ fn merge(
 ///
 /// ```
 /// use lumina_editing::{NotePath, Object, Selection, long::{self, Joint}};
-/// use chunithm_charting::model::{Chart, LongAttribute, Note, NoteKind, Tick};
+/// use chunithm_fumen::model::{Chart, LongAttribute, Note, NoteKind, Tick};
 ///
 /// let slide = |from: i32, to: i32| {
 ///     let mut n = Note::new(NoteKind::Slide, LongAttribute::Begin, Tick(from), 0, 4);
@@ -156,7 +156,7 @@ fn split(chart: &mut Chart, kind: NoteKind, cursor: Tick) {
 ///
 /// ```
 /// use lumina_editing::long;
-/// use chunithm_charting::model::{Chart, LongAttribute, Note, NoteKind, Tick};
+/// use chunithm_fumen::model::{Chart, LongAttribute, Note, NoteKind, Tick};
 ///
 /// let mut slide = Note::new(NoteKind::Slide, LongAttribute::Begin, Tick(0), 0, 4);
 /// slide.children.push(Note::new(NoteKind::Slide, LongAttribute::Step, Tick(480), 2, 4));

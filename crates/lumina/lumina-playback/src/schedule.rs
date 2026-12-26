@@ -9,8 +9,8 @@
 
 // Rust guideline compliant 2026-10-09
 
-use chunithm_charting::combo::{Rules, combo_ticks};
-use chunithm_charting::model::{
+use chunithm_fumen::combo::{Rules, combo_ticks};
+use chunithm_fumen::model::{
     CRUSH_HEAD_ONLY, Chart, DEFAULT_BPM, Events, LongAttribute, Note, NoteKind, TICKS_PER_BAR, Tick,
 };
 
@@ -92,8 +92,8 @@ impl Schedule {
     ///
     /// ```
     /// use lumina_playback::{Action, Schedule};
-    /// use chunithm_charting::combo::Rules;
-    /// use chunithm_charting::model::{Chart, LongAttribute, Note, NoteKind, Tick};
+    /// use chunithm_fumen::combo::Rules;
+    /// use chunithm_fumen::model::{Chart, LongAttribute, Note, NoteKind, Tick};
     ///
     /// let mut chart = Chart::new_default();
     /// chart.notes.push(Note::new(NoteKind::Tap, LongAttribute::None, Tick(1920), 0, 4));
@@ -264,8 +264,8 @@ fn add_beats(events: &Events, start: Tick, end: f64, cues: &mut Vec<Cue>) {
 
 #[cfg(test)]
 mod tests {
-    use chunithm_charting::combo::Rules;
-    use chunithm_charting::model::{
+    use chunithm_fumen::combo::Rules;
+    use chunithm_fumen::model::{
         BpmChange, Chart, LongAttribute, Note, NoteKind, ObjectId, Tick, TimeSignature,
     };
 
@@ -352,7 +352,7 @@ mod tests {
         ));
         chart.notes.push(crush.clone());
         crush.tick = Tick(1920);
-        crush.crush_interval = chunithm_charting::model::CRUSH_HEAD_ONLY;
+        crush.crush_interval = chunithm_fumen::model::CRUSH_HEAD_ONLY;
         crush.children[0].tick = Tick(3840);
         chart.notes.push(crush);
         let schedule = Schedule::new(&chart, Tick(0), Rules::Current, None);

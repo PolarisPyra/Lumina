@@ -1,7 +1,7 @@
 //! Ground notes: caps, HOLD/SLIDE bodies and idle effects.
 
-use chunithm_charting::playback::{CompiledChart, CompiledNote, PlayNoteKind, split_path_segment_at_judge};
-use chunithm_gameplay::GameEngine;
+use chunithm_fumen::playback::{CompiledChart, CompiledNote, PlayNoteKind, split_path_segment_at_judge};
+use chunithm_play::PlaySession;
 use crate::assets::UmiguriAssets;
 use crate::long_state;
 use crate::scroll_range::PROGRESS_MIN;
@@ -348,7 +348,7 @@ pub(crate) fn paint_ground_notes(
     framebuffer: &mut Framebuffer,
     assets: &'static UmiguriAssets,
     chart: &CompiledChart,
-    engine: &GameEngine,
+    engine: &PlaySession,
     visible: &[usize],
     visual_time: f64,
     high_division: f64,
@@ -473,7 +473,7 @@ pub(crate) fn paint_ground_idle_effect(
     framebuffer: &mut Framebuffer,
     assets: &'static UmiguriAssets,
     chart: &CompiledChart,
-    engine: &GameEngine,
+    engine: &PlaySession,
     visible: &[usize],
     visual_time: f64,
     high_division: f64,

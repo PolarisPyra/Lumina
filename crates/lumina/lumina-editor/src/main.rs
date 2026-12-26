@@ -1,9 +1,10 @@
 //! Lumina chart editor.
 //!
 //! Usage: `lumina [/windowPosLeft=X /windowPosTop=Y] [--sekai] [CHART]`, where `CHART` is a
-//! `.mgxc`, `.ugc` or `.sus` file and X and Y place the window's top-left corner (File > New
-//! window passes them). USC opens in Project SEKAI and JSON, gzip, SCP and LevelData open
-//! in Sonolus. Use --sekai to select Project SEKAI for shared level formats.
+//! `.c2s`, `.mgxc`, `.ugc`, `.sus`, `.usc`, `.json`, `.gz`, `.scp`, or `LevelData` file and X
+//! and Y place the window's top-left corner (File > New window passes them). CHUNITHM chart
+//! formats open in CHUNITHM and SEKAI/level formats open in Project SEKAI. Use --sekai to open
+//! directly in Project SEKAI.
 
 // Rust guideline compliant 2026-10-09
 

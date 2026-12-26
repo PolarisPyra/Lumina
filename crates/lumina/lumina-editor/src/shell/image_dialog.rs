@@ -25,7 +25,7 @@ use gpui::{
 };
 use image::{Frame, RgbaImage};
 use lumina_chart_image::{ChartImage, NoteIcons, Options};
-use chunithm_charting::model::Chart;
+use chunithm_fumen::model::Chart;
 
 use super::Shell;
 use crate::design::{DialogSpecification, Section, Tone, TypeScale as _, radius, size, ui};

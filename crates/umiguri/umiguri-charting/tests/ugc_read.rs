@@ -6,7 +6,7 @@
 // Rust guideline compliant 2026-10-09
 
 use umiguri_charting::{Upgrade, UpgradeKind, ugc};
-use chunithm_charting::model::{
+use chunithm_fumen::model::{
     BpmChange, CRUSH_HEAD_ONLY, Chart, Direction, ExAttribute, LongAttribute, Note, NoteKind, ObjectId, ScrollSpeedChange, Tick,
     TimeSignature,
 };

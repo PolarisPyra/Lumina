@@ -10,7 +10,7 @@ use std::f64::consts::FRAC_PI_3;
 use lumina_editing::adjust::{self, Target};
 use lumina_editing::insert::{self, NewNote};
 use lumina_editing::{NotePath, Object};
-use chunithm_charting::model::{
+use chunithm_fumen::model::{
     Chart, Direction, FIELD_LANES, LongAttribute, MAX_AIR_HEIGHT, Note, NoteKind, Tick,
 };
 
@@ -70,11 +70,13 @@ pub enum NoteType {
     AirCrushControl,
     /// DAMAGE.
     Damage,
+    /// CLICK (`CLK`, unjudged metronome click sound).
+    Click,
 }
 
 impl NoteType {
     /// Every type next to its command identifier, in the order of the note toolbar (toolbar 312).
-    pub const COMMANDS: [(u16, Self); 18] = [
+    pub const COMMANDS: [(u16, Self); 19] = [
         (command_id::NOTE_TAP, Self::Tap),
         (command_id::NOTE_EX_TAP, Self::ExTap),
         (command_id::NOTE_FLICK, Self::Flick),
@@ -93,6 +95,7 @@ impl NoteType {
         (command_id::NOTE_AIR_CRUSH_INTERVAL, Self::AirCrush),
         (command_id::NOTE_AIR_CRUSH_CONTROL, Self::AirCrushControl),
         (command_id::NOTE_DAMAGE, Self::Damage),
+        (command_id::NOTE_CLICK, Self::Click),
     ];
 
     /// The type a Margrete command identifier selects.
@@ -195,12 +198,13 @@ fn hit_note(hit: &Hit) -> Option<&NotePath> {
     }
 }
 
-/// Whether `note` can carry an AIR: a TAP, ExTAP, FLICK, DAMAGE or the end of a HOLD or SLIDE.
+/// Whether `note` can carry an AIR: a TAP, ExTAP, FLICK, DAMAGE or the end of a HOLD,
+/// HEAVEN-HOLD, or SLIDE.
 fn is_ground(note: &Note) -> bool {
     matches!(
         note.kind,
         NoteKind::Tap | NoteKind::ExTap | NoteKind::Flick | NoteKind::Damage
-    ) || (matches!(note.kind, NoteKind::Hold | NoteKind::Slide)
+    ) || (matches!(note.kind, NoteKind::Hold | NoteKind::HeavenHold | NoteKind::Slide)
         && matches!(note.long_attribute, LongAttribute::End | LongAttribute::EndNoAction))
 }
 
@@ -219,7 +223,9 @@ pub fn applies(note_type: NoteType, chart: &Chart, hit: Option<&Hit>, in_field: 
         return false;
     };
     if matches!(hit, Hit::Body(_)) {
-        return note_type.body() != Some(note.kind);
+        let same_body = note_type.body() == Some(note.kind)
+            || (note_type.body() == Some(NoteKind::AirCrush) && note.kind == NoteKind::AirString);
+        return !same_body;
     }
     if note
         .children
@@ -253,7 +259,9 @@ pub fn place(
 ) -> Option<NotePath> {
     let parent = hit.and_then(hit_note);
     if let Some(kind) = pen.note_type.air_long() {
-        let parent = parent?;
+        let Some(parent) = parent else {
+            return insert::insert(chart, &air_long_note(chart, pen, kind, lane, tick), None);
+        };
         let under = parent.get(&chart.notes)?;
         let air = if under.kind == NoteKind::Air {
             parent.clone()
@@ -292,22 +300,25 @@ pub fn preview(
 ) -> Option<GhostNote> {
     let parent = hit.and_then(hit_note);
     if let Some(kind) = pen.note_type.air_long() {
-        let parent = parent?;
-        let under = parent.get(&chart.notes)?;
-        let air = if under.kind == NoteKind::Air {
-            Some(parent.clone())
-        } else {
-            under
-                .children
-                .iter()
-                .position(|child| child.kind == NoteKind::Air)
-                .map(|index| parent.child(index))
-        };
         let new = air_long_note(chart, pen, kind, lane, tick);
-        let fit = match &air {
-            Some(air) => insert::footprint(chart, &new, Some(air))?,
-            // The AIR the click creates first sits on `parent` and has no long note yet.
-            None => insert::footprint(chart, &carried_air(pen), Some(parent))?,
+        let fit = if let Some(parent) = parent {
+            let under = parent.get(&chart.notes)?;
+            let air = if under.kind == NoteKind::Air {
+                Some(parent.clone())
+            } else {
+                under
+                    .children
+                    .iter()
+                    .position(|child| child.kind == NoteKind::Air)
+                    .map(|index| parent.child(index))
+            };
+            match &air {
+                Some(air) => insert::footprint(chart, &new, Some(air))?,
+                // The AIR the click creates first sits on `parent` and has no long note yet.
+                None => insert::footprint(chart, &carried_air(pen), Some(parent))?,
+            }
+        } else {
+            insert::footprint(chart, &new, None)?
         };
         return Some(GhostNote {
             kind,
@@ -364,6 +375,7 @@ fn pen_note(chart: &Chart, pen: &Pen, lane: f32, tick: i32) -> Option<NewNote> {
         NoteType::ExTap => new(NoteKind::ExTap, LongAttribute::None, Direction::Up, 0),
         NoteType::Flick => new(NoteKind::Flick, LongAttribute::None, Direction::Auto, 0),
         NoteType::Damage => new(NoteKind::Damage, LongAttribute::None, Direction::None, 0),
+        NoteType::Click => new(NoteKind::Click, LongAttribute::None, Direction::None, 0),
         NoteType::Slide | NoteType::SlideStep => {
             new(NoteKind::Slide, LongAttribute::Begin, Direction::None, 0)
         }
@@ -435,16 +447,23 @@ pub fn add_point(
     } else {
         LongAttribute::Control
     };
+    let long = begin.get(&chart.notes)?;
     let (kind, long_attribute) = match pen.note_type {
         NoteType::Slide => (NoteKind::Slide, control),
         NoteType::SlideStep => (NoteKind::Slide, LongAttribute::Step),
         NoteType::AirHold => (NoteKind::AirHold, LongAttribute::Step),
         NoteType::AirSlide => (NoteKind::AirSlide, LongAttribute::Step),
         NoteType::AirSlideControl => (NoteKind::AirSlide, control),
-        NoteType::AirCrush | NoteType::AirCrushControl => (NoteKind::AirCrush, LongAttribute::Control),
+        NoteType::AirCrush | NoteType::AirCrushControl => {
+            let kind = if long.kind == NoteKind::AirString {
+                NoteKind::AirString
+            } else {
+                NoteKind::AirCrush
+            };
+            (kind, LongAttribute::Control)
+        }
         _ => return None,
     };
-    let long = begin.get(&chart.notes)?;
     let before = long
         .children
         .iter()
@@ -487,13 +506,20 @@ pub fn add_side_point(
     begin: &NotePath,
     tick: i32,
 ) -> Option<NotePath> {
+    let long = begin.get(&chart.notes)?;
     let (kind, long_attribute) = match pen.note_type {
         NoteType::AirSlide => (NoteKind::AirSlide, LongAttribute::Step),
         NoteType::AirSlideControl => (NoteKind::AirSlide, LongAttribute::Control),
-        NoteType::AirCrush | NoteType::AirCrushControl => (NoteKind::AirCrush, LongAttribute::Control),
+        NoteType::AirCrush | NoteType::AirCrushControl => {
+            let kind = if long.kind == NoteKind::AirString {
+                NoteKind::AirString
+            } else {
+                NoteKind::AirCrush
+            };
+            (kind, LongAttribute::Control)
+        }
         _ => return None,
     };
-    let long = begin.get(&chart.notes)?;
     // After the last point there is no line, and the point takes after the begin.
     let mut shape = (long.x, long.width, long.height);
     let mut before = long;
@@ -586,6 +612,7 @@ pub fn grip(
         return None;
     };
     let note = path.get(&chart.notes)?;
+    let standalone = path.0.len() == 1;
     let sizable = matches!(
         note.kind,
         NoteKind::Tap
@@ -595,7 +622,10 @@ pub fn grip(
             | NoteKind::Slide
             | NoteKind::AirSlide
             | NoteKind::AirCrush
-    ) || (note.kind == NoteKind::Hold && note.long_attribute == LongAttribute::Begin);
+            | NoteKind::AirString
+            | NoteKind::HeavenHold
+    ) || (note.kind == NoteKind::Hold && note.long_attribute == LongAttribute::Begin)
+        || (standalone && matches!(note.kind, NoteKind::Air | NoteKind::AirHold));
     #[expect(
         clippy::cast_precision_loss,
         reason = "pixels and lanes are far below the 2^24 limit of f32"
@@ -905,6 +935,7 @@ mod tests {
             NoteType::AirCrush,
             NoteType::AirCrushControl,
             NoteType::Damage,
+            NoteType::Click,
         ];
         let hits = [
             None,
@@ -997,8 +1028,9 @@ mod tests {
     fn tab_wheel_steps_through_the_toolbar_order_and_wraps() {
         assert_eq!(NoteType::Tap.stepped(false), NoteType::ExTap);
         assert_eq!(NoteType::Slide.stepped(false), NoteType::SlideStep);
-        assert_eq!(NoteType::Damage.stepped(false), NoteType::Tap);
-        assert_eq!(NoteType::Tap.stepped(true), NoteType::Damage);
+        assert_eq!(NoteType::Damage.stepped(false), NoteType::Click);
+        assert_eq!(NoteType::Click.stepped(false), NoteType::Tap);
+        assert_eq!(NoteType::Tap.stepped(true), NoteType::Click);
         assert_eq!(NoteType::Hold.stepped(true), NoteType::SlideStep);
     }
 
@@ -1116,7 +1148,13 @@ mod tests {
             .collect();
         assert_eq!(placed, [(6, 0), (12, 0), (0, 240)]);
         assert_eq!(chart.notes[1].direction, Direction::Up);
-        assert_eq!(place(&mut chart, &pen(NoteType::AirUp), None, 4.0, 0), None);
+        // Standalone AIR (`NONE`-parent floating AIR gimmick) can be placed in empty space.
+        assert_eq!(
+            place(&mut chart, &pen(NoteType::AirUp), None, 4.0, 0),
+            Some(NotePath::root(3))
+        );
+        assert_eq!(chart.notes[3].kind, NoteKind::Air);
+        assert_eq!(chart.notes[3].direction, Direction::Up);
     }
 
     #[test]
@@ -1156,10 +1194,12 @@ mod tests {
             chart.notes[1].children[0].children[0].children[0].kind,
             NoteKind::AirSlide
         );
+        // Standalone AIR-HOLD (`NONE`-parent floating AIR-HOLD gimmick) can be placed in empty space.
         assert_eq!(
-            place(&mut chart, &pen(NoteType::AirHold), None, 0.0, 0),
-            None
+            place(&mut chart, &pen(NoteType::AirHold), None, 4.0, 0),
+            Some(NotePath::root(2).child(0))
         );
+        assert_eq!(chart.notes[2].kind, NoteKind::AirHold);
     }
 
     fn layout() -> Layout {

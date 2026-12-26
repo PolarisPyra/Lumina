@@ -17,7 +17,7 @@ use gpui::{
     App, Bounds, ContentMask, Hsla, PathBuilder, Pixels, Point, Window, fill, font, point, px,
 };
 use lumina_audio::Waveform;
-use chunithm_charting::model::{Chart, TICKS_PER_BAR, Tick};
+use chunithm_fumen::model::{Chart, TICKS_PER_BAR, Tick};
 
 use crate::fonts::UI_FONT;
 use crate::layout::{Layout, ViewState};

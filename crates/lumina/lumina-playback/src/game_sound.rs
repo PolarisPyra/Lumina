@@ -2,8 +2,8 @@
 
 // Rust guideline compliant 2026-12-24
 
-use chunithm_audio::{MixSettings, SoundEffect};
-use chunithm_gameplay::{Rank, SoundEvent};
+use chunithm_sound::{MixSettings, SoundEffect};
+use chunithm_play::{Rank, SoundEvent};
 use lumina_play_settings::PlaySettings;
 use umiguri_audio::UmiguriSound;
 

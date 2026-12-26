@@ -13,7 +13,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use lumina_editing::clipboard;
-use chunithm_charting::model::{Chart, Note, Tick};
+use chunithm_fumen::model::{Chart, Note, Tick};
 
 /// Extension of a pattern file.
 pub const EXTENSION: &str = "mgcf";
@@ -102,7 +102,7 @@ pub fn scale(clip: &mut Chart, percent: i32) {
 #[cfg(test)]
 mod tests {
     use lumina_editing::{NotePath, Object, Selection};
-    use chunithm_charting::model::{LongAttribute, NoteKind};
+    use chunithm_fumen::model::{LongAttribute, NoteKind};
 
     use super::*;
 

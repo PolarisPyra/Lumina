@@ -1,11 +1,11 @@
 //! UI-free editing operations for charts.
 //!
-//! The application keeps a [`Chart`](chunithm_charting::model::Chart), a [`Selection`] and a [`History`],
+//! The application keeps a [`Chart`](chunithm_fumen::model::Chart), a [`Selection`] and a [`History`],
 //! and runs each command through [`History::record`] so it can be undone:
 //!
 //! ```
 //! use lumina_editing::{History, NotePath, Object, Selection, transform};
-//! use chunithm_charting::model::{Chart, LongAttribute, Note, NoteKind, Tick};
+//! use chunithm_fumen::model::{Chart, LongAttribute, Note, NoteKind, Tick};
 //!
 //! let mut chart = Chart::new_default();
 //! chart.notes.push(Note::new(NoteKind::Tap, LongAttribute::None, Tick(0), 0, 4));

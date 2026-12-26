@@ -6,7 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-chunithm-game-data.workspace = true
+chunithm-data.workspace = true
 chunithm-surfride.workspace = true
 lumina-graphics.workspace = true
 

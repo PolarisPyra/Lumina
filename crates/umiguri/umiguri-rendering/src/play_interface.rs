@@ -1,7 +1,7 @@
 //! Play header: score, clear gauge, judgment counters and song title.
 
-use chunithm_charting::model::Difficulty;
-use chunithm_gameplay::{ChartInformation, GameEngine};
+use chunithm_fumen::model::Difficulty;
+use chunithm_play::{ChartInformation, PlaySession};
 use crate::assets::UmiguriAssets;
 use crate::combo_counter::format_u32_stack;
 use crate::field::{FNV_OFFSET_BASIS, FNV_PRIME};
@@ -491,7 +491,7 @@ pub(crate) fn hud_static_key(framebuffer: &Framebuffer, metadata: &ChartInformat
     h | 1
 }
 
-pub(crate) fn hud_full_key(static_key: u64, engine: &GameEngine) -> u64 {
+pub(crate) fn hud_full_key(static_key: u64, engine: &PlaySession) -> u64 {
     let mut h = static_key;
     let mut mix = |v: u64| {
         h ^= v;
@@ -514,7 +514,7 @@ pub(crate) fn paint_hud_sprites(
     framebuffer: &mut Framebuffer,
     assets: &'static UmiguriAssets,
     metadata: &ChartInformation,
-    engine: &GameEngine,
+    engine: &PlaySession,
     settings: &PlaySettings,
 ) {
     let static_key = hud_static_key(framebuffer, metadata, settings);
@@ -728,7 +728,7 @@ pub fn paint_play_header_hud(
     bounds: Bounds<Pixels>,
     metadata: &ChartInformation,
     _chart_end_time: f64,
-    engine: &GameEngine,
+    engine: &PlaySession,
     settings: &PlaySettings,
     focused: bool,
     text_cache: &mut HudTextCache,

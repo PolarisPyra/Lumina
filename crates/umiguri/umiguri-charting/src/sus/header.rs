@@ -5,7 +5,7 @@
 
 // Rust guideline compliant 2026-10-09
 
-use chunithm_charting::model::Difficulty;
+use chunithm_fumen::model::Difficulty;
 
 use super::{Importer, PendingSpeed, is_space};
 use crate::mgcf::lexer;

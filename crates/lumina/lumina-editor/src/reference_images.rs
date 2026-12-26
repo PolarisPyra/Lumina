@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use gpui::RenderImage;
 use image::Frame;
-use chunithm_charting::model::Chart;
+use chunithm_fumen::model::Chart;
 
 use crate::palette;
 

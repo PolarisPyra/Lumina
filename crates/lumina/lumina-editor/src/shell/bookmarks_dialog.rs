@@ -24,7 +24,7 @@ use gpui::{
     px,
 };
 use lumina_editing::events;
-use chunithm_charting::model::Bookmark;
+use chunithm_fumen::model::Bookmark;
 
 use super::Shell;
 use super::bookmark_dialog::{BookmarkDialog, Done, Mode, NEW_BOOKMARK_COLOR, without_mnemonic};

@@ -1,0 +1,14 @@
+[package]
+name = "chunithm-stevia"
+description = "SEGA Stevia (.svo / AVTS) 3D models, materials, skinning palettes, and embedded DDS textures."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chunithm-yabukita.workspace = true
+gpui.workspace = true
+lumina-graphics.workspace = true
+
+[lints]
+workspace = true

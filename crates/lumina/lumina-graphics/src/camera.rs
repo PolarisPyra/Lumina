@@ -62,14 +62,14 @@ pub fn slant_j(y: f64) -> f64 {
     (SLANT_DEPTH / SLANT_HEIGHT) * y
 }
 
-/// Converts a `chunithm-charting` AIR height (`0..=360`, where `80` = standard height `G0 = 8`)
+/// Converts a `chunithm-fumen` AIR height (`0..=360`, where `80` = standard height `G0 = 8`)
 /// to UMIGURI world Y (`466 * G0 / 16`).
 #[must_use]
 pub fn air_height_to_y(height: i32) -> f64 {
     AIR_SCALE_Y * (f64::from(height) / AIR_SCALE_HEIGHT)
 }
 
-/// Converts a `chunithm-charting` AIR height (`16` = `.c2s` height `1.0`, `80` = `5.0`) to CHUNITHM's
+/// Converts a `chunithm-fumen` AIR height (`16` = `.c2s` height `1.0`, `80` = `5.0`) to CHUNITHM's
 /// exact world Y at Lumina's `16x` playfield scale (`chusanApp.exe:0x00b52890`:
 /// `(h_c2s - 1.0) * 3.8935 * 16.0 = (height / 16.0 - 1.0) * 62.296`).
 #[must_use]
@@ -77,7 +77,7 @@ pub fn chunithm_air_height_to_y(height: i32) -> f64 {
     ((f64::from(height) / AIR_HEIGHT_PER_C2S_UNIT) - 1.0) * CHUNITHM_WORLD_Y_PER_C2S_UNIT
 }
 
-/// Converts a `chunithm-charting` AIR-CRUSH step height to CHUNITHM's exact AirLadder step bar Y
+/// Converts a `chunithm-fumen` AIR-CRUSH step height to CHUNITHM's exact AirLadder step bar Y
 /// (`chusanApp.exe:0x00b528b0`: `((h_c2s - 1.0) * 3.8935 + 0.15) * 16.0`).
 #[must_use]
 pub fn chunithm_air_crush_bar_y(height: i32) -> f64 {

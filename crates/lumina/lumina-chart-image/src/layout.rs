@@ -2,7 +2,7 @@
 
 // Rust guideline compliant 2026-10-09
 
-use chunithm_charting::model::Chart;
+use chunithm_fumen::model::Chart;
 
 /// Height of one bar in pixels (exporter field `+0x08`).
 pub(crate) const BAR_HEIGHT: i32 = 256;
@@ -133,7 +133,7 @@ fn last_tick(chart: &Chart) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use chunithm_charting::model::{LongAttribute, Note, NoteKind, ObjectId, Tick, TimeSignature};
+    use chunithm_fumen::model::{LongAttribute, Note, NoteKind, ObjectId, Tick, TimeSignature};
 
     use super::*;
 

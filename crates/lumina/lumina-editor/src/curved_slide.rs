@@ -37,7 +37,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use lumina_editing::NotePath;
-use chunithm_charting::model::{LongAttribute, Note, NoteKind, ObjectId};
+use chunithm_fumen::model::{LongAttribute, Note, NoteKind, ObjectId};
 
 use crate::command_id;
 use crate::layout::Layout;
@@ -74,7 +74,7 @@ const CONTROL_LANE_LIMIT: f32 = 20.0;
 const WIDTH_BOW_LIMIT: f32 = 16.0;
 /// Number of fine parametric steps per segment used to locate exact integer-lane crossings.
 const CURVE_SUBSTEPS: usize = 128;
-/// Minimum tick gap before keeping a repeated `(x, width)` non-step sample (matching `chunithm_charting::model::path`).
+/// Minimum tick gap before keeping a repeated `(x, width)` non-step sample (matching `chunithm_fumen::model::path`).
 const MIN_REPEAT_GAP: i32 = 240;
 /// Lanes a fitted segment may miss a lifted note's center or width by before the fit splits it
 /// at that note. Committed points are whole lanes, so a smooth curve misses by up to half a lane
@@ -2012,7 +2012,7 @@ fn lane_x(layout: &Layout, lane: i32) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use chunithm_charting::model::Tick;
+    use chunithm_fumen::model::Tick;
 
     use super::*;
     use crate::layout::ViewState;

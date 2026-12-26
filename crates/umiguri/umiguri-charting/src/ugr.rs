@@ -8,7 +8,7 @@
 
 use std::fmt::Write as _;
 
-use chunithm_charting::model::Difficulty;
+use chunithm_fumen::model::Difficulty;
 
 /// Number of tracks in a course (the 1st to 3rd track rows of dialog 500).
 pub const TRACK_COUNT: usize = 3;
@@ -299,7 +299,7 @@ fn trim_zeros(number: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use chunithm_charting::model::Difficulty;
+    use chunithm_fumen::model::Difficulty;
 
     use super::{Course, CourseChart, CourseClass, DamageCondition, FieldWall, HealCondition, Track, real, to_file_bytes, write};
 

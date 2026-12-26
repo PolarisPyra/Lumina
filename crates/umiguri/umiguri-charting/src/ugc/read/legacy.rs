@@ -7,11 +7,11 @@
 
 // Rust guideline compliant 2026-10-09
 
-use chunithm_charting::model::{Direction, ExAttribute, LongAttribute, NoteKind};
+use chunithm_fumen::model::{Direction, ExAttribute, LongAttribute, NoteKind};
 
 use super::raw::{Importer, Link, RawNote, is_ground};
 use super::text::{self, Units, base36, substr};
-use chunithm_charting::format_error::FormatError;
+use chunithm_fumen::format_error::FormatError;
 
 /// Height Margrete gives a version 1 AIR placed after a ground note.
 const V1_AIR_HEIGHT: i32 = 8;

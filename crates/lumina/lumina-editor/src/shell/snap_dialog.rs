@@ -28,7 +28,7 @@ use gpui::{
     Window, div, prelude::*, px,
 };
 use lumina_editing::{NotePath, attributes, events};
-use chunithm_charting::model::{CRUSH_HEAD_ONLY, TICKS_PER_BAR, Tick, TimeSignature};
+use chunithm_fumen::model::{CRUSH_HEAD_ONLY, TICKS_PER_BAR, Tick, TimeSignature};
 
 use super::Shell;
 use crate::design::{DialogSpecification, TypeScale as _, radius, size, ui};
@@ -52,6 +52,11 @@ const LIST_MIN_WIDTH: f32 = 96.0;
 /// Entries of the numerator's list, 1 to 16 (`FUN_1400399e0`, `FUN_140039f00`).
 const NUMERATORS: [&str; 16] = [
     "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
+];
+/// Entries of dialog 317's numerator list, including `0` for CHUNITHM `.c2s` `MET ... 0`
+/// barline suppression.
+const BEAT_NUMERATORS: [&str; 17] = [
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
 ];
 /// Entries of the denominator's list (`FUN_1400399e0`). Margrete marks some with an asterisk;
 /// the number is read up to it.
@@ -219,6 +224,15 @@ impl Kind {
             Self::Snap => [i18n::dialog(dialog_id::SNAP_INTERVAL, "Confirm"), i18n::dialog(dialog_id::SNAP_INTERVAL, "Cancel")],
             Self::TimeSignature => [i18n::dialog(dialog_id::TIME_SIGNATURE_EVENT, "Confirm"), i18n::dialog(dialog_id::TIME_SIGNATURE_EVENT, "Cancel")],
             Self::AirCrushInterval => [i18n::dialog(dialog_id::AIR_CRUSH_INTERVAL, "Confirm"), i18n::dialog(dialog_id::AIR_CRUSH_INTERVAL, "Cancel")],
+        }
+    }
+
+    /// The entries of the numerator's list.
+    fn numerators(self) -> &'static [&'static str] {
+        if self == Self::TimeSignature {
+            &BEAT_NUMERATORS
+        } else {
+            &NUMERATORS
         }
     }
 
@@ -457,7 +471,12 @@ impl FractionDialog {
                 }
                 Kind::TimeSignature => {
                     let (numerator, denominator) = (wtoi(&numerator), wtoi(&denominator));
-                    if numerator < 1 || denominator < 1 {
+                    if numerator < 0 {
+                        self.error = Some(i18n::string(BEAT_TOO_SMALL).replace("%1", "0").into());
+                        context.notify();
+                        return;
+                    }
+                    if denominator < 1 {
                         self.error = Some(i18n::string(BEAT_TOO_SMALL).replace("%1", "1").into());
                         context.notify();
                         return;
@@ -531,7 +550,7 @@ impl FractionDialog {
 
     /// The numerator and the denominator on one line, with a slash between them.
     fn render_fraction(&self, context: &App) -> impl IntoElement + use<> {
-        let numerator = self.render_combo("snap-numerator-list", &self.numerator, &NUMERATORS, context);
+        let numerator = self.render_combo("snap-numerator-list", &self.numerator, self.kind.numerators(), context);
         let denominator = match &self.denominator {
             Denominator::Edit(field) => self
                 .render_combo("snap-denominator-list", field, self.kind.denominators(), context)
@@ -588,11 +607,18 @@ impl FractionDialog {
                 .child(div().type_metadata().child(prompt))
                 .child(fraction)
                 .when(self.kind == Kind::TimeSignature, |body| {
-                    body.child(
+                    body.child(div().min_h_4().child(if let Some(error) = self.error.clone() {
+                        crate::design::field_error(error).into_any_element()
+                    } else {
                         div()
-                            .min_h_4()
-                            .children(self.error.clone().map(crate::design::field_error)),
-                    )
+                            .type_metadata()
+                            .text_color(ui().text_muted)
+                            .child(i18n::ui(
+                                "Numerator 0 suppresses barlines (MET 0)",
+                                "分子 0 で小節線を非表示 (MET 0)",
+                            ))
+                            .into_any_element()
+                    }))
                 })
         } else {
             let [custom, head_only, no_puts] =
@@ -703,15 +729,21 @@ impl Shell {
     }
 
     /// Sets the time signature from `bar` on, the bar of the cursor when `None`, as one step
-    /// of the history (`FUN_1400df9f0`, `FUN_1400ac1f0`).
+    /// of the history (`FUN_1400df9f0`, `FUN_1400ac1f0`). A numerator of `0` inserts a raw
+    /// CHUNITHM `.c2s` `MET ... 0` barline-suppression event at the cursor (or `bar`).
     fn insert_time_signature(&mut self, bar: Option<i32>, numerator: i32, denominator: i32) {
-        let bar = bar.unwrap_or_else(|| self.chart.events.bar_at(Tick(self.cursor)));
+        let cursor = Tick(self.cursor);
+        let resolved_bar = bar.unwrap_or_else(|| self.chart.events.bar_at(cursor));
         super::record(
             &mut self.history,
             &mut self.chart,
             &mut self.links,
             |chart| {
-                events::set_time_signature(chart, bar, numerator, denominator);
+                if bar.is_none() && numerator == 0 {
+                    events::set_c2s_meter(chart, cursor, 0, denominator);
+                } else {
+                    events::set_time_signature(chart, resolved_bar, numerator, denominator);
+                }
             },
         );
     }

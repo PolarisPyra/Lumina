@@ -6,10 +6,10 @@
 
 // Rust guideline compliant 2026-10-09
 
-use chunithm_charting::model::{Direction, LongAttribute, NoteKind, ObjectId, TimeSignature};
+use chunithm_fumen::model::{Direction, LongAttribute, NoteKind, ObjectId, TimeSignature};
 
 use super::{BpmReference, Importer, RawNote};
-use chunithm_charting::format_error::FormatError;
+use chunithm_fumen::format_error::FormatError;
 use crate::ugc::read::text::{self, Units, character};
 use crate::ugc::write::truncate;
 

@@ -1,8 +1,8 @@
 //! Hit effects of ground notes, sustains and the ones behind the playfield.
 
-use chunithm_charting::model::Direction;
-use chunithm_charting::playback::{CompiledChart, PlayNoteKind};
-use chunithm_gameplay::{GameEngine, HitEffectKind, HitFlash};
+use chunithm_fumen::model::Direction;
+use chunithm_fumen::playback::{CompiledChart, PlayNoteKind};
+use chunithm_play::{PlaySession, HitEffectKind, HitFlash};
 use crate::air_hit_effects::{judge_tint, paint_air_action_hit_effect, paint_air_arrow_hit_effect, paint_air_crush_hit_effect, paint_air_hold_tick_effect};
 use crate::assets::UmiguriAssets;
 use crate::background::{hash_multiplier, hash01};
@@ -46,7 +46,7 @@ pub(crate) fn paint_slide_sustain_effect(
     framebuffer: &mut Framebuffer,
     assets: &'static UmiguriAssets,
     chart: &CompiledChart,
-    engine: &GameEngine,
+    engine: &PlaySession,
     visible: &[usize],
     visual_time: f64,
 ) {
@@ -269,7 +269,7 @@ mod behind_damage {
 
 /// Behind-field VFX (`k.gc`, `179577..179706`) rendered BEFORE `framebuffer.blit_static_field()` so the
 /// opaque playfield occludes them (matching UMIGURI's WebGL stencil `NOTEQUAL 1`).
-pub(crate) fn paint_behind_field_effect(framebuffer: &mut Framebuffer, assets: &'static UmiguriAssets, engine: &GameEngine) {
+pub(crate) fn paint_behind_field_effect(framebuffer: &mut Framebuffer, assets: &'static UmiguriAssets, engine: &PlaySession) {
     const PALETTE: [[f32; 3]; behind_ex_tap::PALETTE_COLORS] = [
         [0.5, 0.875, 1.0],
         [1.0, 0.5, 0.875],
@@ -1286,7 +1286,7 @@ pub(crate) fn paint_damage_hit_effect(framebuffer: &mut Framebuffer, assets: &'s
 pub(crate) fn paint_hit_effects(
     framebuffer: &mut Framebuffer,
     assets: &'static UmiguriAssets,
-    engine: &GameEngine,
+    engine: &PlaySession,
 ) {
     for f in &engine.flashes {
         let frames = (f.age * EFFECT_FRAME_RATE) as f32;

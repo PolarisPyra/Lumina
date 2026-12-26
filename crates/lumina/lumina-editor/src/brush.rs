@@ -23,7 +23,7 @@
 
 // Rust guideline compliant 2026-10-09
 
-use chunithm_charting::model::FIELD_LANES;
+use chunithm_fumen::model::FIELD_LANES;
 
 /// Lane pattern of a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

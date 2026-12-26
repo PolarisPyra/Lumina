@@ -1,0 +1,15 @@
+[package]
+name = "chunithm-fennel"
+description = "SEGA Ruhuna (.rfo/.rfz) bitmap fonts and Fennel text-slot layout and rendering."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chunithm-surfride.workspace = true
+chunithm-yabukita.workspace = true
+gpui.workspace = true
+lumina-graphics.workspace = true
+
+[lints]
+workspace = true

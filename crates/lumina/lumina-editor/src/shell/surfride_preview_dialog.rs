@@ -11,10 +11,10 @@ use gpui::{
     MouseButton, MouseDownEvent, Pixels, SharedString, Subscription, Window, canvas, div, fill,
     point, prelude::*, px, rgb, size,
 };
-use chunithm_game_data::resolve_chunithm_roots;
+use chunithm_data::resolve_chunithm_roots;
 use chunithm_surfride::{SurfRideCorpusPreviewer, SurfRideLayer, SurfRideProject, pick_default_animation_name};
 use lumina_graphics::raster::{Framebuffer, HudTextCache};
-use chunithm_interface::paint_surfride_text_slots;
+use chunithm_hud::paint_surfride_text_slots;
 
 use super::Shell;
 use crate::button::Button;

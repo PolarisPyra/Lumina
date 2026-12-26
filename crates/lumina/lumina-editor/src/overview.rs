@@ -16,7 +16,7 @@
 use gpui::{
     App, BorderStyle, Bounds, Hsla, PathBuilder, Pixels, Point, Window, fill, font, point, px, quad,
 };
-use chunithm_charting::model::{Chart, FIELD_LANES, LongAttribute, Note, NoteKind, Tick};
+use chunithm_fumen::model::{Chart, FIELD_LANES, LongAttribute, Note, NoteKind, Tick};
 
 use crate::fonts::UI_FONT;
 use crate::palette::{self, colorref};

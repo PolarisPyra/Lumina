@@ -30,7 +30,7 @@ use gpui::{
 };
 use lumina_editing::insert::{SlidePoint, insert_slide_points};
 use lumina_editing::{NotePath, Object};
-use chunithm_charting::model::Tick;
+use chunithm_fumen::model::Tick;
 use lumina_scripting::{
     BEAT_DIVISIONS, Beat, Element, Script, ScriptRunner, Track, VariableKind, beat_value,
     load_scripts,

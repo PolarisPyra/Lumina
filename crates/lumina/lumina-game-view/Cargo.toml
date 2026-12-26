@@ -6,10 +6,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-chunithm-charting.workspace = true
-chunithm-gameplay.workspace = true
-chunithm-interface.workspace = true
-chunithm-rendering.workspace = true
+chunithm-fumen.workspace = true
+chunithm-play.workspace = true
+chunithm-hud.workspace = true
+chunithm-field.workspace = true
 gpui.workspace = true
 lumina-graphics.workspace = true
 lumina-play-settings.workspace = true
@@ -17,9 +17,9 @@ umiguri-rendering.workspace = true
 
 [dev-dependencies]
 chunithm-avatar.workspace = true
-chunithm-game-data.workspace = true
-chunithm-movies.workspace = true
-chunithm-scenes.workspace = true
+chunithm-data.workspace = true
+chunithm-movie.workspace = true
+chunithm-acroarts.workspace = true
 chunithm-surfride.workspace = true
 flate2.workspace = true
 

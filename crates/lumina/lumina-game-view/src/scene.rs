@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
-use chunithm_charting::playback::CompiledChart;
-use chunithm_gameplay::input::InputState;
-use chunithm_gameplay::{ChartInformation, GameEngine};
-use chunithm_rendering::ChunithmRuntimePack;
+use chunithm_fumen::playback::CompiledChart;
+use chunithm_play::input::InputState;
+use chunithm_play::{ChartInformation, PlaySession};
+use chunithm_field::ChunithmRuntimePack;
 use lumina_graphics::raster::Framebuffer;
 use lumina_graphics::text_slot::SurfRideTextSlot;
 use lumina_play_settings::{PlaySettings, SkinMode};
@@ -13,7 +13,7 @@ use lumina_play_settings::{PlaySettings, SkinMode};
 /// The loaded CHUNITHM game data when the settings ask for the CHUNITHM skin.
 pub(crate) fn active_chunithm_pack(settings: &PlaySettings) -> Option<Arc<ChunithmRuntimePack>> {
     if settings.skin_mode == SkinMode::ChunithmData {
-        chunithm_rendering::get_or_load_pack(&settings.chunithm_data_directory)
+        chunithm_field::get_or_load_pack(&settings.chunithm_data_directory)
     } else {
         None
     }
@@ -24,7 +24,7 @@ pub fn render_3d_scene(
     framebuffer: &mut Framebuffer,
     chart: &CompiledChart,
     information: &ChartInformation,
-    engine: &GameEngine,
+    engine: &PlaySession,
     input: &InputState,
     settings: &PlaySettings,
 ) {
@@ -38,12 +38,12 @@ pub fn render_3d_scene_with_text(
     framebuffer: &mut Framebuffer,
     chart: &CompiledChart,
     information: &ChartInformation,
-    engine: &GameEngine,
+    engine: &PlaySession,
     input: &InputState,
     settings: &PlaySettings,
 ) -> Vec<SurfRideTextSlot> {
     if let Some(pack) = active_chunithm_pack(settings) {
-        return chunithm_rendering::render_scene(framebuffer, &pack, chart, information, engine, input, settings);
+        return chunithm_field::render_scene(framebuffer, &pack, chart, information, engine, input, settings);
     }
     umiguri_rendering::render_scene(framebuffer, chart, information, engine, input, settings);
     Vec::new()

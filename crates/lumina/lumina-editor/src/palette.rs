@@ -122,8 +122,34 @@ pub const SCROLL_TRACK: u32 = 0x2e_2e2e;
 /// Scroll bar thumb, resting arrows and the arrow button under the pointer (brushes `+0x298`,
 /// `+0x2a0`, `+0x2b8`).
 pub const SCROLL_THUMB: u32 = 0x99_9999;
-/// AIR-CRUSH colors 1 to 15 (`DAT_140348d20`, brushes `+0x1f8` to `+0x268`).
-pub const AIR_CRUSH_COLORS: [u32; 15] = [
-    0x00_00e3, 0x00_b6e3, 0x00_fff6, 0x04_e300, 0xe3_db00, 0xe0_2f3b, 0xe3_007d, 0xc4_00d9,
-    0x00_0000, 0xff_ffff, 0x4d_4846, 0x00_ff99, 0xff_b300, 0xff_8d00, 0xbb_00ff,
+/// CHUNITHM AIR-CRUSH / AIR-STRING colors 1 to 14 (`chusanApp.exe:0x01c75f20`,
+/// sampled from retail `ntt_airlad_line.dds`, in BGR COLORREF order):
+/// `1=RED, 2=ORN, 3=YEL, 4=LIM, 5=GRN, 6=AQA, 7=CYN, 8=DGR, 9=BLU, 10=PPL, 11=VLT, 12=PNK, 13=GRY, 14=BLK`.
+/// Index `0` is default (`AIR_CRUSH`), and `15` (`AirCrushColor::None`) / `35` (`CRUSH_COLOUR_NONE`) are colorless.
+pub const AIR_CRUSH_COLORS: [u32; 14] = [
+    0x00_00d3, // 1: RED (211, 0, 0)
+    0x00_8ed3, // 2: ORN (211, 142, 0)
+    0x00_cfd3, // 3: YEL (211, 207, 0)
+    0x00_d38e, // 4: LIM (142, 211, 0)
+    0x00_d300, // 5: GRN (0, 211, 0)
+    0xd3_d200, // 6: AQA (0, 210, 211)
+    0xd3_9600, // 7: CYN (0, 150, 211)
+    0xd3_6300, // 8: DGR (0, 99, 211)
+    0xd3_0000, // 9: BLU (0, 0, 211)
+    0xd3_0063, // 10: PPL (99, 0, 211)
+    0xd3_00cb, // 11: VLT (203, 0, 211)
+    0x7f_00d3, // 12: PNK (211, 0, 127)
+    0xd3_d3d3, // 13: GRY (211, 211, 211)
+    0x30_3030, // 14: BLK (48, 48, 48)
 ];
+
+/// Returns the BGR COLORREF for an AIR-CRUSH / AIR-STRING `variation` byte, or `AIR_CRUSH`
+/// for default (`0`) / colorless (`15`, `35`).
+#[must_use]
+pub const fn air_crush_color(variation: u8) -> u32 {
+    if variation >= 1 && (variation as usize) <= AIR_CRUSH_COLORS.len() {
+        AIR_CRUSH_COLORS[(variation - 1) as usize]
+    } else {
+        AIR_CRUSH
+    }
+}

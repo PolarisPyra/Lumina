@@ -11,7 +11,7 @@
 use std::collections::BTreeSet;
 use std::mem;
 
-use chunithm_charting::model::{FIELD_LANES, LongAttribute, Note, NoteKind};
+use chunithm_fumen::model::{FIELD_LANES, LongAttribute, Note, NoteKind};
 
 use crate::curved_slide::SampledPoint;
 
@@ -193,7 +193,7 @@ fn simplify(points: &[SampledPoint]) -> Vec<SampledPoint> {
 
 #[cfg(test)]
 mod tests {
-    use chunithm_charting::model::Tick;
+    use chunithm_fumen::model::Tick;
 
     use super::*;
 

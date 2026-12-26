@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use chunithm_charting::model::{BpmChange, Chart, Note, NoteSpeedChange, ObjectId, ScrollSpeedChange, TimeSignature};
+use chunithm_fumen::model::{BpmChange, Chart, Note, NoteSpeedChange, ObjectId, ScrollSpeedChange, TimeSignature};
 
 /// Location of a note in the note forest: a root index, then child indices.
 ///

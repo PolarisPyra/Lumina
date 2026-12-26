@@ -1,0 +1,17 @@
+[package]
+name = "chunithm-hud"
+description = "CHUNITHM HUD and result screen layers driven by SEGA SurfRide scenes and Fennel/Ruhuna text."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chunithm-avatar.workspace = true
+chunithm-data.workspace = true
+chunithm-fennel.workspace = true
+chunithm-play.workspace = true
+chunithm-surfride.workspace = true
+lumina-graphics.workspace = true
+
+[lints]
+workspace = true

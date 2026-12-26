@@ -1,0 +1,12 @@
+[package]
+name = "chunithm-fumen"
+description = "CHUNITHM charts: the chart model, the c2s format, combo rules and playback timelines"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chunithm-notes.workspace = true
+
+[lints]
+workspace = true

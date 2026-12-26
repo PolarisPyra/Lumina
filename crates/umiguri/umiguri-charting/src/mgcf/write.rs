@@ -7,7 +7,7 @@
 
 use std::fmt::Write as _;
 
-use chunithm_charting::model::{Chart, Direction, ExAttribute, LongAttribute, Note, NoteKind};
+use chunithm_fumen::model::{Chart, Direction, ExAttribute, LongAttribute, Note, NoteKind};
 
 use super::SIGNATURE;
 
@@ -39,7 +39,7 @@ const UNKNOWN_KIND: &str = "?";
 ///
 /// ```
 /// use umiguri_charting::mgcf;
-/// use chunithm_charting::model::Chart;
+/// use chunithm_fumen::model::Chart;
 ///
 /// let text = mgcf::write(&Chart::default());
 /// assert!(text.starts_with("MGCF0\nVERSION\t3\n"));

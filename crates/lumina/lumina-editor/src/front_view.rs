@@ -29,7 +29,7 @@ use gpui::{
     point, px, quad,
 };
 use lumina_editing::NotePath;
-use chunithm_charting::model::{Chart, FIELD_LANES, LongAttribute, MAX_AIR_HEIGHT, Note, NoteKind, Tick};
+use chunithm_fumen::model::{Chart, FIELD_LANES, LongAttribute, MAX_AIR_HEIGHT, Note, NoteKind, Tick};
 
 use crate::fonts::UI_FONT;
 use crate::palette::{self, colorref};
@@ -83,8 +83,8 @@ const STROKE_WIDTH: f32 = 2.0;
 const TRACE_WIDTH: f32 = 2.0;
 /// Pixels around a node that still hit it.
 const HIT_PADDING: f32 = 3.0;
-/// Highest AIR-CRUSH variation that has a colour of its own.
-const MAX_CRUSH_COLOR: u8 = 15;
+/// Highest AIR-CRUSH variation that has a colour of its own (`1..=14`).
+const MAX_CRUSH_COLOR: u8 = 14;
 /// When ranking the traces near a click, one lane counts as the whole height range divided by this.
 const HEIGHT_PARTS_PER_LANE: i32 = 16;
 /// Rank a trace to extend starts from, so that it comes behind every trace passing the tick.
@@ -469,10 +469,12 @@ fn heads<'a>(scene: &Scene<'a>, (low, high): (i32, i32)) -> Vec<(NotePath, &'a N
     for &index in &roots {
         air_slides(&scene.chart.notes[index], NotePath::root(index), &mut heads);
     }
-    // Margrete looks for AIR-CRUSHes among the top-level notes only, where they all are.
+    // Margrete looks for AIR-CRUSHes / AIR-STRINGs among the top-level notes only, where they all are.
     for &index in &roots {
         let note = &scene.chart.notes[index];
-        if note.kind == NoteKind::AirCrush && note.long_attribute == LongAttribute::Begin {
+        if matches!(note.kind, NoteKind::AirCrush | NoteKind::AirString)
+            && note.long_attribute == LongAttribute::Begin
+        {
             heads.push((NotePath::root(index), note));
         }
     }
@@ -602,8 +604,10 @@ fn traces(scene: &Scene<'_>, reach: i32) -> Vec<Piece> {
 /// The colour the chart view draws the line of the long note `head` in, as a COLORREF.
 fn trace_color(head: &Note) -> u32 {
     match (head.kind, head.variation) {
-        (NoteKind::AirCrush, 1..=MAX_CRUSH_COLOR) => palette::AIR_CRUSH_COLORS[usize::from(head.variation) - 1],
-        (NoteKind::AirCrush, _) => palette::AIR_CRUSH,
+        (NoteKind::AirCrush | NoteKind::AirString, 1..=MAX_CRUSH_COLOR) => {
+            palette::AIR_CRUSH_COLORS[usize::from(head.variation) - 1]
+        }
+        (NoteKind::AirCrush | NoteKind::AirString, _) => palette::AIR_CRUSH,
         _ => palette::AIR_SLIDE_CENTER,
     }
 }

@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use chunithm_audio::{MixSettings, SoundBank, SoundEffect};
+use chunithm_sound::{MixSettings, SoundBank, SoundEffect};
 use lumina_audio::{MusicPlayer, Output, OutputStatistics, SamplePlayer, Track};
 use umiguri_audio::UmiguriSound;
 
@@ -42,7 +42,7 @@ pub struct Engine {
     preview_track: Option<Track>,
     music: MusicPlayer,
     umiguri: Option<umiguri_audio::SoundSystem>,
-    chunithm: Option<chunithm_audio::SoundSystem>,
+    chunithm: Option<chunithm_sound::SoundSystem>,
 }
 
 impl Engine {
@@ -53,7 +53,7 @@ impl Engine {
         let editor_sounds = EditorSounds::load();
         let output = Output::shared();
         let device = output.as_deref();
-        let mut chunithm = device.and_then(chunithm_audio::SoundSystem::open);
+        let mut chunithm = device.and_then(chunithm_sound::SoundSystem::open);
         if let Some(chunithm) = &mut chunithm {
             chunithm.set_music_volume(volumes.music);
         }

@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use chunithm_charting::model::{CRUSH_HEAD_ONLY, Chart, LongAttribute, Note, NoteKind, Tick};
+use chunithm_fumen::model::{CRUSH_HEAD_ONLY, Chart, LongAttribute, Note, NoteKind, Tick};
 
 use crate::clipboard;
 use crate::events;
@@ -28,7 +28,7 @@ const LAST_LANE: i32 = 15;
 ///
 /// ```
 /// use lumina_editing::{NotePath, Object, Selection, commands};
-/// use chunithm_charting::model::{Chart, LongAttribute, Note, NoteKind, Tick};
+/// use chunithm_fumen::model::{Chart, LongAttribute, Note, NoteKind, Tick};
 ///
 /// let mut hold = Note::new(NoteKind::Hold, LongAttribute::Begin, Tick(0), 0, 4);
 /// hold.children.push(Note::new(NoteKind::Hold, LongAttribute::Step, Tick(480), 0, 4));
@@ -93,7 +93,7 @@ pub fn delete(chart: &mut Chart, selection: &Selection) {
 ///
 /// ```
 /// use lumina_editing::{NotePath, commands};
-/// use chunithm_charting::model::{Chart, Direction, LongAttribute, Note, NoteKind, Tick};
+/// use chunithm_fumen::model::{Chart, Direction, LongAttribute, Note, NoteKind, Tick};
 ///
 /// let mut tap = Note::new(NoteKind::Tap, LongAttribute::None, Tick(0), 0, 4);
 /// let mut air = Note::new(NoteKind::Air, LongAttribute::None, Tick(0), 0, 4);
@@ -136,7 +136,7 @@ pub fn erase(chart: &mut Chart, path: &NotePath) {
 ///
 /// ```
 /// use lumina_editing::{NotePath, commands};
-/// use chunithm_charting::model::{CRUSH_HEAD_ONLY, Chart, LongAttribute, Note, NoteKind, Tick};
+/// use chunithm_fumen::model::{CRUSH_HEAD_ONLY, Chart, LongAttribute, Note, NoteKind, Tick};
 ///
 /// let mut crush = Note::new(NoteKind::AirCrush, LongAttribute::Begin, Tick(0), 0, 4);
 /// crush.children.push(Note::new(NoteKind::AirCrush, LongAttribute::End, Tick(480), 0, 4));
@@ -199,7 +199,7 @@ fn delete_note(roots: &mut Vec<Note>, path: &NotePath) {
 ///
 /// ```
 /// use lumina_editing::commands;
-/// use chunithm_charting::model::{Chart, LongAttribute, Note, NoteKind, Tick};
+/// use chunithm_fumen::model::{Chart, LongAttribute, Note, NoteKind, Tick};
 ///
 /// let mut chart = Chart::new_default();
 /// chart.notes.push(Note::new(NoteKind::Tap, LongAttribute::None, Tick(0), 0, 4));
@@ -407,7 +407,7 @@ fn shift_events<T>(
 ///
 /// ```
 /// use lumina_editing::{NotePath, Object, Selection, commands};
-/// use chunithm_charting::model::{Chart, LongAttribute, Note, NoteKind, Tick};
+/// use chunithm_fumen::model::{Chart, LongAttribute, Note, NoteKind, Tick};
 ///
 /// let mut hold = Note::new(NoteKind::Hold, LongAttribute::Begin, Tick(0), 0, 4);
 /// hold.children.push(Note::new(NoteKind::Hold, LongAttribute::End, Tick(480), 0, 4));
@@ -512,7 +512,7 @@ pub fn scale_tick(tick: i32, anchor: i32, scale: f32) -> i32 {
 ///
 /// ```
 /// use lumina_editing::{NotePath, Object, Selection, commands};
-/// use chunithm_charting::model::{Chart, LongAttribute, Note, NoteKind, Tick};
+/// use chunithm_fumen::model::{Chart, LongAttribute, Note, NoteKind, Tick};
 ///
 /// let mut hold = Note::new(NoteKind::Hold, LongAttribute::Begin, Tick(480), 0, 4);
 /// hold.children.push(Note::new(NoteKind::Hold, LongAttribute::End, Tick(960), 0, 4));
@@ -740,7 +740,7 @@ fn scale_events<T>(
 ///
 /// ```
 /// use lumina_editing::{NotePath, Object, Selection, commands};
-/// use chunithm_charting::model::{Chart, LongAttribute, Note, NoteKind, Tick};
+/// use chunithm_fumen::model::{Chart, LongAttribute, Note, NoteKind, Tick};
 ///
 /// let mut tap = Note::new(NoteKind::Tap, LongAttribute::None, Tick(480), 0, 4);
 /// tap.children.push(Note::new(NoteKind::Air, LongAttribute::None, Tick(480), 0, 4));
@@ -797,7 +797,7 @@ pub struct Region {
 ///
 /// ```
 /// use lumina_editing::commands::{self, Region};
-/// use chunithm_charting::model::{Chart, LongAttribute, Note, NoteKind, Tick};
+/// use chunithm_fumen::model::{Chart, LongAttribute, Note, NoteKind, Tick};
 ///
 /// let mut chart = Chart::new_default();
 /// chart.notes.push(Note::new(NoteKind::Tap, LongAttribute::None, Tick(480), 4, 4));
@@ -927,7 +927,7 @@ pub fn move_to_timeline(chart: &mut Chart, selection: &Selection, timeline: i32)
 ///
 /// ```
 /// use lumina_editing::{clipboard, commands};
-/// use chunithm_charting::model::{Chart, LongAttribute, Note, NoteKind, Tick};
+/// use chunithm_fumen::model::{Chart, LongAttribute, Note, NoteKind, Tick};
 ///
 /// let mut source = Chart::new_default();
 /// source.notes.push(Note::new(NoteKind::Tap, LongAttribute::None, Tick(0), 0, 4));
@@ -1285,7 +1285,7 @@ pub fn duplicate_measure(chart: &mut Chart, bar: i32) {
 
 #[cfg(test)]
 mod measure_tests {
-    use chunithm_charting::model::{BpmChange, ObjectId, ScrollSpeedChange, TimeSignature};
+    use chunithm_fumen::model::{BpmChange, ObjectId, ScrollSpeedChange, TimeSignature};
 
     use super::*;
 

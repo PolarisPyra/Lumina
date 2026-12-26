@@ -18,7 +18,7 @@ use gpui::{
     App, FocusHandle, Focusable, KeyDownEvent, SharedString, WeakEntity, Window, div, prelude::*,
     px,
 };
-use chunithm_charting::model::EX_VERSION_NEXT;
+use chunithm_fumen::model::EX_VERSION_NEXT;
 
 use super::Shell;
 use crate::design::{Section, TypeScale as _, size, ui};

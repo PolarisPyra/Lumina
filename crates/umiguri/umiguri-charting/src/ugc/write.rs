@@ -4,7 +4,7 @@
 
 use std::fmt::Write as _;
 
-use chunithm_charting::model::{
+use chunithm_fumen::model::{
     CRUSH_HEAD_ONLY, Chart, Direction, ExAttribute, LongAttribute, Note, NoteKind, PathPoint, TICKS_PER_BAR, TICKS_PER_BEAT, TimeSignature,
     slide_path,
 };
@@ -49,7 +49,7 @@ const I32_LIMIT: f64 = 2_147_483_648.0;
 /// # Examples
 ///
 /// ```
-/// use chunithm_charting::model::Chart;
+/// use chunithm_fumen::model::Chart;
 ///
 /// let text = umiguri_charting::ugc::write(&Chart::new_default(), false);
 /// assert!(text.contains("@BPM\t0'0\t120.00000\n"));
@@ -504,7 +504,7 @@ fn trim_line_end(line: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use chunithm_charting::model::ObjectId;
+    use chunithm_fumen::model::ObjectId;
 
     use super::*;
 

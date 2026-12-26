@@ -6,7 +6,7 @@
 // Rust guideline compliant 2026-10-09
 
 use umiguri_charting::sus;
-use chunithm_charting::model::{
+use chunithm_fumen::model::{
     BpmChange, Difficulty, Direction, LongAttribute, Note, NoteKind, ObjectId, ScrollSpeedChange, Tick, TimeSignature,
 };
 

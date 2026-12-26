@@ -2,14 +2,14 @@
 
 // Rust guideline compliant 2026-10-09
 
-use chunithm_charting::model::{
+use chunithm_fumen::model::{
     Bookmark, BpmChange, Chart, ChartMetadata, Difficulty, Direction, ExAttribute, LongAttribute, Note, NoteKind, NoteSpeedChange, ObjectId,
     ReferenceImage, ScrollSpeedChange, Tick, TimeSignature,
 };
 
 use super::field::{Cursor, Value};
 use super::{HEIGHT_SCALE_REFERENCE, MAGIC, MAX_VERSION, MIN_VERSION, NOTE_RECORD_LENGTH, NOTE_RECORD_LENGTH_V1, tags};
-use chunithm_charting::format_error::{ErrorKind, FormatError};
+use chunithm_fumen::format_error::{ErrorKind, FormatError};
 
 /// Field geometry clamps applied by Margrete when loading, by format generation.
 struct Clamp {
@@ -21,7 +21,7 @@ struct Clamp {
 /// Formats before v4 had a 16-lane field and finer AIR heights.
 const CLAMP_LEGACY: Clamp = Clamp { min_x: 0, field_width: 16, max_height: 12_960 };
 /// v4 allows the extended field (x from -16 to 32) and heights up to 360.
-const CLAMP_V4: Clamp = Clamp { min_x: -16, field_width: 32, max_height: chunithm_charting::model::MAX_AIR_HEIGHT };
+const CLAMP_V4: Clamp = Clamp { min_x: -16, field_width: 32, max_height: chunithm_fumen::model::MAX_AIR_HEIGHT };
 /// Widest note Margrete accepts, in lanes.
 const MAX_NOTE_WIDTH: i32 = 16;
 

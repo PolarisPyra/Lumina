@@ -9,7 +9,7 @@
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! use lumina_chart_image::{NoteIcons, Options, render};
 //!
-//! let chart = chunithm_charting::model::Chart::new_default();
+//! let chart = chunithm_fumen::model::Chart::new_default();
 //! let icons = NoteIcons::from_png(&std::fs::read("data/note_icons.png")?)?;
 //! let font = std::fs::read("Inter-Regular.ttf")?;
 //! let image = render(&chart, Options::default(), &icons, &font)?;
@@ -33,7 +33,7 @@ mod text;
 use std::fmt;
 use std::path::Path;
 
-use chunithm_charting::model::{Chart, Difficulty};
+use chunithm_fumen::model::{Chart, Difficulty};
 use tiny_skia::Pixmap;
 
 use crate::canvas::Canvas;

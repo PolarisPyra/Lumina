@@ -1,9 +1,9 @@
 //! Playfield base, divider lines, measure lines, judgment line, lane glows and field wall.
 
-use chunithm_charting::model::Difficulty;
-use chunithm_charting::playback::CompiledChart;
-use chunithm_gameplay::{GameEngine, LaneGlowKind};
-use chunithm_gameplay::input::{InputState, LANE_COUNT};
+use chunithm_fumen::model::Difficulty;
+use chunithm_fumen::playback::CompiledChart;
+use chunithm_play::{PlaySession, LaneGlowKind};
+use chunithm_play::input::{InputState, LANE_COUNT};
 use crate::assets::UmiguriAssets;
 use lumina_graphics::camera::{FIELD_HALF_WIDTH, FIELD_LANE_WIDTH, FIELD_RAIL_HALF_WIDTH, FIELD_Z_FAR, FIELD_Z_NEAR, FIELD_Z_SPAN, lane_left_x, slant_j};
 use lumina_graphics::dds::WrapMode;
@@ -241,7 +241,7 @@ pub(crate) fn paint_judgment_line(framebuffer: &mut Framebuffer, assets: &'stati
     framebuffer.draw_quad_textured(quad, &assets.judge_line, (WrapMode::Clamp, WrapMode::Clamp), BlendMode::Alpha, [1.0; 4]);
 }
 
-pub(crate) fn paint_lane_glows(framebuffer: &mut Framebuffer, engine: &GameEngine, input: &InputState) {
+pub(crate) fn paint_lane_glows(framebuffer: &mut Framebuffer, engine: &PlaySession, input: &InputState) {
     // Active key touch & judgment lane glow beams (`k.zl`, `J.Oo`/`J.Vo`: Z `[-960, +90]` touch, `[-960, 0]` judge).
     // Suppressed on lanes covered by an active ground HOLD/SLIDE sustain (`active_ground_long_lanes`),
     // as in UMIGURI.

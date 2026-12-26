@@ -29,7 +29,7 @@ use std::collections::HashMap;
 use std::f64::consts::{PI, TAU};
 use std::path::Path;
 
-use chunithm_charting::model::{FIELD_LANES, MAX_AIR_HEIGHT};
+use chunithm_fumen::model::{FIELD_LANES, MAX_AIR_HEIGHT};
 use resvg::{tiny_skia, usvg};
 
 use crate::curved_slide::SampledPoint;
@@ -173,9 +173,9 @@ mod trace_color {
     /// Ink darker and duller than this is drawn white.
     pub const INK_LUMA: f64 = 45.0;
     pub const INK_SATURATION: u8 = 32;
-    /// The white and the black AIR-CRUSH variation.
-    pub const WHITE: u8 = 10;
-    pub const BLACK: u8 = 9;
+    /// The light-grey (white-ink substitute) and black AIR-CRUSH variations (`13=GRY`, `14=BLK`).
+    pub const WHITE: u8 = 13;
+    pub const BLACK: u8 = 14;
     /// Weights of the channels in the distance between two colours.
     pub const RED_WEIGHT: i64 = 2;
     pub const GREEN_WEIGHT: i64 = 4;
@@ -1925,10 +1925,10 @@ fn detect_distinct_colors(strokes: &[VectorStroke]) -> bool {
     false
 }
 
-/// Maps an optional source RGB color to a crisp thin `AIR_CRUSH_COLORS` `variation` (`1..=15`).
+/// Maps an optional source RGB color to a crisp thin `AIR_CRUSH_COLORS` `variation` (`1..=14`).
 ///
-/// Monochrome black-ink drawings map to White (`10`) so they stand out cleanly on dark backgrounds
-/// and render at UMIGURI's crisp `hw = 7.0` thickness instead of `variation = 0`'s double thickness.
+/// Monochrome black-ink drawings map to Grey/Light (`13`) so they stand out cleanly on dark
+/// backgrounds instead of using dark `14` (`BLK`).
 fn map_crush_variation(rgb: Option<[u8; 3]>, has_distinct_colors: bool, use_colors: bool) -> u8 {
     if !use_colors {
         return 0;
@@ -2714,7 +2714,7 @@ mod tests {
         for c in &crushes {
             assert!(rising(&c.points));
             assert!(c.points.iter().all(|p| p.height == 0 && p.width <= 2));
-            assert!((1..=15).contains(&c.variation) && c.variation != 9);
+            assert!((1..=14).contains(&c.variation) && c.variation != 14);
         }
     }
 
@@ -2767,19 +2767,19 @@ mod tests {
         let variables: Vec<u8> = colored.iter().map(|c| c.variation).collect();
         assert!(
             variables.contains(&1),
-            "red stroke should map to variation 1 (red): {variables:?}"
+            "red stroke should map to variation 1 (RED): {variables:?}"
         );
         assert!(
-            variables.contains(&4),
-            "green stroke should map to variation 4 (green): {variables:?}"
+            variables.contains(&5),
+            "green stroke should map to variation 5 (GRN): {variables:?}"
         );
         assert!(
-            variables.contains(&10),
-            "black stroke should map to variation 10 (white): {variables:?}"
+            variables.contains(&13),
+            "black stroke should map to variation 13 (GRY): {variables:?}"
         );
         assert!(
-            !variables.contains(&9),
-            "invisible black variation 9 must never be emitted"
+            !variables.contains(&14),
+            "invisible black variation 14 (BLK) must never be emitted"
         );
 
         let uncolored = build_imported(

@@ -25,7 +25,7 @@ use gpui::{
     prelude::*, px, rgb,
 };
 use lumina_editing::events;
-use chunithm_charting::model::{Bookmark, Tick};
+use chunithm_fumen::model::{Bookmark, Tick};
 
 use super::Shell;
 use crate::design::{DialogSpecification, Section, TypeScale as _, radius, size, ui};

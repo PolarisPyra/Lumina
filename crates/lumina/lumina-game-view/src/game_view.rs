@@ -1,8 +1,8 @@
 //! Presents the game view inside a GPUI pane.
 
-use chunithm_charting::playback::CompiledChart;
-use chunithm_gameplay::input::InputState;
-use chunithm_gameplay::{ChartInformation, GameEngine};
+use chunithm_fumen::playback::CompiledChart;
+use chunithm_play::input::InputState;
+use chunithm_play::{ChartInformation, PlaySession};
 use gpui::{App, Bounds, ContentMask, Pixels, Window, fill};
 use lumina_graphics::raster::{Framebuffer, RendererCache};
 use lumina_play_settings::PlaySettings;
@@ -25,7 +25,7 @@ pub fn paint_game_view(
     bounds: Bounds<Pixels>,
     chart: &CompiledChart,
     information: &ChartInformation,
-    engine: &GameEngine,
+    engine: &PlaySession,
     input: &InputState,
     settings: &PlaySettings,
     focused: bool,
@@ -78,7 +78,7 @@ pub fn paint_game_view(
             window.paint_mesh(bounds, mesh);
         }
         if active_chunithm_pack(settings).is_some() {
-            chunithm_interface::paint_surfride_text_slots(
+            chunithm_hud::paint_surfride_text_slots(
                 bounds,
                 effective_width,
                 effective_height,

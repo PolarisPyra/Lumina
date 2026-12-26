@@ -4,7 +4,7 @@
 
 // Rust guideline compliant 2026-10-09
 
-use chunithm_charting::model::MAX_AIR_HEIGHT;
+use chunithm_fumen::model::MAX_AIR_HEIGHT;
 
 /// Highest zoom level; every level above 8 behaves like this one.
 pub const MAX_ZOOM: i32 = 9;

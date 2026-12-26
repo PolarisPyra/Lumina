@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use chunithm_game_data::ChunithmRoots;
-use chunithm_game_data::xml::{
+use chunithm_data::ChunithmRoots;
+use chunithm_data::xml::{
     extract_nested_tag, extract_tag, parse_trailing_u32, read_xml_prefix, unescape_xml,
 };
 

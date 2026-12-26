@@ -3,7 +3,7 @@
 
 // Rust guideline compliant 2026-10-09
 
-use chunithm_charting::model::{Note, NoteKind};
+use chunithm_fumen::model::{Note, NoteKind};
 
 use super::{Anchor, CONTROL_LANE_LIMIT, CurvePreset, CurvedSlide, LANES, StepMode};
 
@@ -223,7 +223,7 @@ fn span_in(points: &[(i32, i32, i32)], tick: i32) -> Option<(f32, f32)> {
 
 #[cfg(test)]
 mod tests {
-    use chunithm_charting::model::{LongAttribute, Tick};
+    use chunithm_fumen::model::{LongAttribute, Tick};
 
     use super::super::SampledPoint;
     use super::*;

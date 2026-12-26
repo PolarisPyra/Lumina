@@ -11,7 +11,7 @@
 
 // Rust guideline compliant 2026-10-09
 
-use chunithm_charting::model::NoteKind;
+use chunithm_fumen::model::NoteKind;
 use crate::command_id;
 
 /// Number of flags: slot 0 for ALL, the note kind bytes 1 to 12, and slot 13 for the events.
@@ -128,8 +128,12 @@ impl Default for NoteFilter {
 impl NoteFilter {
     /// Whether notes of `kind` are shown.
     pub fn shows(&self, kind: NoteKind) -> bool {
-        // Every kind byte is from 1 to 13, a slot of the array.
-        self.0[usize::from(kind.to_raw().unsigned_abs())]
+        let slot = match kind {
+            NoteKind::HeavenHold => slot::HOLD,
+            NoteKind::AirString => slot::AIR_CRUSH,
+            _ => usize::from(kind.to_raw().unsigned_abs()),
+        };
+        self.0.get(slot).copied().unwrap_or(true)
     }
 
     /// Whether the events row is checked in the Visible Notes pane.
@@ -209,5 +213,17 @@ mod tests {
         filter.click(row("Events"));
         assert!(!filter.shows(NoteKind::Damage) && !filter.events());
         assert!(filter.shows(NoteKind::Flick) && filter.shows(NoteKind::Click));
+    }
+
+    #[test]
+    fn chunithm_heaven_hold_and_air_string_map_without_panicking() {
+        let mut filter = NoteFilter::default();
+        assert!(filter.shows(NoteKind::HeavenHold));
+        assert!(filter.shows(NoteKind::AirString));
+        filter.click(row("HOLD"));
+        assert!(!filter.shows(NoteKind::HeavenHold));
+        assert!(filter.shows(NoteKind::AirString));
+        filter.click(row("AIR-CRUSH / AIR-TRACE"));
+        assert!(!filter.shows(NoteKind::AirString));
     }
 }

@@ -21,7 +21,7 @@ use gpui::{
 };
 use lumina_audio::{BpmAnalysis, BpmOptions, DecodedAudio};
 use lumina_editing::events;
-use chunithm_charting::model::Tick;
+use chunithm_fumen::model::Tick;
 
 use super::Shell;
 use super::playback::resolve_music_path;

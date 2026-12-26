@@ -26,9 +26,9 @@ use gpui::{
 use image::{Frame, RgbaImage, imageops::FilterType};
 use lumina_playback::{Engine, Volumes};
 use umiguri_charting::mgxc;
-use chunithm_charting::model::{Chart, Difficulty};
+use chunithm_fumen::model::{Chart, Difficulty};
 use serde_json::{Value, json};
-use chunithm_game_data::{ChunithmCatalog, music::{FumenEntry, MusicEntry}};
+use chunithm_data::{ChunithmCatalog, music::{FumenEntry, MusicEntry}};
 
 use super::Shell;
 use super::panes::decode_jacket_texture;
@@ -894,7 +894,7 @@ impl ChartBrowserDialog {
         window: &mut Window,
         context: &mut Context<Self>,
     ) -> Self {
-        let catalog = chunithm_rendering::catalog_for_directory(&data_directory);
+        let catalog = chunithm_field::catalog_for_directory(&data_directory);
         let genres = catalog.as_deref().map_or_else(Vec::new, |catalog| {
             let mut set = BTreeSet::new();
             for m in &catalog.music {
@@ -1406,8 +1406,8 @@ impl ChartBrowserDialog {
             let wav_path = cx
                 .background_executor()
                 .spawn(async move {
-                    let roots = chunithm_game_data::resolve_chunithm_roots(Path::new(&data_directory))?;
-                    chunithm_game_data::installation::resolve_cue_awb(&roots, cue_id)
+                    let roots = chunithm_data::resolve_chunithm_roots(Path::new(&data_directory))?;
+                    chunithm_data::installation::resolve_cue_awb(&roots, cue_id)
                 })
                 .await;
             this.update(cx, |this, context| {
@@ -5432,7 +5432,7 @@ fn parse_local_chart_metadata(
             if let Some(directory) = path.parent() {
                 let song = xml_cache
                     .entry(directory.to_path_buf())
-                    .or_insert_with(|| chunithm_game_data::music::parse_music_xml_directory(directory));
+                    .or_insert_with(|| chunithm_data::music::parse_music_xml_directory(directory));
                 if let Some(song) = song {
                     metadata.title.clone_from(&song.title);
                     metadata.artist.clone_from(&song.artist);
@@ -5811,7 +5811,7 @@ fn load_chunithm_chart_entry(
     let bytes = fs::read(&fumen.c2s_path)
         .map_err(|error| format!("Cannot read {}: {error}", fumen.c2s_path.display()))?;
     let text = String::from_utf8_lossy(&bytes);
-    let mut chart = chunithm_charting::c2s::parse(&text)
+    let mut chart = chunithm_fumen::c2s::parse(&text)
         .map_err(|error| format!("{}: {error}", fumen.c2s_path.display()))?;
 
     chart.metadata.title.clone_from(&song.title);
@@ -5827,14 +5827,14 @@ fn load_chunithm_chart_entry(
         chart.metadata.jacket = jacket.to_string_lossy().into_owned();
     }
 
-    let matched_stage = chunithm_rendering::catalog_for_directory(data_directory).and_then(|catalog| {
+    let matched_stage = chunithm_field::catalog_for_directory(data_directory).and_then(|catalog| {
         catalog
             .find_stage_by_number_id(song.stage_number_id)
             .map(|s| s.id.clone())
     });
 
-    if let Some(roots) = chunithm_game_data::resolve_chunithm_roots(Path::new(data_directory))
-        && let Some(awb_path) = chunithm_game_data::installation::resolve_cue_awb(&roots, song.cue_id)
+    if let Some(roots) = chunithm_data::resolve_chunithm_roots(Path::new(data_directory))
+        && let Some(awb_path) = chunithm_data::installation::resolve_cue_awb(&roots, song.cue_id)
     {
         chart.metadata.bgm_file = awb_path.to_string_lossy().into_owned();
     }
@@ -5845,8 +5845,8 @@ fn load_chunithm_chart_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chunithm_charting::playback::CompiledChart;
-    use chunithm_gameplay::{GameEngine, InputState};
+    use chunithm_fumen::playback::CompiledChart;
+    use chunithm_play::{PlaySession, InputState};
     use lumina_play_settings::PlaySettings;
 
     #[test]
@@ -5956,7 +5956,7 @@ mod tests {
         assert_eq!(chart.notes.len(), 2);
 
         let compiled = CompiledChart::compile(&chart, false, true);
-        let mut engine = GameEngine::new(&compiled);
+        let mut engine = PlaySession::new(&compiled);
         let settings = PlaySettings::default();
         let input = InputState::default();
         let end_time = compiled.prefix_max_end_time.last().copied().unwrap_or(0.0) + 1.0;

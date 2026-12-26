@@ -791,62 +791,81 @@ dependencies = [
 ]
 
 [[package]]
-name = "chunithm-audio"
+name = "chunithm-acroarts"
 version = "0.0.0"
 dependencies = [
- "lumina-audio",
-]
-
-[[package]]
-name = "chunithm-avatar"
-version = "0.0.0"
-dependencies = [
- "chunithm-game-data",
- "chunithm-surfride",
- "lumina-graphics",
-]
-
-[[package]]
-name = "chunithm-charting"
-version = "0.0.0"
-dependencies = [
- "chunithm-notes",
-]
-
-[[package]]
-name = "chunithm-game-data"
-version = "0.0.0"
-dependencies = [
- "chunithm-charting",
-]
-
-[[package]]
-name = "chunithm-gameplay"
-version = "0.0.0"
-dependencies = [
- "chunithm-charting",
- "chunithm-game-data",
- "chunithm-surfride",
- "lumina-graphics",
- "lumina-play-settings",
-]
-
-[[package]]
-name = "chunithm-interface"
-version = "0.0.0"
-dependencies = [
- "chunithm-avatar",
- "chunithm-game-data",
- "chunithm-gameplay",
- "chunithm-scenes",
- "chunithm-surfride",
+ "chunithm-stevia",
+ "chunithm-uva",
+ "chunithm-yabukita",
  "flate2",
  "gpui-pre",
  "lumina-graphics",
 ]
 
 [[package]]
-name = "chunithm-movies"
+name = "chunithm-avatar"
+version = "0.0.0"
+dependencies = [
+ "chunithm-data",
+ "chunithm-surfride",
+ "lumina-graphics",
+]
+
+[[package]]
+name = "chunithm-data"
+version = "0.0.0"
+dependencies = [
+ "chunithm-fumen",
+]
+
+[[package]]
+name = "chunithm-fennel"
+version = "0.0.0"
+dependencies = [
+ "chunithm-surfride",
+ "chunithm-yabukita",
+ "gpui-pre",
+ "lumina-graphics",
+]
+
+[[package]]
+name = "chunithm-field"
+version = "0.0.0"
+dependencies = [
+ "chunithm-acroarts",
+ "chunithm-avatar",
+ "chunithm-data",
+ "chunithm-fumen",
+ "chunithm-hud",
+ "chunithm-movie",
+ "chunithm-play",
+ "chunithm-surfride",
+ "gpui-pre",
+ "lumina-graphics",
+ "lumina-play-settings",
+]
+
+[[package]]
+name = "chunithm-fumen"
+version = "0.0.0"
+dependencies = [
+ "chunithm-notes",
+]
+
+[[package]]
+name = "chunithm-hud"
+version = "0.0.0"
+dependencies = [
+ "chunithm-avatar",
+ "chunithm-data",
+ "chunithm-fennel",
+ "chunithm-play",
+ "chunithm-surfride",
+ "lumina-graphics",
+]
+
+[[package]]
+name = "chunithm-movie"
 version = "0.0.0"
 dependencies = [
  "lumina-graphics",
@@ -857,27 +876,28 @@ name = "chunithm-notes"
 version = "0.0.0"
 
 [[package]]
-name = "chunithm-rendering"
+name = "chunithm-play"
 version = "0.0.0"
 dependencies = [
- "chunithm-avatar",
- "chunithm-charting",
- "chunithm-game-data",
- "chunithm-gameplay",
- "chunithm-interface",
- "chunithm-movies",
- "chunithm-scenes",
+ "chunithm-data",
+ "chunithm-fumen",
  "chunithm-surfride",
- "gpui-pre",
  "lumina-graphics",
  "lumina-play-settings",
 ]
 
 [[package]]
-name = "chunithm-scenes"
+name = "chunithm-sound"
 version = "0.0.0"
 dependencies = [
- "flate2",
+ "lumina-audio",
+]
+
+[[package]]
+name = "chunithm-stevia"
+version = "0.0.0"
+dependencies = [
+ "chunithm-yabukita",
  "gpui-pre",
  "lumina-graphics",
 ]
@@ -889,6 +909,17 @@ dependencies = [
  "gpui-pre",
  "lumina-graphics",
 ]
+
+[[package]]
+name = "chunithm-uva"
+version = "0.0.0"
+dependencies = [
+ "chunithm-yabukita",
+]
+
+[[package]]
+name = "chunithm-yabukita"
+version = "0.0.0"
 
 [[package]]
 name = "cipher"
@@ -3053,7 +3084,7 @@ version = "0.0.0"
 name = "lumina-chart-image"
 version = "0.0.0"
 dependencies = [
- "chunithm-charting",
+ "chunithm-fumen",
  "swash",
  "tiny-skia",
  "umiguri-charting",
@@ -3063,7 +3094,7 @@ dependencies = [
 name = "lumina-editing"
 version = "0.0.0"
 dependencies = [
- "chunithm-charting",
+ "chunithm-fumen",
  "umiguri-charting",
 ]
 
@@ -3071,15 +3102,15 @@ dependencies = [
 name = "lumina-editor"
 version = "0.0.0"
 dependencies = [
- "chunithm-audio",
+ "chunithm-acroarts",
  "chunithm-avatar",
- "chunithm-charting",
- "chunithm-game-data",
- "chunithm-gameplay",
- "chunithm-interface",
- "chunithm-movies",
- "chunithm-rendering",
- "chunithm-scenes",
+ "chunithm-data",
+ "chunithm-field",
+ "chunithm-fumen",
+ "chunithm-hud",
+ "chunithm-movie",
+ "chunithm-play",
+ "chunithm-sound",
  "chunithm-surfride",
  "embed-resource",
  "flate2",
@@ -3112,14 +3143,14 @@ dependencies = [
 name = "lumina-game-view"
 version = "0.0.0"
 dependencies = [
+ "chunithm-acroarts",
  "chunithm-avatar",
- "chunithm-charting",
- "chunithm-game-data",
- "chunithm-gameplay",
- "chunithm-interface",
- "chunithm-movies",
- "chunithm-rendering",
- "chunithm-scenes",
+ "chunithm-data",
+ "chunithm-field",
+ "chunithm-fumen",
+ "chunithm-hud",
+ "chunithm-movie",
+ "chunithm-play",
  "chunithm-surfride",
  "flate2",
  "gpui-pre",
@@ -3143,9 +3174,9 @@ version = "0.0.0"
 name = "lumina-playback"
 version = "0.0.0"
 dependencies = [
- "chunithm-audio",
- "chunithm-charting",
- "chunithm-gameplay",
+ "chunithm-fumen",
+ "chunithm-play",
+ "chunithm-sound",
  "lumina-audio",
  "lumina-play-settings",
  "umiguri-audio",
@@ -5692,15 +5723,15 @@ dependencies = [
 name = "umiguri-charting"
 version = "0.0.0"
 dependencies = [
- "chunithm-charting",
+ "chunithm-fumen",
 ]
 
 [[package]]
 name = "umiguri-rendering"
 version = "0.0.0"
 dependencies = [
- "chunithm-charting",
- "chunithm-gameplay",
+ "chunithm-fumen",
+ "chunithm-play",
  "gpui-pre",
  "lumina-graphics",
  "lumina-play-settings",

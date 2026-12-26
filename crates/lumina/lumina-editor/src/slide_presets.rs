@@ -14,7 +14,7 @@
 
 use std::f32::consts::{PI, TAU};
 
-use chunithm_charting::model::FIELD_LANES;
+use chunithm_fumen::model::FIELD_LANES;
 
 use crate::curved_slide::SampledPoint;
 

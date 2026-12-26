@@ -30,7 +30,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use lumina_audio::Waveform;
 use lumina_editing::NotePath;
 use lumina_editing::adjust::{self, Target};
-use chunithm_charting::model::{Chart, MAX_AIR_HEIGHT, Tick};
+use chunithm_fumen::model::{Chart, MAX_AIR_HEIGHT, Tick};
 
 use super::dock::{self, Axis, Hit, Item, Layout, Node, NodeId, Rectangle, Stack, Zone};
 use super::{Command, Game, ICON, Shell};
@@ -238,9 +238,8 @@ impl PaneKind {
         }
     }
 
-    /// Mode-aware caption of the pane and its View menu entry (strings 130, 131, 527, 549),
-    /// so UMIGURI and Sonolus show their own playfield titles.
-    pub(super) fn title_for(self, game: Game) -> &'static str {
+    /// Caption of the pane and its View menu entry (strings 130, 131, 527, 549).
+    pub(super) fn title_for(self, _game: Game) -> &'static str {
         match self {
             Self::Proofread => i18n::string(caption_string::PROOFREAD),
             Self::FrontView => i18n::string(caption_string::FRONT_VIEW),
@@ -250,15 +249,9 @@ impl PaneKind {
                 i18n::Language::English => "Overview",
                 i18n::Language::Japanese => "全体表示",
             },
-            Self::Umiguri => match game {
-                Game::Umiguri => "UMIGURI",
-                _ => "Chunithm",
-            },
+            Self::Umiguri => "Chunithm",
             Self::SekaiLibrary => i18n::ui("Library", "ライブラリ"),
-            Self::SekaiPreview => match game {
-                Game::Sonolus => "Sonolus",
-                _ => "Project Sekai",
-            },
+            Self::SekaiPreview => "Project Sekai",
             Self::SekaiInspector => i18n::ui("Inspector", "インスペクター"),
         }
     }
@@ -383,17 +376,17 @@ pub(super) struct UmiguriPane {
     jacket_chart_directory: Option<PathBuf>,
     jacket_key: u64,
     last_jacket_check: Option<Instant>,
-    pub(super) compiled: chunithm_charting::playback::CompiledChart,
-    pub(super) engine: chunithm_gameplay::GameEngine,
-    pub(super) input: chunithm_gameplay::InputState,
+    pub(super) compiled: chunithm_fumen::playback::CompiledChart,
+    pub(super) engine: chunithm_play::PlaySession,
+    pub(super) input: chunithm_play::InputState,
     pub(super) cache: lumina_graphics::raster::RendererCache,
     pub(super) focused: bool,
 }
 
 impl Default for UmiguriPane {
     fn default() -> Self {
-        let empty = chunithm_charting::playback::CompiledChart::compile(&Chart::default(), false, true);
-        let engine = chunithm_gameplay::GameEngine::new(&empty);
+        let empty = chunithm_fumen::playback::CompiledChart::compile(&Chart::default(), false, true);
+        let engine = chunithm_play::PlaySession::new(&empty);
         Self {
             compiled_version: None,
             last_compile: None,
@@ -405,7 +398,7 @@ impl Default for UmiguriPane {
             last_jacket_check: None,
             compiled: empty,
             engine,
-            input: chunithm_gameplay::InputState::default(),
+            input: chunithm_play::InputState::default(),
             cache: lumina_graphics::raster::RendererCache::default(),
             focused: false,
         }
@@ -454,8 +447,8 @@ impl UmiguriPane {
             return;
         }
         let previous_bgm_end = self.engine.bgm_end_seconds;
-        self.compiled = chunithm_charting::playback::CompiledChart::compile(chart, mirror, fixed_judgment);
-        self.engine = chunithm_gameplay::GameEngine::new(&self.compiled);
+        self.compiled = chunithm_fumen::playback::CompiledChart::compile(chart, mirror, fixed_judgment);
+        self.engine = chunithm_play::PlaySession::new(&self.compiled);
         self.engine.set_bgm_end(previous_bgm_end);
         self.engine.seek(&self.compiled, time_seconds);
         self.cache.last_frame_key = 0;
@@ -521,7 +514,7 @@ pub(super) struct Panes {
     /// Where the chart view and each shown pane of the game being edited are.
     layout: Layout,
     /// The layout of the other game, kept while it is not edited.
-    parked: [Layout; 4],
+    parked: [Layout; 2],
     /// Where the last frame painted the workspace, its nodes and its stacks.
     geometry: Rc<RefCell<Geometry>>,
     /// The tab, divider or floating stack being dragged.
@@ -659,12 +652,7 @@ impl Default for Panes {
     fn default() -> Self {
         Self {
             layout: Layout::default(),
-            parked: [
-                Layout::default(),
-                Layout::sekai(),
-                Layout::default(),
-                Layout::sekai(),
-            ],
+            parked: [Layout::default(), Layout::sekai()],
             geometry: Rc::default(),
             dock_drag: None,
             active_stack: None,
@@ -694,10 +682,9 @@ impl Panes {
     /// The panes with the layouts `settings` keeps, laid out for `game`; a missing or
     /// unreadable layout is the game's default.
     pub(super) fn from_settings(settings: &crate::settings::Settings, game: Game) -> Self {
-        let (chunithm, sekai) = Layout::restore_pair(&settings.dock_layout, &settings.sekai_dock_layout);
-        let (umiguri, sonolus) =
-            Layout::restore_pair(&settings.umiguri_dock_layout, &settings.sonolus_dock_layout);
-        let mut parked = [chunithm, sekai, umiguri, sonolus];
+        let (chunithm, sekai) =
+            Layout::restore_pair(&settings.dock_layout, &settings.sekai_dock_layout);
+        let mut parked = [chunithm, sekai];
         for layout in &mut parked {
             layout.show_waveform_tab();
         }
@@ -718,8 +705,6 @@ impl Panes {
         };
         settings.dock_layout = encode(Game::Chunithm);
         settings.sekai_dock_layout = encode(Game::Sekai);
-        settings.umiguri_dock_layout = encode(Game::Umiguri);
-        settings.sonolus_dock_layout = encode(Game::Sonolus);
     }
 
     pub(super) fn switch_game(&mut self, old: Game, new: Game) {
@@ -754,8 +739,8 @@ impl Panes {
     /// Restores `game`'s layout of a new profile, its panes docked around the chart view.
     pub(super) fn reset_layout(&mut self, game: Game) {
         self.layout = match game {
-            Game::Chunithm | Game::Umiguri => Layout::default(),
-            Game::Sekai | Game::Sonolus => Layout::sekai(),
+            Game::Chunithm => Layout::default(),
+            Game::Sekai => Layout::sekai(),
         };
         self.dock_drag = None;
         self.active_stack = None;
@@ -1250,12 +1235,12 @@ impl Shell {
         });
         if chart {
             let view = match self.game {
-                Game::Chunithm | Game::Umiguri => self
+                Game::Chunithm => self
                     .render_timeline(window, context)
                     .min_w_0()
                     .min_h_0()
                     .into_any_element(),
-                Game::Sekai | Game::Sonolus => self
+                Game::Sekai => self
                     .sekai
                     .update(context, |sekai, context| sekai.timeline(context)),
             };
@@ -1941,15 +1926,15 @@ impl Shell {
     }
 
     /// Advances the embedded UMIGURI gameplay engine by one playback frame.
-    pub(super) fn step_umiguri(&mut self, time_seconds: f64, delta_time: f64) -> Vec<chunithm_gameplay::SoundEvent> {
+    pub(super) fn step_umiguri(&mut self, time_seconds: f64, delta_time: f64) -> Vec<chunithm_play::SoundEvent> {
         let version = self.chart_version();
         let difficulty_index = match self.chart.metadata.difficulty {
-            chunithm_charting::model::Difficulty::Basic => 0,
-            chunithm_charting::model::Difficulty::Advanced => 1,
-            chunithm_charting::model::Difficulty::Expert => 2,
-            chunithm_charting::model::Difficulty::Master => 3,
-            chunithm_charting::model::Difficulty::Ultima => 4,
-            chunithm_charting::model::Difficulty::WorldsEnd => 5,
+            chunithm_fumen::model::Difficulty::Basic => 0,
+            chunithm_fumen::model::Difficulty::Advanced => 1,
+            chunithm_fumen::model::Difficulty::Expert => 2,
+            chunithm_fumen::model::Difficulty::Master => 3,
+            chunithm_fumen::model::Difficulty::Ultima => 4,
+            chunithm_fumen::model::Difficulty::WorldsEnd => 5,
         };
         let mut pane = self.panes.umiguri.borrow_mut();
         pane.ensure_compiled(
@@ -1982,9 +1967,9 @@ impl Shell {
                 self.chart.metadata.title.as_str()
             };
             let level = &self.chart.metadata.play_level;
-            let key = chunithm_game_data::profile::ChunithmProfile::chart_key(title, difficulty_index, level);
+            let key = chunithm_data::profile::ChunithmProfile::chart_key(title, difficulty_index, level);
             let pack =
-                chunithm_rendering::get_or_load_pack(&self.settings.umiguri.chunithm_data_directory);
+                chunithm_field::get_or_load_pack(&self.settings.umiguri.chunithm_data_directory);
             let cc = pack
                 .as_deref()
                 .and_then(|p| {
@@ -2001,12 +1986,12 @@ impl Shell {
                         .map(|f| f.chart_constant)
                 })
                 .unwrap_or_else(|| {
-                    chunithm_game_data::profile::ChunithmProfile::estimate_chart_constant(level)
+                    chunithm_data::profile::ChunithmProfile::estimate_chart_constant(level)
                 });
             let s = pane_reference.engine.summary;
             let cleared = pane_reference.engine.is_cleared();
             let fallback_rating = f32::from(self.settings.umiguri.player_rating_x100) / HUNDREDTHS;
-            if let Ok(mut profile) = chunithm_game_data::profile::global_profile().lock() {
+            if let Ok(mut profile) = chunithm_data::profile::global_profile().lock() {
                 let _ = profile.record_play(
                     pack.as_deref().map(|p| p.game_data.database.as_ref()),
                     &key,
@@ -2106,7 +2091,7 @@ impl Shell {
         let pane_rc = Rc::clone(&self.panes.umiguri);
         let bounds_cell = Rc::clone(&self.panes.umiguri_bounds);
         let u_settings = self.settings.umiguri.clone();
-        let metadata = chunithm_gameplay::ChartInformation {
+        let metadata = chunithm_play::ChartInformation {
             title: if self.chart.metadata.title.is_empty() {
                 String::from("Untitled")
             } else {
@@ -2170,7 +2155,7 @@ impl Shell {
         let speed = stepper(
             "umi-spd",
             format!("{} {}", i18n::ui("Speed", "速度"), u.scroll_speed_label()),
-            |this, by| chunithm_gameplay::step_scroll_speed(&mut this.settings.umiguri, by),
+            |this, by| chunithm_play::step_scroll_speed(&mut this.settings.umiguri, by),
             context,
         );
         let wall = stepper(
@@ -2325,7 +2310,7 @@ impl Shell {
                     });
                 }
                 (s.total_notes > 0 && s.judged >= s.total_notes).then(|| {
-                    let rank = chunithm_gameplay::Rank::from_score(s.score);
+                    let rank = chunithm_play::Rank::from_score(s.score);
                     let badge = if s.score >= result_badge::ALL_JUSTICE_CRITICAL_SCORE {
                         ("ALL JUSTICE CRITICAL", result_badge::ALL_JUSTICE_CRITICAL)
                     } else if s.is_all_justice() {
@@ -2488,7 +2473,7 @@ impl Shell {
             .flatten();
 
         let missing_chunithm_data = self.game == Game::Chunithm
-            && chunithm_rendering::get_or_load_pack(&self.settings.umiguri.chunithm_data_directory)
+            && chunithm_field::get_or_load_pack(&self.settings.umiguri.chunithm_data_directory)
                 .is_none();
 
         let game = if missing_chunithm_data {
@@ -2501,7 +2486,7 @@ impl Shell {
                     )
                     .to_owned(),
                     i18n::ui(
-                        "Choose your CHUNITHM folder (containing App/data) in Settings to render game art, stages, HUD, and audio. UMIGURI mode uses the built-in skin.",
+                        "Choose your CHUNITHM folder (containing App/data) in Settings to render game art, stages, HUD, and audio.",
                         "設定で CHUNITHM フォルダ（App/data を含む）を指定すると、ゲームアート・ステージ・HUD・音声で再生できます。",
                     )
                     .to_owned(),
@@ -2577,8 +2562,8 @@ impl Shell {
                     )
                     .to_owned(),
                     i18n::ui(
-                        "Extract a Project SEKAI .xapk / .apk or choose an extracted assets folder in Settings to render game art and HUD. Sonolus mode uses the built-in skin.",
-                        "設定でプロジェクトセカイの .xapk / .apk を抽出するか、抽出済みアセットフォルダを指定すると、ゲームアートと HUD で再生できます。Sonolus モードは内蔵スキンを使用します。",
+                        "Extract a Project SEKAI .xapk / .apk or choose an extracted assets folder in Settings to render game art and HUD.",
+                        "設定でプロジェクトセカイの .xapk / .apk を抽出するか、抽出済みアセットフォルダを指定すると、ゲームアートと HUD で再生できます。",
                     )
                     .to_owned(),
                 )
@@ -3033,7 +3018,7 @@ fn result_statistic_cell(label: &'static str, count: usize, color: u32) -> Div {
 mod tests {
     use std::rc::Rc;
 
-    use chunithm_charting::model::{Chart, LongAttribute, Note, NoteKind, Tick};
+    use chunithm_fumen::model::{Chart, LongAttribute, Note, NoteKind, Tick};
 
     use super::{Reload, UmiguriPane};
 

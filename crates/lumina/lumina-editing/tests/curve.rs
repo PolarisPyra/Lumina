@@ -4,7 +4,7 @@
 
 use lumina_editing::Object;
 use lumina_editing::curve::{self, CurvePoint, SpeedCurve, TEMPLATES};
-use chunithm_charting::model::{Chart, ObjectId, ScrollSpeedChange, Tick};
+use chunithm_fumen::model::{Chart, ObjectId, ScrollSpeedChange, Tick};
 
 #[test]
 fn the_curve_runs_from_the_origin_to_the_far_corner() {

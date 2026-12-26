@@ -1,6 +1,6 @@
 //! Judgment popups over the lanes.
 
-use chunithm_gameplay::{GameEngine, Judgment, PopupEvent, TimingDetail};
+use chunithm_play::{PlaySession, Judgment, PopupEvent, TimingDetail};
 use crate::assets::UmiguriAssets;
 use crate::ground_hit_effects::{EFFECT_FRAME_RATE, STEEP_SLANT_DEPTH, STEEP_SLANT_HEIGHT};
 use lumina_graphics::camera::lane_left_x;
@@ -85,7 +85,7 @@ pub(crate) fn ease_circ_out(t: f32) -> f32 {
 pub(crate) fn paint_judge_popups(
     framebuffer: &mut Framebuffer,
     assets: &'static UmiguriAssets,
-    engine: &GameEngine,
+    engine: &PlaySession,
     settings: &PlaySettings,
 ) {
     for (air, behind) in [(true, true), (false, true), (true, false), (false, false)] {

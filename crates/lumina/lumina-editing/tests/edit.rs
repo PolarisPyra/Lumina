@@ -6,7 +6,7 @@ use lumina_editing::adjust::{self, Target};
 use lumina_editing::insert::{self, NewNote};
 use lumina_editing::long::{self, Joint};
 use lumina_editing::{History, MAX_STEPS, NotePath, Object, Selection, clipboard, events, commands, transform};
-use chunithm_charting::model::{
+use chunithm_fumen::model::{
     Bookmark, BpmChange, CRUSH_HEAD_ONLY, Chart, Direction, LongAttribute, Note, NoteKind, ObjectId, ScrollSpeedChange, Tick,
 };
 
@@ -487,9 +487,12 @@ fn an_air_sits_on_its_ground_note_and_only_one_fits() {
     let before = chart.clone();
     assert_eq!(insert::insert(&mut chart, &air, Some(&tap)), None, "a second AIR");
     assert_eq!(insert::insert(&mut chart, &air, Some(&NotePath::root(1))), None, "an AIR on a HOLD begin");
-    assert_eq!(insert::insert(&mut chart, &air, None), None, "an AIR on nothing");
     assert_eq!(chart, before);
     assert!(insert::insert(&mut chart, &air, Some(&NotePath::root(1).child(0))).is_some(), "an AIR on a HOLD end");
+    // Standalone AIR (`NONE`-parent floating AIR gimmick) can be created with `parent == None`.
+    assert_eq!(insert::insert(&mut chart, &air, None), Some(NotePath::root(2)), "standalone AIR");
+    assert_eq!(chart.notes[2].kind, NoteKind::Air);
+    assert_eq!(chart.notes[2].timeline, 3);
 }
 
 #[test]

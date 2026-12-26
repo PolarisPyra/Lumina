@@ -8,7 +8,7 @@
 
 // Rust guideline compliant 2026-10-09
 
-use chunithm_charting::model::{Chart, Tick};
+use chunithm_fumen::model::{Chart, Tick};
 
 use crate::events;
 use crate::{Object, Selection};

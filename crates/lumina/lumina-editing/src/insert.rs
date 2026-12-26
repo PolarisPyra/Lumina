@@ -4,7 +4,7 @@
 
 // Rust guideline compliant 2026-10-09
 
-use chunithm_charting::model::{Chart, Direction, FIELD_LANES, LongAttribute, Note, NoteKind, Tick};
+use chunithm_fumen::model::{Chart, Direction, FIELD_LANES, LongAttribute, Note, NoteKind, Tick};
 
 use crate::selection::NotePath;
 
@@ -61,7 +61,7 @@ pub struct NewNote {
 /// ```
 /// use lumina_editing::insert::{self, NewNote};
 /// use lumina_editing::NotePath;
-/// use chunithm_charting::model::{Chart, Direction, LongAttribute, NoteKind, Tick};
+/// use chunithm_fumen::model::{Chart, Direction, LongAttribute, NoteKind, Tick};
 ///
 /// let mut chart = Chart::new_default();
 /// let hold = NewNote {
@@ -93,7 +93,7 @@ pub fn insert(chart: &mut Chart, new: &NewNote, parent: Option<&NotePath>) -> Op
     note.timeline = new.timeline;
     note.crush_interval = new.crush_interval;
     let begin = new.long_attribute == LongAttribute::Begin;
-    let owner = if is_attached(new) {
+    let owner = if is_attached(new, parent) {
         let path = parent?;
         let owner = path.get(&chart.notes)?;
         if note.kind == NoteKind::Air || begin {
@@ -155,7 +155,7 @@ pub struct Footprint {
 ///
 /// ```
 /// use lumina_editing::insert::{self, Footprint, NewNote};
-/// use chunithm_charting::model::{Chart, Direction, LongAttribute, NoteKind, Tick};
+/// use chunithm_fumen::model::{Chart, Direction, LongAttribute, NoteKind, Tick};
 ///
 /// let chart = Chart::new_default();
 /// let tap = NewNote {
@@ -180,7 +180,7 @@ pub fn footprint(chart: &Chart, new: &NewNote, parent: Option<&NotePath>) -> Opt
     let (min, max) = if chart.metadata.extended_field { (-FIELD_LANES, 2 * FIELD_LANES) } else { (0, FIELD_LANES) };
     let width = new.width.clamp(1, FIELD_LANES);
     let fit = Footprint { x: new.x.max(min).min(max - width), width, tick: new.tick };
-    if !is_attached(new) {
+    if !is_attached(new, parent) {
         return Some(fit);
     }
     let owner = parent?.get(&chart.notes)?;
@@ -188,10 +188,15 @@ pub fn footprint(chart: &Chart, new: &NewNote, parent: Option<&NotePath>) -> Opt
 }
 
 /// Whether `new` hangs under an owner note rather than standing at the top level.
-fn is_attached(new: &NewNote) -> bool {
+///
+/// Standalone `AIR`, `AIR-HOLD` begin, and `AIR-SLIDE` begin notes (`parent == None`) are
+/// permitted at the top level so CHUNITHM `.c2s` `NONE`-parent floating air gimmicks can be
+/// authored directly.
+fn is_attached(new: &NewNote, parent: Option<&NotePath>) -> bool {
     match new.kind {
-        NoteKind::Air | NoteKind::AirHold | NoteKind::AirSlide => true,
-        NoteKind::Slide | NoteKind::AirCrush => new.long_attribute != LongAttribute::Begin,
+        NoteKind::Air => parent.is_some(),
+        NoteKind::AirHold | NoteKind::AirSlide => new.long_attribute != LongAttribute::Begin || parent.is_some(),
+        NoteKind::Slide | NoteKind::AirCrush | NoteKind::AirString => new.long_attribute != LongAttribute::Begin,
         _ => false,
     }
 }
@@ -200,7 +205,14 @@ fn is_attached(new: &NewNote) -> bool {
 fn is_long(kind: NoteKind) -> bool {
     matches!(
         kind,
-        NoteKind::Hold | NoteKind::Slide | NoteKind::AirHold | NoteKind::AirSlide | NoteKind::AirCrush | NoteKind::Reserved12
+        NoteKind::Hold
+            | NoteKind::HeavenHold
+            | NoteKind::Slide
+            | NoteKind::AirHold
+            | NoteKind::AirSlide
+            | NoteKind::AirCrush
+            | NoteKind::AirString
+            | NoteKind::Reserved12
     )
 }
 
@@ -211,7 +223,7 @@ fn adopt(kind: NoteKind, long_attribute: LongAttribute, mut fit: Footprint, owne
     match kind {
         NoteKind::Air => {
             let ground = matches!(owner.kind, NoteKind::Tap | NoteKind::ExTap | NoteKind::Flick | NoteKind::Damage)
-                || (matches!(owner.kind, NoteKind::Hold | NoteKind::Slide)
+                || (matches!(owner.kind, NoteKind::Hold | NoteKind::HeavenHold | NoteKind::Slide)
                     && matches!(owner.long_attribute, LongAttribute::End | LongAttribute::EndNoAction));
             if !ground || owner.children.iter().any(|child| child.kind == NoteKind::Air) {
                 return None;

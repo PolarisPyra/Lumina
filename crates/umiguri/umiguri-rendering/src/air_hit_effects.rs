@@ -1,6 +1,6 @@
 //! Hit effects of AIR notes.
 
-use chunithm_gameplay::{HitFlash, Judgment};
+use chunithm_play::{HitFlash, Judgment};
 use crate::assets::UmiguriAssets;
 use crate::background::{hash_multiplier, hash01};
 use crate::ground_hit_effects::{LANE_SEED_SCALE, STEEP_SLANT_DEPTH, STEEP_SLANT_HEIGHT};

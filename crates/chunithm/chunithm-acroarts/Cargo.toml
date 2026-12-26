@@ -1,0 +1,17 @@
+[package]
+name = "chunithm-acroarts"
+description = "SEGA AcroArts / Forester scene engine: stages, notefields, and gameplay effects from .afb files."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chunithm-stevia.workspace = true
+chunithm-uva.workspace = true
+chunithm-yabukita.workspace = true
+lumina-graphics.workspace = true
+flate2.workspace = true
+gpui.workspace = true
+
+[lints]
+workspace = true

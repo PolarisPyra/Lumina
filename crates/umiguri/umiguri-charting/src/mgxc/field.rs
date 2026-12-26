@@ -2,7 +2,7 @@
 
 // Rust guideline compliant 2026-10-09
 
-use chunithm_charting::format_error::{ErrorKind, FormatError};
+use chunithm_fumen::format_error::{ErrorKind, FormatError};
 
 /// Field type id for an inline `i16` value (also accepted: 0).
 const TYPE_INLINE: i16 = 1;

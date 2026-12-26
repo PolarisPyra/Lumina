@@ -12,12 +12,12 @@ mod write;
 
 pub use write::write;
 
-use chunithm_charting::model::{
+use chunithm_fumen::model::{
     Bookmark, BpmChange, Chart, ChartMetadata, Difficulty, NoteSpeedChange, ObjectId, ReferenceImage, ScrollSpeedChange, Tick,
     TimeSignature,
 };
 
-use chunithm_charting::format_error::{ErrorKind, FormatError};
+use chunithm_fumen::format_error::{ErrorKind, FormatError};
 
 /// First characters of every text chart.
 pub const SIGNATURE: &str = "MGCF0";

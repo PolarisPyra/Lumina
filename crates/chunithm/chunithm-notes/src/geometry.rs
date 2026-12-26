@@ -305,9 +305,11 @@ fn bezier_pair(points: &[(f64, f64)], u: f64, scratch: &mut Vec<(f64, f64)>) -> 
 pub fn slide_path(head: &Note, extended_field: bool) -> Vec<PathPoint> {
     match head.kind {
         NoteKind::Slide | NoteKind::AirSlide => curve_path(head, extended_field),
-        NoteKind::AirCrush => std::iter::once(PathPoint::from_note(head, false))
-            .chain(head.children.iter().map(|c| PathPoint::from_note(c, false)))
-            .collect(),
+        NoteKind::AirCrush | NoteKind::AirString => {
+            std::iter::once(PathPoint::from_note(head, false))
+                .chain(head.children.iter().map(|c| PathPoint::from_note(c, false)))
+                .collect()
+        }
         _ => Vec::new(),
     }
 }
@@ -430,5 +432,19 @@ mod tests {
         for &dir in Direction::ALL {
             assert_eq!(mirror_direction(mirror_direction(dir, true), true), dir);
         }
+    }
+
+    #[test]
+    fn slide_path_supports_air_string() {
+        let mut head = Note::new(NoteKind::AirString, LongAttribute::Begin, Tick(0), 2, 4);
+        head.height = 80;
+        let mut end = Note::new(NoteKind::AirString, LongAttribute::End, Tick(480), 8, 4);
+        end.height = 160;
+        head.children.push(end);
+        let path = slide_path(&head, false);
+        assert_eq!(path.len(), 2);
+        assert_eq!(path[0].tick, Tick(0));
+        assert_eq!(path[1].tick, Tick(480));
+        assert_eq!((path[1].left_lane(), path[1].right_lane()), (8, 12));
     }
 }

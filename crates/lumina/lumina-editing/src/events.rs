@@ -8,7 +8,7 @@
 
 use std::mem;
 
-use chunithm_charting::model::{
+use chunithm_fumen::model::{
     Bookmark, BpmChange, Chart, DEFAULT_BPM, Events, NoteSpeedChange, ObjectId, ReferenceImage, ScrollSpeedChange, Tick,
     TimeSignature,
 };
@@ -28,7 +28,7 @@ pub const DEFAULT_SPEED: f64 = 1.0;
 ///
 /// ```
 /// use lumina_editing::events;
-/// use chunithm_charting::model::{BpmChange, Events, ObjectId, Tick};
+/// use chunithm_fumen::model::{BpmChange, Events, ObjectId, Tick};
 ///
 /// let mut list = Events::default();
 /// list.bpm_changes.push(BpmChange { id: ObjectId::new(), tick: Tick(960), bpm: 150.0 });
@@ -63,6 +63,16 @@ pub fn note_speed_at(events: &Events, tick: Tick) -> f64 {
     events.note_speeds.iter().take_while(|change| change.tick <= tick).last().map_or(DEFAULT_SPEED, |change| change.speed)
 }
 
+/// The `(speed, duration)` of the note-speed event at `tick`, or `(note_speed_at(events, tick), 0)`
+/// when no event sits directly at `tick`.
+#[must_use]
+pub fn note_speed_event_at(events: &Events, tick: Tick) -> (f64, i32) {
+    match events.note_speeds.iter().find(|change| change.tick == tick) {
+        Some(change) => (change.speed, change.duration),
+        None => (note_speed_at(events, tick), 0),
+    }
+}
+
 /// Sets the BPM at `tick` (`FUN_1400c7d40`).
 ///
 /// A change already at `tick` takes `bpm` as it is; otherwise a new change is added with `bpm`
@@ -72,7 +82,7 @@ pub fn note_speed_at(events: &Events, tick: Tick) -> f64 {
 ///
 /// ```
 /// use lumina_editing::events;
-/// use chunithm_charting::model::{Chart, Tick};
+/// use chunithm_fumen::model::{Chart, Tick};
 ///
 /// let mut chart = Chart::new_default();
 /// events::set_bpm(&mut chart, Tick(480), 0.5);
@@ -120,6 +130,48 @@ pub fn set_note_speed(chart: &mut Chart, tick: Tick, speed: f64) {
     put_note_speed(chart, tick, speed);
 }
 
+/// Sets the note speed and interval duration (ticks; `0` = step change, `> 0` = CHUNITHM `.c2s`
+/// `DCM` interval) at `tick`.
+pub fn set_note_speed_with_duration(chart: &mut Chart, tick: Tick, duration: i32, speed: f64) {
+    let duration = duration.max(0);
+    let list = &mut chart.events.note_speeds;
+    match list.iter_mut().find(|change| change.tick == tick) {
+        Some(change) => {
+            change.speed = speed;
+            change.duration = duration;
+        }
+        None => {
+            insert_by(list, NoteSpeedChange { id: ObjectId::new(), tick, duration, speed }, |change| change.tick);
+        }
+    }
+}
+
+/// Inserts or updates a raw CHUNITHM `.c2s` `MET` event `(tick, numerator, denominator)`
+/// (`numerator == 0` suppresses barlines in `chusanApp.exe`).
+pub fn set_c2s_meter(chart: &mut Chart, tick: Tick, numerator: i32, denominator: i32) {
+    let numerator = numerator.max(0);
+    let denominator = denominator.max(1);
+    if chart.events.c2s_met_events.is_empty() {
+        let seeded: Vec<(Tick, i32, i32)> = chart
+            .events
+            .time_signatures
+            .iter()
+            .map(|ts| (chart.events.bar_tick(ts.bar.max(0)), ts.numerator.max(1), ts.denominator.max(1)))
+            .collect();
+        chart.events.c2s_met_events = seeded;
+    }
+    let list = &mut chart.events.c2s_met_events;
+    match list.iter_mut().find(|(met_tick, _, _)| *met_tick == tick) {
+        Some(entry) => {
+            entry.1 = numerator;
+            entry.2 = denominator;
+        }
+        None => {
+            insert_by(list, (tick, numerator, denominator), |&(met_tick, _, _)| met_tick);
+        }
+    }
+}
+
 /// [`set_note_speed`], returning where a new change went.
 pub(crate) fn put_note_speed(chart: &mut Chart, tick: Tick, speed: f64) -> Option<usize> {
     let list = &mut chart.events.note_speeds;
@@ -143,7 +195,7 @@ pub(crate) fn put_note_speed(chart: &mut Chart, tick: Tick, speed: f64) -> Optio
 ///
 /// ```
 /// use lumina_editing::events;
-/// use chunithm_charting::model::{Chart, ObjectId, TimeSignature};
+/// use chunithm_fumen::model::{Chart, ObjectId, TimeSignature};
 ///
 /// let mut chart = Chart::new_default();
 /// chart.events.time_signatures = vec![
@@ -156,6 +208,11 @@ pub(crate) fn put_note_speed(chart: &mut Chart, tick: Tick, speed: f64) -> Optio
 /// assert_eq!(bars, [0, 2, 5]);
 /// ```
 pub fn set_time_signature(chart: &mut Chart, bar: i32, numerator: i32, denominator: i32) {
+    if numerator <= 0 {
+        let tick = chart.events.bar_tick(bar.max(0));
+        set_c2s_meter(chart, tick, 0, denominator.max(1));
+        return;
+    }
     let list = &mut chart.events.time_signatures;
     let mut gap = 0;
     // Margrete starts from 0 before the first time signature; with none before `bar`, the
@@ -182,6 +239,10 @@ pub fn set_time_signature(chart: &mut Chart, bar: i32, numerator: i32, denominat
             time_signature.bar += shift;
         }
     }
+    if !chart.events.c2s_met_events.is_empty() {
+        let tick = chart.events.bar_tick(bar.max(0));
+        set_c2s_meter(chart, tick, numerator, denominator.max(1));
+    }
 }
 
 /// Adds a breaking marker at `bar`, or removes the one already there (`FUN_1400c9f00`).
@@ -190,7 +251,7 @@ pub fn set_time_signature(chart: &mut Chart, bar: i32, numerator: i32, denominat
 ///
 /// ```
 /// use lumina_editing::events;
-/// use chunithm_charting::model::Chart;
+/// use chunithm_fumen::model::Chart;
 ///
 /// let mut chart = Chart::new_default();
 /// events::toggle_breaking_marker(&mut chart, 3);
@@ -218,7 +279,7 @@ pub fn toggle_breaking_marker(chart: &mut Chart, bar: i32) {
 ///
 /// ```
 /// use lumina_editing::events;
-/// use chunithm_charting::model::{Events, Tick};
+/// use chunithm_fumen::model::{Events, Tick};
 ///
 /// assert_eq!(events::position_text(&Events::default(), Tick(1920 + 1440)), "2' 1440");
 /// ```
@@ -237,7 +298,7 @@ pub fn position_text(events: &Events, tick: Tick) -> String {
 ///
 /// ```
 /// use lumina_editing::events;
-/// use chunithm_charting::model::{Events, Tick};
+/// use chunithm_fumen::model::{Events, Tick};
 ///
 /// assert_eq!(events::new_bookmark_name(&Events::default(), Tick(1920)), "#1 | 2' 0 (2.000000 s)");
 /// ```
@@ -257,7 +318,7 @@ pub fn new_bookmark_name(events: &Events, tick: Tick) -> String {
 ///
 /// ```
 /// use lumina_editing::events;
-/// use chunithm_charting::model::{Bookmark, Chart, Tick};
+/// use chunithm_fumen::model::{Bookmark, Chart, Tick};
 ///
 /// let mut chart = Chart::new_default();
 /// let mark = Bookmark { id: "a".into(), tick: Tick(960), name: "Verse".into(), color: 0xffffff };
@@ -284,7 +345,7 @@ pub fn set_bookmark(chart: &mut Chart, bookmark: Bookmark) -> bool {
 ///
 /// ```
 /// use lumina_editing::events;
-/// use chunithm_charting::model::{Bookmark, Chart, Tick};
+/// use chunithm_fumen::model::{Bookmark, Chart, Tick};
 ///
 /// let mut chart = Chart::new_default();
 /// events::set_bookmark(&mut chart, Bookmark { id: "a".into(), tick: Tick(0), name: String::new(), color: 0 });
@@ -313,7 +374,7 @@ pub const MIN_IMAGE_LENGTH: i32 = 120;
 ///
 /// ```
 /// use lumina_editing::events;
-/// use chunithm_charting::model::{Chart, Tick};
+/// use chunithm_fumen::model::{Chart, Tick};
 ///
 /// let mut chart = Chart::new_default();
 /// events::add_reference_image(&mut chart, Tick(960), "a.png".to_owned());
@@ -329,7 +390,7 @@ pub fn add_reference_image(chart: &mut Chart, tick: Tick, path: String) {
 ///
 /// ```
 /// use lumina_editing::events;
-/// use chunithm_charting::model::{Chart, Tick};
+/// use chunithm_fumen::model::{Chart, Tick};
 ///
 /// let mut chart = Chart::new_default();
 /// events::add_reference_image(&mut chart, Tick(0), "a.png".to_owned());
@@ -352,7 +413,7 @@ pub fn delete_reference_image(chart: &mut Chart, index: usize) -> bool {
 ///
 /// ```
 /// use lumina_editing::events;
-/// use chunithm_charting::model::{Chart, Tick};
+/// use chunithm_fumen::model::{Chart, Tick};
 ///
 /// let mut chart = Chart::new_default();
 /// events::add_reference_image(&mut chart, Tick(0), "a.png".to_owned());
@@ -377,7 +438,7 @@ pub fn move_reference_image(chart: &mut Chart, index: usize, tick: Tick) {
 ///
 /// ```
 /// use lumina_editing::events;
-/// use chunithm_charting::model::{Chart, Tick};
+/// use chunithm_fumen::model::{Chart, Tick};
 ///
 /// let mut chart = Chart::new_default();
 /// events::add_reference_image(&mut chart, Tick(0), "a.png".to_owned());
@@ -480,7 +541,7 @@ fn insert_by<T, K: PartialOrd>(list: &mut Vec<T>, item: T, key: impl Fn(&T) -> K
 #[cfg(test)]
 mod tests {
     use super::{scroll_speed_at, set_scroll_speed, set_time_signature};
-    use chunithm_charting::model::{Chart, ObjectId, Tick, TimeSignature};
+    use chunithm_fumen::model::{Chart, ObjectId, Tick, TimeSignature};
 
     fn bars(chart: &Chart) -> Vec<(i32, i32, i32)> {
         chart.events.time_signatures.iter().map(|time_signature| (time_signature.bar, time_signature.numerator, time_signature.denominator)).collect()
@@ -572,12 +633,35 @@ mod tests {
         assert_eq!(move_event(&mut chart, &Object::TimeSignature(1), Tick(1920 * 3)), Some(Object::TimeSignature(1)));
         assert_eq!(chart.events.time_signatures[1].bar, 3);
     }
+
+    #[test]
+    fn timed_dcm_and_c2s_met_zero_events_round_trip_cleanly() {
+        use super::{note_speed_event_at, set_c2s_meter, set_note_speed_with_duration};
+
+        let mut chart = Chart::new_default();
+        set_note_speed_with_duration(&mut chart, Tick(960), 480, 0.5);
+        assert_eq!(note_speed_event_at(&chart.events, Tick(960)), (0.5, 480));
+        assert_eq!(note_speed_event_at(&chart.events, Tick(1440)), (0.5, 0));
+        set_note_speed_with_duration(&mut chart, Tick(960), 0, 2.0);
+        assert_eq!(note_speed_event_at(&chart.events, Tick(960)), (2.0, 0));
+
+        // MET 0 via set_time_signature seeds c2s_met_events without corrupting time_signatures.
+        set_time_signature(&mut chart, 2, 0, 4);
+        assert_eq!(bars(&chart), [(0, 4, 4)]);
+        assert_eq!(chart.events.c2s_met_events, [(Tick(0), 4, 4), (Tick(3840), 0, 4)]);
+
+        // Mid-bar MET 0 and restoring bar 2 to 4/4 keep c2s_met_events sorted and in sync.
+        set_c2s_meter(&mut chart, Tick(2400), 0, 4);
+        assert_eq!(chart.events.c2s_met_events, [(Tick(0), 4, 4), (Tick(2400), 0, 4), (Tick(3840), 0, 4)]);
+        set_time_signature(&mut chart, 2, 3, 4);
+        assert_eq!(chart.events.c2s_met_events, [(Tick(0), 4, 4), (Tick(2400), 0, 4), (Tick(3840), 3, 4)]);
+    }
 }
 
 #[cfg(test)]
 mod bookmark_tests {
     use super::set_bookmark;
-    use chunithm_charting::model::{Bookmark, Chart, Tick};
+    use chunithm_fumen::model::{Bookmark, Chart, Tick};
 
     fn mark(id: &str, tick: i32) -> Bookmark {
         Bookmark { id: id.into(), tick: Tick(tick), name: id.into(), color: 0xff_ffff }

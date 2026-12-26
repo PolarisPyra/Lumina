@@ -6,8 +6,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-chunithm-charting.workspace = true
-chunithm-gameplay.workspace = true
+chunithm-fumen.workspace = true
+chunithm-play.workspace = true
 gpui.workspace = true
 lumina-graphics.workspace = true
 lumina-play-settings.workspace = true

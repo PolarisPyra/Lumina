@@ -10,7 +10,7 @@
 
 // Rust guideline compliant 2026-10-09
 
-use chunithm_charting::model::{CRUSH_COLOUR_NONE, CRUSH_HEAD_ONLY, Chart, Direction, Events, ExAttribute, LongAttribute, Note, NoteKind, Tick};
+use chunithm_fumen::model::{CRUSH_COLOUR_NONE, CRUSH_HEAD_ONLY, Chart, Direction, Events, ExAttribute, LongAttribute, Note, NoteKind, Tick};
 
 use crate::ugc::write::truncate;
 
@@ -192,7 +192,7 @@ fn head_only_crush(x: i32, width: i32, height: i32, tick: Tick) -> Note {
 
 #[cfg(test)]
 mod tests {
-    use chunithm_charting::model::ObjectId;
+    use chunithm_fumen::model::ObjectId;
 
     use super::*;
 
@@ -307,9 +307,9 @@ mod tests {
     fn events_sort_stably() {
         let mut events = Events {
             bpm_changes: vec![
-                chunithm_charting::model::BpmChange { id: ObjectId::new(), tick: Tick(960), bpm: 1.0 },
-                chunithm_charting::model::BpmChange { id: ObjectId::new(), tick: Tick(0), bpm: 2.0 },
-                chunithm_charting::model::BpmChange { id: ObjectId::new(), tick: Tick(960), bpm: 3.0 },
+                chunithm_fumen::model::BpmChange { id: ObjectId::new(), tick: Tick(960), bpm: 1.0 },
+                chunithm_fumen::model::BpmChange { id: ObjectId::new(), tick: Tick(0), bpm: 2.0 },
+                chunithm_fumen::model::BpmChange { id: ObjectId::new(), tick: Tick(960), bpm: 3.0 },
             ],
             ..Events::default()
         };

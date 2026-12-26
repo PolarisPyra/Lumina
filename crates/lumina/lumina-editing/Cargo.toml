@@ -6,7 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-chunithm-charting.workspace = true
+chunithm-fumen.workspace = true
 umiguri-charting.workspace = true
 
 [lints]

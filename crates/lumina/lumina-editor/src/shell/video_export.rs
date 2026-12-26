@@ -8,9 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use chunithm_audio::envelope::{Envelope, SoundLayer};
-use chunithm_audio::{SoundBank, SoundEffect, VOICE_POOL_SIZE, VoiceLimit};
-use chunithm_charting::model::{Chart, Note, Tick};
+use chunithm_sound::envelope::{Envelope, SoundLayer};
+use chunithm_sound::{SoundBank, SoundEffect, VOICE_POOL_SIZE, VoiceLimit};
+use chunithm_fumen::model::{Chart, Note, Tick};
 use lumina_audio::{mix_stereo_at, write_wav_stereo_i16};
 use lumina_playback::{
     EditorSounds, GameSound, Volumes, chunithm_mix_settings, decode_audio_stereo, umiguri_sound,
@@ -388,14 +388,14 @@ pub(crate) fn export_chart_video(
 
     let settings = &parameters.umiguri;
     let compiled =
-        chunithm_charting::playback::CompiledChart::compile(&parameters.chart, settings.mirror, parameters.fixed_judge);
+        chunithm_fumen::playback::CompiledChart::compile(&parameters.chart, settings.mirror, parameters.fixed_judge);
 
     // Prewarm CHUNITHM stage/character/note assets before rendering frames.
     if settings.skin_mode == lumina_play_settings::SkinMode::ChunithmData
         && !settings.chunithm_data_directory.is_empty()
     {
-        let plan = chunithm_rendering::assets::prewarm_plan::collect_chart_prewarm_plan(&compiled);
-        if let Some(pack) = chunithm_rendering::get_or_load_pack(&settings.chunithm_data_directory) {
+        let plan = chunithm_field::assets::prewarm_plan::collect_chart_prewarm_plan(&compiled);
+        if let Some(pack) = chunithm_field::get_or_load_pack(&settings.chunithm_data_directory) {
             pack.prewarm_plan(&plan);
         }
     }
@@ -403,7 +403,7 @@ pub(crate) fn export_chart_video(
         return Err(ExportError::Cancelled);
     }
 
-    let pre_roll = chunithm_gameplay::pre_chart_intro_seconds(settings);
+    let pre_roll = chunithm_play::pre_chart_intro_seconds(settings);
     let start_seconds = -pre_roll;
     let last_note_seconds = parameters
         .chart
@@ -431,7 +431,7 @@ pub(crate) fn export_chart_video(
 
     let music_end = bgm_pcm.as_ref().map(|_| bgm_end_seconds);
     // Long enough for the longest award (ALL JUSTICE) to finish after the last note.
-    let award_seconds = chunithm_gameplay::AwardTiming::new(false, true, true).result_start;
+    let award_seconds = chunithm_play::AwardTiming::new(false, true, true).result_start;
     let full_end_seconds = (last_note_seconds + award_seconds)
         .max(bgm_end_seconds)
         .max(start_seconds + 1.0);
@@ -475,10 +475,10 @@ pub(crate) fn export_chart_video(
     } = load_export_sounds(settings);
     let mut result_bgm_start_frame: Option<usize> = None;
     let mut plays = ExportPlays::default();
-    let mut audio_engine = chunithm_gameplay::GameEngine::new(&compiled);
+    let mut audio_engine = chunithm_play::PlaySession::new(&compiled);
     audio_engine.set_bgm_end(music_end);
     audio_engine.seek(&compiled, start_seconds);
-    let input = chunithm_gameplay::InputState::default();
+    let input = chunithm_play::InputState::default();
     let sub_delta_time = delta_time / AUDIO_SUBSTEPS_PER_FRAME as f64;
     let total_substeps = total_frames * AUDIO_SUBSTEPS_PER_FRAME;
     let effects_volume = parameters.volumes.tap;
@@ -492,7 +492,7 @@ pub(crate) fn export_chart_video(
             ((t - start_seconds).max(0.0) * f64::from(EXPORT_AUDIO_RATE)).round() as usize;
         let mut played_mask = 0u64;
         for sound_event in events {
-            if sound_event == chunithm_gameplay::SoundEvent::ResultBgmStart && result_bgm_start_frame.is_none() {
+            if sound_event == chunithm_play::SoundEvent::ResultBgmStart && result_bgm_start_frame.is_none() {
                 result_bgm_start_frame = Some(sample_frame);
                 continue;
             }
@@ -561,7 +561,7 @@ pub(crate) fn export_chart_video(
     drop(bgm_pcm);
     drop(voices);
 
-    let metadata = chunithm_gameplay::ChartInformation {
+    let metadata = chunithm_play::ChartInformation {
         title: if parameters.chart.metadata.title.is_empty() {
             "Untitled".into()
         } else {
@@ -653,7 +653,7 @@ pub(crate) fn export_chart_video(
     let mut worker_depth_buffer: Vec<Vec<f32>> = (0..workers).map(|_| vec![0.0_f32; pixel_count]).collect();
     let mut texture_map = lumina_graphics::raster::RasterTextureMap::new();
 
-    let mut render_engine = chunithm_gameplay::GameEngine::new(&compiled);
+    let mut render_engine = chunithm_play::PlaySession::new(&compiled);
     render_engine.set_bgm_end(music_end);
     render_engine.seek(&compiled, start_seconds);
 
@@ -833,7 +833,7 @@ mod tests {
 
     #[test]
     fn a_full_voice_limit_stops_its_oldest_play_over_the_release() {
-        use chunithm_audio::VoiceLimitScope;
+        use chunithm_sound::VoiceLimitScope;
 
         let limit = VoiceLimit {
             scope: VoiceLimitScope::Cue(SoundEffect::AirCrush),

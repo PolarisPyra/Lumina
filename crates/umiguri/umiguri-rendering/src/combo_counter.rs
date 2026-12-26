@@ -1,6 +1,6 @@
 //! Combo counter on the playfield.
 
-use chunithm_gameplay::GameEngine;
+use chunithm_play::PlaySession;
 use crate::assets::UmiguriAssets;
 use lumina_graphics::dds::WrapMode;
 use lumina_graphics::raster::{BlendMode, Framebuffer, GpuTexture, Vertex};
@@ -125,7 +125,7 @@ pub(crate) fn format_u32_stack(mut v: u32, buffer: &mut [u8; MAXIMUM_DIGITS]) ->
     &buffer[position..MAXIMUM_DIGITS]
 }
 
-pub(crate) fn paint_field_combo(framebuffer: &mut Framebuffer, assets: &'static UmiguriAssets, engine: &GameEngine, settings: &PlaySettings) {
+pub(crate) fn paint_field_combo(framebuffer: &mut Framebuffer, assets: &'static UmiguriAssets, engine: &PlaySession, settings: &PlaySettings) {
     // "combo" label glyphs (`c, o, m, b, o`) at [`label::NEAR_Z`].
     const LABEL_RECTANGLES: [[f32; 4]; 5] = [
         [113.0, 306.0, 89.0, 67.0], // c

@@ -479,6 +479,11 @@ const NOTE_TYPE_SUBMENU_EN: &[Item] = &[
         id: 0x802b,
         shortcut: Some("I"),
     },
+    Item::Command {
+        label: "CLICK",
+        id: 33028,
+        shortcut: None,
+    },
 ];
 
 const NOTE_TYPE_SUBMENU_JA: &[Item] = &[
@@ -574,6 +579,11 @@ const NOTE_TYPE_SUBMENU_JA: &[Item] = &[
         label: "DAMAGE",
         id: 0x802b,
         shortcut: Some("I"),
+    },
+    Item::Command {
+        label: "クリック音 (CLICK)",
+        id: 33028,
+        shortcut: None,
     },
 ];
 
@@ -1359,6 +1369,11 @@ const ATTRIBUTE_MENUS_EN: &[&[Item]] = &[
             id: 8011,
             shortcut: None,
         },
+        Item::Command {
+            label: "(T) Trace",
+            id: 8012,
+            shortcut: None,
+        },
         Item::Separator,
         Item::Heading {
             label: "[Line Color]",
@@ -1384,63 +1399,77 @@ const ATTRIBUTE_MENUS_EN: &[&[Item]] = &[
             shortcut: None,
         },
         Item::Command {
-            label: "(4) Grass",
-            id: 32977,
-            shortcut: None,
-        },
-        Item::Command {
-            label: "(5) Green",
+            label: "(4) Lime",
             id: 32969,
             shortcut: None,
         },
         Item::Command {
-            label: "(6) Sky",
+            label: "(5) Green",
             id: 32970,
             shortcut: None,
         },
         Item::Command {
-            label: "(7) Sky blue",
-            id: 32978,
-            shortcut: None,
-        },
-        Item::Command {
-            label: "(8) Cobalt blue",
-            id: 32979,
-            shortcut: None,
-        },
-        Item::Command {
-            label: "(9) Blue",
+            label: "(6) Aqua",
             id: 32971,
             shortcut: None,
         },
         Item::Command {
-            label: "(A) Violet",
+            label: "(7) Cyan",
             id: 32972,
             shortcut: None,
         },
         Item::Command {
-            label: "(B) Purple",
-            id: 32980,
-            shortcut: None,
-        },
-        Item::Command {
-            label: "(C) Pink",
+            label: "(8) Deep Green",
             id: 32973,
             shortcut: None,
         },
         Item::Command {
-            label: "(D) White",
+            label: "(9) Blue",
+            id: 32974,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(A) Purple",
             id: 32975,
             shortcut: None,
         },
         Item::Command {
-            label: "(E) Black",
+            label: "(B) Violet",
             id: 32976,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(C) Pink",
+            id: 32977,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(D) Grey",
+            id: 32978,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(E) Black",
+            id: 32979,
             shortcut: None,
         },
         Item::Command {
             label: "(Z) Transparent",
             id: 33000,
+            shortcut: None,
+        },
+        Item::Separator,
+        Item::Heading {
+            label: "[Type]",
+        },
+        Item::Command {
+            label: "AIR-CRUSH (ALD)",
+            id: 8023,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "AIR-STRING (ASO)",
+            id: 8024,
             shortcut: None,
         },
         Item::Separator,
@@ -1561,17 +1590,139 @@ const ATTRIBUTE_MENUS_EN: &[&[Item]] = &[
     ],
     // [SLD_BGN]
     &[
+        Item::Command {
+            label: "(E) ExTAP Head",
+            id: 8008,
+            shortcut: None,
+        },
+        Item::Separator,
         Item::Heading {
-            label: "[Line Color]",
+            label: "[Background Fx]",
         },
         Item::Command {
-            label: "(6) Sky",
+            label: "(U) UP",
+            id: 8000,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(D) DOWN",
+            id: 8001,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(C) CENTER",
+            id: 8002,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(L) LEFT",
+            id: 8003,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(R) RIGHT",
+            id: 8004,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(A) Rotate CCW",
+            id: 8005,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(W) Rotate CW",
+            id: 8006,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(I) Inside to Outside",
+            id: 8007,
+            shortcut: None,
+        },
+        Item::Separator,
+        Item::Heading {
+            label: "[Line Style]",
+        },
+        Item::Command {
+            label: "(6) Normal (SLD)",
             id: 32970,
             shortcut: None,
         },
         Item::Command {
-            label: "(Z) Transparent",
+            label: "(Z) No Center Line (NCL)",
             id: 33000,
+            shortcut: None,
+        },
+        Item::Separator,
+        Item::Command {
+            label: "Cancel",
+            id: 32984,
+            shortcut: None,
+        },
+    ],
+    // [HLD_BGN]
+    &[
+        Item::Command {
+            label: "(E) ExTAP Head",
+            id: 8008,
+            shortcut: None,
+        },
+        Item::Separator,
+        Item::Heading {
+            label: "[Background Fx]",
+        },
+        Item::Command {
+            label: "(U) UP",
+            id: 8000,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(D) DOWN",
+            id: 8001,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(C) CENTER",
+            id: 8002,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(L) LEFT",
+            id: 8003,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(R) RIGHT",
+            id: 8004,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(A) Rotate CCW",
+            id: 8005,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(W) Rotate CW",
+            id: 8006,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(I) Inside to Outside",
+            id: 8007,
+            shortcut: None,
+        },
+        Item::Separator,
+        Item::Heading {
+            label: "[Type]",
+        },
+        Item::Command {
+            label: "HOLD (HLD)",
+            id: 8023,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "HEAVEN-HOLD (HHD)",
+            id: 8024,
             shortcut: None,
         },
         Item::Separator,
@@ -2251,6 +2402,11 @@ const ATTRIBUTE_MENUS_JA: &[&[Item]] = &[
             id: 8011,
             shortcut: None,
         },
+        Item::Command {
+            label: "(T) トレース",
+            id: 8012,
+            shortcut: None,
+        },
         Item::Separator,
         Item::Heading {
             label: "[線の色]"
@@ -2276,63 +2432,77 @@ const ATTRIBUTE_MENUS_JA: &[&[Item]] = &[
             shortcut: None,
         },
         Item::Command {
-            label: "(4) 草",
-            id: 32977,
-            shortcut: None,
-        },
-        Item::Command {
-            label: "(5) 緑",
+            label: "(4) ライム",
             id: 32969,
             shortcut: None,
         },
         Item::Command {
-            label: "(6) 水",
+            label: "(5) 緑",
             id: 32970,
             shortcut: None,
         },
         Item::Command {
-            label: "(7) 空",
-            id: 32978,
-            shortcut: None,
-        },
-        Item::Command {
-            label: "(8) 天",
-            id: 32979,
-            shortcut: None,
-        },
-        Item::Command {
-            label: "(9) 青",
+            label: "(6) アクア",
             id: 32971,
             shortcut: None,
         },
         Item::Command {
-            label: "(A) 青紫",
+            label: "(7) シアン",
             id: 32972,
             shortcut: None,
         },
         Item::Command {
-            label: "(B) 赤紫",
-            id: 32980,
-            shortcut: None,
-        },
-        Item::Command {
-            label: "(C) 桃",
+            label: "(8) 深緑",
             id: 32973,
             shortcut: None,
         },
         Item::Command {
-            label: "(D) 白",
+            label: "(9) 青",
+            id: 32974,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(A) 紫",
             id: 32975,
             shortcut: None,
         },
         Item::Command {
-            label: "(E) 黒",
+            label: "(B) 菫",
             id: 32976,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(C) 桃",
+            id: 32977,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(D) 灰",
+            id: 32978,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(E) 黒",
+            id: 32979,
             shortcut: None,
         },
         Item::Command {
             label: "(Z) 透明",
             id: 33000,
+            shortcut: None,
+        },
+        Item::Separator,
+        Item::Heading {
+            label: "[種類]",
+        },
+        Item::Command {
+            label: "AIR-CRUSH (ALD)",
+            id: 8023,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "AIR-STRING (ASO)",
+            id: 8024,
             shortcut: None,
         },
         Item::Separator,
@@ -2449,17 +2619,139 @@ const ATTRIBUTE_MENUS_JA: &[&[Item]] = &[
     ],
     // [SLD_BGN]
     &[
+        Item::Command {
+            label: "(E) ExTAP 始点",
+            id: 8008,
+            shortcut: None,
+        },
+        Item::Separator,
         Item::Heading {
-            label: "[線の色]"
+            label: "[背景エフェクト]",
         },
         Item::Command {
-            label: "(6) 水",
+            label: "(U) 上",
+            id: 8000,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(D) 下",
+            id: 8001,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(C) 集中線",
+            id: 8002,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(L) 左",
+            id: 8003,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(R) 右",
+            id: 8004,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(A) 回転 - 反時計",
+            id: 8005,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(W) 回転 - 時計",
+            id: 8006,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(I) 内側から外側",
+            id: 8007,
+            shortcut: None,
+        },
+        Item::Separator,
+        Item::Heading {
+            label: "[中央線]"
+        },
+        Item::Command {
+            label: "(6) 通常 (SLD)",
             id: 32970,
             shortcut: None,
         },
         Item::Command {
-            label: "(Z) 透明",
+            label: "(Z) 中央線なし (NCL)",
             id: 33000,
+            shortcut: None,
+        },
+        Item::Separator,
+        Item::Command {
+            label: "取り消し",
+            id: 32984,
+            shortcut: None,
+        },
+    ],
+    // [HLD_BGN]
+    &[
+        Item::Command {
+            label: "(E) ExTAP 始点",
+            id: 8008,
+            shortcut: None,
+        },
+        Item::Separator,
+        Item::Heading {
+            label: "[背景エフェクト]",
+        },
+        Item::Command {
+            label: "(U) 上",
+            id: 8000,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(D) 下",
+            id: 8001,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(C) 集中線",
+            id: 8002,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(L) 左",
+            id: 8003,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(R) 右",
+            id: 8004,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(A) 回転 - 反時計",
+            id: 8005,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(W) 回転 - 時計",
+            id: 8006,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "(I) 内側から外側",
+            id: 8007,
+            shortcut: None,
+        },
+        Item::Separator,
+        Item::Heading {
+            label: "[種類]",
+        },
+        Item::Command {
+            label: "HOLD (HLD)",
+            id: 8023,
+            shortcut: None,
+        },
+        Item::Command {
+            label: "HEAVEN-HOLD (HHD)",
+            id: 8024,
             shortcut: None,
         },
         Item::Separator,

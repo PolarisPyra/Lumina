@@ -1,0 +1,9 @@
+[package]
+name = "chunithm-yabukita"
+description = "SEGA Yabukita (YABX) binary object database parser shared by Stevia, UVA, and Ruhuna."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

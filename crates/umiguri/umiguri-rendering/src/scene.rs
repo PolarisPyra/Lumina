@@ -1,8 +1,8 @@
 //! One UMIGURI frame: background, playfield, notes, hit effects and play header sprites.
 
-use chunithm_charting::playback::{CompiledChart, CompiledNote, PlayNoteKind};
-use chunithm_gameplay::input::InputState;
-use chunithm_gameplay::{ChartInformation, GameEngine};
+use chunithm_fumen::playback::{CompiledChart, CompiledNote, PlayNoteKind};
+use chunithm_play::input::InputState;
+use chunithm_play::{ChartInformation, PlaySession};
 use lumina_graphics::raster::Framebuffer;
 use lumina_play_settings::PlaySettings;
 
@@ -35,7 +35,7 @@ const VISIBLE_SECONDS_MARGIN: f64 = 0.1;
 struct NoteFrame<'a> {
     assets: &'static UmiguriAssets,
     chart: &'a CompiledChart,
-    engine: &'a GameEngine,
+    engine: &'a PlaySession,
     visual_time: f64,
     high_division: f64,
     wall_progress: f64,
@@ -46,7 +46,7 @@ pub fn render_scene(
     framebuffer: &mut Framebuffer,
     chart: &CompiledChart,
     information: &ChartInformation,
-    engine: &GameEngine,
+    engine: &PlaySession,
     input: &InputState,
     settings: &PlaySettings,
 ) {
@@ -268,7 +268,7 @@ fn paint_air_layers(framebuffer: &mut Framebuffer, frame: &NoteFrame, visible: &
 
 #[cfg(test)]
 mod tests {
-    use chunithm_charting::model::{Chart, Direction, LongAttribute, Note, NoteKind, Tick};
+    use chunithm_fumen::model::{Chart, Direction, LongAttribute, Note, NoteKind, Tick};
     use lumina_graphics::camera::AIR_BASE_Y;
 
     use super::*;
@@ -300,7 +300,7 @@ mod tests {
         chart.notes.push(air_slide);
 
         let compiled = CompiledChart::compile(&chart, false, true);
-        let mut engine = GameEngine::new(&compiled);
+        let mut engine = PlaySession::new(&compiled);
         let settings = PlaySettings::default();
         let input = InputState::default();
         engine.seek(&compiled, 0.45);

@@ -3,7 +3,7 @@
 // Rust guideline compliant 2026-10-09
 
 use umiguri_charting::mgcf;
-use chunithm_charting::model::{Difficulty, Direction, ExAttribute, LongAttribute, NoteKind, ObjectId, Tick};
+use chunithm_fumen::model::{Difficulty, Direction, ExAttribute, LongAttribute, NoteKind, ObjectId, Tick};
 
 /// Joins lines with CRLF, as Margrete writes them.
 fn text(lines: &[&str]) -> String {
@@ -216,8 +216,8 @@ fn decode_handles_encodings() {
 }
 
 /// A chart with every value the clipboard text can carry.
-fn clipboard_chart() -> chunithm_charting::model::Chart {
-    use chunithm_charting::model::{BpmChange, Chart, Note, NoteSpeedChange, ScrollSpeedChange, TimeSignature};
+fn clipboard_chart() -> chunithm_fumen::model::Chart {
+    use chunithm_fumen::model::{BpmChange, Chart, Note, NoteSpeedChange, ScrollSpeedChange, TimeSignature};
     let mut chart = Chart::default();
     let events = &mut chart.events;
     events.time_signatures.push(TimeSignature { id: ObjectId::new(), bar: 0, numerator: 7, denominator: 8 });
@@ -278,7 +278,7 @@ fn write_then_read_round_trips() {
 
 #[test]
 fn write_omits_negative_bar_and_ex_judge() {
-    use chunithm_charting::model::{Chart, Note, TimeSignature};
+    use chunithm_fumen::model::{Chart, Note, TimeSignature};
     let mut chart = Chart::default();
     chart.events.time_signatures.push(TimeSignature { id: ObjectId::new(), bar: -1, numerator: 4, denominator: 4 });
     let mut tap = Note::new(NoteKind::ExTap, LongAttribute::None, Tick(0), 0, 4);

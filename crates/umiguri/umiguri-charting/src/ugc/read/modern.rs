@@ -5,11 +5,11 @@
 
 // Rust guideline compliant 2026-10-09
 
-use chunithm_charting::model::{CRUSH_COLOUR_NONE, CRUSH_HEAD_ONLY, Direction, ExAttribute, LongAttribute, NoteKind};
+use chunithm_fumen::model::{CRUSH_COLOUR_NONE, CRUSH_HEAD_ONLY, Direction, ExAttribute, LongAttribute, NoteKind};
 
 use super::raw::{Importer, Link, PRIORITY_AIR, RawNote, is_ground};
 use super::text::{self, Units, base36, base62, substr};
-use chunithm_charting::format_error::FormatError;
+use chunithm_fumen::format_error::FormatError;
 
 /// Bias of the v9 base-62 lane digit; lane 0 is written as `G`.
 const LANE_BIAS: i32 = 16;

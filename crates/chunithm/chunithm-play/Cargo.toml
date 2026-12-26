@@ -1,0 +1,16 @@
+[package]
+name = "chunithm-play"
+description = "CHUNITHM gameplay: judging, scoring, gauge, skills and song sequences."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chunithm-fumen.workspace = true
+chunithm-data.workspace = true
+chunithm-surfride.workspace = true
+lumina-graphics.workspace = true
+lumina-play-settings.workspace = true
+
+[lints]
+workspace = true

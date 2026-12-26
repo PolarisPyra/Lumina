@@ -8,7 +8,7 @@
 use std::rc::Rc;
 
 use lumina_editing::{NotePath, Object, Selection};
-use chunithm_charting::model::{Chart, LongAttribute, MAX_AIR_HEIGHT, Note, NoteKind, PathPoint, slide_path};
+use chunithm_fumen::model::{Chart, LongAttribute, MAX_AIR_HEIGHT, Note, NoteKind, PathPoint, slide_path};
 
 use crate::curved_slide::{CurvedSlide, Handle};
 use crate::layout::Layout;
@@ -389,9 +389,14 @@ impl<'a> Probe<'a> {
             && self.near(note)
     }
 
-    /// The last child of a long note that reaches into the view.
+    /// The last child of a long note (matching its kind) that reaches into the view.
     fn last_in_view(&self, note: &'a Note) -> Option<&'a Note> {
-        let last = note.children.last()?;
+        let last = note
+            .children
+            .iter()
+            .rev()
+            .find(|c| c.kind == note.kind)
+            .or_else(|| note.children.last())?;
         (note.tick.0 <= self.layout.top_tick() && last.tick.0 >= self.layout.bottom_tick)
             .then_some(last)
     }
@@ -472,7 +477,7 @@ impl<'a> Probe<'a> {
             .map(|(index, _)| Hit::Note(NotePath::root(index)))
     }
 
-    /// Begins of HOLD and SLIDE notes, then their other nodes, narrowest first (`FUN_14001c8c0`).
+    /// Begins of HOLD, HEAVEN-HOLD, and SLIDE notes, then their other nodes, narrowest first (`FUN_14001c8c0`).
     fn long_nodes(&self, shown: &dyn Fn(NoteKind) -> bool) -> Option<Hit> {
         let roots = |width: i32| {
             self.visible
@@ -481,7 +486,7 @@ impl<'a> Probe<'a> {
                 .map(|&index| (index, &self.chart.notes[index]))
                 .filter(move |(_, note)| {
                     shown(note.kind)
-                        && matches!(note.kind, NoteKind::Hold | NoteKind::Slide)
+                        && matches!(note.kind, NoteKind::Hold | NoteKind::HeavenHold | NoteKind::Slide)
                         && note.width == width
                         && self.last_in_view(note).is_some()
                 })
@@ -583,14 +588,16 @@ impl<'a> Probe<'a> {
         )
     }
 
-    /// Side markers and nodes of AIR-CRUSH notes (`FUN_14001ef70`).
+    /// Side markers and nodes of AIR-CRUSH and AIR-STRING notes (`FUN_14001ef70`).
     fn crush_nodes(&self) -> Option<Hit> {
         self.visible
             .iter()
             .rev()
             .map(|&index| (index, &self.chart.notes[index]))
             .find_map(|(index, note)| {
-                if !begins(note, NoteKind::AirCrush) {
+                if !matches!(note.kind, NoteKind::AirCrush | NoteKind::AirString)
+                    || note.long_attribute != LongAttribute::Begin
+                {
                     return None;
                 }
                 self.last_in_view(note)?;
@@ -659,14 +666,16 @@ impl<'a> Probe<'a> {
         }
     }
 
-    /// The center lines and side-view lines of AIR-CRUSH notes (`FUN_14001ddd0`).
+    /// The center lines and side-view lines of AIR-CRUSH and AIR-STRING notes (`FUN_14001ddd0`).
     fn crush_bodies(&self) -> Option<Hit> {
         self.visible
             .iter()
             .rev()
             .map(|&index| (index, &self.chart.notes[index]))
             .find_map(|(index, note)| {
-                if !begins(note, NoteKind::AirCrush) {
+                if !matches!(note.kind, NoteKind::AirCrush | NoteKind::AirString)
+                    || note.long_attribute != LongAttribute::Begin
+                {
                     return None;
                 }
                 self.last_in_view(note)?;
@@ -724,12 +733,33 @@ impl<'a> Probe<'a> {
             });
         // Margrete does not ask whether HOLD notes are shown here.
         let hold = || {
-            roots(NoteKind::Hold).find(|(_, note)| {
-                let edge = |lane: i32| self.layout.x(f64::from(lane) / LANES) as i32;
-                let top = note.children.last().map_or(note.tick.0, |last| last.tick.0);
-                (self.row(top)..=self.row(note.tick.0)).contains(&self.y)
-                    && (edge(note.x)..=edge(note.x + note.width)).contains(&self.x)
-            })
+            self.visible
+                .iter()
+                .rev()
+                .map(|&index| (index, &self.chart.notes[index]))
+                .filter(|(_, note)| {
+                    matches!(note.kind, NoteKind::Hold | NoteKind::HeavenHold)
+                        && self.last_in_view(note).is_some()
+                })
+                .find(|(_, note)| {
+                    let Some(last) = self.last_in_view(note) else {
+                        return false;
+                    };
+                    let (bottom, top) = (self.row(note.tick.0), self.row(last.tick.0));
+                    if !(top..=bottom).contains(&self.y) {
+                        return false;
+                    }
+                    let edge = |lane: f64| self.layout.x(lane / LANES) as i32;
+                    let t = if bottom > top {
+                        f64::from(bottom - self.y) / f64::from(bottom - top)
+                    } else {
+                        0.0
+                    };
+                    let mix = |a: i32, b: i32| f64::from(a) + (f64::from(b) - f64::from(a)) * t;
+                    let left = edge(mix(note.x, last.x));
+                    let right = edge(mix(note.x + note.width, last.x + last.width));
+                    (left..=right).contains(&self.x)
+                })
         };
         slide
             .or_else(hold)
@@ -814,8 +844,8 @@ impl<'a> Probe<'a> {
 
 #[cfg(test)]
 mod tests {
-    use chunithm_charting::model::ObjectId;
-    use chunithm_charting::model::{BpmChange, ScrollSpeedChange, Tick};
+    use chunithm_fumen::model::ObjectId;
+    use chunithm_fumen::model::{BpmChange, ScrollSpeedChange, Tick};
 
     use super::*;
     use crate::layout::ViewState;

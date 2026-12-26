@@ -1,8 +1,8 @@
 //! Fingerprint of everything a frame depends on, so unchanged frames are not recorded again.
 
-use chunithm_charting::playback::CompiledChart;
-use chunithm_gameplay::input::InputState;
-use chunithm_gameplay::{ChartInformation, GameEngine, LaneGlowKind};
+use chunithm_fumen::playback::CompiledChart;
+use chunithm_play::input::InputState;
+use chunithm_play::{ChartInformation, PlaySession, LaneGlowKind};
 use lumina_play_settings::PlaySettings;
 
 /// The 64-bit FNV-1a hash.
@@ -21,7 +21,7 @@ pub(crate) fn frame_cache_key(
     framebuffer_height: u32,
     chart: &CompiledChart,
     metadata: &ChartInformation,
-    engine: &GameEngine,
+    engine: &PlaySession,
     input: &InputState,
     settings: &PlaySettings,
     jacket_key: u64,
@@ -125,6 +125,9 @@ pub(crate) fn frame_cache_key(
     mix(u64::from(lane_mask));
     mix(engine.air_hand_y.map_or(0, f64::to_bits));
     mix(u64::from(engine.air_hand_height.map_or(0, f32::to_bits)));
+    mix(u64::from(engine.air_ir_height_mm.map_or(0, |mm| mm.cast_unsigned())));
+    mix(u64::from(engine.air_hold_height_ratio.to_bits()));
+    mix(u64::from(engine.air_hold_bar_elapsed.to_bits()));
     mix(u64::from(engine.air_line_alpha.to_bits()));
     h | 1
 }

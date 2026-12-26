@@ -28,7 +28,7 @@ use gpui::{
     Window, div, prelude::*, px,
 };
 use lumina_editing::{events, transform};
-use chunithm_charting::model::Tick;
+use chunithm_fumen::model::Tick;
 
 use super::Shell;
 use crate::design::{TypeScale as _, radius, size, ui};
@@ -55,6 +55,8 @@ pub(super) struct Target {
     pub(super) tick: Tick,
     /// Timeline of a scroll-speed event; the others ignore it.
     pub(super) timeline: i32,
+    /// Duration in model ticks for a note-speed (`DCM`) event (`0` = step change).
+    pub(super) duration: i32,
 }
 
 /// Which of the four dialogs it is.
@@ -177,6 +179,18 @@ pub(super) fn updown_value(text: &str, (min, max): (i32, i32)) -> Option<i32> {
         .filter(|value| (min..=max).contains(value))
 }
 
+/// Parses a non-negative tick duration for [`Kind::NoteSpeed`] (`DCM`); empty text gives `0`.
+fn parse_duration(text: &str) -> Result<i32, ParseError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    if !trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return Err(ParseError::NotANumber);
+    }
+    Ok(trimmed.parse::<i64>().map_or(i32::MAX, |v| i32::try_from(v).unwrap_or(i32::MAX)))
+}
+
 /// The text the field opens with (`%.2f`).
 fn shown(value: f32) -> String {
     format!("{:.2}", f64::from(value))
@@ -192,11 +206,15 @@ pub(super) struct ValueDialog {
     kind: Kind,
     target: Target,
     field: Entity<InputState>,
+    /// Optional tick-duration field shown for [`Kind::NoteSpeed`] (`DCM` intervals).
+    duration_field: Option<Entity<InputState>>,
     /// Position of the up-down control.
     position: i32,
+    /// Position of the duration stepper.
+    duration_position: i32,
     /// Why Confirm last rejected the field; shown under it until the text changes.
     error: Option<SharedString>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: Vec<Subscription>,
 }
 
 impl fmt::Debug for ValueDialog {
@@ -229,28 +247,53 @@ impl ValueDialog {
             field
         });
         crate::design::select_all_on_open(&field, window);
-        let subscriptions =
-            [
-                context.subscribe_in(&field, window, |this, _, action: &Step, window, context| {
-                    this.step(if matches!(action, Step::Up) { 1 } else { -1 }, window, context);
-                }),
-                context.subscribe_in(&field, window, |this, _, event: &InputEvent, window, context| {
-                    match event {
-                        InputEvent::PressEnter => this.finish(true, window, context),
-                        InputEvent::Change if this.error.is_some() => {
-                            this.error = None;
-                            context.notify();
-                        }
-                        _ => {}
+        let mut subscriptions = vec![
+            context.subscribe_in(&field, window, |this, _, action: &Step, window, context| {
+                this.step(if matches!(action, Step::Up) { 1 } else { -1 }, window, context);
+            }),
+            context.subscribe_in(&field, window, |this, _, event: &InputEvent, window, context| {
+                match event {
+                    InputEvent::PressEnter => this.finish(true, window, context),
+                    InputEvent::Change if this.error.is_some() => {
+                        this.error = None;
+                        context.notify();
                     }
-                }),
-            ];
+                    _ => {}
+                }
+            }),
+        ];
+        let duration_position = target.duration.max(0);
+        let duration_field = if kind == Kind::NoteSpeed {
+            let df = context.new(|context| {
+                let mut input = InputState::new(window, context);
+                input.set_value(duration_position.to_string(), window, context);
+                input
+            });
+            subscriptions.push(context.subscribe_in(&df, window, |this, _, action: &Step, window, context| {
+                this.step_duration(if matches!(action, Step::Up) { 120 } else { -120 }, window, context);
+            }));
+            subscriptions.push(context.subscribe_in(&df, window, |this, _, event: &InputEvent, window, context| {
+                match event {
+                    InputEvent::PressEnter => this.finish(true, window, context),
+                    InputEvent::Change if this.error.is_some() => {
+                        this.error = None;
+                        context.notify();
+                    }
+                    _ => {}
+                }
+            }));
+            Some(df)
+        } else {
+            None
+        };
         Self {
             shell,
             kind,
             target,
             field,
+            duration_field,
             position,
+            duration_position,
             error: None,
             _subscriptions: subscriptions,
         }
@@ -267,6 +310,19 @@ impl ValueDialog {
         let text = self.position.to_string();
         self.field
             .update(context, |field, context| field.set_value(text, window, context));
+    }
+
+    /// Steps the `DCM` duration field in ticks (non-negative).
+    fn step_duration(&mut self, by: i32, window: &mut Window, context: &mut Context<Self>) {
+        let Some(df) = &self.duration_field else {
+            return;
+        };
+        if let Some(value) = updown_value(&df.read(context).value(), (0, i32::MAX)) {
+            self.duration_position = value;
+        }
+        self.duration_position = self.duration_position.saturating_add(by).max(0);
+        let text = self.duration_position.to_string();
+        df.update(context, |field, context| field.set_value(text, window, context));
     }
 
     /// Ends the dialog; with `confirm`, sets the event or scales the selection from the field
@@ -286,7 +342,20 @@ impl ValueDialog {
                     return;
                 }
             };
-            let (kind, target) = (self.kind, self.target);
+            let duration = if let Some(df) = &self.duration_field {
+                match parse_duration(&df.read(context).value()) {
+                    Ok(ticks) => ticks,
+                    Err(_) => {
+                        self.error = Some(i18n::string(NOT_A_NUMBER).into());
+                        context.notify();
+                        return;
+                    }
+                }
+            } else {
+                0
+            };
+            let (kind, mut target) = (self.kind, self.target);
+            target.duration = duration;
             self.shell
                 .update(context, |shell, context| {
                     if kind == Kind::ScaleTime {
@@ -318,6 +387,16 @@ impl Render for ValueDialog {
             .bg(ui().raised)
             .child(div().type_metadata().child(self.kind.prompt()))
             .child(Input::number(&self.field).tabular())
+            .children(self.duration_field.as_ref().map(|duration_field| {
+                crate::chrome::column()
+                    .pt_2()
+                    .gap_2p5()
+                    .child(div().type_metadata().child(i18n::ui(
+                        "Duration (ticks, 0 = step):",
+                        "長さ (tick, 0 = 即時):",
+                    )))
+                    .child(Input::number(duration_field).tabular())
+            }))
             .children(self.error.clone().map(crate::design::field_error));
         let footer = crate::chrome::footer()
             .child(
@@ -357,15 +436,20 @@ impl Shell {
         window: &mut Window,
         context: &mut Context<Self>,
     ) {
-        let target = Target {
+        let mut target = Target {
             tick: Tick(self.cursor),
             timeline: self.timeline,
+            duration: 0,
         };
         let list = &self.chart.events;
         let value = match kind {
             Kind::Bpm => events::bpm_at(list, target.tick),
             Kind::ScrollSpeed => events::scroll_speed_at(list, target.tick, target.timeline),
-            Kind::NoteSpeed => events::note_speed_at(list, target.tick),
+            Kind::NoteSpeed => {
+                let (speed, duration) = events::note_speed_event_at(list, target.tick);
+                target.duration = duration;
+                speed
+            }
             Kind::ScaleTime => 1.0,
         };
         self.open_value_dialog_on(kind, target, value, window, context);
@@ -397,7 +481,7 @@ impl Shell {
 
     /// Sets the event of `kind` at `target` to `value`, as one step of the history.
     fn set_event_value(&mut self, kind: Kind, target: Target, value: f32) {
-        let (Target { tick, timeline }, value) = (target, f64::from(value));
+        let (Target { tick, timeline, duration }, value) = (target, f64::from(value));
         super::record(
             &mut self.history,
             &mut self.chart,
@@ -405,7 +489,7 @@ impl Shell {
             |chart| match kind {
                 Kind::Bpm => events::set_bpm(chart, tick, value),
                 Kind::ScrollSpeed => events::set_scroll_speed(chart, tick, timeline, value),
-                Kind::NoteSpeed => events::set_note_speed(chart, tick, value),
+                Kind::NoteSpeed => events::set_note_speed_with_duration(chart, tick, duration, value),
                 Kind::ScaleTime => {}
             },
         );
@@ -487,5 +571,16 @@ mod tests {
         // An exact tie rounds to even, as the current C runtime does; an older one, which
         // Margrete may have linked statically, rounds it away from zero (not checked).
         assert_eq!(shown(0.125), "0.12");
+    }
+
+    #[test]
+    fn duration_parses_non_negative_ticks() {
+        use super::parse_duration;
+
+        assert_eq!(parse_duration(""), Ok(0));
+        assert_eq!(parse_duration("0"), Ok(0));
+        assert_eq!(parse_duration(" 480 "), Ok(480));
+        assert_eq!(parse_duration("-10"), Err(ParseError::NotANumber));
+        assert_eq!(parse_duration("1.5"), Err(ParseError::NotANumber));
     }
 }

@@ -38,7 +38,7 @@ use gpui::{
     AnyElement, App, Div, Entity, FocusHandle, Focusable, KeyDownEvent, PathPromptOptions,
     SharedString, Subscription, WeakEntity, Window, div, prelude::*, px, svg,
 };
-use chunithm_charting::model::{Chart, ChartMetadata, Difficulty, FIELD_LANES, Note};
+use chunithm_fumen::model::{Chart, ChartMetadata, Difficulty, FIELD_LANES, Note};
 
 use super::playback::resolve_music_path;
 use super::{Shell, apply_tags_to_metadata, stored_bgm_path, update_default_bpm_event};
@@ -1716,7 +1716,7 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use chunithm_charting::model::{Chart, ChartMetadata, Difficulty, LongAttribute, Note, NoteKind, Tick};
+    use chunithm_fumen::model::{Chart, ChartMetadata, Difficulty, LongAttribute, Note, NoteKind, Tick};
 
     use super::{
         Draft, EX_PREFIX, EditorKind, Group, Property, Row, field_color_name, format_float,

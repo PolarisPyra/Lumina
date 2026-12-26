@@ -14,9 +14,9 @@ mod raw;
 pub(crate) mod sort;
 pub(crate) mod text;
 
-use chunithm_charting::model::Chart;
+use chunithm_fumen::model::Chart;
 
-use chunithm_charting::format_error::FormatError;
+use chunithm_fumen::format_error::FormatError;
 use crate::normalization::{self, Upgrade};
 use raw::Importer;
 

@@ -1,0 +1,12 @@
+[package]
+name = "chunithm-uva"
+description = "SEGA UVA (.uvc / CVU) 60 fps transform, quaternion, visibility, and UV-scroll animations."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chunithm-yabukita.workspace = true
+
+[lints]
+workspace = true

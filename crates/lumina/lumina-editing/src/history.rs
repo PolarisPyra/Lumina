@@ -26,7 +26,7 @@
 use std::collections::VecDeque;
 use std::mem;
 
-use chunithm_charting::model::{Chart, ChartMetadata, Events, Note};
+use chunithm_fumen::model::{Chart, ChartMetadata, Events, Note};
 
 /// Undo steps Margrete keeps (`0x7ff`, set where the document creates its undo manager at
 /// `0x1400d383c`). Recording one more drops the oldest.
@@ -54,10 +54,10 @@ fn step_bytes(step: &Step) -> usize {
     }
     if let Some(events) = &step.events {
         bytes += events.breaking_markers.capacity() * mem::size_of::<i32>()
-            + events.time_signatures.capacity() * mem::size_of::<chunithm_charting::model::TimeSignature>()
-            + events.bpm_changes.capacity() * mem::size_of::<chunithm_charting::model::BpmChange>()
-            + events.scroll_speeds.capacity() * mem::size_of::<chunithm_charting::model::ScrollSpeedChange>()
-            + events.note_speeds.capacity() * mem::size_of::<chunithm_charting::model::NoteSpeedChange>();
+            + events.time_signatures.capacity() * mem::size_of::<chunithm_fumen::model::TimeSignature>()
+            + events.bpm_changes.capacity() * mem::size_of::<chunithm_fumen::model::BpmChange>()
+            + events.scroll_speeds.capacity() * mem::size_of::<chunithm_fumen::model::ScrollSpeedChange>()
+            + events.note_speeds.capacity() * mem::size_of::<chunithm_fumen::model::NoteSpeedChange>();
     }
     if step.metadata.is_some() {
         bytes += mem::size_of::<ChartMetadata>() + METADATA_HEAP_ESTIMATE;
@@ -128,7 +128,7 @@ impl Step {
 ///
 /// ```
 /// use lumina_editing::History;
-/// use chunithm_charting::model::Chart;
+/// use chunithm_fumen::model::Chart;
 ///
 /// let mut chart = Chart::new_default();
 /// let mut history = History::default();

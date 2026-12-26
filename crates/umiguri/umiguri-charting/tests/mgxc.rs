@@ -3,7 +3,7 @@
 // Rust guideline compliant 2026-10-09
 
 use umiguri_charting::mgxc;
-use chunithm_charting::model::{
+use chunithm_fumen::model::{
     Bookmark, BpmChange, Chart, Difficulty, Direction, ExAttribute, LongAttribute, Note, NoteKind, NoteSpeedChange, ObjectId,
     ReferenceImage, ScrollSpeedChange, Tick, TimeSignature,
 };
@@ -69,7 +69,7 @@ fn sample_chart() -> Chart {
     crush.children.push(crush_end);
 
     let mut head_only = note(NoteKind::AirCrush, LongAttribute::Begin, 2880, 0, 16);
-    head_only.crush_interval = chunithm_charting::model::CRUSH_HEAD_ONLY;
+    head_only.crush_interval = chunithm_fumen::model::CRUSH_HEAD_ONLY;
     head_only.children.push(note(NoteKind::AirCrush, LongAttribute::End, 3000, 0, 16));
 
     chart.notes = vec![

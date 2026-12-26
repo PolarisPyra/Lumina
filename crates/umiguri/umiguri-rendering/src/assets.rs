@@ -4,7 +4,7 @@ use std::fmt;
 use std::ops::Deref;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use chunithm_charting::model::Difficulty;
+use chunithm_fumen::model::Difficulty;
 
 use lumina_graphics::dds::Texture;
 use lumina_graphics::raster::GpuTexture;

@@ -15,20 +15,20 @@ use std::time::Instant;
 
 use lumina_audio::Waveform;
 use lumina_playback::{Schedule, Session};
-use chunithm_charting::combo;
+use chunithm_fumen::combo;
 use lumina_editing::{History, NotePath, Object, Selection, commands};
 use umiguri_charting::ugc;
 use lumina_chart_image::{NoteIcons, Options as ImageOptions, render as render_chart_image};
-use chunithm_charting::model::{
+use chunithm_fumen::model::{
     BpmChange, Chart, Direction, LongAttribute, Note, NoteKind, NoteSpeedChange, ObjectId,
     ScrollSpeedChange, Tick, slide_path,
 };
 use lumina_graphics::raster::Framebuffer;
 use lumina_game_view::render_3d_scene;
-use chunithm_charting::playback::CompiledChart;
-use chunithm_gameplay::{GameEngine, InputState};
+use chunithm_fumen::playback::CompiledChart;
+use chunithm_play::{PlaySession, InputState};
 use lumina_play_settings::PlaySettings;
-use chunithm_gameplay::ChartInformation;
+use chunithm_play::ChartInformation;
 
 struct CountingAlloc;
 
@@ -305,7 +305,7 @@ fn run_performance_audit() {
 
     let ((), assets_statistics) = measure(|| {
         let mut framebuffer = Framebuffer::new(720, 722);
-        let mut engine = GameEngine::new(&compiled_3000);
+        let mut engine = PlaySession::new(&compiled_3000);
         let settings = PlaySettings::default();
         let input = InputState::default();
         let metadata = ChartInformation::default();
@@ -319,8 +319,8 @@ fn run_performance_audit() {
         "static OnceLock assets",
     );
 
-    // 2. Umiguri GameEngine::update (600 frames @ 120 Hz: autoplay & manual)
-    let mut engine_auto = GameEngine::new(&compiled_3000);
+    // 2. Umiguri PlaySession::update (600 frames @ 120 Hz: autoplay & manual)
+    let mut engine_auto = PlaySession::new(&compiled_3000);
     let settings = PlaySettings::default();
     let mut input = InputState::default();
     input.set_sensor(0, true);
@@ -345,7 +345,7 @@ fn run_performance_audit() {
         &format!("{:.3} ms/f", auto_statistics.elapsed_ms / 600.0),
     );
 
-    let mut engine_manual = GameEngine::new(&compiled_3000);
+    let mut engine_manual = PlaySession::new(&compiled_3000);
     let (_, manual_statistics) = measure(|| {
         let mut t = 1.0;
         let delta_time = 1.0 / 120.0;
@@ -405,7 +405,7 @@ fn run_performance_audit() {
     );
 
     let compiled_modified = CompiledChart::compile(&chart_3000_modified, false, true);
-    let mut engine_modified = GameEngine::new(&compiled_modified);
+    let mut engine_modified = PlaySession::new(&compiled_modified);
     engine_modified.seek(&compiled_modified, 2.0);
     render_3d_scene(
         &mut framebuffer,
@@ -439,7 +439,7 @@ fn run_performance_audit() {
         &format!("{:.2} ms/f", render_modified_statistics.elapsed_ms / 120.0),
     );
 
-    // 4. chunithm_charting::model::slide_path (200 curved slides)
+    // 4. chunithm_fumen::model::slide_path (200 curved slides)
     let curved_slides: Vec<&Note> = chart_3000
         .notes
         .iter()
@@ -473,7 +473,7 @@ fn run_performance_audit() {
     });
     print_row("edit::selection (all+has+follow)", &selection_statistics, "3000 notes");
 
-    // 6. chunithm_charting::combo::combo_points (3000 notes)
+    // 6. chunithm_fumen::combo::combo_points (3000 notes)
     let (_, combo_statistics) =
         measure(|| std::hint::black_box(combo::combo_points(&chart_3000, combo::Rules::Current)));
     print_row(

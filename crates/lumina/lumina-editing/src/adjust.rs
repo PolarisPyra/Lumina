@@ -4,7 +4,7 @@
 
 // Rust guideline compliant 2026-10-09
 
-use chunithm_charting::model::{Chart, FIELD_LANES, LongAttribute, MAX_AIR_HEIGHT, Note, NoteKind};
+use chunithm_fumen::model::{Chart, FIELD_LANES, LongAttribute, MAX_AIR_HEIGHT, Note, NoteKind};
 
 use crate::selection::NotePath;
 
@@ -50,7 +50,7 @@ pub struct Target {
 /// ```
 /// use lumina_editing::adjust::{self, Target};
 /// use lumina_editing::NotePath;
-/// use chunithm_charting::model::{Chart, LongAttribute, Note, NoteKind, Tick};
+/// use chunithm_fumen::model::{Chart, LongAttribute, Note, NoteKind, Tick};
 ///
 /// let mut chart = Chart::new_default();
 /// let mut hold = Note::new(NoteKind::Hold, LongAttribute::Begin, Tick(0), 0, 4);
@@ -75,7 +75,7 @@ pub fn move_note(chart: &mut Chart, path: &NotePath, target: Target, linked: boo
     let (&index, parent_path) = path.0.split_last()?;
     let parent = if parent_path.is_empty() { None } else { NotePath(parent_path.to_vec()).get(&chart.notes) };
     let note = path.get(&chart.notes)?;
-    if note.kind == NoteKind::Air {
+    if note.kind == NoteKind::Air && parent.is_some() {
         return None;
     }
     let begin = note.long_attribute == LongAttribute::Begin;
@@ -96,7 +96,7 @@ pub fn move_note(chart: &mut Chart, path: &NotePath, target: Target, linked: boo
     if matches!(note.kind, NoteKind::Hold | NoteKind::AirHold) && !begin {
         by = Shift { tick: by.tick, ..Shift::default() };
     }
-    if matches!(note.kind, NoteKind::AirHold | NoteKind::AirSlide) && begin {
+    if matches!(note.kind, NoteKind::AirHold | NoteKind::AirSlide) && begin && parent.is_some() {
         by = Shift { height: by.height, ..Shift::default() };
     }
     if let Some(parent) = parent.filter(|_| is_long(note.kind)) {
@@ -166,16 +166,26 @@ impl Shift {
     }
 }
 
-/// Whether notes of `kind` have a height of their own (kinds 8 to 10).
+/// Whether notes of `kind` have a height of their own.
 fn has_height(kind: NoteKind) -> bool {
-    matches!(kind, NoteKind::AirHold | NoteKind::AirSlide | NoteKind::AirCrush)
+    matches!(
+        kind,
+        NoteKind::AirHold | NoteKind::AirSlide | NoteKind::AirCrush | NoteKind::AirString | NoteKind::HeavenHold
+    )
 }
 
 /// Whether notes of `kind` are the points of a long note.
 fn is_long(kind: NoteKind) -> bool {
     matches!(
         kind,
-        NoteKind::Hold | NoteKind::Slide | NoteKind::AirHold | NoteKind::AirSlide | NoteKind::AirCrush | NoteKind::Reserved12
+        NoteKind::Hold
+            | NoteKind::HeavenHold
+            | NoteKind::Slide
+            | NoteKind::AirHold
+            | NoteKind::AirSlide
+            | NoteKind::AirCrush
+            | NoteKind::AirString
+            | NoteKind::Reserved12
     )
 }
 

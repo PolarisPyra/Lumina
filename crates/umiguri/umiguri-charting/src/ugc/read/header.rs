@@ -4,11 +4,11 @@
 
 // Rust guideline compliant 2026-10-09
 
-use chunithm_charting::model::{Difficulty, ObjectId, TimeSignature};
+use chunithm_fumen::model::{Difficulty, ObjectId, TimeSignature};
 
 use super::raw::{HEIGHT_DIVISOR_HIGH, HEIGHT_DIVISOR_LOW, Importer, PendingSpeed, PendingValue};
 use super::text::{self, Units};
-use chunithm_charting::format_error::FormatError;
+use chunithm_fumen::format_error::FormatError;
 use crate::mgcf::lexer;
 
 /// First version whose `@FLDCOL` is a colour index rather than a colour string.

@@ -11,7 +11,7 @@
 
 // Rust guideline compliant 2026-10-09
 
-use chunithm_charting::model::{Chart, Note, Tick};
+use chunithm_fumen::model::{Chart, Note, Tick};
 
 use crate::selection::Selection;
 use crate::transform::mirror;
@@ -66,7 +66,7 @@ fn copy(note: &Note, delta: i32, mirrored: bool) -> Note {
 ///
 /// ```
 /// use lumina_editing::{NotePath, Object, Selection, repeat};
-/// use chunithm_charting::model::{Chart, LongAttribute, Note, NoteKind, Tick};
+/// use chunithm_fumen::model::{Chart, LongAttribute, Note, NoteKind, Tick};
 ///
 /// let mut chart = Chart::new_default();
 /// chart.notes.push(Note::new(NoteKind::Tap, LongAttribute::None, Tick(480), 0, 4));
@@ -155,7 +155,7 @@ fn same(a: &[Note], b: &[Note]) -> bool {
 ///
 /// ```
 /// use lumina_editing::{NotePath, Object, Selection, repeat};
-/// use chunithm_charting::model::{Chart, LongAttribute, Note, NoteKind, Tick};
+/// use chunithm_fumen::model::{Chart, LongAttribute, Note, NoteKind, Tick};
 ///
 /// let mut chart = Chart::new_default();
 /// chart.notes.push(Note::new(NoteKind::Tap, LongAttribute::None, Tick(0), 0, 4));
@@ -212,7 +212,7 @@ pub fn settle(links: &mut Vec<Link>, chart: &Chart) {
 
 #[cfg(test)]
 mod tests {
-    use chunithm_charting::model::{LongAttribute, NoteKind};
+    use chunithm_fumen::model::{LongAttribute, NoteKind};
 
     use super::*;
     use crate::selection::{NotePath, Object};

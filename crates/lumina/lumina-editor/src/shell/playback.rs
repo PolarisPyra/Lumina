@@ -14,10 +14,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gpui::{Context, Task, Window};
-use chunithm_charting::combo::Rules;
-use chunithm_charting::model::{Chart, Note, Tick};
-use chunithm_audio::{SoundBank, SoundEffect};
-use chunithm_gameplay::SoundEvent;
+use chunithm_fumen::combo::Rules;
+use chunithm_fumen::model::{Chart, Note, Tick};
+use chunithm_sound::{SoundBank, SoundEffect};
+use chunithm_play::SoundEvent;
 use lumina_playback::{
     Engine, GameSound, Music, Schedule, Session, Step, Volumes, chunithm_mix_settings,
     umiguri_sound,
@@ -667,7 +667,7 @@ impl Shell {
             if let Some(engine) = &mut self.engine {
                 engine.stop_music();
             }
-            chunithm_movies::stop_global_bga();
+            chunithm_movie::stop_global_bga();
             self.panes.umiguri.borrow_mut().engine.playing = false;
         }
     }
@@ -718,7 +718,7 @@ impl Shell {
         if let Some(engine) = &self.engine {
             engine.pause_playback();
         }
-        chunithm_movies::set_global_bga_paused(true);
+        chunithm_movie::set_global_bga_paused(true);
         self.panes.umiguri.borrow_mut().input.clear();
         self.each_view(|this| this.cursor = paused_tick);
         self.each_view(|this| this.keep_in_view(this.cursor));
@@ -772,7 +772,7 @@ impl Shell {
         if let Some(engine) = &self.engine {
             engine.resume_playback();
         }
-        chunithm_movies::set_global_bga_paused(false);
+        chunithm_movie::set_global_bga_paused(false);
     }
 
     /// The music file (`FUN_14000a5a0`): an absolute `bgm_file` directly, or a relative one
@@ -911,7 +911,7 @@ impl Shell {
         let start_seconds = self.chart.events.seconds_at(Tick(start.max(0)));
         let pre_roll_seconds =
             if start == 0 && self.panes.is_visible(PaneKind::Umiguri) && self.loop_a.is_none() {
-                chunithm_gameplay::pre_chart_intro_seconds(&self.settings.umiguri)
+                chunithm_play::pre_chart_intro_seconds(&self.settings.umiguri)
             } else {
                 0.0
             };
@@ -940,7 +940,7 @@ impl Shell {
             high_resolution: self.settings.play_high_resolution_timer,
             _timer: timer,
         });
-        chunithm_movies::set_global_bga_paused(false);
+        chunithm_movie::set_global_bga_paused(false);
         let bgm_end = length.map(|length| self.chart.metadata.bgm_offset + length);
         self.panes.umiguri.borrow_mut().engine.set_bgm_end(bgm_end);
         self.sync_umiguri_seek(initial_visual_time);
@@ -958,11 +958,11 @@ impl Shell {
         let stage_id = self.settings.umiguri.stage_id.clone();
         let plan = {
             let pane = self.panes.umiguri.borrow();
-            chunithm_rendering::assets::prewarm_plan::collect_chart_prewarm_plan(&pane.compiled)
+            chunithm_field::assets::prewarm_plan::collect_chart_prewarm_plan(&pane.compiled)
         };
         context.background_executor()
             .spawn(async move {
-                if let Some(pack) = chunithm_rendering::get_or_load_pack(&directory) {
+                if let Some(pack) = chunithm_field::get_or_load_pack(&directory) {
                     pack.prewarm_plan(&plan);
                     let _ = pack.load_stage(&stage_id);
                 }
@@ -981,7 +981,7 @@ impl Shell {
             engine.stop_music();
         }
         if had_active || had_paused {
-            chunithm_movies::stop_global_bga();
+            chunithm_movie::stop_global_bga();
         }
         self.panes.umiguri.borrow_mut().engine.playing = false;
         let cursor_seconds = self.chart.events.seconds_at(Tick(self.cursor.max(0)));
@@ -1568,8 +1568,8 @@ mod tests {
     #[test]
     fn playback_does_not_stop_prematurely_on_short_or_air_crush_only_chart() {
         use lumina_playback::{Music, Schedule, Session};
-        use chunithm_charting::combo::Rules;
-        use chunithm_charting::model::{Chart, LongAttribute, Note, NoteKind, Tick};
+        use chunithm_fumen::combo::Rules;
+        use chunithm_fumen::model::{Chart, LongAttribute, Note, NoteKind, Tick};
 
         use super::playback_end_seconds;
 
@@ -1634,7 +1634,7 @@ mod tests {
 
     #[test]
     fn paused_cursor_tick_retains_current_position_and_clamps_preroll() {
-        use chunithm_charting::model::{Chart, Tick};
+        use chunithm_fumen::model::{Chart, Tick};
 
         use super::paused_cursor_tick;
 

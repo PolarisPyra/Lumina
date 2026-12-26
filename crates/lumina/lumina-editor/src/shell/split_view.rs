@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use gpui::{Bounds, Pixels, Point};
 use lumina_editing::Selection;
-use chunithm_charting::model::Chart;
+use chunithm_fumen::model::Chart;
 
 use super::Shell;
 use crate::hit::ImageEnd;

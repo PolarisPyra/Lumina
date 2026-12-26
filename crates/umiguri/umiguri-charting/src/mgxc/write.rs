@@ -2,7 +2,7 @@
 
 // Rust guideline compliant 2026-10-09
 
-use chunithm_charting::model::{Chart, ChartMetadata, Events, LongAttribute, Note, NoteKind};
+use chunithm_fumen::model::{Chart, ChartMetadata, Events, LongAttribute, Note, NoteKind};
 
 use super::field::Sink;
 use super::{HEIGHT_SCALE_REFERENCE, MAGIC, MAX_VERSION, tags};

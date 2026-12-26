@@ -6,14 +6,14 @@
 use std::path::Path;
 use std::time::Instant;
 
-use chunithm_game_data::installation::{resolve_chunithm_roots, resolve_cue_awb};
-use chunithm_rendering::catalog_for_directory;
+use chunithm_data::installation::{resolve_chunithm_roots, resolve_cue_awb};
+use chunithm_field::catalog_for_directory;
 use lumina_graphics::raster::Framebuffer;
 use lumina_game_view::render_3d_scene;
-use chunithm_charting::playback::CompiledChart;
-use chunithm_gameplay::{GameEngine, InputState};
+use chunithm_fumen::playback::CompiledChart;
+use chunithm_play::{PlaySession, InputState};
 use lumina_play_settings::PlaySettings;
-use chunithm_gameplay::ChartInformation;
+use chunithm_play::ChartInformation;
 
 #[test]
 #[ignore = "requires CHUNITHM_DATA_DIR pointing to a local CHUNITHM game data directory"]
@@ -54,7 +54,7 @@ fn verify_all_official_chunithm_charts_parse_compile_and_autoplay() {
             total_charts += 1;
             let bytes = std::fs::read(&fumen.c2s_path).expect("c2s file should be readable");
             let text = String::from_utf8_lossy(&bytes);
-            let chart = match chunithm_charting::c2s::parse(&text) {
+            let chart = match chunithm_fumen::c2s::parse(&text) {
                 Ok(c) => c,
                 Err(error) => {
                     eprintln!("PARSE FAIL {}: {error}", fumen.c2s_path.display());
@@ -63,7 +63,7 @@ fn verify_all_official_chunithm_charts_parse_compile_and_autoplay() {
                 }
             };
             let compiled = CompiledChart::compile(&chart, false, true);
-            let mut engine = GameEngine::new(&compiled);
+            let mut engine = PlaySession::new(&compiled);
             if engine.summary.total_notes == 0 {
                 autoplay_zero_note += 1;
                 continue;
@@ -99,18 +99,18 @@ fn verify_all_official_chunithm_charts_parse_compile_and_autoplay() {
         .last()
         .expect("song has at least one fumen");
     let awb = resolve_cue_awb(&roots, sample_song.cue_id).expect("sample song has .awb");
-    let bgm = chunithm_audio::hca::HcaStream::open(
+    let bgm = chunithm_sound::hca::HcaStream::open(
         std::fs::read(&awb).expect("read awb"),
         0,
-        chunithm_audio::hca::CHUNITHM_KEY,
+        chunithm_sound::hca::CHUNITHM_KEY,
     )
     .expect("sample HCA BGM should decode natively");
     let bgm_frames = bgm.frames();
 
     let sample_text = std::fs::read_to_string(&sample_fumen.c2s_path).expect("read sample c2s");
-    let sample_chart = chunithm_charting::c2s::parse(&sample_text).expect("parse sample c2s");
+    let sample_chart = chunithm_fumen::c2s::parse(&sample_text).expect("parse sample c2s");
     let sample_compiled = CompiledChart::compile(&sample_chart, false, true);
-    let mut sample_engine = GameEngine::new(&sample_compiled);
+    let mut sample_engine = PlaySession::new(&sample_compiled);
     sample_engine.seek(&sample_compiled, 10.0);
     let mut framebuffer = Framebuffer::new(1280, 720);
     render_3d_scene(

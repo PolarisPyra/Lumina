@@ -13,9 +13,9 @@ mod notes;
 
 use std::collections::HashMap;
 
-use chunithm_charting::model::{Chart, Direction, LongAttribute, NoteKind};
+use chunithm_fumen::model::{Chart, Direction, LongAttribute, NoteKind};
 
-use chunithm_charting::format_error::FormatError;
+use chunithm_fumen::format_error::FormatError;
 use crate::normalization::{self, Upgrade};
 use crate::ugc::read::text::{self, Units};
 

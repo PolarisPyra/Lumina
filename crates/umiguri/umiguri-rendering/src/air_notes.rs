@@ -1,8 +1,8 @@
 //! AIR arrows, AIR HOLD, AIR SLIDE and the hand height guides.
 
-use chunithm_charting::model::Direction;
-use chunithm_charting::playback::{CompiledChart, CompiledNote, PathNode, PlayNoteKind, split_path_segment_at_judge};
-use chunithm_gameplay::{GameEngine, NoteState, is_air_action_judged};
+use chunithm_fumen::model::Direction;
+use chunithm_fumen::playback::{CompiledChart, CompiledNote, PathNode, PlayNoteKind, split_path_segment_at_judge};
+use chunithm_play::{PlaySession, NoteState, is_air_action_judged};
 use crate::assets::UmiguriAssets;
 use crate::ground_notes::{MAX_NOTE_LANES, WIDTH_BUCKET};
 use crate::long_state;
@@ -688,7 +688,7 @@ pub(crate) fn paint_air_hold_judge_line(framebuffer: &mut Framebuffer, assets: &
 
 /// Renders UMIGURI's horizontal Air Position Line (`txAirHoldPositionLine.dds`) and 5-plane
 /// height-responsive Air Grid (`txAirHoldGrid.dds`), matching `k.Wl` (`game_pretty.js` 178705..178717).
-pub(crate) fn paint_air_position_and_grid(framebuffer: &mut Framebuffer, assets: &'static UmiguriAssets, engine: &GameEngine) {
+pub(crate) fn paint_air_position_and_grid(framebuffer: &mut Framebuffer, assets: &'static UmiguriAssets, engine: &PlaySession) {
     let visibility = engine.air_line_alpha;
     if visibility <= VISIBLE_AIR_LINE_MIN && !engine.air_hold_active {
         return;

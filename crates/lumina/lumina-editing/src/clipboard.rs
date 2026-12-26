@@ -6,9 +6,9 @@
 
 // Rust guideline compliant 2026-10-09
 
-use chunithm_charting::FormatError;
+use chunithm_fumen::FormatError;
 use umiguri_charting::mgcf;
-use chunithm_charting::model::{Chart, Note, Tick};
+use chunithm_fumen::model::{Chart, Note, Tick};
 
 use crate::selection::{Object, Selection};
 
@@ -28,7 +28,7 @@ pub const FORMAT_NAME: &str = "Margrete.ChuniChart.mgxc";
 ///
 /// ```
 /// use lumina_editing::{Object, NotePath, Selection, clipboard};
-/// use chunithm_charting::model::{Chart, LongAttribute, Note, NoteKind, Tick};
+/// use chunithm_fumen::model::{Chart, LongAttribute, Note, NoteKind, Tick};
 ///
 /// let mut chart = Chart::new_default();
 /// chart.notes.push(Note::new(NoteKind::Tap, LongAttribute::None, Tick(960), 4, 4));

@@ -25,7 +25,7 @@ use gpui::{
     PathPromptOptions, SharedString, Subscription, WeakEntity, Window, div, prelude::*, px, svg,
 };
 use chunithm_avatar::{AvatarCatalog, AvatarCategory};
-use chunithm_game_data::{ChunithmCatalog, GameData, catalog::ImageEntry};
+use chunithm_data::{ChunithmCatalog, GameData, catalog::ImageEntry};
 use lumina_play_settings::{
     ChunithmFps, FieldInfo, FieldLines, JudgeDetail, JudgePosition, JudgeSoundEffectCondition,
     PlaySettings, TIMING_OFFSET_MAX, TIMING_OFFSET_MIN, TIMING_OFFSET_STEP,
@@ -569,14 +569,14 @@ fn field_label(label: &str) -> SharedString {
 /// The MRU count, designer and keymap the dialog commits on OK, given the fields' text.
 ///
 /// An MRU count that does not parse and a keymap without exactly
-/// [`chunithm_gameplay::TOTAL_SENSORS`] keys leave the draft's values as they are.
+/// [`chunithm_play::TOTAL_SENSORS`] keys leave the draft's values as they are.
 fn commit_fields(draft: &mut Settings, recent_file_count: &str, designer: &str, keymap: &str) {
     if let Ok(recent_file_count) = recent_file_count.trim().parse::<i32>() {
         draft.mru_files = recent_file_count.clamp(1, MOST_RECENT_FILES);
     }
     designer.clone_into(&mut draft.default_notes_designer);
     let keymap = keymap.trim();
-    if keymap.chars().count() == chunithm_gameplay::TOTAL_SENSORS {
+    if keymap.chars().count() == chunithm_play::TOTAL_SENSORS {
         draft.umiguri.keymap = keymap.to_ascii_uppercase();
     }
 }
@@ -982,7 +982,7 @@ impl PreferenceDialog {
 
         let game_folder = settings.umiguri.chunithm_data_directory.as_str();
         let catalog = GameData::for_folder(game_folder).map(|data| Arc::clone(&data.catalog));
-        let avatar_catalog = chunithm_rendering::get_or_load_pack(game_folder)
+        let avatar_catalog = chunithm_field::get_or_load_pack(game_folder)
             .map(|pack| Arc::clone(&pack.avatar_catalog));
         let catalog_reference = catalog.as_deref();
         let make_catalog_select = |options: Vec<CatalogOption>,
@@ -1267,7 +1267,7 @@ impl PreferenceDialog {
     fn rescan_chunithm_folder(&mut self, context: &mut Context<Self>) {
         let directory = self.chunithm_directory_input.read(context).value().trim().to_owned();
         self.draft.umiguri.chunithm_data_directory.clone_from(&directory);
-        let pack = chunithm_rendering::rescan_pack(&directory);
+        let pack = chunithm_field::rescan_pack(&directory);
         self.catalog = pack.as_ref().map(|pack| Arc::clone(&pack.game_data.catalog));
         self.avatar_catalog = pack.map(|pack| Arc::clone(&pack.avatar_catalog));
         if let Some(catalog) = self.catalog.as_deref() {
@@ -2018,7 +2018,7 @@ impl PreferenceDialog {
                                     .gap_0p5()
                                     .child(div().type_body().child("CHUNITHM Data Folder"))
                                     .child(div().type_metadata().child(
-                                        "Used in Chunithm mode for stages, HUD, art, and audio. UMIGURI mode stays on the built-in skin.",
+                                        "Used in Chunithm mode for stages, HUD, art, and audio.",
                                     )),
                             )
                             .child(status_label),
@@ -2192,8 +2192,8 @@ impl PreferenceDialog {
                 "umi-pref-spd",
                 "Note Speed:",
                 u.scroll_speed_label(),
-                |s| chunithm_gameplay::step_scroll_speed(s, -1),
-                |s| chunithm_gameplay::step_scroll_speed(s, 1),
+                |s| chunithm_play::step_scroll_speed(s, -1),
+                |s| chunithm_play::step_scroll_speed(s, 1),
                 context,
             ))
             .child(Self::switch_row(
@@ -2369,7 +2369,7 @@ impl PreferenceDialog {
     }
 
     /// The 38-key keymap: the whole map in one field, Reset, and why OK will keep the old map
-    /// while the field does not hold exactly [`chunithm_gameplay::TOTAL_SENSORS`] keys.
+    /// while the field does not hold exactly [`chunithm_play::TOTAL_SENSORS`] keys.
     fn render_keymap(&self, context: &mut Context<Self>) -> Section {
         let keys = self.keymap_input.read(context).value().trim().chars().count();
         let reset_keymap = Button::new("umi-pref-km-reset")
@@ -2382,14 +2382,14 @@ impl PreferenceDialog {
                 lumina_play_settings::DEFAULT_KEYMAP.clone_into(&mut this.draft.umiguri.keymap);
                 context.notify();
             }));
-        let error = (keys != chunithm_gameplay::TOTAL_SENSORS).then(|| match i18n::language() {
+        let error = (keys != chunithm_play::TOTAL_SENSORS).then(|| match i18n::language() {
             Language::English => {
-                format!("The keymap needs {} keys ({keys} now); OK keeps the current one.", chunithm_gameplay::TOTAL_SENSORS)
+                format!("The keymap needs {} keys ({keys} now); OK keeps the current one.", chunithm_play::TOTAL_SENSORS)
             }
             Language::Japanese => {
                 format!(
                     "キーマップには{}キーが必要です（現在{keys}）。OKでは現在のキーマップを保持します。",
-                    chunithm_gameplay::TOTAL_SENSORS
+                    chunithm_play::TOTAL_SENSORS
                 )
             }
         });
@@ -2493,7 +2493,7 @@ impl PreferenceDialog {
                                         .gap_0p5()
                                         .child(div().type_body().child("Project SEKAI Assets Folder"))
                                         .child(div().type_metadata().child(
-                                            "Used in Project Sekai mode for playfield textures and HUD. Sonolus mode stays on the built-in skin.",
+                                            "Used in Project Sekai mode for playfield textures and HUD.",
                                         )),
                                 )
                                 .child(status),
@@ -2880,7 +2880,7 @@ mod tests {
         assert_eq!(draft.mru_files, 16);
         assert_eq!(draft.default_notes_designer, "me");
         assert_eq!(draft.umiguri.keymap, keymap);
-        let full = "a".repeat(chunithm_gameplay::TOTAL_SENSORS);
+        let full = "a".repeat(chunithm_play::TOTAL_SENSORS);
         commit_fields(&mut draft, "x", "me", &full);
         assert_eq!(draft.mru_files, 16);
         assert_eq!(draft.umiguri.keymap, full.to_ascii_uppercase());

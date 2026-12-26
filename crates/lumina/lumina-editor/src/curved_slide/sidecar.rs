@@ -21,7 +21,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use chunithm_charting::model::{LongAttribute, Note, NoteKind, ObjectId};
+use chunithm_fumen::model::{LongAttribute, Note, NoteKind, ObjectId};
 
 use super::{
     Anchor, CopyOffset, CurvedSlide, LANES, LinkedCopy, Recipes, SampledPoint, StepMode, offset,
@@ -329,7 +329,7 @@ fn valid(slide: &CurvedSlide) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use chunithm_charting::model::Tick;
+    use chunithm_fumen::model::Tick;
 
     use super::*;
     use crate::curved_slide::CurvedSlides;

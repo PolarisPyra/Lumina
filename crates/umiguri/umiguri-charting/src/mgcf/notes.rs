@@ -2,10 +2,10 @@
 
 // Rust guideline compliant 2026-10-09
 
-use chunithm_charting::model::{Direction, ExAttribute, LongAttribute, Note, NoteKind, Tick};
+use chunithm_fumen::model::{Direction, ExAttribute, LongAttribute, Note, NoteKind, Tick};
 
 use super::lexer;
-use chunithm_charting::format_error::FormatError;
+use chunithm_fumen::format_error::FormatError;
 
 /// Text heights are in AIR units; the model stores tenths (`DAT_1403986d0`).
 const HEIGHT_SCALE: f64 = 10.0;

@@ -16,17 +16,21 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features =
 serde_json = "1"
 unicode-segmentation = "1"
 rust-embed = { version = "8.14", features = ["debug-embed"] }
-chunithm-audio = { path = "crates/chunithm/chunithm-audio" }
+chunithm-acroarts = { path = "crates/chunithm/chunithm-acroarts" }
 chunithm-avatar = { path = "crates/chunithm/chunithm-avatar" }
-chunithm-charting = { path = "crates/chunithm/chunithm-charting" }
-chunithm-game-data = { path = "crates/chunithm/chunithm-game-data" }
-chunithm-gameplay = { path = "crates/chunithm/chunithm-gameplay" }
-chunithm-interface = { path = "crates/chunithm/chunithm-interface" }
-chunithm-movies = { path = "crates/chunithm/chunithm-movies" }
+chunithm-data = { path = "crates/chunithm/chunithm-data" }
+chunithm-fennel = { path = "crates/chunithm/chunithm-fennel" }
+chunithm-field = { path = "crates/chunithm/chunithm-field" }
+chunithm-fumen = { path = "crates/chunithm/chunithm-fumen" }
+chunithm-hud = { path = "crates/chunithm/chunithm-hud" }
+chunithm-movie = { path = "crates/chunithm/chunithm-movie" }
 chunithm-notes = { path = "crates/chunithm/chunithm-notes" }
-chunithm-rendering = { path = "crates/chunithm/chunithm-rendering" }
-chunithm-scenes = { path = "crates/chunithm/chunithm-scenes" }
+chunithm-play = { path = "crates/chunithm/chunithm-play" }
+chunithm-sound = { path = "crates/chunithm/chunithm-sound" }
+chunithm-stevia = { path = "crates/chunithm/chunithm-stevia" }
 chunithm-surfride = { path = "crates/chunithm/chunithm-surfride" }
+chunithm-uva = { path = "crates/chunithm/chunithm-uva" }
+chunithm-yabukita = { path = "crates/chunithm/chunithm-yabukita" }
 lumina-audio = { path = "crates/lumina/lumina-audio" }
 lumina-chart-image = { path = "crates/lumina/lumina-chart-image" }
 lumina-editing = { path = "crates/lumina/lumina-editing" }
@@ -100,34 +104,49 @@ opt-level = 1
 opt-level = 3
 
 # The engine crates run every frame, on the audio thread or while a chart loads.
-[profile.dev.package.chunithm-audio]
+[profile.dev.package.chunithm-acroarts]
 opt-level = 3
 
 [profile.dev.package.chunithm-avatar]
 opt-level = 3
 
-[profile.dev.package.chunithm-game-data]
+[profile.dev.package.chunithm-data]
 opt-level = 3
 
-[profile.dev.package.chunithm-gameplay]
+[profile.dev.package.chunithm-fennel]
 opt-level = 3
 
-[profile.dev.package.chunithm-interface]
+[profile.dev.package.chunithm-field]
 opt-level = 3
 
-[profile.dev.package.chunithm-movies]
+[profile.dev.package.chunithm-fumen]
+opt-level = 3
+
+[profile.dev.package.chunithm-hud]
+opt-level = 3
+
+[profile.dev.package.chunithm-movie]
 opt-level = 3
 
 [profile.dev.package.chunithm-notes]
 opt-level = 3
 
-[profile.dev.package.chunithm-rendering]
+[profile.dev.package.chunithm-play]
 opt-level = 3
 
-[profile.dev.package.chunithm-scenes]
+[profile.dev.package.chunithm-sound]
+opt-level = 3
+
+[profile.dev.package.chunithm-stevia]
 opt-level = 3
 
 [profile.dev.package.chunithm-surfride]
+opt-level = 3
+
+[profile.dev.package.chunithm-uva]
+opt-level = 3
+
+[profile.dev.package.chunithm-yabukita]
 opt-level = 3
 
 [profile.dev.package.lumina-audio]
