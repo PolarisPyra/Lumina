@@ -23,10 +23,3 @@
 *.swp
 *~
 .DS_Store
-
-# Community chart fixtures (fan-made charts of copyrighted songs); kept local only
-/crates/sekai/test-data/*.json
-
-# Android packages
-*.apk
-*.xapk

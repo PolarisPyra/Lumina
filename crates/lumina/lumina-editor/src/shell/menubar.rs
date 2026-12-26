@@ -410,14 +410,6 @@ impl Shell {
             ),
             format_row("SUS (.sus)", Command::ImportFormat(ImportFormat::Sus)),
             format_row(
-                "Project SEKAI (.usc, .sus)",
-                Command::ImportFormat(ImportFormat::Sekai),
-            ),
-            format_row(
-                "Sonolus (.json, .gz, .scp)",
-                Command::ImportFormat(ImportFormat::Sonolus),
-            ),
-            format_row(
                 "UMIGURI / Margrete (.mgxc, .mgcf, .ugc)",
                 Command::ImportFormat(ImportFormat::Umiguri),
             ),
@@ -512,10 +504,9 @@ impl Shell {
     fn pane_rows(&self) -> Vec<Row> {
         let mut rows: Vec<Row> = PaneKind::ALL
             .into_iter()
-            .filter(|pane| pane.game().is_level() == self.game.is_level())
             .map(|pane| {
                 Row::Entry(Entry {
-                    label: pane.title_for(self.game).into(),
+                    label: pane.title().into(),
                     shortcut: (pane == PaneKind::Umiguri).then_some("F3"),
                     icon: None,
                     mark: if self.panes.is_shown(pane) {
@@ -1746,11 +1737,6 @@ mod tests {
 
         assert_eq!(ImportFormat::Chunithm.extensions(), &["c2s"]);
         assert_eq!(ImportFormat::Sus.extensions(), &["sus"]);
-        assert_eq!(
-            ImportFormat::Sekai.extensions(),
-            &["usc", "sus", "json", "gz"]
-        );
-        assert_eq!(ImportFormat::Sonolus.extensions(), &["json", "gz", "scp"]);
         assert_eq!(ImportFormat::Umiguri.extensions(), &["mgxc", "mgcf", "ugc"]);
 
         let Row::Entry(entry) = Shell::import_submenu_row() else {
@@ -1764,7 +1750,7 @@ mod tests {
                 Row::Separator => None,
             })
             .collect();
-        assert_eq!(items.len(), 5);
+        assert_eq!(items.len(), 3);
         assert_eq!(
             items[0],
             (
@@ -1778,20 +1764,6 @@ mod tests {
         );
         assert_eq!(
             items[2],
-            (
-                "Project SEKAI (.usc, .sus)",
-                Some(Command::ImportFormat(ImportFormat::Sekai))
-            )
-        );
-        assert_eq!(
-            items[3],
-            (
-                "Sonolus (.json, .gz, .scp)",
-                Some(Command::ImportFormat(ImportFormat::Sonolus))
-            )
-        );
-        assert_eq!(
-            items[4],
             (
                 "UMIGURI / Margrete (.mgxc, .mgcf, .ugc)",
                 Some(Command::ImportFormat(ImportFormat::Umiguri))

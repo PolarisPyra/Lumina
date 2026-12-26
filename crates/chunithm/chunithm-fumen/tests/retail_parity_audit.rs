@@ -44,9 +44,11 @@ fn parse_retail_stats(text: &str) -> RetailStats {
 
 fn collect_c2s_files(root: &std::path::Path) -> Vec<PathBuf> {
     let mut packs = vec![root.join("App/data/A000")];
-    if let Ok(entries) = fs::read_dir(root.join("options")) {
-        for entry in entries.flatten() {
-            packs.push(entry.path());
+    for dir_name in ["option", "options"] {
+        if let Ok(entries) = fs::read_dir(root.join(dir_name)) {
+            for entry in entries.flatten() {
+                packs.push(entry.path());
+            }
         }
     }
     let mut files = Vec::new();

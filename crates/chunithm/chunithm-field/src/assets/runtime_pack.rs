@@ -15,7 +15,7 @@ use crate::assets::stage::LoadedStage;
 use lumina_graphics::raster::GpuTexture;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// The texture cache is emptied when it holds this many.
 const MOST_CACHED_TEXTURES: usize = 64;
@@ -31,9 +31,9 @@ pub struct ChunithmRuntimePack {
     playfield: OnceLock<Arc<ChunithmPlayfieldTexture>>,
     note_models: OnceLock<Arc<ChunithmNoteModels>>,
     effect: OnceLock<Arc<ChunithmEffectPack>>,
-    stages: Mutex<HashMap<String, Option<Arc<LoadedStage>>>>,
-    textures: Mutex<HashMap<PathBuf, Option<GpuTexture>>>,
-    characters: Mutex<HashMap<String, Arc<LoadedCharacterTextures>>>,
+    stages: RwLock<HashMap<String, Option<Arc<LoadedStage>>>>,
+    textures: RwLock<HashMap<PathBuf, Option<GpuTexture>>>,
+    characters: RwLock<HashMap<String, Arc<LoadedCharacterTextures>>>,
 }
 
 impl ChunithmRuntimePack {
@@ -65,9 +65,9 @@ impl ChunithmRuntimePack {
             playfield: OnceLock::new(),
             note_models: OnceLock::new(),
             effect: OnceLock::new(),
-            stages: Mutex::new(HashMap::new()),
-            textures: Mutex::new(HashMap::new()),
-            characters: Mutex::new(HashMap::new()),
+            stages: RwLock::new(HashMap::new()),
+            textures: RwLock::new(HashMap::new()),
+            characters: RwLock::new(HashMap::new()),
         }
     }
 
@@ -229,11 +229,11 @@ impl ChunithmRuntimePack {
     #[must_use]
     pub fn load_stage(&self, stage_id: &str) -> Option<Arc<LoadedStage>> {
         let entry = self.game_data.catalog.find_stage(stage_id)?;
-        let key = entry.id.clone();
-        if let Ok(guard) = self.stages.lock()
-            && let Some(cached) = guard.get(&key) {
+        if let Ok(guard) = self.stages.read()
+            && let Some(cached) = guard.get(entry.id.as_str()) {
                 return cached.clone();
             }
+        let key = entry.id.clone();
         let stage_scene = load_afb_scene(&entry.stage_afb);
         let notefield_bytes = entry.notefield_afb.as_ref().and_then(|p| std::fs::read(p).ok());
         let notefield = notefield_bytes.as_deref().map_or_else(
@@ -273,7 +273,7 @@ impl ChunithmRuntimePack {
                 notefield_animated,
             })
         });
-        if let Ok(mut guard) = self.stages.lock() {
+        if let Ok(mut guard) = self.stages.write() {
             guard.clear();
             guard.insert(key, loaded.clone());
         }
@@ -283,12 +283,12 @@ impl ChunithmRuntimePack {
     /// Lazily loads a DDS texture by absolute path with LRU-like cap.
     #[must_use]
     pub fn load_dds_cached(&self, path: &Path) -> Option<GpuTexture> {
-        if let Ok(guard) = self.textures.lock()
+        if let Ok(guard) = self.textures.read()
             && let Some(cached) = guard.get(path) {
                 return cached.clone();
             }
         let loaded = load_dds_texture(path);
-        if let Ok(mut guard) = self.textures.lock() {
+        if let Ok(mut guard) = self.textures.write() {
             if guard.len() >= MOST_CACHED_TEXTURES {
                 guard.clear();
             }
@@ -348,8 +348,8 @@ impl ChunithmRuntimePack {
         let Some(entry) = self.game_data.catalog.find_character(character_id) else {
             return Arc::new(LoadedCharacterTextures { bust: None, icon: None });
         };
-        if let Ok(guard) = self.characters.lock()
-            && let Some(cached) = guard.get(&entry.id) {
+        if let Ok(guard) = self.characters.read()
+            && let Some(cached) = guard.get(entry.id.as_str()) {
                 return Arc::clone(cached);
             }
 
@@ -359,7 +359,7 @@ impl ChunithmRuntimePack {
             icon: icon_path.as_deref().and_then(|p| self.load_dds_cached(p)),
         });
 
-        if let Ok(mut guard) = self.characters.lock() {
+        if let Ok(mut guard) = self.characters.write() {
             if guard.len() >= MOST_CACHED_CHARACTERS {
                 guard.clear();
             }
@@ -375,7 +375,7 @@ pub(crate) struct GlobalPackCache {
     pack: Option<Arc<ChunithmRuntimePack>>,
 }
 
-pub(crate) static GLOBAL_PACK: OnceLock<Mutex<Option<GlobalPackCache>>> = OnceLock::new();
+pub(crate) static GLOBAL_PACK: OnceLock<RwLock<Option<GlobalPackCache>>> = OnceLock::new();
 
 /// Returns the cached [`ChunithmRuntimePack`] for `directory` ONLY if it is already loaded in memory,
 /// never blocking on disk I/O or catalog scanning.
@@ -386,7 +386,7 @@ pub fn try_get_loaded_pack(directory: &str) -> Option<Arc<ChunithmRuntimePack>> 
         return None;
     }
     let lock = GLOBAL_PACK.get()?;
-    let guard = lock.lock().ok()?;
+    let guard = lock.read().ok()?;
     let cached = guard.as_ref()?;
     (cached.path == trimmed).then(|| cached.pack.clone()).flatten()
 }
@@ -399,7 +399,7 @@ pub fn has_valid_data_directory(directory: &str) -> bool {
         return false;
     }
     if let Some(lock) = GLOBAL_PACK.get()
-        && let Ok(guard) = lock.lock()
+        && let Ok(guard) = lock.read()
         && let Some(cached) = guard.as_ref()
         && cached.path == trimmed
     {
@@ -415,14 +415,14 @@ pub fn get_or_load_pack(directory: &str) -> Option<Arc<ChunithmRuntimePack>> {
     if trimmed.is_empty() {
         return None;
     }
-    let lock = GLOBAL_PACK.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = lock.lock()
+    let lock = GLOBAL_PACK.get_or_init(|| RwLock::new(None));
+    if let Ok(guard) = lock.read()
         && let Some(cached) = guard.as_ref()
             && cached.path == trimmed {
                 return cached.pack.clone();
             }
     let loaded = GameData::for_folder(trimmed).map(ChunithmRuntimePack::new).map(Arc::new);
-    if let Ok(mut guard) = lock.lock() {
+    if let Ok(mut guard) = lock.write() {
         *guard = Some(GlobalPackCache { path: trimmed.to_owned(), pack: loaded.clone() });
     }
     loaded
@@ -432,15 +432,15 @@ pub fn get_or_load_pack(directory: &str) -> Option<Arc<ChunithmRuntimePack>> {
 #[must_use]
 pub fn rescan_pack(directory: &str) -> Option<Arc<ChunithmRuntimePack>> {
     let trimmed = directory.trim();
-    let lock = GLOBAL_PACK.get_or_init(|| Mutex::new(None));
+    let lock = GLOBAL_PACK.get_or_init(|| RwLock::new(None));
     if trimmed.is_empty() {
-        if let Ok(mut guard) = lock.lock() {
+        if let Ok(mut guard) = lock.write() {
             *guard = None;
         }
         return None;
     }
     let loaded = GameData::rescan(trimmed).map(ChunithmRuntimePack::new_fresh).map(Arc::new);
-    if let Ok(mut guard) = lock.lock() {
+    if let Ok(mut guard) = lock.write() {
         *guard = Some(GlobalPackCache { path: trimmed.to_owned(), pack: loaded.clone() });
     }
     loaded

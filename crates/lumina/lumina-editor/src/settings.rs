@@ -112,12 +112,6 @@ pub(crate) struct Settings {
     /// encodes it; empty for the default layout. Margrete keeps its layout in MFC's `Workspace`
     /// key; the port keeps it here.
     pub dock_layout: String,
-    /// `SekaiDockLayout`: the docking layout of the Project SEKAI editor, as `DockLayout` is
-    /// written; empty for its default layout (port only).
-    pub sekai_dock_layout: String,
-    /// `EditorGame`: the game the chart view edits, 0 for CHUNITHM and 1 for Project SEKAI
-    /// (port only).
-    pub editor_game: i32,
     /// Which of the four toolbars are shown (`ToolbarsShown`); `LockToolbars` keeps them so.
     pub toolbars_shown: [bool; TOOLBARS],
     /// `Theme`: the colour scheme, 0 for the dark one and 1 for the light one (port only).
@@ -125,7 +119,6 @@ pub(crate) struct Settings {
     pub chart_browser_favorites: Vec<u32>,
     pub chart_browser_recent: Vec<u32>,
     pub chart_browser_local_directory: String,
-    pub sekai_data_directory: String,
 }
 
 impl Default for Settings {
@@ -158,14 +151,11 @@ impl Default for Settings {
             snap_tick: 0,
             brush: crate::brush::Brush::default(),
             dock_layout: String::new(),
-            sekai_dock_layout: String::new(),
-            editor_game: 0,
             toolbars_shown: [true; TOOLBARS],
             theme: 0,
             chart_browser_favorites: Vec::new(),
             chart_browser_recent: Vec::new(),
             chart_browser_local_directory: String::new(),
-            sekai_data_directory: String::new(),
         }
     }
 }
@@ -283,8 +273,6 @@ impl Settings {
                 replace: flag("BrushReplace", defaults.brush.replace),
             },
             dock_layout: string("DockLayout"),
-            sekai_dock_layout: string("SekaiDockLayout"),
-            editor_game: integer("EditorGame", defaults.editor_game),
             toolbars_shown: std::array::from_fn(|index| {
                 shown.get(index).is_none_or(|&value| value != 0)
             }),
@@ -292,7 +280,6 @@ impl Settings {
             chart_browser_favorites: parse_u32_list(&string("ChartBrowserFavorites")),
             chart_browser_recent: parse_u32_list(&string("ChartBrowserRecent")),
             chart_browser_local_directory: string("ChartBrowserLocalDir"),
-            sekai_data_directory: string("SekaiDataDir"),
         }
     }
 
@@ -373,9 +360,6 @@ impl Settings {
             .map(|shown| i32::from(*shown).to_string())
             .collect();
         writeln!(text, "DockLayout={}", self.dock_layout).expect("writing to a String cannot fail");
-        writeln!(text, "SekaiDockLayout={}", self.sekai_dock_layout)
-            .expect("writing to a String cannot fail");
-        writeln!(text, "EditorGame={}", self.editor_game).expect("writing to a String cannot fail");
         writeln!(text, "ToolbarsShown={}", list(&toolbars))
             .expect("writing to a String cannot fail");
         writeln!(text, "Theme={}", self.theme).expect("writing to a String cannot fail");
@@ -402,10 +386,6 @@ impl Settings {
                 self.chart_browser_local_directory
             )
             .expect("writing to a String cannot fail");
-        }
-        if !self.sekai_data_directory.is_empty() {
-            writeln!(text, "SekaiDataDir={}", self.sekai_data_directory)
-                .expect("writing to a String cannot fail");
         }
         writeln!(text, "\n[{RECENT_FILES}]").expect("writing to a String cannot fail");
         for (n, path) in self.recent_files.iter().enumerate() {

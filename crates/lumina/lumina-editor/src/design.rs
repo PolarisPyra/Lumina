@@ -420,10 +420,15 @@ impl<T: Styled> TypeScale for T {}
 
 /// Opens a window and registers its overlay host.
 pub(crate) fn open_window<V: Render + Focusable>(
-    options: WindowOptions,
+    mut options: WindowOptions,
     context: &mut App,
     build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
 ) -> Option<(AnyWindowHandle, Entity<V>)> {
+    // Rhythm-game playback and live chart previews must keep full refresh rate even when
+    // unfocused/in the background or in system power-saving/thermal states.
+    options.inactive_frame_interval = None;
+    options.low_power_frame_interval = None;
+    options.thermal_frame_interval = None;
     let mut view = None;
     let handle = context
         .open_window(options, |window, context| {

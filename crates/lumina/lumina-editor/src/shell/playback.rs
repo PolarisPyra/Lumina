@@ -66,6 +66,7 @@ pub(super) enum PlayFrom {
 }
 
 /// The display refresh period assumed until frames have been timed, in seconds.
+#[cfg(test)]
 const DEFAULT_FRAME_PERIOD: f64 = 1.0 / 120.0;
 /// The refresh periods the frame clock accepts, in seconds (30 Hz to 480 Hz).
 const FRAME_PERIOD_RANGE: (f64, f64) = (1.0 / 480.0, 1.0 / 30.0);
@@ -86,7 +87,7 @@ const FRAME_DROP_PERIODS: f64 = 0.85;
 /// that delivery jitter into uneven motion; this clock instead steps by the measured refresh
 /// period and only drifts gently toward the real clock, so it stays in sync with the audio.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct FrameClock {
+struct FrameClock {
     period: f64,
     time: f64,
     last_real: f64,
@@ -94,11 +95,12 @@ pub(crate) struct FrameClock {
 }
 
 impl FrameClock {
-    pub(crate) fn new(real: f64) -> Self {
+    #[cfg(test)]
+    fn new(real: f64) -> Self {
         Self::new_with_period(real, DEFAULT_FRAME_PERIOD)
     }
 
-    pub(crate) fn new_with_period(real: f64, period: f64) -> Self {
+    fn new_with_period(real: f64, period: f64) -> Self {
         Self {
             period,
             time: real,

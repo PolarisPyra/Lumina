@@ -322,6 +322,22 @@ impl Drop for BgaMoviePlayer {
     }
 }
 
+/// Lowers the calling Linux thread's scheduling priority so BGA demuxing and child `ffmpeg`
+/// processes never inherit elevated UI-thread priority or starve 120 FPS rendering.
+#[cfg(target_os = "linux")]
+fn lower_decoder_priority() {
+    const PRIO_PROCESS: std::ffi::c_int = 0;
+    const BACKGROUND_DECODER_NICE: std::ffi::c_int = 10;
+    unsafe extern "C" {
+        fn setpriority(which: std::ffi::c_int, who: u32, prio: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    // SAFETY: POSIX `setpriority(PRIO_PROCESS, 0, 10)` adjusts only the calling thread on Linux
+    // and any child threads/processes it subsequently spawns; errors are safely ignored.
+    unsafe {
+        let _ = setpriority(PRIO_PROCESS, 0, BACKGROUND_DECODER_NICE);
+    }
+}
+
 fn run_usm_decoder(
     path: &Path,
     fps: f64,
@@ -329,6 +345,8 @@ fn run_usm_decoder(
     paused: &AtomicBool,
     shared: &Mutex<BgaSharedState>,
 ) {
+    #[cfg(target_os = "linux")]
+    lower_decoder_priority();
     let scale_argument = format!("scale={BGA_WIDTH}:{BGA_HEIGHT}");
     let fps_argument = format!("{fps:.3}");
     let Ok(mut child) = Command::new("ffmpeg")

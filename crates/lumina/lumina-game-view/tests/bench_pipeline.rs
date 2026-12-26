@@ -298,10 +298,14 @@ fn verify_all_note_types_render() {
 
 #[test]
 fn benchmark_chunithm_data_pipeline() {
-    let data_directory = std::path::Path::new("/home/polaris/Documents/Chunithm Mate Plus");
-    let chart_path = data_directory.join("App/data/A000/music/music2869/2869_03.c2s");
-    if !data_directory.is_dir() || !chart_path.is_file() {
+    let Some(data_directory_string) = local_chunithm_data_directory() else {
         println!("Skipping CHUNITHM Data benchmark (game folder not found).");
+        return;
+    };
+    let data_directory = std::path::Path::new(&data_directory_string);
+    let chart_path = data_directory.join("App/data/A000/music/music2869/2869_03.c2s");
+    if !chart_path.is_file() {
+        println!("Skipping CHUNITHM Data benchmark (2869_03.c2s not found).");
         return;
     }
 
@@ -397,7 +401,10 @@ fn benchmark_chunithm_data_pipeline() {
 
 #[test]
 fn verify_out_of_bounds_clipping_and_extended_field_charts() {
-    let data_directory = std::path::Path::new("/home/polaris/Documents/Chunithm Mate Plus");
+    let Some(data_directory_string) = local_chunithm_data_directory() else {
+        return;
+    };
+    let data_directory = std::path::Path::new(&data_directory_string);
     let chart_2869 = data_directory.join("App/data/A000/music/music2869/2869_03.c2s");
     let chart_2999 = data_directory.join("App/data/A000/music/music2999/2999_04.c2s");
     if !chart_2869.is_file() || !chart_2999.is_file() {
@@ -466,7 +473,10 @@ fn verify_out_of_bounds_clipping_and_extended_field_charts() {
 
 #[test]
 fn verify_official_combo_countup_uvc_and_stage_split() {
-    let data_directory = std::path::Path::new("/home/polaris/Documents/Chunithm Mate Plus");
+    let Some(data_directory_string) = local_chunithm_data_directory() else {
+        return;
+    };
+    let data_directory = std::path::Path::new(&data_directory_string);
     let uvc_path = data_directory.join("App/data/uvc/chu_mark_number_countup_v10.uvc");
     if !uvc_path.is_file() {
         return;

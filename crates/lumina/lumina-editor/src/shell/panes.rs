@@ -1,6 +1,5 @@
 //! The docking workspace around the chart view: Proofread, Front View, Waveform, Visible Notes,
-//! and the port's own Overview and UMIGURI play view; in the Project SEKAI mode, the editor's
-//! Library, Preview and Inspector around its timeline. Each game keeps a layout of its own.
+//! and the port's own Overview and CHUNITHM play view.
 //!
 //! Margrete's frame creates the four `CDockablePane`s in `FUN_1400e9370`: Proofread and Front
 //! View along the bottom, Waveform and Visible Notes at the right. The port docks a pane shown
@@ -33,7 +32,7 @@ use lumina_editing::adjust::{self, Target};
 use chunithm_fumen::model::{Chart, MAX_AIR_HEIGHT, Tick};
 
 use super::dock::{self, Axis, Hit, Item, Layout, Node, NodeId, Rectangle, Stack, Zone};
-use super::{Command, Game, ICON, Shell};
+use super::{Command, ICON, Shell};
 use crate::design::{ScrollGutter as _, TypeScale as _, radius, size, ui};
 use crate::front_view::{self, FrontView};
 use crate::i18n;
@@ -115,8 +114,6 @@ mod initial_extent {
     pub const COMMON: f32 = 200.0;
     pub const VISIBLE_NOTES: f32 = 150.0;
     pub const UMIGURI: f32 = 720.0;
-    pub const SEKAI_LIBRARY: f32 = 256.0;
-    pub const SEKAI_PREVIEW_AND_INSPECTOR: f32 = 448.0;
 }
 
 /// The 64-bit FNV-1a hash.
@@ -197,14 +194,8 @@ pub(super) enum PaneKind {
     VisibleNotes,
     /// The port's own pane; see [`crate::overview`].
     Overview,
-    /// Native embedded UMIGURI 3D play view (`umiguri` crate).
+    /// Native embedded CHUNITHM 3D play view.
     Umiguri,
-    /// The Project SEKAI editor's tempo, timescale, camera and stage tracks.
-    SekaiLibrary,
-    /// The Project SEKAI editor's playfield in perspective at the playhead.
-    SekaiPreview,
-    /// The Project SEKAI editor's fields of the selected entity.
-    SekaiInspector,
 }
 
 /// The edge of the frame a pane is docked to.
@@ -215,31 +206,18 @@ enum Side {
 }
 
 impl PaneKind {
-    /// The panes in the order `FUN_1400e9370` docks them, outermost first, then the port's own
-    /// and the Project SEKAI editor's.
-    pub(super) const ALL: [Self; 9] = [
+    /// The panes in the order `FUN_1400e9370` docks them, outermost first, then the port's own.
+    pub(super) const ALL: [Self; 6] = [
         Self::Proofread,
         Self::FrontView,
         Self::Waveform,
         Self::VisibleNotes,
         Self::Overview,
         Self::Umiguri,
-        Self::SekaiLibrary,
-        Self::SekaiPreview,
-        Self::SekaiInspector,
     ];
 
-    /// The game whose editor the pane belongs to; the View menu and the layout hold only the
-    /// panes of the game being edited.
-    pub(super) fn game(self) -> Game {
-        match self {
-            Self::SekaiLibrary | Self::SekaiPreview | Self::SekaiInspector => Game::Sekai,
-            _ => Game::Chunithm,
-        }
-    }
-
     /// Caption of the pane and its View menu entry (strings 130, 131, 527, 549).
-    pub(super) fn title_for(self, _game: Game) -> &'static str {
+    pub(super) fn title(self) -> &'static str {
         match self {
             Self::Proofread => i18n::string(caption_string::PROOFREAD),
             Self::FrontView => i18n::string(caption_string::FRONT_VIEW),
@@ -250,34 +228,23 @@ impl PaneKind {
                 i18n::Language::Japanese => "全体表示",
             },
             Self::Umiguri => "Chunithm",
-            Self::SekaiLibrary => i18n::ui("Library", "ライブラリ"),
-            Self::SekaiPreview => "Project Sekai",
-            Self::SekaiInspector => i18n::ui("Inspector", "インスペクター"),
         }
     }
 
     fn side(self) -> Side {
         match self {
             Self::Proofread | Self::FrontView | Self::Overview => Side::Bottom,
-            Self::Waveform
-            | Self::VisibleNotes
-            | Self::Umiguri
-            | Self::SekaiPreview
-            | Self::SekaiInspector
-            | Self::SekaiLibrary => Side::Right,
+            Self::Waveform | Self::VisibleNotes | Self::Umiguri => Side::Right,
         }
     }
 
     /// Height of a bottom pane or width of a side pane when it is created: the size
-    /// `FUN_1400e9370` gives `CreateEx`, in logical pixels, or the width the Project SEKAI
-    /// window gave its columns.
+    /// `FUN_1400e9370` gives `CreateEx`, in logical pixels.
     fn initial_size(self) -> f32 {
         match self {
             Self::Proofread | Self::FrontView | Self::Waveform | Self::Overview => initial_extent::COMMON,
             Self::VisibleNotes => initial_extent::VISIBLE_NOTES,
             Self::Umiguri => initial_extent::UMIGURI,
-            Self::SekaiLibrary => initial_extent::SEKAI_LIBRARY,
-            Self::SekaiPreview | Self::SekaiInspector => initial_extent::SEKAI_PREVIEW_AND_INSPECTOR,
         }
     }
 
@@ -511,10 +478,8 @@ impl UmiguriPane {
 /// encoded [`dock::Layout`] in the profile (`DockLayout`), written when the window closes.
 #[derive(Debug)]
 pub(super) struct Panes {
-    /// Where the chart view and each shown pane of the game being edited are.
+    /// Where the chart view and each shown pane are.
     layout: Layout,
-    /// The layout of the other game, kept while it is not edited.
-    parked: [Layout; 2],
     /// Where the last frame painted the workspace, its nodes and its stacks.
     geometry: Rc<RefCell<Geometry>>,
     /// The tab, divider or floating stack being dragged.
@@ -652,7 +617,6 @@ impl Default for Panes {
     fn default() -> Self {
         Self {
             layout: Layout::default(),
-            parked: [Layout::default(), Layout::sekai()],
             geometry: Rc::default(),
             dock_drag: None,
             active_stack: None,
@@ -679,40 +643,18 @@ impl Default for Panes {
 }
 
 impl Panes {
-    /// The panes with the layouts `settings` keeps, laid out for `game`; a missing or
-    /// unreadable layout is the game's default.
-    pub(super) fn from_settings(settings: &crate::settings::Settings, game: Game) -> Self {
-        let (chunithm, sekai) =
-            Layout::restore_pair(&settings.dock_layout, &settings.sekai_dock_layout);
-        let mut parked = [chunithm, sekai];
-        for layout in &mut parked {
-            layout.show_waveform_tab();
-        }
+    /// The panes with the layout `settings` keeps; a missing or unreadable layout is the default.
+    pub(super) fn from_settings(settings: &crate::settings::Settings) -> Self {
+        let mut layout = Layout::restore(&settings.dock_layout);
+        layout.show_waveform_tab();
         Self {
-            layout: std::mem::take(&mut parked[game as usize]),
-            parked,
+            layout,
             ..Self::default()
         }
     }
 
-    pub(super) fn save_into(&self, settings: &mut crate::settings::Settings, game: Game) {
-        let encode = |mode: Game| {
-            if mode == game {
-                self.layout.encode()
-            } else {
-                self.parked[mode as usize].encode()
-            }
-        };
-        settings.dock_layout = encode(Game::Chunithm);
-        settings.sekai_dock_layout = encode(Game::Sekai);
-    }
-
-    pub(super) fn switch_game(&mut self, old: Game, new: Game) {
-        self.parked[old as usize] =
-            std::mem::replace(&mut self.layout, std::mem::take(&mut self.parked[new as usize]));
-        self.dock_drag = None;
-        self.active_stack = None;
-        self.release_hidden();
+    pub(super) fn save_into(&self, settings: &mut crate::settings::Settings) {
+        settings.dock_layout = self.layout.encode();
     }
 
     /// Whether the pane is in the layout, shown or behind another tab.
@@ -736,33 +678,18 @@ impl Panes {
         self.release_hidden();
     }
 
-    /// Restores `game`'s layout of a new profile, its panes docked around the chart view.
-    pub(super) fn reset_layout(&mut self, game: Game) {
-        self.layout = match game {
-            Game::Chunithm => Layout::default(),
-            Game::Sekai => Layout::sekai(),
-        };
+    /// Restores the layout of a new profile, its panes docked around the chart view.
+    pub(super) fn reset_layout(&mut self) {
+        self.layout = Layout::default();
         self.dock_drag = None;
         self.active_stack = None;
         self.release_hidden();
     }
 
     /// Where a pane shown from the menu docks, and the share of the space it takes there: a
-    /// column right of the chart view for Waveform, Visible Notes, UMIGURI and the Project SEKAI
-    /// playfield and Inspector, and a row along the bottom of the
-    /// workspace for the others, sized as `FUN_1400e9370` creates them.
+    /// column right of the chart view for Waveform, Visible Notes and CHUNITHM, and a row along
+    /// the bottom of the workspace for the others, sized as `FUN_1400e9370` creates them.
     fn home(&self, pane: PaneKind) -> (dock::Target, f32) {
-        let sibling = match pane {
-            PaneKind::SekaiLibrary => Some(PaneKind::SekaiInspector),
-            PaneKind::SekaiInspector => Some(PaneKind::SekaiLibrary),
-            _ => None,
-        };
-        if let Some(stack) = sibling.and_then(|kind| self.layout.stack_of(Item::Pane(kind))) {
-            return (
-                dock::Target::Stack(stack.id(), Zone::Center),
-                dock::SIDE_SHARE,
-            );
-        }
         let geometry = self.geometry.borrow();
         let (target, extent) = match pane.side() {
             Side::Right => {
@@ -778,7 +705,7 @@ impl Panes {
             }
             Side::Bottom => (dock::Target::Edge(Zone::Bottom), geometry.dock.h),
         };
-        let share = if matches!(pane, PaneKind::Umiguri | PaneKind::SekaiPreview) {
+        let share = if pane == PaneKind::Umiguri {
             PLAYFIELD_SHARE
         } else if extent > 0.0 {
             ((pane.initial_size() + DIVIDER) / extent).clamp(MIN_SHARE, MAX_SHARE)
@@ -985,10 +912,10 @@ fn badge() -> Div {
         .bg(ui().selected)
 }
 
-fn title(item: Item, game: Game) -> &'static str {
+fn title(item: Item) -> &'static str {
     match item {
         Item::Chart => i18n::ui("Timeline", "タイムライン"),
-        Item::Pane(pane) => pane.title_for(game),
+        Item::Pane(pane) => pane.title(),
     }
 }
 
@@ -1234,16 +1161,7 @@ impl Shell {
             });
         });
         if chart {
-            let view = match self.game {
-                Game::Chunithm => self
-                    .render_timeline(window, context)
-                    .min_w_0()
-                    .min_h_0()
-                    .into_any_element(),
-                Game::Sekai => self
-                    .sekai
-                    .update(context, |sekai, context| sekai.timeline(context)),
-            };
+            let view = self.render_timeline(window, context).min_w_0().min_h_0();
             let header = Self::render_header(
                 id,
                 context,
@@ -1251,7 +1169,7 @@ impl Shell {
                     .flex_1()
                     .min_w_0()
                     .flex()
-                    .child(badge().child(div().truncate().child(title(Item::Chart, self.game)))),
+                    .child(badge().child(div().truncate().child(title(Item::Chart)))),
             );
             return div()
                 .relative()
@@ -1309,15 +1227,6 @@ impl Shell {
                 PaneKind::Umiguri => self
                     .render_umiguri(context)
                     .bg(palette::colorref(palette::BACKGROUND, 1.0)),
-                PaneKind::SekaiLibrary => div()
-                    .flex()
-                    .flex_col()
-                    .child(self.sekai.update(context, |sekai, context| sekai.library(context))),
-                PaneKind::SekaiPreview => self.render_sekai_preview(context),
-                PaneKind::SekaiInspector => div()
-                    .flex()
-                    .flex_col()
-                    .child(self.sekai.update(context, |sekai, context| sekai.inspector(context))),
             };
             content.flex_1().min_h_0()
         });
@@ -1332,7 +1241,6 @@ impl Shell {
         id: NodeId,
         index: usize,
         item: Item,
-        game: Game,
         selected: bool,
         muted: bool,
         context: &mut Context<Self>,
@@ -1348,7 +1256,7 @@ impl Shell {
             .when(!muted && !selected, |tab| {
                 tab.text_color(ui().text_secondary)
             })
-            .child(div().truncate().child(title(item, game)))
+            .child(div().truncate().child(title(item)))
             .on_mouse_down(
                 MouseButton::Left,
                 context.listener(move |this, event: &MouseDownEvent, _, context| {
@@ -1449,7 +1357,7 @@ impl Shell {
         let tabs = (stack.tabs().iter().enumerate())
             .map(|(index, &item)| {
                 let shown = item == stack.active() && !collapsed;
-                Self::render_tab(id, index, item, self.game, shown && current, !shown, context)
+                Self::render_tab(id, index, item, shown && current, !shown, context)
             })
             .collect::<Vec<_>>();
         let active = stack.active();
@@ -1643,7 +1551,7 @@ impl Shell {
             .border_color(ui().border_strong)
             .shadow_md()
             .type_body()
-            .child(title(item, self.game));
+            .child(title(item));
         Some(div().absolute().inset_0().children(area).child(label))
     }
 
@@ -2473,10 +2381,9 @@ impl Shell {
             })
             .flatten();
 
-        let missing_chunithm_data = self.game == Game::Chunithm
-            && !chunithm_field::has_valid_data_directory(
-                &self.settings.umiguri.chunithm_data_directory,
-            );
+        let missing_chunithm_data = !chunithm_field::has_valid_data_directory(
+            &self.settings.umiguri.chunithm_data_directory,
+        );
 
         let game = if missing_chunithm_data {
             let configured = self.settings.umiguri.chunithm_data_directory.trim();
@@ -2551,58 +2458,6 @@ impl Shell {
             .flex_col()
             .child(game.flex_1().min_h_0())
             .when(self.panes.umiguri_controls_shown, |d| d.child(controls))
-    }
-
-    fn render_sekai_preview(&self, context: &mut Context<Self>) -> Div {
-        if self.game == Game::Sekai && !crate::sekai::skin::current().has_sprites() {
-            let configured = self.settings.sekai_data_directory.trim();
-            let (heading, description) = if configured.is_empty() {
-                (
-                    i18n::ui(
-                        "Set Project SEKAI game assets",
-                        "プロジェクトセカイのゲームアセットを設定",
-                    )
-                    .to_owned(),
-                    i18n::ui(
-                        "Extract a Project SEKAI .xapk / .apk or choose an extracted assets folder in Settings to render game art and HUD.",
-                        "設定でプロジェクトセカイの .xapk / .apk を抽出するか、抽出済みアセットフォルダを指定すると、ゲームアートと HUD で再生できます。",
-                    )
-                    .to_owned(),
-                )
-            } else {
-                (
-                    i18n::ui(
-                        "Project SEKAI game assets not found",
-                        "プロジェクトセカイのゲームアセットが見つかりません",
-                    )
-                    .to_owned(),
-                    format!(
-                        "Could not find extracted playfield textures at \"{configured}\". Extract a .xapk / .apk or choose your assets folder in Settings."
-                    ),
-                )
-            };
-            let action = Button::new("sekai-open-settings")
-                .primary()
-                .action()
-                .icon(IconName::Settings)
-                .label(i18n::ui(
-                    "Open Project Sekai Settings",
-                    "プロジェクトセカイ設定を開く",
-                ))
-                .on_click(context.listener(|this, _, window, context| {
-                    this.open_sekai_preferences(window, context);
-                }))
-                .into_any_element();
-            return div().size_full().flex().bg(ui().raised).child(
-                crate::design::empty_state(
-                    IconName::FolderOpen,
-                    heading,
-                    description,
-                    Some(action),
-                ),
-            );
-        }
-        div().flex().child(self.sekai.read(context).preview())
     }
 
     /// Adds a point under the Front View pointer `position` at the cursor and starts dragging

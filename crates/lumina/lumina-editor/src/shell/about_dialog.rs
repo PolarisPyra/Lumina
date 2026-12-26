@@ -66,7 +66,7 @@ impl Render for AboutDialog {
             .child(
                 div()
                     .type_metadata()
-                    .child("A chart editor for CHUNITHM, UMIGURI, Project SEKAI, and Sonolus."),
+                    .child("A CHUNITHM chart editor."),
             );
         let footer = crate::chrome::footer()
             .justify_between()

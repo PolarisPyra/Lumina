@@ -63,23 +63,50 @@ pub(crate) fn paint_chunithm_hud(
 
     let hud_fps = settings.chunithm_fps.as_f64();
     let animation_tick = (engine.animation_time * hud_fps).floor() as u64;
-    let trophy_has_shimmer = pack
-        .game_data
-        .catalog
-        .find_trophy(active_trophy_id)
+    let trophy_entry = pack.game_data.catalog.find_trophy(active_trophy_id);
+    let trophy_has_shimmer = trophy_entry
         .is_some_and(|t| t.rare_type >= LOWEST_SHIMMERING_TROPHY_RARITY);
+    let has_rating_aura = settings.player_rating_x100 >= LOWEST_RATING_WITH_AURA;
     let in_intro = engine.playing && engine.current_time < 0.0;
     let in_finish = engine.song_finish_age.is_some();
 
     let render_pass = |framebuffer: &mut Framebuffer, pass: chunithm_hud::HudRenderPass| -> Vec<SurfRideTextSlot> {
-        let playfield = pack.playfield_texture();
-        let frame_texture = pack.load_frame_texture(&settings.frame_id);
-        let nameplate_texture = pack.load_nameplate_texture(&settings.nameplate_id);
-        let character = pack.load_character_texture(&settings.character_id);
-        let avatar_acc_owned = pack.load_avatar_accessories(settings.avatar_accessory_ids());
+        let needs_static_assets = pass != chunithm_hud::HudRenderPass::LiveGameplay;
+        let needs_player_card_assets = needs_static_assets || has_rating_aura;
+        let needs_trophy_assets = needs_player_card_assets || trophy_has_shimmer;
+        let needs_avatar_assets = pass != chunithm_hud::HudRenderPass::StaticGameplay
+            && (settings.show_avatar || pass == chunithm_hud::HudRenderPass::All);
+        let needs_result_data =
+            pass == chunithm_hud::HudRenderPass::All && engine.result_ready_age.is_some();
+
+        let playfield = (needs_static_assets && custom_jacket.is_none())
+            .then(|| pack.playfield_texture());
+        let frame_texture = needs_static_assets
+            .then(|| pack.load_frame_texture(&settings.frame_id))
+            .flatten();
+        let nameplate_texture = needs_player_card_assets
+            .then(|| pack.load_nameplate_texture(&settings.nameplate_id))
+            .flatten();
+        let character = needs_player_card_assets
+            .then(|| pack.load_character_texture(&settings.character_id));
+        let avatar_acc_owned = if needs_avatar_assets {
+            pack.load_avatar_accessories(settings.avatar_accessory_ids())
+        } else {
+            std::array::from_fn(|_| None)
+        };
         let avatar_accessories = avatar_acc_owned.each_ref().map(Option::as_ref);
-        let (trophy_texture, trophy_text, trophy_rare_type) = pack.load_trophy(active_trophy_id);
-        let skill_entry = pack.game_data.catalog.find_skill(&settings.skill_id);
+        let trophy_texture = needs_trophy_assets
+            .then(|| {
+                trophy_entry
+                    .and_then(|t| t.image_path.as_deref())
+                    .and_then(|p| pack.load_dds_cached(p))
+            })
+            .flatten();
+        let trophy_text = trophy_entry.map_or("", |t| t.name.as_str());
+        let trophy_rare_type = trophy_entry.map_or(0, |t| t.rare_type);
+        let skill_entry = needs_static_assets
+            .then(|| pack.game_data.catalog.find_skill(&settings.skill_id))
+            .flatten();
         let skill_crop_index = skill_entry.and_then(|s| s.crop_index);
         let skill_name = skill_entry.map_or("", |s| s.name.as_str());
         let skill_detail = skill_entry.map_or("", |s| s.detail_text.as_str());
@@ -96,21 +123,33 @@ pub(crate) fn paint_chunithm_hud(
             chunithm_fumen::model::Difficulty::Ultima => 4,
             chunithm_fumen::model::Difficulty::WorldsEnd => 5,
         };
-        let gauge_specification = pack.game_data.database.gauge_specification(settings.gauge_set_id, hud_difficulty);
-        let chart_key = chunithm_data::profile::ChunithmProfile::chart_key(title, hud_difficulty, &metadata.level);
-        let chart_constant = pack
-            .game_data
-            .catalog
-            .music
-            .iter()
-            .find(|m| m.title.eq_ignore_ascii_case(title))
-            .and_then(|m| m.fumens.iter().find(|f| f.difficulty == metadata.difficulty))
-            .map_or_else(
-                || chunithm_data::profile::ChunithmProfile::estimate_chart_constant(&metadata.level),
-                |f| f.chart_constant,
-            );
+        let (gauge_clear_blocks, gauge_max_blocks) = if needs_static_assets {
+            let spec = pack
+                .game_data
+                .database
+                .gauge_specification(settings.gauge_set_id, hud_difficulty);
+            (spec.clear_blocks, spec.max_blocks)
+        } else {
+            (0, MOST_GAUGE_BLOCKS as u8)
+        };
         let fallback_rating = f32::from(settings.player_rating_x100) / 100.0;
-        let result_delta = if engine.result_ready_age.is_some() {
+        let result_delta = if needs_result_data {
+            let chart_key = chunithm_data::profile::ChunithmProfile::chart_key(
+                title,
+                hud_difficulty,
+                &metadata.level,
+            );
+            let chart_constant = pack
+                .game_data
+                .catalog
+                .music
+                .iter()
+                .find(|m| m.title.eq_ignore_ascii_case(title))
+                .and_then(|m| m.fumens.iter().find(|f| f.difficulty == metadata.difficulty))
+                .map_or_else(
+                    || chunithm_data::profile::ChunithmProfile::estimate_chart_constant(&metadata.level),
+                    |f| f.chart_constant,
+                );
             chunithm_data::profile::global_profile().lock().ok().map(|profile| {
                 profile.preview_result(
                     Some(pack.game_data.database.as_ref()),
@@ -126,23 +165,35 @@ pub(crate) fn paint_chunithm_hud(
         } else {
             None
         };
-        let fast_late_detail = [
-            engine.summary.fast_a as u32,
-            engine.summary.fast_j as u32,
-            engine.summary.fast_jc as u32,
-            engine.summary.late_jc as u32,
-            engine.summary.late_j as u32,
-            engine.summary.late_a as u32,
-        ];
-        let note_type_accuracy: [Option<f32>; NOTE_CATEGORY_COUNT] = std::array::from_fn(|i| engine.summary.note_type_accuracy(i));
-        let note_type_counts: [[u32; JUDGMENT_COUNT]; NOTE_CATEGORY_COUNT] = std::array::from_fn(|i| {
+        let fast_late_detail = if needs_result_data {
             [
-                engine.summary.by_note_type[i][0] as u32,
-                engine.summary.by_note_type[i][1] as u32,
-                engine.summary.by_note_type[i][2] as u32,
-                engine.summary.by_note_type[i][3] as u32,
+                engine.summary.fast_a as u32,
+                engine.summary.fast_j as u32,
+                engine.summary.fast_jc as u32,
+                engine.summary.late_jc as u32,
+                engine.summary.late_j as u32,
+                engine.summary.late_a as u32,
             ]
-        });
+        } else {
+            [0; 6]
+        };
+        let note_type_accuracy: [Option<f32>; NOTE_CATEGORY_COUNT] = if needs_result_data {
+            std::array::from_fn(|i| engine.summary.note_type_accuracy(i))
+        } else {
+            [None; NOTE_CATEGORY_COUNT]
+        };
+        let note_type_counts: [[u32; JUDGMENT_COUNT]; NOTE_CATEGORY_COUNT] = if needs_result_data {
+            std::array::from_fn(|i| {
+                [
+                    engine.summary.by_note_type[i][0] as u32,
+                    engine.summary.by_note_type[i][1] as u32,
+                    engine.summary.by_note_type[i][2] as u32,
+                    engine.summary.by_note_type[i][3] as u32,
+                ]
+            })
+        } else {
+            [[0; JUDGMENT_COUNT]; NOTE_CATEGORY_COUNT]
+        };
         let state = ChunithmHudState {
             difficulty: hud_difficulty,
             level_text: &metadata.level,
@@ -162,8 +213,8 @@ pub(crate) fn paint_chunithm_hud(
             attack: engine.summary.attack as u32,
             miss: engine.summary.miss as u32,
             gauge_blocks,
-            gauge_clear_blocks: gauge_specification.clear_blocks,
-            gauge_max_blocks: gauge_specification.max_blocks,
+            gauge_clear_blocks,
+            gauge_max_blocks,
             track_failed: engine.track_failed,
             skill_bonus_gauge_points: engine.skill_bonus_gauge_points as f32,
             database: Some(pack.game_data.database.as_ref()),
@@ -179,7 +230,7 @@ pub(crate) fn paint_chunithm_hud(
             player_rating: fallback_rating,
             player_overpower: (f64::from(settings.player_overpower_x100) / 100.0) as f32,
             player_overpower_percent: f32::from(settings.player_overpower_percent_x100) / 100.0,
-            trophy_text: &trophy_text,
+            trophy_text,
             trophy_rare_type,
             skill_crop_index,
             skill_name,
@@ -190,10 +241,11 @@ pub(crate) fn paint_chunithm_hud(
             frame_texture: frame_texture.as_ref(),
             nameplate_texture: nameplate_texture.as_ref(),
             trophy_texture: trophy_texture.as_ref(),
-            character_bust_texture: character.bust.as_ref(),
-            character_icon_texture: character.icon.as_ref(),
+            character_bust_texture: character.as_deref().and_then(|c| c.bust.as_ref()),
+            character_icon_texture: character.as_deref().and_then(|c| c.icon.as_ref()),
             skill_texture: None,
-            jacket_texture: custom_jacket.or(playfield.dummy_jacket.as_ref()),
+            jacket_texture: custom_jacket
+                .or_else(|| playfield.as_deref().and_then(|p| p.dummy_jacket.as_ref())),
             show_avatar: settings.show_avatar,
             show_result_overlay: settings.show_result_overlay,
             animation_time: engine.animation_time as f32,

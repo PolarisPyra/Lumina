@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/chunithm/chunithm-*", "crates/lumina/lumina-*", "crates/sekai/sekai-*", "crates/sonolus/sonolus-*", "crates/umiguri/umiguri-*"]
+members = ["crates/chunithm/chunithm-*", "crates/lumina/lumina-*", "crates/umiguri/umiguri-*"]
 
 [workspace.package]
 # 0.0.0 marks a build from a checkout; the release workflow sets YY.M.N, or a -pre.K or
@@ -39,12 +39,9 @@ lumina-graphics = { path = "crates/lumina/lumina-graphics" }
 lumina-play-settings = { path = "crates/lumina/lumina-play-settings" }
 lumina-playback = { path = "crates/lumina/lumina-playback" }
 lumina-scripting = { path = "crates/lumina/lumina-scripting" }
-sekai-audio = { path = "crates/sekai/sekai-audio" }
-sekai-charting = { path = "crates/sekai/sekai-charting" }
 umiguri-audio = { path = "crates/umiguri/umiguri-audio" }
 umiguri-charting = { path = "crates/umiguri/umiguri-charting" }
 umiguri-rendering = { path = "crates/umiguri/umiguri-rendering" }
-sonolus-levels = { path = "crates/sonolus/sonolus-levels" }
 # The original links lua5.3.0.dll; the vendored 5.3 build keeps script semantics identical.
 mlua = { version = "0.12", features = ["lua53", "vendored"] }
 # Chart to image: tiny-skia stands in for GDI+ drawing and PNG encoding, swash for its text.
@@ -162,9 +159,6 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.lumina-playback]
-opt-level = 3
-
-[profile.dev.package.sekai-audio]
 opt-level = 3
 
 [profile.dev.package.umiguri-audio]

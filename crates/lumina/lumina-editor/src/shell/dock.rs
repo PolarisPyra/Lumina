@@ -33,14 +33,8 @@ const FLOAT_SIZE: (f32, f32) = (360.0, 280.0);
 /// Offset of a floated stack's corner from the pointer, so its tab strip sits under it.
 const FLOAT_GRAB: (f32, f32) = (24.0, 16.0);
 const DEFAULT: &str = "row(0.3700:[0:chart],0.6300:[0:umiguri])";
-const SEKAI_DEFAULT: &str = "row(0.3700:[0:chart],0.6300:[0:preview])";
 #[cfg(test)]
 const PREVIOUS_DEFAULT: &str = "col(0.7800:row(0.3000:[0:chart],0.4800:[0:umiguri],0.2200:[0:notes,wave]),0.2200:[0:front,proofread])";
-#[cfg(test)]
-const PREVIOUS_SEKAI_DEFAULT: &str =
-    "row(0.3000:[0:chart],0.4800:[0:preview],0.2200:[0:inspector,library])";
-const OLD_SEKAI_DEFAULT: &str =
-    "col(0.7800:row(0.3000:[0:chart],0.4800:[0:preview],0.2200:[0:inspector]),0.2200:[0:library])";
 #[cfg(test)]
 const OLD_DEFAULT: &str =
     "col(0.7800:row(0.7800:[0:chart],0.2200:[0:notes,wave]),0.2200:[0:front,proofread])";
@@ -56,7 +50,7 @@ pub(super) enum Item {
 
 impl Item {
     /// Every item with its name in the profile.
-    const CODES: [(Self, &'static str); 10] = [
+    const CODES: [(Self, &'static str); 7] = [
         (Self::Chart, "chart"),
         (Self::Pane(PaneKind::Proofread), "proofread"),
         (Self::Pane(PaneKind::FrontView), "front"),
@@ -64,9 +58,6 @@ impl Item {
         (Self::Pane(PaneKind::VisibleNotes), "notes"),
         (Self::Pane(PaneKind::Overview), "overview"),
         (Self::Pane(PaneKind::Umiguri), "umiguri"),
-        (Self::Pane(PaneKind::SekaiLibrary), "library"),
-        (Self::Pane(PaneKind::SekaiPreview), "preview"),
-        (Self::Pane(PaneKind::SekaiInspector), "inspector"),
     ];
 
     /// The item's name in the profile.
@@ -435,24 +426,10 @@ impl Default for Layout {
 }
 
 impl Layout {
-    /// The workspace of the Project SEKAI editor in a new profile, [`SEKAI_DEFAULT`].
-    pub(super) fn sekai() -> Self {
-        Self::decode(SEKAI_DEFAULT).expect("the Project SEKAI layout is well formed")
-    }
-
-    pub(super) fn restore_pair(chunithm: &str, sekai: &str) -> (Self, Self) {
-        let main = Self::decode(chunithm)
+    pub(super) fn restore(saved: &str) -> Self {
+        Self::decode(saved)
             .filter(|layout| !layout.is_legacy_default())
-            .unwrap_or_default();
-        let saved = Self::decode(sekai).filter(|layout| !layout.is_legacy_sekai_default());
-        let migrate = saved.as_ref().is_none_or(Self::legacy_preview);
-        let mut other = saved
-            .filter(|layout| !layout.legacy_preview())
-            .unwrap_or_else(Self::sekai);
-        if migrate {
-            other.follow_playfield(&main);
-        }
-        (main, other)
+            .unwrap_or_default()
     }
 
     fn is_legacy_default(&self) -> bool {
@@ -492,89 +469,6 @@ impl Layout {
                     && stack_pair(tools, notes, wave)
             }
             _ => false,
-        }
-    }
-
-    fn is_legacy_sekai_default(&self) -> bool {
-        if !self.floating.is_empty() {
-            return false;
-        }
-        if self.encode() == OLD_SEKAI_DEFAULT {
-            return true;
-        }
-        let Node::Split(row) = &self.root else {
-            return false;
-        };
-        let [Node::Stack(chart), Node::Stack(preview), Node::Stack(tools)] =
-            row.children.as_slice()
-        else {
-            return false;
-        };
-        row.axis == Axis::Row
-            && weights_match(&row.weights, &[0.30, 0.48, 0.22])
-            && chart.holds_chart()
-            && !preview.collapsed
-            && preview.tabs == [Item::Pane(PaneKind::SekaiPreview)]
-            && stack_pair(
-                tools,
-                Item::Pane(PaneKind::SekaiInspector),
-                Item::Pane(PaneKind::SekaiLibrary),
-            )
-    }
-
-    fn legacy_preview(&self) -> bool {
-        let Node::Split(column) = &self.root else {
-            return false;
-        };
-        let [Node::Split(row), Node::Stack(bottom)] = column.children.as_slice() else {
-            return false;
-        };
-        let [Node::Stack(chart), Node::Stack(tools)] = row.children.as_slice() else {
-            return false;
-        };
-        self.floating.is_empty()
-            && column.axis == Axis::Column
-            && row.axis == Axis::Row
-            && chart.holds_chart()
-            && !bottom.collapsed
-            && !tools.collapsed
-            && tools.active == 0
-            && bottom.tabs == [Item::Pane(PaneKind::SekaiPreview)]
-            && tools.tabs
-                == [
-                    Item::Pane(PaneKind::SekaiInspector),
-                    Item::Pane(PaneKind::SekaiLibrary),
-                ]
-    }
-
-    pub(super) fn follow_playfield(&mut self, source: &Self) {
-        fn columns(layout: &Layout) -> Option<&Split> {
-            let Node::Split(root) = &layout.root else {
-                return None;
-            };
-            let row = match (root.axis, root.children.as_slice()) {
-                (Axis::Column, [Node::Split(row), Node::Stack(_)]) => row,
-                (Axis::Row, _) => root,
-                _ => return None,
-            };
-            let ([Node::Stack(chart), Node::Stack(field)]
-            | [Node::Stack(chart), Node::Stack(field), Node::Stack(_)]) = row.children.as_slice()
-            else {
-                return None;
-            };
-            (row.axis == Axis::Row
-                && chart.holds_chart()
-                && matches!(
-                    field.active(),
-                    Item::Pane(PaneKind::Umiguri | PaneKind::SekaiPreview)
-                ))
-            .then_some(row)
-        }
-        if let (Some(from), Some(id)) = (columns(source), columns(self).map(|row| row.id))
-            && let Some(target) = split_mut(&mut self.root, id)
-            && from.weights.len() == target.weights.len()
-        {
-            target.weights.clone_from(&from.weights);
         }
     }
 
@@ -1360,53 +1254,26 @@ mod tests {
         for item in [NOTES, WAVE, PROOF, Item::Pane(PaneKind::FrontView)] {
             assert!(!layout.contains(item));
         }
-        assert_eq!(
-            Layout::restore_pair(PREVIOUS_DEFAULT, PREVIOUS_SEKAI_DEFAULT),
-            (Layout::default(), Layout::sekai())
-        );
+        assert_eq!(Layout::restore(PREVIOUS_DEFAULT), Layout::default());
         for saved in [
             OLD_DEFAULT,
             "col(0.7800:row(0.3000:[0:chart],0.4800:[0:umiguri],0.2200:[0:wave,notes]),0.2200:[0:front,proofread])",
             "col(0.7800:row(0.3000:[0:chart],0.4800:[0:umiguri],0.2200:[1:notes,wave]),0.2200:[1:proofread,front])",
             "col(0.7800:row(0.7800:[0:chart],0.2200:[1:wave,notes]),0.2200:[1:front,proofread])",
         ] {
-            assert_eq!(
-                Layout::restore_pair(saved, PREVIOUS_SEKAI_DEFAULT).0,
-                Layout::default(),
-                "{saved}"
-            );
+            assert_eq!(Layout::restore(saved), Layout::default(), "{saved}");
         }
-        assert_eq!(
-            Layout::restore_pair(
-                DEFAULT,
-                "row(0.3000:[0:chart],0.4800:[0:preview],0.2200:[1:library,inspector])",
-            )
-            .1,
-            Layout::sekai()
-        );
         let custom =
             "col(0.7000:row(0.3000:[0:chart],0.4800:[0:umiguri],0.2200:[0:wave,notes]),0.3000:[0:front,proofread])";
-        assert_eq!(Layout::restore_pair(custom, SEKAI_DEFAULT).0.encode(), custom);
+        assert_eq!(Layout::restore(custom).encode(), custom);
     }
 
     #[test]
-    fn sekai_layout_docks_its_panes_around_the_timeline() {
-        let layout = Layout::sekai();
-        assert_eq!(layout.encode(), SEKAI_DEFAULT);
-        assert!(layout.is_visible(Item::Chart));
-        assert!(layout.is_visible(Item::Pane(PaneKind::SekaiPreview)));
-        assert!(!layout.contains(Item::Pane(PaneKind::SekaiInspector)));
-        assert!(!layout.contains(Item::Pane(PaneKind::SekaiLibrary)));
-        assert_eq!(Layout::restore_pair(DEFAULT, OLD_SEKAI_DEFAULT).1, layout);
-        assert!(!layout.contains(NOTES) && !layout.contains(PROOF));
-    }
-
-    #[test]
-    fn floating_library_joins_inspector_even_at_the_top_edge() {
-        let mut layout = Layout::decode(PREVIOUS_SEKAI_DEFAULT).unwrap();
-        let library = Item::Pane(PaneKind::SekaiLibrary);
-        let inspector = Item::Pane(PaneKind::SekaiInspector);
-        let group = layout.stack_of(inspector).unwrap().id();
+    fn floating_tab_joins_stack_even_at_the_top_edge() {
+        let mut layout =
+            Layout::decode("row(0.3000:[0:chart],0.4800:[0:umiguri],0.2200:[0:notes,wave])")
+                .unwrap();
+        let group = layout.stack_of(NOTES).unwrap().id();
         let dock = Rectangle {
             x: 8.0,
             y: 120.0,
@@ -1424,8 +1291,8 @@ mod tests {
             docked: true,
         };
         let outside = target_at(dock, &[header], None, 500.0, 300.0);
-        assert!(layout.move_item(library, outside, SIDE_SHARE));
-        let floating = layout.stack_of(library).unwrap().id();
+        assert!(layout.move_item(WAVE, outside, SIDE_SHARE));
+        let floating = layout.stack_of(WAVE).unwrap().id();
         let overlay = Hit {
             id: floating,
             docked: false,
@@ -1435,35 +1302,10 @@ mod tests {
         assert_eq!(target, Target::Stack(group, Zone::Center));
         assert!(layout.move_stack(floating, target, SIDE_SHARE));
         assert_eq!(layout.floating().len(), 0);
-        assert!(layout.is_visible(library));
+        assert!(layout.is_visible(WAVE));
         layout.activate(group, 0);
-        assert!(layout.is_visible(inspector));
-        assert_eq!(layout.stack_of(library).unwrap().id(), group);
-    }
-
-    #[test]
-    fn playfields_follow_splits_without_replacing_tabs() {
-        let custom =
-            "col(0.6700:row(0.7800:[0:chart],0.2200:[1:inspector,library]),0.3300:[0:preview])";
-        assert_eq!(Layout::restore_pair(DEFAULT, custom).1.encode(), custom);
-        let (mut main, mut other) = Layout::restore_pair(
-            DEFAULT,
-            "col(0.67:row(0.78:[0:chart],0.22:[0:inspector,library]),0.33:[0:preview])",
-        );
-        assert_eq!(other.encode(), SEKAI_DEFAULT);
-        other.resize(other.root.id(), 0, 0.5);
-        main.follow_playfield(&other);
-        assert!(main.encode().starts_with("row(0.5000:"));
-        other.follow_playfield(&main);
-        assert!(other.encode().starts_with("row(0.5000:"));
-        other.show(
-            Item::Pane(PaneKind::SekaiLibrary),
-            Target::Edge(Zone::Bottom),
-            SIDE_SHARE,
-        );
-        let custom = other.clone();
-        other.follow_playfield(&main);
-        assert_eq!(other, custom);
+        assert!(layout.is_visible(NOTES));
+        assert_eq!(layout.stack_of(WAVE).unwrap().id(), group);
     }
 
     #[test]
@@ -1500,26 +1342,26 @@ mod tests {
 
     #[test]
     fn a_section_splits_in_half_once() {
-        let mut layout = Layout::decode(PREVIOUS_SEKAI_DEFAULT).unwrap();
+        let mut layout =
+            Layout::decode("row(0.3000:[0:chart],0.4800:[0:umiguri],0.2200:[0:notes,wave])")
+                .unwrap();
         let preview = layout
-            .stack_of(Item::Pane(PaneKind::SekaiPreview))
+            .stack_of(Item::Pane(PaneKind::Umiguri))
             .map(Stack::id)
             .unwrap();
-        let library = Item::Pane(PaneKind::SekaiLibrary);
-        assert!(layout.move_item(library, Target::Stack(preview, Zone::Right), SIDE_SHARE));
+        assert!(layout.move_item(WAVE, Target::Stack(preview, Zone::Right), SIDE_SHARE));
         assert_eq!(
             layout.encode(),
-            "row(0.3000:[0:chart],0.4800:row(0.5000:[0:preview],0.5000:[0:library]),0.2200:[0:inspector])"
+            "row(0.3000:[0:chart],0.4800:row(0.5000:[0:umiguri],0.5000:[0:wave]),0.2200:[0:notes])"
         );
-        let half = layout.stack_of(library).map(Stack::id).unwrap();
-        let inspector = Item::Pane(PaneKind::SekaiInspector);
+        let half = layout.stack_of(WAVE).map(Stack::id).unwrap();
         for target in [
             Target::Stack(preview, Zone::Bottom),
             Target::Stack(half, Zone::Left),
         ] {
-            assert!(!layout.can_move_item(inspector, target));
+            assert!(!layout.can_move_item(NOTES, target));
         }
-        assert!(layout.move_item(inspector, Target::Stack(half, Zone::Center), SIDE_SHARE));
+        assert!(layout.move_item(NOTES, Target::Stack(half, Zone::Center), SIDE_SHARE));
     }
 
     #[test]

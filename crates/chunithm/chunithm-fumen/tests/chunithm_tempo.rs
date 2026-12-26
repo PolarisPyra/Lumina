@@ -7,11 +7,11 @@ use std::{fs, path::PathBuf};
 fn catalog_tempo_boundaries() {
     let root = PathBuf::from(std::env::var_os("CHUNITHM_DATA_DIR").unwrap());
     let mut packs = vec![root.join("App/data/A000")];
-    packs.extend(
-        fs::read_dir(root.join("options"))
-            .unwrap()
-            .map(|p| p.unwrap().path()),
-    );
+    for dir_name in ["option", "options"] {
+        if let Ok(entries) = fs::read_dir(root.join(dir_name)) {
+            packs.extend(entries.flatten().map(|p| p.path()));
+        }
+    }
     let mut charts = 0;
     let mut transitions = 0;
     for directory in packs.iter().map(|p| p.join("music")).filter(|p| p.is_dir()) {

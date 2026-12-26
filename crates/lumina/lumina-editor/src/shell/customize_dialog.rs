@@ -15,7 +15,7 @@ use gpui::{
 
 use super::panes::PaneKind;
 use super::toolbar::ToolbarId;
-use super::{Game, Shell};
+use super::Shell;
 use crate::design::{DialogSpecification, Section, TypeScale as _, size};
 use crate::i18n;
 
@@ -41,8 +41,6 @@ pub(super) struct CustomizeDialog {
     /// whether the box is ticked while the dialog is open.
     toolbars: [bool; TOOLBAR_COUNT],
     panes: [bool; PaneKind::ALL.len()],
-    /// The game being edited, whose panes the dialog lists.
-    game: Game,
     /// Whether the layout is locked, which greys every box.
     locked: bool,
 }
@@ -53,16 +51,14 @@ impl CustomizeDialog {
             [true; TOOLBAR_COUNT],
             [false; PaneKind::ALL.len()],
             false,
-            Game::Chunithm,
         );
-        let (toolbars, panes, locked, game) = shell.upgrade().map_or(unbound, |shell| {
+        let (toolbars, panes, locked) = shell.upgrade().map_or(unbound, |shell| {
             let shell = shell.read(context);
             let panes = PaneKind::ALL.map(|pane| shell.panes.is_shown(pane));
             (
                 shell.settings.toolbars_shown,
                 panes,
                 shell.settings.lock_toolbars,
-                shell.game,
             )
         });
         window.focus(&context.focus_handle(), context);
@@ -70,7 +66,6 @@ impl CustomizeDialog {
             shell,
             toolbars,
             panes,
-            game,
             locked,
         }
     }
@@ -83,9 +78,7 @@ impl CustomizeDialog {
                 .update(context, |shell, context| {
                     shell.settings.toolbars_shown = toolbars;
                     for (index, pane) in PaneKind::ALL.into_iter().enumerate() {
-                        if pane.game().is_level() == shell.game.is_level()
-                            && shell.panes.is_shown(pane) != panes[index]
-                        {
+                        if shell.panes.is_shown(pane) != panes[index] {
                             shell.panes.toggle(pane);
                         }
                     }
@@ -163,15 +156,12 @@ impl Render for CustomizeDialog {
             toolbars.push(self.row(Kind::Toolbar, toolbar.index(), toolbar.title(), checked, context));
         }
         let mut panes = Vec::new();
-        for pane in PaneKind::ALL
-            .into_iter()
-            .filter(|pane| pane.game().is_level() == self.game.is_level())
-        {
+        for pane in PaneKind::ALL {
             let checked = self.panes[pane.index()];
             panes.push(self.row(
                 Kind::Pane,
                 pane.index(),
-                pane.title_for(self.game),
+                pane.title(),
                 checked,
                 context,
             ));

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::cache::{load_catalog_cache, save_catalog_cache};
-use crate::installation::ChunithmRoots;
+use crate::installation::{ChunithmRoots, pack_subdir};
 use crate::music::{MusicEntry, parse_music_xml_directory};
 use crate::skills::{SkillEntry, read_skill_sort_order, scan_skills, skill_crop, skill_number};
 use crate::xml::{extract_nested_tag, extract_tag, parse_trailing_u32, read_xml_prefix, unescape_xml};
@@ -120,7 +120,8 @@ impl ChunithmCatalog {
         let collect_dirs = |subdir: &str| -> Vec<(usize, PathBuf)> {
             let mut out = Vec::new();
             for (pack_index, pack) in roots.packs.iter().enumerate() {
-                let Ok(entries) = std::fs::read_dir(pack.join(subdir)) else { continue };
+                let Some(dir) = pack_subdir(pack, subdir) else { continue };
+                let Ok(entries) = std::fs::read_dir(dir) else { continue };
                 for entry in entries.flatten() {
                     let p = entry.path();
                     if p.is_dir() {
@@ -395,7 +396,7 @@ fn parallel_parse<T: Send>(
 }
 
 fn scan_stages(pack: &Path, out: &mut BTreeMap<u32, StageEntry>) {
-    let directory = pack.join("stage");
+    let Some(directory) = pack_subdir(pack, "stage") else { return };
     let Ok(entries) = std::fs::read_dir(directory) else { return };
     for entry in entries.flatten() {
         let item_directory = entry.path();
@@ -452,7 +453,7 @@ fn parse_image_dir(item_directory: &Path, xml_file: &str) -> Option<ImageEntry> 
 }
 
 fn scan_images(pack: &Path, subdir: &str, xml_file: &str, out: &mut BTreeMap<u32, ImageEntry>) {
-    let directory = pack.join(subdir);
+    let Some(directory) = pack_subdir(pack, subdir) else { return };
     let Ok(entries) = std::fs::read_dir(directory) else { return };
     for entry in entries.flatten() {
         let item_directory = entry.path();
@@ -505,7 +506,7 @@ fn parse_character_dir(item_directory: &Path) -> Option<CharacterEntry> {
 }
 
 fn scan_movies(pack: &Path, out: &mut BTreeMap<u32, MovieEntry>) {
-    let directory = pack.join("movie");
+    let Some(directory) = pack_subdir(pack, "movie") else { return };
     let Ok(entries) = std::fs::read_dir(directory) else { return };
     for entry in entries.flatten() {
         let item_directory = entry.path();

@@ -27,11 +27,63 @@ pub(crate) struct LinuxDispatcher {
 
 const MIN_THREADS: usize = 2;
 
+/// Target niceness for the main UI/render thread and timer thread on Linux so frame callbacks
+/// and audio/animation timers are not starved by `nice 0` CPU-bound workloads.
+#[cfg(target_os = "linux")]
+const INTERACTIVE_THREAD_NICE: i32 = -10;
+
+/// Niceness for background executor workers on Linux so background asset decoding, waveform
+/// generation, and catalog scans always yield to rendering and timers.
+#[cfg(target_os = "linux")]
+const BACKGROUND_WORKER_NICE: i32 = 5;
+
+/// Computes the best allowed negative nice value given Linux's `RLIMIT_NICE` soft limit.
+#[cfg(target_os = "linux")]
+fn clamp_boost_nice(target_nice: i32, rlim_cur: libc::rlim_t) -> i32 {
+    if rlim_cur == libc::RLIM_INFINITY || rlim_cur == 0 {
+        // Either unlimited or default unprivileged ceiling (0): still attempt `target_nice`
+        // in case the process holds `CAP_SYS_NICE`; the kernel rejects with `EACCES` otherwise.
+        target_nice
+    } else {
+        let min_allowed = 20_i32.saturating_sub(rlim_cur.min(40) as i32);
+        target_nice.max(min_allowed)
+    }
+}
+
+/// Best-effort priority boost for the calling Linux thread (`who = 0` targets the current TID).
+#[cfg(target_os = "linux")]
+fn boost_current_thread_priority(target_nice: i32) {
+    // SAFETY: `getrlimit` initializes `limit` on success; `setpriority(PRIO_PROCESS, 0, ..)`
+    // adjusts only the calling thread on Linux and is always memory-safe.
+    unsafe {
+        let mut limit = MaybeUninit::<libc::rlimit>::zeroed();
+        let effective = if libc::getrlimit(libc::RLIMIT_NICE, limit.as_mut_ptr()) == 0 {
+            clamp_boost_nice(target_nice, limit.assume_init().rlim_cur)
+        } else {
+            target_nice
+        };
+        if effective < 0 {
+            let _ = libc::setpriority(libc::PRIO_PROCESS, 0, effective);
+        }
+    }
+}
+
+/// Best-effort priority reduction for the calling Linux background worker thread.
+#[cfg(target_os = "linux")]
+fn lower_current_thread_priority(target_nice: i32) {
+    // SAFETY: `setpriority(PRIO_PROCESS, 0, ..)` adjusts only the calling thread on Linux.
+    unsafe {
+        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, target_nice.clamp(0, 19));
+    }
+}
+
 impl LinuxDispatcher {
     pub fn new(main_sender: PriorityQueueCalloopSender<RunnableVariant>) -> Self {
         let (background_sender, background_receiver) = PriorityQueueReceiver::new();
-        let thread_count =
-            std::thread::available_parallelism().map_or(MIN_THREADS, |i| i.get().max(MIN_THREADS));
+        // Leave one hardware thread of headroom for UI rendering and compositing so background
+        // work never saturates every core even when `RLIMIT_NICE` disallows negative niceness.
+        let thread_count = std::thread::available_parallelism()
+            .map_or(MIN_THREADS, |i| i.get().saturating_sub(1).max(MIN_THREADS));
 
         let mut background_threads = (0..thread_count)
             .map(|i| {
@@ -39,6 +91,8 @@ impl LinuxDispatcher {
                 std::thread::Builder::new()
                     .name(format!("Worker-{i}"))
                     .spawn(move || {
+                        #[cfg(target_os = "linux")]
+                        lower_current_thread_priority(BACKGROUND_WORKER_NICE);
                         for runnable in receiver.iter() {
                             let location = runnable.metadata().location;
                             let spawned = runnable.metadata().spawned;
@@ -55,6 +109,8 @@ impl LinuxDispatcher {
         let timer_thread = std::thread::Builder::new()
             .name("Timer".to_owned())
             .spawn(move || {
+                #[cfg(target_os = "linux")]
+                boost_current_thread_priority(INTERACTIVE_THREAD_NICE);
                 let mut event_loop: EventLoop<()> =
                     EventLoop::try_new().expect("Failed to initialize timer loop!");
 
@@ -94,6 +150,11 @@ impl LinuxDispatcher {
             .unwrap();
 
         background_threads.push(timer_thread);
+
+        // Boost the main UI/render thread after spawning workers so background workers never
+        // inherit elevated priority even briefly.
+        #[cfg(target_os = "linux")]
+        boost_current_thread_priority(INTERACTIVE_THREAD_NICE);
 
         Self {
             main_sender,
@@ -365,5 +426,15 @@ mod tests {
 
         assert!(data.got_msg);
         assert!(data.got_closed);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn boost_nice_clamps_to_rlimit_nice() {
+        assert_eq!(clamp_boost_nice(-10, 31), -10);
+        assert_eq!(clamp_boost_nice(-10, 25), -5);
+        assert_eq!(clamp_boost_nice(-10, 20), 0);
+        assert_eq!(clamp_boost_nice(-10, 0), -10);
+        assert_eq!(clamp_boost_nice(-10, libc::RLIM_INFINITY), -10);
     }
 }

@@ -1,10 +1,8 @@
 //! Lumina chart editor.
 //!
-//! Usage: `lumina [/windowPosLeft=X /windowPosTop=Y] [--sekai] [CHART]`, where `CHART` is a
-//! `.c2s`, `.mgxc`, `.ugc`, `.sus`, `.usc`, `.json`, `.gz`, `.scp`, or `LevelData` file and X
-//! and Y place the window's top-left corner (File > New window passes them). CHUNITHM chart
-//! formats open in CHUNITHM and SEKAI/level formats open in Project SEKAI. Use --sekai to open
-//! directly in Project SEKAI.
+//! Usage: `lumina [/windowPosLeft=X /windowPosTop=Y] [CHART]`, where `CHART` is a `.c2s`,
+//! `.mgxc`, `.ugc`, `.sus`, or `.mgcf` file and X and Y place the window's top-left corner
+//! (File > New window passes them).
 
 // Rust guideline compliant 2026-10-09
 
@@ -38,7 +36,6 @@ mod pen;
 mod reference_images;
 mod scroll_frame;
 mod scrollbar;
-mod sekai;
 mod select;
 mod settings;
 mod shell;
@@ -82,9 +79,7 @@ fn initial_window_size(context: &App) -> gpui::Size<gpui::Pixels> {
 }
 
 fn main() {
-    let sekai_workspace = std::env::args_os().any(|argument| argument == "--sekai");
-    let command_line =
-        command_line::parse(std::env::args_os().skip(1).filter(|argument| argument != "--sekai"));
+    let command_line = command_line::parse(std::env::args_os().skip(1));
     if let Some(chart) = single_instance::should_forward(&command_line) {
         let absolute = single_instance::absolutize(chart);
         if single_instance::try_forward_open(&absolute) {
@@ -144,6 +139,11 @@ fn main() {
                 }),
                 window_decorations: (!cfg!(target_os = "macos"))
                     .then_some(WindowDecorations::Client),
+                // Keep full refresh rate when unfocused, on battery saver, or under thermal load
+                // so rhythm-game playback and screen capture never drop to 30/60 FPS.
+                inactive_frame_interval: None,
+                low_power_frame_interval: None,
+                thermal_frame_interval: None,
                 ..Default::default()
             };
             let listener = instance_listener.take();
@@ -155,7 +155,6 @@ fn main() {
                 let shell = context.new(|context| {
                     Shell::new(
                         command_line.chart.as_deref(),
-                        sekai_workspace,
                         listener,
                         languages,
                         config_directory,

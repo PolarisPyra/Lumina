@@ -12,7 +12,7 @@ use std::time::UNIX_EPOCH;
 use chunithm_fumen::model::Difficulty;
 
 use crate::catalog::{CharacterEntry, ChunithmCatalog, ImageEntry, MovieEntry, StageEntry, TrophyEntry};
-use crate::installation::ChunithmRoots;
+use crate::installation::{ChunithmRoots, pack_subdir};
 use crate::music::{FumenEntry, MusicEntry};
 use crate::skills::{SkillDeathPenaltyRule, SkillEntry, SkillGaugeAssistRule, SkillRules};
 
@@ -76,7 +76,11 @@ pub fn compute_fingerprint(roots: &ChunithmRoots, pack_subpaths: &[&str]) -> Vec
     for pack in &roots.packs {
         out.write_path(pack);
         for &sub in pack_subpaths {
-            let p = pack.join(sub);
+            let p = if sub.contains('/') {
+                pack.join(sub)
+            } else {
+                pack_subdir(pack, sub).unwrap_or_else(|| pack.join(sub))
+            };
             match fs::metadata(&p) {
                 Ok(meta) => {
                     out.write_u8(1);

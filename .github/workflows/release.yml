@@ -163,7 +163,7 @@ jobs:
           rm Cargo.toml.bak
           awk -v version="$VERSION" '
               /^name = / { name = $3 }
-              /^version = / && (name ~ /^"(lumina|chunithm|umiguri|sekai|sonolus)-.*"$/) { $0 = "version = \"" version "\"" }
+              /^version = / && (name ~ /^"(lumina|chunithm|umiguri)-.*"$/) { $0 = "version = \"" version "\"" }
               { print }' Cargo.lock > Cargo.lock.new
           mv Cargo.lock.new Cargo.lock
           grep -A1 '^name = "lumina-editor"' Cargo.lock

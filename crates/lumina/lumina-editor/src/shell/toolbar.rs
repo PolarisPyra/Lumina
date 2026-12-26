@@ -1,12 +1,4 @@
-//! The toolbar rows under the menu bar, the status bar, and the switch between the CHUNITHM and
-//! Project SEKAI editors.
-//!
-//! Each game has its own rows, built from the same controls. While the Project SEKAI editor is
-//! shown the command row holds its file and history actions, the Pen and Select tray, its
-//! transport (Play, the music file and the preview's note speed slider), the Division and Width
-//! selectors and zoom; the note row holds its note palette, each note drawn as the timeline draws
-//! it, and the Critical and Fake modes. The switch is a bank of two segments at the far right of
-//! the note row, or of the command row while the note row is hidden.
+//! The toolbar rows under the menu bar and the status bar.
 //!
 //! The command row holds the quick file, history and chart actions, the editing-tool tray, the
 //! transport (Play and the playback volume), the Division and Timeline selectors and the zoom
@@ -36,13 +28,12 @@ use chunithm_fumen::model::{Chart, Note, TICKS_PER_BAR, TICKS_PER_BEAT, Tick};
 
 use super::playback::{VOLUME_RANGE, volume_position};
 use super::snap_dialog::{FractionDialog, Kind};
-use super::{Command, Game, SNAPS, Shell, Tool};
+use super::{Command, SNAPS, Shell, Tool};
 use crate::command_id;
 use crate::design::{TypeScale as _, radius, size, ui};
 use crate::i18n;
 use crate::icons;
 use crate::pen::NoteType;
-use crate::sekai::{DIVISIONS, SIZES, SPEED_RANGE, Tool as SekaiTool, paint_glyph, trim};
 
 /// Side of every toolbar button.
 const BUTTON: f32 = size::ROW;
@@ -62,8 +53,6 @@ const NOTE_GROUP_GAP: f32 = GROUP_GAP;
 /// Widths of the Division and Timeline selectors, wide enough for their longest entry.
 const DIVISION_WIDTH: f32 = 96.0;
 const TIMELINE_WIDTH: f32 = 96.0;
-/// Width of the Project SEKAI note width combo, which fits "Width 12".
-const SEKAI_WIDTH_CONTROL_WIDTH: f32 = 112.0;
 /// Narrowest width of a selector's drop-down list.
 const LIST_MIN_WIDTH: f32 = 160.0;
 /// One of the four toolbars of the original, in the order MFC docks them.
@@ -116,8 +105,6 @@ const LEAST_GLIDE: f32 = 0.01;
 const CHART_BROWSER_BUTTON_PADDING: f32 = 10.0;
 /// Space between a selector field and its open list.
 const LIST_GAP: f32 = 4.0;
-/// Lanes a Project SEKAI note size may differ from an entry of the Width selector and still be it.
-const NOTE_SIZE_TOLERANCE: f64 = 1e-9;
 /// Height of a slider's rail.
 const SLIDER_RAIL_HEIGHT: f32 = 8.0;
 /// Width of a slider's bar handle, at rest and under the pointer.
@@ -173,11 +160,6 @@ pub(super) struct UiMotion {
     tool_started: Instant,
     tool_duration: f32,
 
-    last_game: Game,
-    game_from_x: f32,
-    game_to_x: f32,
-    game_started: Instant,
-
     popup_key: Option<PopupKey>,
     popup_started: Option<Instant>,
     now: Instant,
@@ -187,7 +169,7 @@ pub(super) struct UiMotion {
 }
 
 impl UiMotion {
-    pub(super) fn new(note: NoteType, tool: Tool, game: Game) -> Self {
+    pub(super) fn new(note: NoteType, tool: Tool) -> Self {
         let now = Instant::now();
         let note_x = note_button_x(note);
         let tool_x = tool_button_x(tool);
@@ -203,10 +185,6 @@ impl UiMotion {
             tool_to_x: tool_x,
             tool_started: now,
             tool_duration: DURATION_FAST,
-            last_game: game,
-            game_from_x: game_thumb_x(game),
-            game_to_x: game_thumb_x(game),
-            game_started: now,
             popup_key: None,
             popup_started: None,
             now,
@@ -221,7 +199,6 @@ impl UiMotion {
         &mut self,
         note: NoteType,
         tool: Tool,
-        game: Game,
         popup: Option<PopupKey>,
         window: &mut Window,
     ) {
@@ -245,13 +222,6 @@ impl UiMotion {
             self.last_tool = tool;
         }
 
-        if game != self.last_game {
-            self.game_from_x = self.game_thumb_left();
-            self.game_to_x = game_thumb_x(game);
-            self.game_started = now;
-            self.last_game = game;
-        }
-
         if popup != self.popup_key {
             self.popup_key = popup;
             self.popup_started = popup.map(|_| now);
@@ -261,9 +231,7 @@ impl UiMotion {
         let tool_active =
             self.tool_raw_t() < 1.0 && (self.tool_from_x - self.tool_to_x).abs() > LEAST_GLIDE;
         let popup_active = self.popup_started.is_some() && self.popup_progress() < 1.0;
-        let game_active =
-            self.game_raw_t() < 1.0 && (self.game_from_x - self.game_to_x).abs() > LEAST_GLIDE;
-        if note_active || tool_active || popup_active || game_active {
+        if note_active || tool_active || popup_active {
             window.request_animation_frame();
         }
     }
@@ -282,19 +250,6 @@ impl UiMotion {
 
     fn tool_raw_t(&self) -> f32 {
         self.raw_t(self.tool_started, self.tool_duration)
-    }
-
-    fn game_raw_t(&self) -> f32 {
-        self.raw_t(self.game_started, GAME_GLIDE)
-    }
-
-    /// Left edge of the editor switch's sliding thumb.
-    fn game_thumb_left(&self) -> f32 {
-        lerp(
-            self.game_from_x,
-            self.game_to_x,
-            ease_out_cubic(self.game_raw_t()),
-        )
     }
 
     /// Left edge and width of the gliding note-type indicator.
@@ -367,21 +322,6 @@ fn glide_span(from: f32, to: f32, t: f32) -> (f32, f32) {
         (lerp(from, to, lead), lerp(from, to, trail) + SEGMENT_WIDTH)
     };
     (left, right - left)
-}
-
-/// Width of each segment of the editor switch, wide enough for "Project Sekai" with room to spare.
-const GAME_SEGMENT_WIDTH: f32 = 108.0;
-/// Inner padding of the editor switch, around its thumb.
-const GAME_PAD: f32 = 4.0;
-/// Space between the editor switch's two segments.
-const GAME_GAP: f32 = 8.0;
-/// Length of the thumb's slide from one editor to the other, in seconds. The editor swaps once
-/// the slide lands, so the swap's heavy first frame never interrupts it.
-pub(super) const GAME_GLIDE: f32 = 0.18;
-
-/// Left edge of the editor switch's thumb on `game`'s segment.
-fn game_thumb_x(game: Game) -> f32 {
-    GAME_PAD + game as usize as f32 * (GAME_SEGMENT_WIDTH + GAME_GAP)
 }
 
 /// Horizontal offset of `tool`'s segment inside the tool tray.
@@ -529,10 +469,6 @@ pub(super) enum Control {
     Speed,
     /// In-app playback volume slider (0..=10, live BGM volume).
     Volume,
-    /// The Project SEKAI editor's snap division.
-    SekaiDivision,
-    /// The width of the notes the Project SEKAI editor places.
-    SekaiWidth,
 }
 
 impl Control {
@@ -541,8 +477,6 @@ impl Control {
         match self {
             Self::Division => SNAPS.len() + 1,
             Self::Timeline => TIMELINES,
-            Self::SekaiDivision => DIVISIONS.len(),
-            Self::SekaiWidth => SIZES.len(),
             Self::Speed | Self::Volume => 0,
         }
     }
@@ -583,22 +517,13 @@ pub(super) fn chart_timelines(chart: &Chart, current: i32) -> (Vec<i32>, BTreeSe
 /// bar, `1/n` as the status bar shows it, then "Custom" (string 345); or `TIL n`.
 ///
 /// Margrete writes the snaps as "%1 Division" (string 346); the fraction says the same in fewer
-/// characters and reads the same in both languages. The Project SEKAI selectors write their
-/// division the same way, and their width as "Width 3".
+/// characters and reads the same in both languages.
 fn entry_text(control: Control, index: usize) -> String {
     match control {
         Control::Division => SNAPS.get(index).map_or_else(
             || i18n::string(CUSTOM).into(),
             |snap| format!("1/{}", TICKS_PER_BAR / snap),
         ),
-        Control::SekaiDivision => format!("1/{}", DIVISIONS.get(index).copied().unwrap_or(1)),
-        Control::SekaiWidth => {
-            format!(
-                "{} {}",
-                i18n::ui("Width", "幅"),
-                trim(SIZES.get(index).copied().unwrap_or(1.0) * 2.0)
-            )
-        }
         Control::Timeline | Control::Speed | Control::Volume => format!("TIL {index}"),
     }
 }
@@ -702,10 +627,6 @@ const HISTORY_ACTIONS: [u16; 2] = [command_id::UNDO, command_id::REDO];
 const CHART_ACTIONS: [u16; 2] = [command_id::CHART_PROPERTY, command_id::PROOFREAD];
 const TOOL_MODES: [u16; 4] = [command_id::PEN_TOOL, command_id::SELECT_TOOL, command_id::ERASER_TOOL, command_id::ATTRIBUTE_TOOL];
 const ZOOM_ACTIONS: [u16; 2] = [command_id::ZOOM_OUT, command_id::ZOOM_IN];
-const SEKAI_FILE_ACTIONS: [u16; 3] = [command_id::NEW, command_id::OPEN, command_id::SAVE];
-/// The Pen and Select tools, whose icons and titles the Project SEKAI tool tray shows.
-const PEN_TOOL_ID: u16 = command_id::PEN_TOOL;
-const SELECT_TOOL_ID: u16 = command_id::SELECT_TOOL;
 
 /// Row 2 note-palette groups, each on a tray like the tool switcher's.
 const NOTE_GROUPS: [&[u16]; 5] = [
@@ -795,7 +716,7 @@ impl Shell {
             )
     }
 
-    fn command_strip(&self, groups: Vec<Div>, context: &mut Context<Self>) -> Div {
+    fn command_strip(groups: Vec<Div>, context: &mut Context<Self>) -> Div {
         let commands = div()
             .id("toolbar-commands")
             .flex_1()
@@ -805,21 +726,12 @@ impl Shell {
             .gap(px(GROUP_GAP))
             .overflow_x_scroll()
             .children(groups);
-        let strip = Self::toolbar_strip(context).child(commands);
-        // The editor switch sits at the right of the note row, or here when that row is hidden.
-        if self.toolbar_shown(ToolbarId::Notes) {
-            strip
-        } else {
-            strip.child(self.render_game_switch(context))
-        }
+        Self::toolbar_strip(context).child(commands)
     }
 
-    /// The note row's strip: `content` from the left, the editor switch at the far right.
-    fn note_strip(&self, content: Vec<Div>, context: &mut Context<Self>) -> Div {
-        Self::toolbar_strip(context)
-            .children(content)
-            .child(div().flex_1())
-            .child(self.render_game_switch(context))
+    /// The note row's strip: `content` from the left.
+    fn note_strip(content: Vec<Div>, context: &mut Context<Self>) -> Div {
+        Self::toolbar_strip(context).children(content)
     }
 
     /// Dedicated first-class toolbar button for the Chart Browser workspace.
@@ -864,9 +776,6 @@ impl Shell {
     /// same height as the selectors, and the groups sit [`GROUP_GAP`] apart. Everything packs from
     /// the left; hiding a toolbar closes its gap.
     fn render_toolbar_row(&self, context: &mut Context<Self>) -> Div {
-        if self.game.is_level() {
-            return self.render_sekai_toolbar_row(context);
-        }
         let mut group = |ids: &[u16]| {
             bank()
                 .flex_none()
@@ -917,16 +826,13 @@ impl Shell {
         if self.toolbar_shown(ToolbarId::Standard) {
             groups.push(zoom_group);
         }
-        self.command_strip(groups, context)
+        Self::command_strip(groups, context)
     }
 
     /// The note row: the note-type palette with its gliding indicator. `None` when hidden.
     fn render_note_row(&self, context: &mut Context<Self>) -> Option<Div> {
         if !self.toolbar_shown(ToolbarId::Notes) {
             return None;
-        }
-        if self.game.is_level() {
-            return Some(self.render_sekai_note_row(context));
         }
         let indicator = selection_pill(self.ui_motion.note_indicator_span());
         // The trays are a layer of their own under the indicator, which glides across them.
@@ -958,266 +864,7 @@ impl Shell {
             .children(trays)
             .child(indicator)
             .children(groups);
-        Some(self.note_strip(vec![palette], context))
-    }
-
-    /// The Project SEKAI command row, shaped as the CHUNITHM one: file and history actions, the
-    /// Pen and Select tray, the transport (Play, the music file and the note speed), the Division
-    /// and Width selectors, then zoom, gated by the same toolbars.
-    fn render_sekai_toolbar_row(&self, context: &mut Context<Self>) -> Div {
-        let mut group = |ids: &[u16]| {
-            bank()
-                .flex_none()
-                .child(bank_edge())
-                .children(ids.iter().map(|&id| self.render_icon_button(id, false, context)))
-        };
-        let file_group = group(&SEKAI_FILE_ACTIONS);
-        let history_group = group(&HISTORY_ACTIONS);
-        let zoom_group = group(&ZOOM_ACTIONS);
-        let sekai = self.sekai.read(context);
-        let (selecting, pen) = (sekai.tool() == SekaiTool::Select, sekai.pen());
-        let tools = [
-            (PEN_TOOL_ID, !selecting, pen),
-            (SELECT_TOOL_ID, selecting, SekaiTool::Select),
-        ]
-        .map(|(id, checked, tool)| {
-            icon_button(id, toolbar_icon(id), true, checked, true).on_click(context.listener(
-                move |this, _, _, context| {
-                    this.close_menus();
-                    this.combo = None;
-                    this.sekai.update(context, |sekai, context| sekai.set_tool(tool, context));
-                },
-            ))
-        });
-        let mut groups: Vec<Div> = Vec::new();
-        let edit = self.toolbar_shown(ToolbarId::Edit);
-        groups.push(Self::render_chart_browser_button(context));
-        if self.toolbar_shown(ToolbarId::Standard) {
-            groups.extend([file_group, history_group]);
-        }
-        if edit {
-            groups.push(bank().flex_none().child(bank_edge()).children(tools));
-        }
-        if self.toolbar_shown(ToolbarId::PlayAtSpeed) {
-            let music = segment(
-                ("sekai-music", 0),
-                i18n::ui("Music file", "音楽ファイル"),
-                None,
-                false,
-                icon(IconName::Music, false),
-            )
-            .on_click(context.listener(|this, _, window, context| {
-                this.close_menus();
-                this.combo = None;
-                this.sekai.update(context, |_, context| {
-                    crate::sekai::Workspace::choose_music(window, context);
-                });
-            }));
-            groups.push(
-                bank()
-                    .flex_none()
-                    .pr(px(GROUP_GAP))
-                    .child(bank_edge())
-                    .child(self.render_play_button(context))
-                    .child(music)
-                    .child(self.render_speed_control(context)),
-            );
-        }
-        if edit {
-            groups.extend([
-                self.render_combo(Control::SekaiDivision, context),
-                self.render_combo(Control::SekaiWidth, context),
-            ]);
-        }
-        if self.toolbar_shown(ToolbarId::Standard) {
-            groups.push(zoom_group);
-        }
-        self.command_strip(groups, context)
-    }
-
-    /// The Project SEKAI note row, shaped as the CHUNITHM one: a tray of the note types, each
-    /// drawn as the timeline draws it (critical or fake as placing would make it) with the Pen's
-    /// type chosen, then a tray of the Critical and Fake modes.
-    fn render_sekai_note_row(&self, context: &mut Context<Self>) -> Div {
-        let sekai = self.sekai.read(context);
-        let (pen, critical, fake) = (sekai.pen(), sekai.critical(), sekai.fake());
-        let notes: Vec<_> = SekaiTool::NOTES
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, tool)| {
-                let note_type = tool.note(critical, fake)?;
-                let glyph = gpui::canvas(
-                    |_, _, _| (),
-                    move |bounds, (), window, context| paint_glyph(bounds, note_type, window, context),
-                )
-                .size_full();
-                Some(
-                    segment(
-                        ("sekai-note", index),
-                        tool.tip(),
-                        Some(tool.key()),
-                        tool == pen,
-                        glyph,
-                    )
-                    .on_click(context.listener(move |this, _, _, context| {
-                        this.close_menus();
-                        this.combo = None;
-                        this.sekai.update(context, |sekai, context| sekai.set_tool(tool, context));
-                    })),
-                )
-            })
-            .collect();
-        let modes = [
-            (
-                false,
-                IconName::Sparkles,
-                i18n::ui("Critical", "クリティカル"),
-                "C",
-                critical,
-            ),
-            (
-                true,
-                IconName::Ghost,
-                i18n::ui("Fake", "フェイク"),
-                "F",
-                fake,
-            ),
-        ]
-        .map(|(is_fake, glyph, tip, key, on)| {
-            segment(
-                ("sekai-mode", usize::from(is_fake)),
-                tip,
-                Some(key),
-                on,
-                icon(glyph, on),
-            )
-            .on_click(context.listener(move |this, _, _, context| {
-                this.close_menus();
-                this.combo = None;
-                this.sekai
-                    .update(context, |sekai, context| sekai.toggle_mode(is_fake, context));
-            }))
-        });
-        self.note_strip(
-            vec![
-                bank().flex_none().child(bank_edge()).children(notes),
-                bank().flex_none().child(bank_edge()).children(modes),
-            ],
-            context,
-        )
-    }
-
-    /// The switch between game modes: a track with four equal segments
-    /// and a thumb that starts sliding on the press; the editor swaps once it lands.
-    fn render_game_switch(&self, context: &mut Context<Self>) -> Div {
-        // The thumb shares the segments' box (the track's content box), so it is centred on the
-        // label it sits under both ways, whatever the track's border and padding.
-        let thumb = div()
-            .absolute()
-            .left(px(self.ui_motion.game_thumb_left() - GAME_PAD))
-            .top_0()
-            .bottom_0()
-            .w(px(GAME_SEGMENT_WIDTH))
-            .rounded_full()
-            .bg(ui().accent_container);
-        let shown = self.shown_game();
-        let segments = Game::ALL
-            .into_iter()
-            .zip(["Chunithm", "Project Sekai"])
-            .into_iter()
-            .enumerate()
-            .map(|(index, (game, label))| {
-                let picked = game == shown;
-                div()
-                    .id(("game-switch", index))
-                    .relative()
-                    .flex_none()
-                    .w(px(GAME_SEGMENT_WIDTH))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .type_body()
-                    .font_weight(if picked {
-                        gpui::FontWeight::SEMIBOLD
-                    } else {
-                        gpui::FontWeight::MEDIUM
-                    })
-                    .text_color(if picked {
-                        ui().on_accent_container
-                    } else {
-                        ui().text_muted
-                    })
-                    .when(!picked, |segment| {
-                        segment
-                            .cursor_pointer()
-                            .hover(|s| s.text_color(ui().text_secondary))
-                    })
-                    .child(label)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        context.listener(move |this, _, window, context| {
-                            context.stop_propagation();
-                            this.request_game(game, window, context);
-                        }),
-                    )
-            });
-        div()
-            .relative()
-            .flex_none()
-            .h(px(FIELD_HEIGHT))
-            .p(px(GAME_PAD))
-            .flex()
-            .rounded_full()
-            .bg(ui().interactive)
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(ui().border),
-            )
-            .child(
-                div()
-                    .relative()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(GAME_GAP))
-                    .child(thumb)
-                    .children(segments),
-            )
-    }
-
-    /// The editor the switch shows as picked: the one it is sliding to, or the one shown.
-    pub(super) fn shown_game(&self) -> Game {
-        self.game_pending.unwrap_or(self.game)
-    }
-
-    /// Slides the editor switch to `game` at once and swaps the editor when the slide lands.
-    fn request_game(&mut self, game: Game, window: &mut Window, context: &mut Context<Self>) {
-        self.close_menus();
-        self.combo = None;
-        if game == self.shown_game() {
-            return;
-        }
-        self.game_pending = Some(game);
-        context.notify();
-        context.spawn_in(window, async move |this, context| {
-            context.background_executor()
-                .timer(std::time::Duration::from_secs_f32(GAME_GLIDE))
-                .await;
-            this.update_in(context, |this, window, context| {
-                if this.game_pending == Some(game) {
-                    this.game_pending = None;
-                    this.set_game(game, window, context);
-                }
-            })
-            .ok();
-        })
-        .detach();
+        Some(Self::note_strip(vec![palette], context))
     }
 
     /// Whether the toolbar `id` is shown (`toolbars_shown`, `LockToolbars` notwithstanding).
@@ -1248,10 +895,7 @@ impl Shell {
     /// Play, highlighted while playing.
     fn render_play_button(&self, context: &mut Context<Self>) -> Stateful<Div> {
         let command = Command::from_id(PLAY_CURSOR_ID);
-        let playing = match self.game {
-            Game::Chunithm => self.playing(),
-            Game::Sekai => self.sekai.read(context).is_playing(),
-        };
+        let playing = self.playing();
         icon_button(
             PLAY_CURSOR_ID,
             toolbar_icon(PLAY_CURSOR_ID),
@@ -1406,98 +1050,6 @@ impl Shell {
             .child(readout)
     }
 
-    /// The Project SEKAI preview's note speed, as the volume is shown: a gauge, a click-to-seek
-    /// slider over [`SPEED_RANGE`] and the speed. The wheel steps it.
-    fn render_speed_control(&self, context: &mut Context<Self>) -> Div {
-        let speed = self.sekai.read(context).speed();
-        let thumb_left = speed_thumb_left(speed);
-        let gauge = div()
-            .id("toolbar-speed-label")
-            .flex_none()
-            .w(px(SEGMENT_WIDTH))
-            .h(px(BUTTON))
-            .flex()
-            .items_center()
-            .justify_center()
-            .tooltip(|_, context| crate::chrome::hint(i18n::ui("Note speed", "ノーツ速度"), context))
-            .child(icon(IconName::Gauge, false));
-        let track = slider_track(
-            "toolbar-speed-track",
-            SLIDER_TRACK_WIDTH,
-            thumb_left,
-            Rc::clone(&self.speed_track_x),
-        )
-        .child(
-            slider_thumb("toolbar-speed-thumb", thumb_left).on_mouse_down(
-                MouseButton::Left,
-                context.listener(|this, event: &MouseDownEvent, _, context| {
-                    this.close_menus();
-                    this.combo = None;
-                    let speed = this.sekai.read(context).speed();
-                    this.gesture = super::Gesture::Speed {
-                        from: f32::from(event.position.x),
-                        speed,
-                    };
-                    context.stop_propagation();
-                }),
-            ),
-        )
-        .on_mouse_down(
-            MouseButton::Left,
-            context.listener(|this, event: &MouseDownEvent, _, context| {
-                this.close_menus();
-                this.combo = None;
-                let click_x = f32::from(event.position.x);
-                let fraction = slider_fraction(click_x, this.speed_track_x.get(), SLIDER_TRAVEL);
-                let speed = SPEED_RANGE.0 + f64::from(fraction) * (SPEED_RANGE.1 - SPEED_RANGE.0);
-                this.sekai
-                    .update(context, |sekai, context| sekai.set_speed(speed, context));
-                this.gesture = super::Gesture::Speed {
-                    from: click_x,
-                    speed: this.sekai.read(context).speed(),
-                };
-                context.stop_propagation();
-                context.notify();
-            }),
-        );
-        let readout = div()
-            .w_8()
-            .flex()
-            .justify_end()
-            .type_caption()
-            .tabular()
-            .child(format!("{speed:.1}"));
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .on_scroll(context.listener(|this, event: &ScrollEvent, _, context| {
-                let step = wheel_sign(event.delta);
-                if step != 0 {
-                    this.sekai
-                        .update(context, |sekai, context| sekai.step_speed(step > 0, context));
-                    context.stop_propagation();
-                }
-            }))
-            .child(gauge)
-            .child(track)
-            .child(readout)
-    }
-
-    /// The Project SEKAI note speed thumb was dragged to `position` after being pressed at
-    /// `press` with the speed `start`.
-    pub(super) fn drag_speed(
-        &mut self,
-        (press_x, start): (f32, f64),
-        position: Point<Pixels>,
-        context: &mut Context<Self>,
-    ) {
-        let delta = f64::from((f32::from(position.x) - press_x) / SLIDER_TRAVEL as f32)
-            * (SPEED_RANGE.1 - SPEED_RANGE.0);
-        self.sekai
-            .update(context, |sekai, context| sekai.set_speed(start + delta, context));
-    }
-
     /// Number of entries in `control`'s drop-down list for the current chart.
     pub(super) fn combo_entries(&self, control: Control) -> usize {
         match control {
@@ -1522,17 +1074,6 @@ impl Shell {
                 .iter()
                 .position(|&snap| snap == self.snap)
                 .unwrap_or(SNAPS.len()),
-            Control::SekaiDivision => {
-                let division = self.sekai.read(context).division();
-                DIVISIONS.iter().position(|&d| d == division).unwrap_or(0)
-            }
-            Control::SekaiWidth => {
-                let size = self.sekai.read(context).size();
-                SIZES
-                    .iter()
-                    .position(|&s| (s - size).abs() < NOTE_SIZE_TOLERANCE)
-                    .unwrap_or(0)
-            }
             Control::Timeline | Control::Speed | Control::Volume => {
                 let (timelines, _) = chart_timelines(&self.chart, self.timeline);
                 timelines
@@ -1558,7 +1099,6 @@ impl Shell {
         let open = self.combo.is_some_and(|list| list.control == control);
         let width = match control {
             Control::Division => DIVISION_WIDTH,
-            Control::SekaiWidth => SEKAI_WIDTH_CONTROL_WIDTH,
             _ => TIMELINE_WIDTH,
         };
         let popup_t = self.ui_motion.popup_progress();
@@ -1589,8 +1129,7 @@ impl Shell {
             .when(!open, |field| {
                 field.hover(|s| s.bg(ui().hover)).tooltip(move |_, context| {
                     let name = match control {
-                        Control::Division | Control::SekaiDivision => i18n::ui("Division", "分割"),
-                        Control::SekaiWidth => i18n::ui("Width", "幅"),
+                        Control::Division => i18n::ui("Division", "分割"),
                         Control::Timeline | Control::Speed | Control::Volume => {
                             i18n::ui("Timeline", "タイムライン")
                         }
@@ -1792,17 +1331,6 @@ impl Shell {
                 Some(&snap) => self.snap = snap,
                 None => self.open_fraction_dialog(Kind::Snap, None, window, context),
             },
-            Control::SekaiDivision => {
-                if let Some(&division) = DIVISIONS.get(index) {
-                    self.sekai
-                        .update(context, |sekai, context| sekai.set_division(division, context));
-                }
-            }
-            Control::SekaiWidth => {
-                if let Some(&size) = SIZES.get(index) {
-                    self.sekai.update(context, |sekai, context| sekai.set_size(size, context));
-                }
-            }
             Control::Timeline | Control::Speed | Control::Volume => {
                 let (timelines, _) = chart_timelines(&self.chart, self.timeline);
                 self.timeline = timelines
@@ -1845,12 +1373,8 @@ impl Shell {
                 .tabular()
                 .child(text)
         };
-        let status_message = match self.game {
-            Game::Chunithm => {
-                (self.message.as_ref() != i18n::string(super::READY)).then(|| self.message.clone())
-            }
-            Game::Sekai => Some(self.sekai.read(context).status()),
-        };
+        let status_message =
+            (self.message.as_ref() != i18n::string(super::READY)).then(|| self.message.clone());
         let right_side = if let Some(export) = &self.video_export {
             let fraction = export.progress.fraction().clamp(0.0, 1.0);
             let percent = (fraction * 100.0).round() as u32;
@@ -1910,12 +1434,7 @@ impl Shell {
                         ),
                 )
         } else {
-            let items: Vec<Div> = match self.game {
-                Game::Chunithm => self.status_items(item),
-                Game::Sekai => {
-                    self.sekai.read(context).facts().into_iter().map(item).collect()
-                }
-            };
+            let items: Vec<Div> = self.status_items(item);
             div()
                 .flex_none()
                 .flex()
@@ -1983,71 +1502,6 @@ impl Shell {
         }
         items
     }
-}
-
-/// A [`SEGMENT_WIDTH`] by [`BUTTON`] bank segment showing `glyph`, with `tip` as tooltip, on the
-/// selected fill when `checked`: [`icon_button`] for what is not a command.
-fn segment(
-    id: (&'static str, usize),
-    tip: &'static str,
-    key: Option<&'static str>,
-    checked: bool,
-    glyph: impl IntoElement,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex_none()
-        .w(px(SEGMENT_WIDTH))
-        .h(px(BUTTON))
-        .flex()
-        .items_center()
-        .justify_center()
-        .relative()
-        .group("segment")
-        .text_color(if checked {
-            ui().on_accent_container
-        } else {
-            ui().text_secondary
-        })
-        .cursor_pointer()
-        .child(
-            div()
-                .absolute()
-                .top(px(FILL_INSET))
-                .bottom(px(FILL_INSET))
-                .left(px(FILL_INSET))
-                .right(px(FILL_INSET))
-                .rounded_full()
-                .when(checked, |fill| fill.bg(ui().accent_container))
-                .id("segment-fill")
-                .group_hover("segment", |s| s.bg(ui().hover))
-                .group_active("segment", |s| s.bg(ui().pressed)),
-        )
-        .tooltip(move |_, context| crate::chrome::key_hint(tip, key, context))
-        .child(div().relative().child(glyph))
-}
-
-/// `name` as a toolbar icon, inked as a [`segment`] that is `checked` or not inks its glyph.
-fn icon(name: IconName, checked: bool) -> gpui::Svg {
-    gpui::svg()
-        .path(name.path())
-        .text_color(if checked {
-            ui().on_accent_container
-        } else {
-            ui().text_secondary
-        })
-        .size(px(size::ICON))
-}
-
-/// Left of the note speed thumb relative to its track.
-fn speed_thumb_left(speed: f64) -> f32 {
-    let fraction = ((speed - SPEED_RANGE.0) / (SPEED_RANGE.1 - SPEED_RANGE.0)).clamp(0.0, 1.0);
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "the travel is a few dozen pixels"
-    )]
-    let travel = SLIDER_TRAVEL as f32;
-    fraction as f32 * travel
 }
 
 /// A [`SEGMENT_WIDTH`] by [`BUTTON`] bank segment for the command `id` showing `icon`, with the

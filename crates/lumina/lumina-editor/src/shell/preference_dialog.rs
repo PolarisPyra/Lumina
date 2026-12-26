@@ -112,17 +112,15 @@ enum Tab {
     Play,
     General,
     Chunithm,
-    ProjectSekai,
     Updates,
 }
 
 impl Tab {
     /// The tabs in the order the navigation rail shows them.
-    const ORDER: [Self; 5] = [
+    const ORDER: [Self; 4] = [
         Self::General,
         Self::Play,
         Self::Chunithm,
-        Self::ProjectSekai,
         Self::Updates,
     ];
 
@@ -136,7 +134,6 @@ impl Tab {
             Self::General => i18n::dialog(dialog_id::PREFERENCE_GENERAL, "General"),
             Self::Play => i18n::dialog(dialog_id::PREFERENCE_PLAY, "Play"),
             Self::Chunithm => i18n::ui("Chunithm", "CHUNITHM"),
-            Self::ProjectSekai => i18n::ui("Project Sekai", "プロジェクトセカイ"),
             Self::Updates => i18n::ui("Updates", "アップデート"),
         }
     }
@@ -155,10 +152,6 @@ impl Tab {
                 "Game data assets, scene, profile, gameplay, and keymap",
                 "ゲームデータ、ステージ、プロフィール、プレイ設定とキーマップ",
             ),
-            Self::ProjectSekai => i18n::ui(
-                "Extracted game package assets and folder",
-                "ゲームパッケージ抽出アセットとフォルダ",
-            ),
             Self::Updates => i18n::ui(
                 "Version status, release channel, and changelogs",
                 "バージョン状況、更新チャンネル、リリースノート",
@@ -171,7 +164,6 @@ impl Tab {
             Self::General => IconName::Settings,
             Self::Play => IconName::Volume2,
             Self::Chunithm => IconName::Sparkles,
-            Self::ProjectSekai => IconName::Music,
             Self::Updates => IconName::DownloadSimple,
         }
     }
@@ -782,7 +774,7 @@ fn channel_description(channel: update::Channel) -> &'static str {
     }
 }
 
-/// Five-tab Preferences dialog (General / Play / Chunithm / Project Sekai / Updates).
+/// Four-tab Preferences dialog (General / Play / Chunithm / Updates).
 pub(super) struct PreferenceDialog {
     shell: WeakEntity<Shell>,
     tab: Tab,
@@ -794,10 +786,6 @@ pub(super) struct PreferenceDialog {
     designer_input: Entity<InputState>,
     keymap_input: Entity<InputState>,
     chunithm_directory_input: Entity<InputState>,
-    sekai_directory_input: Entity<InputState>,
-    sekai_package_input: Entity<InputState>,
-    sekai_extracting: bool,
-    sekai_extract_message: Option<(SharedString, bool)>,
     catalog_filter_input: Entity<InputState>,
     team_input: Entity<InputState>,
     player_name_input: Entity<InputState>,
@@ -866,8 +854,6 @@ impl PreferenceDialog {
         let designer_input = text_input(&settings.default_notes_designer, window, context);
         let keymap_input = text_input(&settings.umiguri.keymap, window, context);
         let chunithm_directory_input = text_input(&settings.umiguri.chunithm_data_directory, window, context);
-        let sekai_directory_input = text_input(&settings.sekai_data_directory, window, context);
-        let sekai_package_input = text_input("", window, context);
         let catalog_filter_input = text_input("", window, context);
         let team_input = text_input(&settings.umiguri.player_team, window, context);
         let player_name_input = text_input(&settings.umiguri.player_name, window, context);
@@ -1110,14 +1096,13 @@ impl PreferenceDialog {
         });
 
         // Closing the dialog any other way than OK or Cancel (its close button) still puts the
-        // previewed volumes and active skin back.
+        // previewed volumes back.
         context.on_release(|this, context| {
             if !this.finished {
                 let original = this.original_volumes;
                 this.shell
                     .update(context, |shell, _| {
                         shell.set_volumes_live(original);
-                        shell.game.apply_skin(&mut shell.settings);
                     })
                     .ok();
             }
@@ -1134,10 +1119,6 @@ impl PreferenceDialog {
             designer_input,
             keymap_input,
             chunithm_directory_input,
-            sekai_directory_input,
-            sekai_package_input,
-            sekai_extracting: false,
-            sekai_extract_message: None,
             catalog_filter_input,
             team_input,
             player_name_input,
@@ -1346,11 +1327,6 @@ impl PreferenceDialog {
                 .value()
                 .trim()
                 .clone_into(&mut self.draft.umiguri.chunithm_data_directory);
-            self.sekai_directory_input
-                .read(context)
-                .value()
-                .trim()
-                .clone_into(&mut self.draft.sekai_data_directory);
             self.team_input
                 .read(context)
                 .value()
@@ -1416,7 +1392,6 @@ impl PreferenceDialog {
             self.shell
                 .update(context, |shell, context| {
                     shell.set_volumes_live(original);
-                    shell.game.apply_skin(&mut shell.settings);
                     context.notify();
                 })
                 .ok();
@@ -1458,128 +1433,6 @@ impl PreferenceDialog {
                 this.chunithm_directory_input
                     .update(context, |input, context| input.set_value(text, window, context));
                 this.rescan_chunithm_folder(context);
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn reload_sekai_skin_if_active(&self, directory: &str, context: &App) {
-        if self
-            .shell
-            .upgrade()
-            .is_some_and(|shell| shell.read(context).game == super::Game::Sekai)
-        {
-            crate::sekai::skin::reload(directory);
-        }
-    }
-
-    fn browse_sekai_folder(window: &Window, context: &mut Context<Self>) {
-        let options = PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Select Project SEKAI extracted assets folder".into()),
-        };
-        let chosen = context.prompt_for_paths(options);
-        context.spawn_in(window, async move |this, context| {
-            let Ok(Ok(Some(paths))) = chosen.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            let text = path.to_string_lossy().into_owned();
-            this.update_in(context, |this, window, context| {
-                this.sekai_directory_input
-                    .update(context, |input, context| input.set_value(text.clone(), window, context));
-                this.draft.sekai_data_directory.clone_from(&text);
-                this.reload_sekai_skin_if_active(&text, context);
-                context.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn reload_sekai_folder(&mut self, context: &mut Context<Self>) {
-        let directory = self.sekai_directory_input.read(context).value().trim().to_owned();
-        self.draft.sekai_data_directory.clone_from(&directory);
-        self.reload_sekai_skin_if_active(&directory, context);
-        context.notify();
-    }
-
-    fn browse_sekai_package(window: &Window, context: &mut Context<Self>) {
-        let options = PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Select Project SEKAI .xapk or .apk".into()),
-        };
-        let chosen = context.prompt_for_paths(options);
-        context.spawn_in(window, async move |this, context| {
-            let Ok(Ok(Some(paths))) = chosen.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            let text = path.to_string_lossy().into_owned();
-            this.update_in(context, |this, window, context| {
-                this.sekai_package_input
-                    .update(context, |input, context| input.set_value(text, window, context));
-                this.sekai_extract_message = None;
-                context.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn extract_sekai_package(&mut self, window: &Window, context: &mut Context<Self>) {
-        if self.sekai_extracting {
-            return;
-        }
-        let source_text = self.sekai_package_input.read(context).value().trim().to_owned();
-        if source_text.is_empty() {
-            self.sekai_extract_message = Some(("Select an .xapk or .apk file first.".into(), true));
-            context.notify();
-            return;
-        }
-        let source = std::path::PathBuf::from(source_text);
-        let configured_directory = self.sekai_directory_input.read(context).value();
-        let destination = crate::sekai::skin::effective_data_directory(&configured_directory);
-        self.sekai_extracting = true;
-        self.sekai_extract_message =
-            Some((format!("Extracting to {}...", destination.display()).into(), false));
-        context.notify();
-
-        let task = context.background_executor().spawn(async move {
-            let result = crate::sekai::skin::extract_xapk(&source, &destination);
-            (destination, result)
-        });
-        context.spawn_in(window, async move |this, context| {
-            let (destination, result) = task.await;
-            this.update_in(context, |this, window, context| {
-                this.sekai_extracting = false;
-                match result {
-                    Ok((found, total)) => {
-                        let destination_text = destination.to_string_lossy().into_owned();
-                        this.draft.sekai_data_directory.clone_from(&destination_text);
-                        this.sekai_directory_input.update(context, |input, context| {
-                            input.set_value(destination_text.clone(), window, context);
-                        });
-                        this.reload_sekai_skin_if_active(&destination_text, context);
-                        this.sekai_extract_message = Some((
-                            format!("Extracted {found}/{total} textures to {destination_text}").into(),
-                            false,
-                        ));
-                    }
-                    Err(error) => {
-                        this.sekai_extract_message = Some((error.into(), true));
-                    }
-                }
-                context.notify();
             })
             .ok();
         })
@@ -2407,138 +2260,6 @@ impl PreferenceDialog {
         )
     }
 
-    fn render_sekai_tab(&self, context: &mut Context<Self>) -> Div {
-        let configured_directory = self.sekai_directory_input.read(context).value();
-        let default_directory = crate::sekai::skin::default_data_directory();
-        let (found, total) = crate::sekai::skin::scan_directory(&configured_directory);
-        let status = if found > 0 {
-            quiet_status(true, format!("{found}/{total} textures ready"))
-        } else if configured_directory.trim().is_empty() {
-            quiet_status(false, "No extracted assets yet")
-        } else {
-            quiet_status(false, "Textures not found")
-        };
-
-        let browse_folder_button = Button::new("sekai-assets-browse")
-            .action()
-            .icon(IconName::FolderOpen)
-            .label("Browse")
-            .disabled(self.sekai_extracting)
-            .on_click(context.listener(|_, _, window, context| {
-                Self::browse_sekai_folder(window, context);
-            }));
-
-        let reload_button = Button::new("sekai-assets-reload")
-            .action()
-            .icon(IconName::RotateCw)
-            .label("Reload")
-            .disabled(self.sekai_extracting)
-            .on_click(context.listener(|this, _, _, context| {
-                this.reload_sekai_folder(context);
-            }));
-
-        let browse_package_button = Button::new("sekai-pkg-browse")
-            .action()
-            .icon(IconName::FolderOpen)
-            .label("Browse")
-            .disabled(self.sekai_extracting)
-            .on_click(context.listener(|_, _, window, context| {
-                Self::browse_sekai_package(window, context);
-            }));
-
-        let extract_button = Button::new("sekai-pkg-extract")
-            .primary()
-            .action()
-            .icon(IconName::DownloadSimple)
-            .label(if self.sekai_extracting {
-                "Extracting..."
-            } else {
-                "Extract"
-            })
-            .disabled(self.sekai_extracting)
-            .on_click(context.listener(|this, _, window, context| {
-                this.extract_sekai_package(window, context);
-            }));
-
-        let default_hint = configured_directory.trim().is_empty().then(|| {
-            div()
-                .type_metadata()
-                .child(format!("Default folder: {}", default_directory.display()))
-        });
-
-        let extract_feedback = self.sekai_extract_message.as_ref().map(|(message, is_error)| {
-            if *is_error {
-                crate::design::field_error(message.clone()).into_any_element()
-            } else {
-                div().type_metadata().child(message.clone()).into_any_element()
-            }
-        });
-
-        crate::chrome::column().gap_6().child(
-            section("Game Data & Assets")
-                .child(
-                    crate::chrome::column()
-                        .w_full()
-                        .gap_3()
-                        .child(
-                            crate::chrome::row()
-                                .w_full()
-                                .justify_between()
-                                .items_start()
-                                .gap_3()
-                                .child(
-                                    crate::chrome::column()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap_0p5()
-                                        .child(div().type_body().child("Project SEKAI Assets Folder"))
-                                        .child(div().type_metadata().child(
-                                            "Used in Project Sekai mode for playfield textures and HUD.",
-                                        )),
-                                )
-                                .child(status),
-                        )
-                        .child(
-                            crate::chrome::row()
-                                .w_full()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(Input::new(&self.sekai_directory_input).type_mono()),
-                                )
-                                .child(browse_folder_button)
-                                .child(reload_button),
-                        )
-                        .children(default_hint),
-                )
-                .child(
-                    crate::chrome::column()
-                        .w_full()
-                        .gap_3()
-                        .child(
-                            crate::chrome::column()
-                                .w_full()
-                                .gap_0p5()
-                                .child(div().type_body().child("Extract from Game Package (.xapk / .apk)"))
-                                .child(div().type_metadata().child(
-                                    "Select the official Project SEKAI .xapk or .apk and click Extract to unpack textures into the folder above.",
-                                )),
-                        )
-                        .child(
-                            crate::chrome::row()
-                                .w_full()
-                                .gap_2()
-                                .child(div().flex_1().min_w_0().child(Input::new(&self.sekai_package_input)))
-                                .child(browse_package_button)
-                                .child(extract_button),
-                        )
-                        .children(extract_feedback),
-                ),
-        )
-    }
-
     /// The running version with the button that checks for, installs or restarts into a newer
     /// release, and the link to every release's notes.
     fn render_updates_tab(&self, context: &mut Context<Self>) -> Div {
@@ -2707,7 +2428,6 @@ impl Render for PreferenceDialog {
             Tab::Play => self.render_play_tab(context).into_any_element(),
             Tab::General => self.render_general_tab(context).into_any_element(),
             Tab::Chunithm => self.render_chunithm_tab(context).into_any_element(),
-            Tab::ProjectSekai => self.render_sekai_tab(context).into_any_element(),
             Tab::Updates => self.render_updates_tab(context).into_any_element(),
         };
         let sheet = div()
@@ -2770,11 +2490,6 @@ impl Shell {
         self.open_preference_tab(Tab::Chunithm, window, context);
     }
 
-    /// Opens the Preferences dialog directly on the Project SEKAI settings tab.
-    pub(super) fn open_sekai_preferences(&mut self, window: &mut Window, context: &mut Context<Self>) {
-        self.open_preference_tab(Tab::ProjectSekai, window, context);
-    }
-
     fn open_preference_tab(&mut self, tab: Tab, window: &mut Window, context: &mut Context<Self>) {
         if self.dialog.is_some() {
             return;
@@ -2803,7 +2518,6 @@ impl Shell {
     /// Commits edited preferences, persists them to `config.ini`, and updates live playback volumes.
     pub(super) fn apply_preferences(&mut self, settings: Settings, context: &mut Context<Self>) {
         self.settings = settings;
-        self.game.reload_skin(&mut self.settings);
         self.apply_volumes();
         self.prewarm_chunithm_pack(context);
         self.ensure_chunithm_sounds(context);
@@ -2818,11 +2532,11 @@ mod tests {
     use lumina_play_settings::{JudgeDetail, PlaySettings};
 
     #[test]
-    fn the_tab_bar_lists_general_play_chunithm_sekai_and_updates() {
-        assert_eq!(Tab::ORDER.map(Tab::index), [0, 1, 2, 3, 4]);
+    fn the_tab_bar_lists_general_play_chunithm_and_updates() {
+        assert_eq!(Tab::ORDER.map(Tab::index), [0, 1, 2, 3]);
         assert_eq!(Tab::Play.index(), 1);
         assert_eq!(Tab::Chunithm.index(), 2);
-        assert_eq!(Tab::ProjectSekai.index(), 3);
+        assert_eq!(Tab::Updates.index(), 3);
     }
 
     #[test]

@@ -79,7 +79,6 @@ mod menubar;
 mod notice_dialog;
 mod panes;
 mod playback;
-pub(crate) use playback::FrameClock;
 mod preference_dialog;
 pub(crate) mod prompt;
 mod property_dialog;
@@ -540,8 +539,6 @@ enum Gesture {
     Curved(Box<CurvedDrag>),
     /// The playback volume thumb is dragged: where it was pressed and its level then.
     Volume { from: f32, level: i32 },
-    /// The Project SEKAI note speed thumb is dragged: where it was pressed and the speed then.
-    Speed { from: f32, speed: f64 },
 }
 
 /// The open transaction of a press: the chart before the button went down, while the edits of
@@ -561,10 +558,6 @@ pub(super) enum ImportFormat {
     Chunithm,
     /// Sliding Universal Score (`.sus`).
     Sus,
-    /// Project SEKAI chart (`.usc`, `.sus`, `.json`, `.gz`).
-    Sekai,
-    /// Sonolus level / collection package (`.json`, `.gz`, `.scp`).
-    Sonolus,
     /// UMIGURI / Margrete chart (`.mgxc`, `.mgcf`, `.ugc`).
     Umiguri,
 }
@@ -574,8 +567,6 @@ impl ImportFormat {
         match self {
             Self::Chunithm => &["c2s"],
             Self::Sus => &["sus"],
-            Self::Sekai => &["usc", "sus", "json", "gz"],
-            Self::Sonolus => &["json", "gz", "scp"],
             Self::Umiguri => &["mgxc", "mgcf", "ugc"],
         }
     }
@@ -947,69 +938,6 @@ impl Shell {
     }
 }
 
-/// The game the chart view edits; the switch at the top right of the view picks it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Game {
-    Chunithm,
-    Sekai,
-}
-
-impl Game {
-    const ALL: [Self; 2] = [Self::Chunithm, Self::Sekai];
-
-    const fn setting(self) -> i32 {
-        self as i32
-    }
-
-    /// Maps a persisted `EditorGame` setting (including legacy `2`=UMIGURI and `3`=Sonolus)
-    /// to one of the official game editors.
-    const fn from_setting(value: i32) -> Self {
-        match value {
-            1 | 3 => Self::Sekai,
-            _ => Self::Chunithm,
-        }
-    }
-
-    fn is_level(self) -> bool {
-        matches!(self, Self::Sekai)
-    }
-
-    fn for_path(path: &Path) -> Self {
-        let ext = path
-            .extension()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_ascii_lowercase();
-        match ext.as_str() {
-            "usc" => Self::Sekai,
-            _ if crate::sekai::is_level(path) => Self::Sekai,
-            _ => Self::Chunithm,
-        }
-    }
-
-    pub(super) fn apply_skin(self, settings: &mut Settings) {
-        self.apply_skin_inner(settings, false);
-    }
-
-    pub(super) fn reload_skin(self, settings: &mut Settings) {
-        self.apply_skin_inner(settings, true);
-    }
-
-    fn apply_skin_inner(self, settings: &mut Settings, force_reload: bool) {
-        use lumina_play_settings::SkinMode;
-        match self {
-            Self::Chunithm => settings.umiguri.skin_mode = SkinMode::ChunithmData,
-            Self::Sekai => {
-                if force_reload {
-                    crate::sekai::skin::reload(&settings.sekai_data_directory);
-                } else {
-                    crate::sekai::skin::configure(&settings.sekai_data_directory);
-                }
-            }
-        }
-    }
-}
-
 /// The main window of the editor.
 #[derive(Debug)]
 #[expect(
@@ -1033,7 +961,6 @@ pub struct Shell {
     wheel: i32,
     /// Whether Tab is held, which Margrete reads with `GetKeyState` when the wheel turns.
     tab_held: bool,
-    tab_switch_pending: bool,
     /// Whether Shift is held, as of the last pointer move or modifier change; the Waveform pane
     /// reads it for its offset mode (string 530).
     shift_held: bool,
@@ -1160,16 +1087,8 @@ pub struct Shell {
     notice: Option<PlayFrom>,
     /// Left edge of the playback volume slider track in window coordinates, for track clicks.
     volume_track_x: Rc<Cell<f32>>,
-    /// Left of the Project SEKAI note speed track, for click-to-seek.
-    speed_track_x: Rc<Cell<f32>>,
     /// The docking panes.
     panes: panes::Panes,
-    /// The game the chart view edits.
-    game: Game,
-    /// The game the editor switch is sliding to, which the chart view shows once it lands.
-    game_pending: Option<Game>,
-    /// The Project SEKAI editor, shown in the chart view while [`Game::Sekai`] is picked.
-    sekai: Entity<crate::sekai::Workspace>,
     /// View > Visible Notes: which note kinds the chart view lets the user reach; not saved.
     note_filter: NoteFilter,
     /// The languages of View > Language.
@@ -1195,9 +1114,6 @@ struct ActiveVideoExport {
 
 impl Shell {
     /// Creates the window content, showing the chart at `path` or a new chart.
-    ///
-    /// A Project SEKAI level at `path`, or `sekai`, starts in the Project SEKAI editor; another
-    /// `path` starts in the CHUNITHM editor; with neither, the editor of the last session opens.
     #[expect(clippy::too_many_lines, reason = "initializes all shell state fields")]
     #[expect(
         clippy::too_many_arguments,
@@ -1205,11 +1121,10 @@ impl Shell {
     )]
     pub fn new(
         path: Option<&Path>,
-        sekai: bool,
         listener: Option<single_instance::Listener>,
         languages: Vec<i18n::Entry>,
         settings_directory: PathBuf,
-        settings: Settings,
+        mut settings: Settings,
         settings_error: Option<std::io::Error>,
         window: &mut Window,
         context: &mut Context<Self>,
@@ -1220,7 +1135,6 @@ impl Shell {
         context.observe_window_activation(window, |this, window, _| {
             if !window.is_window_active() {
                 this.tab_held = false;
-                this.tab_switch_pending = false;
                 this.shift_held = false;
                 this.alt_held = false;
             }
@@ -1261,20 +1175,8 @@ impl Shell {
             .detach();
             guard
         });
-        let level = path.filter(|path| crate::sekai::is_level(path));
-        let game = match path {
-            Some(_) if sekai && level.is_some() => Game::Sekai,
-            Some(path) => Game::for_path(path),
-            None if sekai => Game::Sekai,
-            None => Game::from_setting(settings.editor_game),
-        };
-        let mut settings = settings;
-        game.apply_skin(&mut settings);
-        let panes = panes::Panes::from_settings(&settings, game);
-        let sekai = context.new(|context| {
-            crate::sekai::Workspace::new(level, game == Game::Sekai, context)
-        });
-        context.observe(&sekai, |_, _, context| context.notify()).detach();
+        settings.umiguri.skin_mode = lumina_play_settings::SkinMode::ChunithmData;
+        let panes = panes::Panes::from_settings(&settings);
         let mut shell = Self {
             chart: Rc::new(new_chart(&settings.default_notes_designer)),
             selection: Selection::default(),
@@ -1292,7 +1194,6 @@ impl Shell {
             edge_scroll: None,
             wheel: 0,
             tab_held: false,
-            tab_switch_pending: false,
             shift_held: false,
             alt_held: false,
             pointer_at: Point::default(),
@@ -1317,7 +1218,7 @@ impl Shell {
             // Every session starts on 1/8 whatever division the last one ended on.
             snap: DEFAULT_SNAP,
             timeline: 0,
-            ui_motion: toolbar::UiMotion::new(NoteType::Tap, Tool::Pen, game),
+            ui_motion: toolbar::UiMotion::new(NoteType::Tap, Tool::Pen),
             combo: None,
             dialog: None,
             bpm_dialog: None,
@@ -1361,11 +1262,7 @@ impl Shell {
             division_snap: true,
             notice: None,
             volume_track_x: Rc::default(),
-            speed_track_x: Rc::default(),
             panes,
-            game,
-            game_pending: None,
-            sekai,
             note_filter: NoteFilter::default(),
             languages,
             chosen_language: i18n::code().to_owned(),
@@ -1384,7 +1281,7 @@ impl Shell {
         shell.prewarm_chunithm_pack(context);
         shell.prewarm_audio(context);
         shell.check_for_update(context);
-        if let Some(path) = path.filter(|_| level.is_none()) {
+        if let Some(path) = path {
             shell.load(path);
         }
         shell
@@ -1394,9 +1291,6 @@ impl Shell {
     /// immediately without stalling the UI thread, then notifies the view once ready and warms
     /// hit effects + result screen HUD in a secondary background pass.
     pub(super) fn prewarm_chunithm_pack(&self, context: &mut Context<Self>) {
-        if self.game != Game::Chunithm {
-            return;
-        }
         let u = &self.settings.umiguri;
         if !chunithm_field::has_valid_data_directory(&u.chunithm_data_directory) {
             return;
@@ -1454,57 +1348,7 @@ impl Shell {
             .detach();
     }
 
-    /// Makes the chart view edit `game`: stops the playback of the game it leaves, closes the
-    /// menus, shows the panes of `game` and gives its view the keyboard.
-    fn set_game(&mut self, game: Game, window: &mut Window, context: &mut Context<Self>) {
-        self.game_pending = None;
-        if game == self.game {
-            return;
-        }
-        match self.game {
-            Game::Chunithm => self.stop_playback(),
-            Game::Sekai => self.sekai.update(context, crate::sekai::Workspace::stop),
-        }
-        self.close_menus();
-        self.combo = None;
-        self.context_menu = None;
-        self.attribute_menu = None;
-        self.tab_switch_pending = false;
-        self.panes.switch_game(self.game, game);
-        game.apply_skin(&mut self.settings);
-        self.game = game;
-        match game {
-            Game::Chunithm => {
-                self.prewarm_chunithm_pack(context);
-                self.ensure_chunithm_sounds(context);
-            }
-            Game::Sekai => {
-                self.sekai
-                    .update(context, crate::sekai::Workspace::ensure_preloaded);
-            }
-        }
-        self.save_settings();
-        match game {
-            Game::Chunithm => window.focus(&self.focus, context),
-            Game::Sekai => window.focus(&self.sekai.focus_handle(context), context),
-        }
-        context.notify();
-    }
-
-    /// Opens the Project SEKAI level at `path` in the Project SEKAI editor, once the level it
-    /// shows is saved or its changes dismissed.
-    fn open_level(&mut self, path: PathBuf, window: &mut Window, context: &mut Context<Self>) {
-        self.open_level_as(Game::for_path(&path), path, window, context);
-    }
-
-    fn open_level_as(&mut self, game: Game, path: PathBuf, window: &mut Window, context: &mut Context<Self>) {
-        self.set_game(game, window, context);
-        self.sekai.update(context, |sekai, context| {
-            sekai.settle(window, context, move |sekai, _, context| sekai.load(&path, context));
-        });
-    }
-
-    /// Runs `then` once both editors' documents are saved or their changes dismissed.
+    /// Runs `then` once the chart is saved or its changes dismissed.
     fn close_all(
         window: &Window,
         context: &Context<Self>,
@@ -1512,9 +1356,7 @@ impl Shell {
     ) {
         Self::close_document(window, context, move |this, window, context| {
             this.save_settings();
-            this.sekai.update(context, |sekai, context| {
-                sekai.settle(window, context, move |_, window, context| then(window, context));
-            });
+            then(window, context);
         });
     }
 
@@ -1573,8 +1415,7 @@ impl Shell {
     fn save_settings(&mut self) {
         self.settings.snap_tick = self.snap;
         self.settings.brush = self.brush;
-        self.settings.editor_game = self.game.setting();
-        self.panes.save_into(&mut self.settings, self.game);
+        self.panes.save_into(&mut self.settings);
         if let Err(error) = self.settings.save(&self.settings_directory) {
             eprintln!(
                 "Cannot write the preferences in {}: {error}",
@@ -1702,12 +1543,7 @@ impl Shell {
     }
 
     /// The window title, with a star while the chart has unsaved changes (`FUN_1400e89a0`).
-    fn title(&self, context: &App) -> String {
-        if self.game.is_level() {
-            let sekai = self.sekai.read(context);
-            let star = if sekai.is_dirty() { " *" } else { "" };
-            return format!("{}{star} - {APP_TITLE}", sekai.title());
-        }
+    fn title(&self) -> String {
         let star = if self.history.is_modified() { " *" } else { "" };
         format!("{}{star} - {APP_TITLE}", self.document_name())
     }
@@ -2121,8 +1957,7 @@ impl Shell {
         self.message = format!("Imported {name}").into();
     }
 
-    /// File > Import > <format>: picks a file matching `format`'s extensions and opens it in the
-    /// appropriate editor (CHUNITHM or Project SEKAI).
+    /// File > Import > <format>: picks a file matching `format`'s extensions and opens it.
     fn choose_and_import_format(format: ImportFormat, window: &Window, context: &Context<Self>) {
         let options = PathPromptOptions {
             files: true,
@@ -2139,24 +1974,11 @@ impl Shell {
                 return;
             };
             let extensions = format.extensions();
-            let is_named_level = matches!(format, ImportFormat::Sonolus | ImportFormat::Sekai)
-                && path
-                    .file_name()
-                    .is_some_and(|n| n.eq_ignore_ascii_case("LevelData"));
-            if !is_named_level && !has_extension(&path, extensions) {
+            if !has_extension(&path, extensions) {
                 let message = wrong_type(&path, extensions);
                 this.update(context, |this, context| {
                     this.message = message.into();
                     context.notify();
-                })
-                .ok();
-                return;
-            }
-            if matches!(format, ImportFormat::Sonolus)
-                || (matches!(format, ImportFormat::Sekai) && crate::sekai::is_level(&path))
-            {
-                this.update_in(context, |this, window, context| {
-                    this.open_level_as(Game::Sekai, path, window, context)
                 })
                 .ok();
                 return;
@@ -2184,11 +2006,6 @@ impl Shell {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            if crate::sekai::is_level(&path) {
-                this.update_in(context, |this, window, context| this.open_level(path, window, context))
-                    .ok();
-                return;
-            }
             if !has_extension(&path, &CHART_FILES) {
                 let message = wrong_type(&path, &CHART_FILES);
                 this.update(context, |this, context| {
@@ -2232,12 +2049,6 @@ impl Shell {
     ) {
         this.update_in(context, |_, window, _| window.activate_window())
             .ok();
-        // Project SEKAI level data opens in the Project SEKAI editor.
-        if crate::sekai::is_level(&path) {
-            this.update_in(context, |this, window, context| this.open_level(path, window, context))
-                .ok();
-            return;
-        }
         let _ = Self::close_and_load(this, context, true, &path).await;
     }
 
@@ -2253,19 +2064,14 @@ impl Shell {
         // (`CDocManager::OpenDocumentFile`).
         let same = |this: &Self| this.path.as_deref().is_some_and(|own| same_file(own, path));
         if open && this.read_with(context, |this, _| same(this)).unwrap_or(true) {
-            this.update_in(context, |this, window, context| {
-                this.set_game(Game::for_path(path), window, context);
-            })
-            .ok();
             return None;
         }
         if !Self::save_modified(this.clone(), context).await {
             return None;
         }
-        this.update_in(context, |this, window, context| {
+        this.update_in(context, |this, _window, context| {
             let read = this.load(path);
             if read {
-                this.set_game(Game::for_path(path), window, context);
                 this.load_waveform(context);
             }
             context.notify();
@@ -2277,7 +2083,7 @@ impl Shell {
     /// Whether the window may close now. A modified chart first asks whether to save it, and
     /// the window closes once that is settled (MFC's `CFrameWnd::OnClose`).
     pub fn should_close(&mut self, window: &Window, context: &Context<Self>) -> bool {
-        if !self.history.is_modified() && !self.sekai.read(context).is_dirty() {
+        if !self.history.is_modified() {
             self.save_settings();
             return true;
         }
@@ -2285,62 +2091,8 @@ impl Shell {
         false
     }
 
-    /// The Project SEKAI editor's command for `command`, when it has one.
-    const fn sekai_command(command: Command) -> Option<crate::sekai::Command> {
-        use crate::sekai::Command as Sekai;
-        Some(match command {
-            Command::New => Sekai::New,
-            Command::Save => Sekai::Save,
-            Command::SaveAs => Sekai::SaveAs,
-            Command::Undo => Sekai::Undo,
-            Command::Redo => Sekai::Redo,
-            Command::Delete => Sekai::Delete,
-            Command::SelectAll => Sekai::SelectAll,
-            Command::Unselect => Sekai::Unselect,
-            Command::Play(_) => Sekai::Play,
-            Command::ZoomIn => Sekai::ZoomIn,
-            Command::ZoomOut => Sekai::ZoomOut,
-            Command::Tool(Tool::Pen) => Sekai::Pen,
-            Command::Tool(Tool::Select) => Sekai::Select,
-            _ => return None,
-        })
-    }
-
-    /// Whether `command` stays available while the Project SEKAI editor is shown, as it acts on
-    /// the window rather than on a chart.
-    fn is_window_command(command: Command) -> bool {
-        match command {
-            Command::Open
-            | Command::ImportFormat(_)
-            | Command::ExportC2s
-            | Command::ExportChartVideo
-            | Command::OpenRecent(_)
-            | Command::ChooseLanguage(_)
-            | Command::Quit
-            | Command::About
-            | Command::Preferences
-            | Command::SurfRidePreviewer
-            | Command::ToggleStatusBar
-            | Command::ResetLayout
-            | Command::ToggleToolbar(_)
-            | Command::ToggleLockToolbars
-            | Command::CustomizeToolbars
-            | Command::SetTheme(_)
-            | Command::NewWindow => true,
-            Command::TogglePane(pane) => pane.game() == Game::Sekai,
-            _ => false,
-        }
-    }
-
     #[expect(clippy::too_many_lines, reason = "top-level command dispatch table")]
     fn run(&mut self, command: Command, window: &mut Window, context: &mut Context<Self>) {
-        if self.game.is_level()
-            && let Some(command) = Self::sekai_command(command)
-        {
-            self.sekai
-                .update(context, |sekai, context| sekai.run(command, window, context));
-            return;
-        }
         match command {
             Command::New => Self::close_document(window, context, |this, _, _| {
                 // OnNewDocument (`FUN_1400c3680`) also selects TIL 0 in the timeline combo.
@@ -2519,7 +2271,7 @@ impl Shell {
             Command::ToggleFixCursor => self.fix_cursor = !self.fix_cursor,
             Command::ToggleDivisionSnap => self.division_snap = !self.division_snap,
             Command::TogglePane(pane) => self.panes.toggle(pane),
-            Command::ResetLayout => self.panes.reset_layout(self.game),
+            Command::ResetLayout => self.panes.reset_layout(),
             Command::ToggleToolbar(toolbar) => {
                 let index = toolbar.index();
                 self.settings.toolbars_shown[index] ^= true;
@@ -2812,13 +2564,7 @@ impl Shell {
     }
 
     /// Whether `command` can run now; Margrete greys the menu entry and the button otherwise.
-    fn is_enabled(&self, command: Command, context: &App) -> bool {
-        if self.game.is_level() {
-            return match Self::sekai_command(command) {
-                Some(command) => self.sekai.read(context).can(command),
-                None => Self::is_window_command(command),
-            };
-        }
+    fn is_enabled(&self, command: Command, _context: &App) -> bool {
         match command {
             Command::Undo => self.history.can_undo(),
             Command::Redo => self.history.can_redo(),
@@ -2853,23 +2599,18 @@ impl Shell {
             _ => true,
         }
     }
-    fn editor_shortcut_ready(&self, window: &Window, context: &App) -> bool {
+    fn editor_shortcut_ready(&self, window: &Window) -> bool {
         self.dialog.is_none()
             && self.bpm_dialog.is_none()
             && !self.menus_open()
             && self.combo.is_none()
             && !self.any_drag_active()
-            && !self.sekai.read(context).dragging()
             && !window.is_text_input_focused()
     }
 
-    fn on_key_up(&mut self, event: &KeyUpEvent, window: &mut Window, context: &mut Context<Self>) {
+    fn on_key_up(&mut self, event: &KeyUpEvent, _window: &mut Window, context: &mut Context<Self>) {
         if event.keystroke.key == TAB {
             self.tab_held = false;
-            if mem::take(&mut self.tab_switch_pending) && self.editor_shortcut_ready(window, context) {
-                let next = Game::ALL[(self.game as usize + 1) % Game::ALL.len()];
-                self.set_game(next, window, context);
-            }
         }
         if self.umiguri_key_up(&event.keystroke) {
             context.notify();
@@ -2881,9 +2622,6 @@ impl Shell {
     /// nothing, as Windows translates no accelerators while it tracks a menu.
     /// While the Snap grid interval dialog is open, the window takes no keys.
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, context: &mut Context<Self>) {
-        if event.keystroke.key != TAB {
-            self.tab_switch_pending = false;
-        }
         if self.dialog.is_some() || self.bpm_dialog.is_some() {
             return;
         }
@@ -2898,12 +2636,9 @@ impl Shell {
         }
         if event.keystroke.key == TAB
             && !event.keystroke.modifiers.modified()
-            && self.editor_shortcut_ready(window, context)
+            && self.editor_shortcut_ready(window)
         {
-            if !self.tab_held {
-                self.tab_switch_pending = true;
-                self.tab_held = true;
-            }
+            self.tab_held = true;
             context.stop_propagation();
             return;
         }
@@ -2937,10 +2672,6 @@ impl Shell {
         if let Some(list) = self.combo {
             self.list_key(list, &event.keystroke.key, window, context);
             context.notify();
-            return;
-        }
-        if self.game.is_level() {
-            self.sekai_key_down(&event.keystroke, typing, window, context);
             return;
         }
         if typing {
@@ -2983,32 +2714,6 @@ impl Shell {
         } else if self.view_key(&event.keystroke) {
             self.update_hover(self.pointer_at, event.keystroke.modifiers, context);
             context.notify();
-            context.stop_propagation();
-        }
-    }
-
-    /// A key while the Project SEKAI editor is shown: an enabled accelerator runs, and the
-    /// editor's own keys act unless a text field has the keyboard. Save, Open, New and Quit run
-    /// even while a field has the keyboard, as other accelerators would edit text.
-    fn sekai_key_down(
-        &mut self,
-        keystroke: &Keystroke,
-        typing: bool,
-        window: &mut Window,
-        context: &mut Context<Self>,
-    ) {
-        if let Some(command) = accelerator(keystroke).and_then(Command::from_id)
-            && self.is_enabled(command, context)
-            && (!typing || Self::runs_while_typing(command))
-        {
-            self.run(command, window, context);
-            context.notify();
-            context.stop_propagation();
-        } else if !typing
-            && self
-                .sekai
-                .update(context, |sekai, context| sekai.key(keystroke, window, context))
-        {
             context.stop_propagation();
         }
     }
@@ -3286,10 +2991,7 @@ impl Shell {
     /// Whether the left button went down in a chart view and is still down (view state
     /// `+0x138`); the edit commands are greyed meanwhile.
     fn view_held(&self) -> bool {
-        !matches!(
-            self.gesture,
-            Gesture::Idle | Gesture::Volume { .. } | Gesture::Speed { .. }
-        )
+        !matches!(self.gesture, Gesture::Idle | Gesture::Volume { .. })
     }
 
     fn is_checked(&self, command: Command) -> bool {
@@ -5795,10 +5497,6 @@ impl Shell {
                     self.drag_volume((from, level), position);
                     true
                 }
-                &Gesture::Speed { from, speed } => {
-                    self.drag_speed((from, speed), position, context);
-                    true
-                }
                 &Gesture::Carry(carry) => {
                     let next = self.carry_to(carry, position);
                     let moved = next.by != carry.by;
@@ -6101,7 +5799,6 @@ impl Shell {
     fn on_wheel(&mut self, event: &ScrollEvent, _window: &mut Window, context: &mut Context<Self>) {
         let (control, shift) = (event.modifiers.control, event.modifiers.shift);
         // The platform turns a wheel with Shift held into a sideways one.
-        self.tab_switch_pending = false;
         let units = wheel_units(event.delta, shift);
         self.wheel += units as i32;
         if !control && !shift && !self.tab_held {
@@ -6876,17 +6573,9 @@ impl Render for Shell {
         } else {
             None
         };
-        self.ui_motion.sync(
-            self.note_type,
-            self.tool,
-            self.shown_game(),
-            popup_key,
-            window,
-        );
-        if self.game.is_level() {
-            self.sekai.update(context, |sekai, context| sekai.prepare(window, context));
-        }
-        let title = self.title(context);
+        self.ui_motion
+            .sync(self.note_type, self.tool, popup_key, window);
+        let title = self.title();
         if title != self.shown_title {
             window.set_window_title(&title);
             self.shown_title = title;
@@ -6950,14 +6639,8 @@ impl Render for Shell {
                     }
                 }),
             )
-            .on_drop(context.listener(|this, paths: &ExternalPaths, window, context| {
-                if let Some(level) = paths
-                    .paths()
-                    .iter()
-                    .find(|path| crate::sekai::is_level(path))
-                {
-                    this.open_level(level.clone(), window, context);
-                } else if let Some(path) = dropped_chart_path(paths.paths()) {
+            .on_drop(context.listener(|_this, paths: &ExternalPaths, window, context| {
+                if let Some(path) = dropped_chart_path(paths.paths()) {
                     context.spawn_in(window, async move |this, context| {
                         Self::open_external_path(this, context, path).await;
                     })
@@ -7941,31 +7624,6 @@ fn open_new_window(window: &Window, context: &App) {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn game_modes_route_files_and_restore_ids() {
-        use super::Game;
-        assert_eq!(Game::ALL, [Game::Chunithm, Game::Sekai]);
-        for (file, mode) in [
-            ("chart.c2s", Game::Chunithm),
-            ("chart.MGXC", Game::Chunithm),
-            ("chart.ugc", Game::Chunithm),
-            ("chart.mgcf", Game::Chunithm),
-            ("chart.usc", Game::Sekai),
-            ("chart.json", Game::Sekai),
-            ("chart.gz", Game::Sekai),
-            ("chart.scp", Game::Sekai),
-            ("LevelData", Game::Sekai),
-        ] {
-            assert_eq!(Game::for_path(Path::new(file)), mode);
-            assert_eq!(Game::ALL[mode.setting() as usize], mode);
-        }
-        // Legacy INI values 2 (UMIGURI) and 3 (Sonolus) migrate cleanly.
-        assert_eq!(Game::from_setting(0), Game::Chunithm);
-        assert_eq!(Game::from_setting(1), Game::Sekai);
-        assert_eq!(Game::from_setting(2), Game::Chunithm);
-        assert_eq!(Game::from_setting(3), Game::Sekai);
-    }
-
     use gpui::{Keystroke, Modifiers};
 
     use std::fs;
@@ -8738,36 +8396,6 @@ mod tests {
             ImportFormat::Sus.extensions()
         ));
 
-        for extension in ["usc", "sus", "json", "gz"] {
-            let p = format!("chart.{extension}");
-            assert!(
-                has_extension(Path::new(&p), ImportFormat::Sekai.extensions()),
-                "Sekai should accept {p}"
-            );
-        }
-        assert!(!has_extension(
-            Path::new("chart.c2s"),
-            ImportFormat::Sekai.extensions()
-        ));
-
-        for extension in ["json", "gz", "scp"] {
-            let p = format!("level.{extension}");
-            assert!(
-                has_extension(Path::new(&p), ImportFormat::Sonolus.extensions()),
-                "Sonolus should accept {p}"
-            );
-            assert!(
-                crate::sekai::is_level(Path::new(&p)),
-                "is_level should route {p} to SEKAI/Sonolus"
-            );
-        }
-        assert!(crate::sekai::is_level(Path::new("LevelData")));
-        assert!(crate::sekai::is_level(Path::new("chart.usc")));
-        assert!(!has_extension(
-            Path::new("level.c2s"),
-            ImportFormat::Sonolus.extensions()
-        ));
-
         for extension in ["mgxc", "mgcf", "ugc"] {
             let p = format!("chart.{extension}");
             assert!(
@@ -8776,7 +8404,7 @@ mod tests {
             );
         }
         assert!(!has_extension(
-            Path::new("chart.scp"),
+            Path::new("chart.c2s"),
             ImportFormat::Umiguri.extensions()
         ));
     }

@@ -53,7 +53,7 @@ const JACKET_INSPECTOR_PX: f32 = 104.0;
 /// Inner padding of the Material 3 Expressive inset sheets (`ui().base` with `radius::OVERLAY`).
 const SHEET_PADDING: f32 = 16.0;
 const JACKET_BATCH_SIZE: usize = 16;
-const LOCAL_CHART_EXTENSIONS: &[&str] = &["mgxc", "c2s", "sus", "ugc", "usc", "scp", "mgcf"];
+const LOCAL_CHART_EXTENSIONS: &[&str] = &["mgxc", "c2s", "sus", "ugc", "mgcf"];
 const JACKET_EXTENSIONS: &[&str] = &["dds", "png", "jpg", "jpeg", "webp"];
 const MAX_LOCAL_RECENT: usize = 30;
 const MAX_LOCAL_SCAN: usize = 5000;
@@ -336,8 +336,6 @@ mod format_color {
     pub const C2S: u32 = 0x9b_3be8;
     pub const SUS: u32 = 0x0d_9488;
     pub const UGC: u32 = 0xe0_8b1e;
-    /// Both Project SEKAI formats, .usc and .scp.
-    pub const USC_AND_SCP: u32 = 0xd9_3b55;
     pub const MGCF: u32 = 0x4f_46e5;
     pub const OTHER: u32 = 0x52_525b;
 }
@@ -2517,8 +2515,8 @@ impl ChartBrowserDialog {
                     IconName::FolderOpen,
                     i18n::ui("No folders added", "ローカルフォルダが未追加"),
                     i18n::ui(
-                        "Add a folder to browse .mgxc, .c2s, .sus, .ugc, .usc, .scp, and .mgcf charts.",
-                        "ローカル譜面フォルダを追加して .mgxc/.c2s/.sus/.ugc/.usc/.scp/.mgcf を閲覧できます。",
+                        "Add a folder to browse .mgxc, .c2s, .sus, .ugc, and .mgcf charts.",
+                        "ローカル譜面フォルダを追加して .mgxc/.c2s/.sus/.ugc/.mgcf を閲覧できます。",
                     ),
                     Some((
                         i18n::ui("Add folder", "フォルダを追加"),
@@ -4937,7 +4935,6 @@ fn extension_badge_color(extension: &str) -> u32 {
         "c2s" => format_color::C2S,
         "sus" => format_color::SUS,
         "ugc" => format_color::UGC,
-        "usc" | "scp" => format_color::USC_AND_SCP,
         "mgcf" => format_color::MGCF,
         _ => format_color::OTHER,
     }
@@ -5703,10 +5700,6 @@ impl Shell {
         window: &mut Window,
         context: &mut Context<Self>,
     ) {
-        if crate::sekai::is_level(&path) {
-            self.open_level(path, window, context);
-            return;
-        }
         let entity = context.entity().downgrade();
         context.spawn_in(window, async move |_, context| {
             Self::close_and_load(entity, context, false, &path).await;
@@ -5720,7 +5713,7 @@ impl Shell {
         &mut self,
         song: &MusicEntry,
         fumen: &FumenEntry,
-        window: &mut Window,
+        _window: &mut Window,
         context: &mut Context<Self>,
     ) {
         let (chart, matched_stage) = match load_chunithm_chart_entry(
@@ -5742,7 +5735,6 @@ impl Shell {
             self.settings.umiguri.stage_id = stage_id;
         }
 
-        self.set_game(super::Game::Chunithm, window, context);
         self.show(chart, None);
         self.load_waveform(context);
         self.message = format!(
