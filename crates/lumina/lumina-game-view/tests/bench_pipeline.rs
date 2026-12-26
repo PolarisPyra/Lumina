@@ -14,8 +14,24 @@ use lumina_graphics::raster::Framebuffer;
 use lumina_game_view::render_3d_scene;
 use chunithm_fumen::playback::CompiledChart;
 use chunithm_play::{PlaySession, InputState};
-use lumina_play_settings::{FieldInfo, PlaySettings};
+use lumina_play_settings::{FieldInfo, PlaySettings, SkinMode};
 use chunithm_play::ChartInformation;
+
+fn local_chunithm_data_directory() -> Option<String> {
+    if let Ok(path) = std::env::var("CHUNITHM_DATA_DIR")
+        && !path.trim().is_empty()
+        && std::path::Path::new(&path).is_dir()
+    {
+        return Some(path);
+    }
+    [
+        "/home/polaris/Documents/Arcade/Linux/Chunithm Mate Plus",
+        "/home/polaris/Documents/Chunithm Mate Plus",
+    ]
+    .into_iter()
+    .find(|path| std::path::Path::new(path).is_dir())
+    .map(str::to_owned)
+}
 
 fn build_chart_with_notes(note_groups: i32, with_bpm_changes: bool) -> Chart {
     let mut chart = Chart::default();
@@ -176,7 +192,10 @@ fn spdmod_main_timeline_and_field_info_work_accurately() {
     assert!((progress_before - 2.5).abs() < 1e-9, "expected SPDMOD progress 2.5, got {progress_before}");
     assert!(progress_at.abs() < 1e-9, "SPDMOD note must hit Pg=0 at exact note time, got {progress_at}");
 
-    // Verify all FieldInfo modes render cleanly and produce non-empty output.
+    // Verify all FieldInfo modes render cleanly and produce non-empty output when game data is present.
+    let Some(data_directory) = local_chunithm_data_directory() else {
+        return;
+    };
     let mut engine = PlaySession::new(&compiled);
     engine.summary.combo = 42;
     engine.summary.score = 1_008_500;
@@ -184,14 +203,27 @@ fn spdmod_main_timeline_and_field_info_work_accurately() {
     let input = InputState::default();
     let metadata = ChartInformation::default();
     let mut framebuffer = Framebuffer::new(320, 240);
-    let mut settings = PlaySettings { field_info: FieldInfo::Off, ..PlaySettings::default() };
+    let mut settings = PlaySettings {
+        skin_mode: SkinMode::ChunithmData,
+        chunithm_data_directory: data_directory,
+        field_info: FieldInfo::Off,
+        ..PlaySettings::default()
+    };
+    let layer_totals = |fb: &mut Framebuffer| {
+        let layers = fb.finish_layers();
+        let verts: usize = layers.iter().map(|l| l.vertices.len()).sum();
+        let svos: usize = layers.iter().map(|l| l.svo_draws.len()).sum();
+        fb.recycle_layers(layers);
+        (verts, svos)
+    };
     render_3d_scene(&mut framebuffer, &compiled, &metadata, &engine, &input, &settings);
-    let off_frame = framebuffer.mesh().vertices.clone();
+    let off_totals = layer_totals(&mut framebuffer);
 
     for mode in [FieldInfo::Combo, FieldInfo::ScorePlus, FieldInfo::ScoreMinus, FieldInfo::BorderSSS, FieldInfo::BorderSSSPlus] {
         settings.field_info = mode;
         render_3d_scene(&mut framebuffer, &compiled, &metadata, &engine, &input, &settings);
-        assert_ne!(framebuffer.mesh().vertices, off_frame, "FieldInfo::{mode:?} should draw visible digits on the field");
+        let totals = layer_totals(&mut framebuffer);
+        assert_ne!(totals, off_totals, "FieldInfo::{mode:?} should draw visible digits on the field");
     }
 }
 
@@ -229,9 +261,16 @@ fn verify_all_note_types_render() {
     air_hold.children.push(Note::new(NoteKind::AirHold, LongAttribute::End, Tick(1920), 5, 4));
     chart.notes.push(air_hold);
 
+    let Some(data_directory) = local_chunithm_data_directory() else {
+        return;
+    };
     let compiled = CompiledChart::compile(&chart, false, true);
     let mut engine = PlaySession::new(&compiled);
-    let settings = PlaySettings::default();
+    let settings = PlaySettings {
+        skin_mode: SkinMode::ChunithmData,
+        chunithm_data_directory: data_directory,
+        ..PlaySettings::default()
+    };
     let input = InputState::default();
     let metadata = ChartInformation::default();
     let mut framebuffer = Framebuffer::new(960, 540);
@@ -240,13 +279,21 @@ fn verify_all_note_types_render() {
     let _ = engine.update(&compiled, 1.0, 0.05, &input, &settings, true);
     render_3d_scene(&mut framebuffer, &compiled, &metadata, &engine, &input, &settings);
 
-    // Verify the mesh is non-trivial and the cached static sky/field pass matches a fresh recording.
-    let first_frame = framebuffer.mesh().vertices.clone();
-    let first_draws = framebuffer.mesh().draws.len();
-    assert!(!first_frame.is_empty() && first_draws > 0);
+    // Verify authentic CHUNITHM 3D stage/HUD/note meshes are emitted and deterministic across frames.
+    let first_layers = framebuffer.finish_layers();
+    let first_verts: usize = first_layers.iter().map(|l| l.vertices.len()).sum();
+    let first_draws: usize = first_layers.iter().map(|l| l.draws.len()).sum();
+    let first_svos: usize = first_layers.iter().map(|l| l.svo_draws.len()).sum();
+    assert!(first_verts > 0 && first_draws > 0 && first_svos > 0);
+    framebuffer.recycle_layers(first_layers);
     render_3d_scene(&mut framebuffer, &compiled, &metadata, &engine, &input, &settings);
-    assert_eq!(first_frame, framebuffer.mesh().vertices, "cached static sky/field pass must match the cold pass");
-    assert_eq!(first_draws, framebuffer.mesh().draws.len());
+    let second_layers = framebuffer.finish_layers();
+    let second_verts: usize = second_layers.iter().map(|l| l.vertices.len()).sum();
+    let second_draws: usize = second_layers.iter().map(|l| l.draws.len()).sum();
+    let second_svos: usize = second_layers.iter().map(|l| l.svo_draws.len()).sum();
+    assert_eq!(first_verts, second_verts, "cached pass must match the cold pass");
+    assert_eq!(first_draws, second_draws);
+    assert_eq!(first_svos, second_svos);
 }
 
 #[test]

@@ -196,8 +196,7 @@ SLA\t123\t72\t0\t4\t24\t15
 
     let mut playfield = ChunithmPlayfieldTexture::default();
     let white = GpuTexture::from_texture(Arc::new(Texture::from_rgba_2d(1, 1, vec![255; 4])));
-    playfield.hold_joint = Some(white.clone());
-    playfield.slide = Some(white);
+    playfield.hold_joint = Some(white);
 
     let mut framebuffer = Framebuffer::new(960, 540);
     framebuffer.set_chunithm_playfield_mode(true);
@@ -205,35 +204,44 @@ SLA\t123\t72\t0\t4\t24\t15
     assert!(!framebuffer.mesh().vertices.is_empty(), "decoy hold body must render at bar 66:0");
 
     // Reverse-scrolling slide head cap just behind deck near edge (`pg = -0.04`, `Z = +256`) still
-    // overlaps the deck (`Z - NOTE_HALF_Z = +202 < +240`) and must render under `0x00b53a00` near cull.
+    // overlaps the deck (`Z - half_z < +240`) and must render under `0x00b53a00` near cull when
+    // authentic 3D `.svo` note models are present.
     let slide_idx = compiled.notes.iter().position(|n| n.kind == PlayNoteKind::Slide).expect("slide");
     let slide = &compiled.notes[slide_idx];
     let t_before_slide = slide.time - 0.04 * high_division;
     let engine = PlaySession::new(&compiled);
-    let models = ChunithmNoteModels::load_from_data_directory(
-        std::path::Path::new(""),
-        Arc::new(chunithm_data::database::ChunithmDatabase::default()),
-    );
-    let mut cap_fb = Framebuffer::new(960, 540);
-    cap_fb.set_chunithm_playfield_mode(true);
-    paint_ground_notes(
-        &mut cap_fb,
-        &models,
-        &playfield,
-        &compiled,
-        &engine,
-        &[slide_idx],
-        t_before_slide,
-        high_division,
-        0.9875,
-        -0.2625,
-        false,
-        0.0,
-    );
-    assert!(
-        !cap_fb.mesh().vertices.is_empty(),
-        "reverse-scrolling slide cap at pg=-0.04 must still render clipped to the deck near edge"
-    );
+    let data_dir = [
+        "/home/polaris/Documents/Arcade/Linux/Chunithm Mate Plus/App/data",
+        "/home/polaris/Documents/Chunithm Mate Plus/App/data",
+    ]
+    .into_iter()
+    .map(std::path::Path::new)
+    .find(|p| p.join("svo/ntt_slide_03.svo").is_file());
+    if let Some(data_dir) = data_dir {
+        let models = ChunithmNoteModels::load_from_data_directory(
+            data_dir,
+            Arc::new(chunithm_data::database::ChunithmDatabase::default()),
+        );
+        let mut cap_fb = Framebuffer::new(960, 540);
+        cap_fb.set_chunithm_playfield_mode(true);
+        paint_ground_notes(
+            &mut cap_fb,
+            &models,
+            &compiled,
+            &engine,
+            &[slide_idx],
+            t_before_slide,
+            high_division,
+            0.9875,
+            -0.2625,
+            false,
+            0.0,
+        );
+        assert!(
+            !cap_fb.mesh().svo_draws.is_empty(),
+            "reverse-scrolling slide cap at pg=-0.04 must still render clipped to the deck near edge"
+        );
+    }
 
     // Past barline must not reverse onto the highway under negative SFL.
     let mut neg_chart = Chart::new_default();

@@ -43,11 +43,23 @@ impl ChunithmRuntimePack {
         GameData::open(directory).map(|game_data| Self::new(Arc::new(game_data)))
     }
 
-    /// Constructs a lazy runtime pack on an already scanned folder.
+    /// Constructs a lazy runtime pack on an already scanned folder, using the avatar catalog cache.
     #[must_use]
     pub fn new(game_data: Arc<GameData>) -> Self {
+        let avatar_catalog = Arc::new(AvatarCatalog::load_or_scan(&game_data.roots));
+        Self::with_avatar_catalog(game_data, avatar_catalog)
+    }
+
+    /// Constructs a lazy runtime pack with a freshly scanned avatar catalog (bypassing disk cache).
+    #[must_use]
+    pub fn new_fresh(game_data: Arc<GameData>) -> Self {
+        let avatar_catalog = Arc::new(AvatarCatalog::rescan(&game_data.roots));
+        Self::with_avatar_catalog(game_data, avatar_catalog)
+    }
+
+    fn with_avatar_catalog(game_data: Arc<GameData>, avatar_catalog: Arc<AvatarCatalog>) -> Self {
         Self {
-            avatar_catalog: Arc::new(AvatarCatalog::scan(&game_data.roots)),
+            avatar_catalog,
             game_data,
             hud: OnceLock::new(),
             playfield: OnceLock::new(),
@@ -87,6 +99,53 @@ impl ChunithmRuntimePack {
     #[must_use]
     pub fn effect(&self) -> Arc<ChunithmEffectPack> {
         Arc::clone(self.effect.get_or_init(|| Arc::new(ChunithmEffectPack::load_from_data_directory(&self.game_data.roots.data_directory))))
+    }
+
+    /// Returns the hit/hold VFX pack if it has already been loaded, without triggering a load.
+    #[must_use]
+    pub fn effect_if_loaded(&self) -> Option<Arc<ChunithmEffectPack>> {
+        self.effect.get().map(Arc::clone)
+    }
+
+    /// Warms every core visual asset needed to paint the first full CHUNITHM 3D frame in parallel:
+    /// playfield textures, note models, active stage, gameplay HUD, and equipped profile textures.
+    #[expect(clippy::too_many_arguments, reason = "equipped customization IDs for parallel first-frame prewarm")]
+    pub fn prewarm_core(
+        &self,
+        stage_id: &str,
+        field_wall_id: &str,
+        frame_id: &str,
+        nameplate_id: &str,
+        trophy_primary_id: &str,
+        trophy_secondary_id: &str,
+        character_id: &str,
+        avatar_accessory_ids: [&str; AvatarCategory::COUNT],
+    ) {
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _ = self.playfield_texture();
+            });
+            scope.spawn(|| {
+                let _ = self.note_models();
+            });
+            scope.spawn(|| {
+                let _ = self.load_stage(stage_id);
+            });
+            scope.spawn(|| {
+                let _ = self.hud();
+            });
+            scope.spawn(|| {
+                let _ = self.load_field_wall_texture(field_wall_id);
+                let _ = self.load_frame_texture(frame_id);
+                let _ = self.load_nameplate_texture(nameplate_id);
+                let _ = self.load_trophy(trophy_primary_id);
+                if !trophy_secondary_id.is_empty() && trophy_secondary_id != trophy_primary_id {
+                    let _ = self.load_trophy(trophy_secondary_id);
+                }
+                let _ = self.load_character_texture(character_id);
+                let _ = self.load_avatar_accessories(avatar_accessory_ids);
+            });
+        });
     }
 
     pub fn prewarm_plan(&self, plan: &ChartPrewarmPlan) {
@@ -318,6 +377,37 @@ pub(crate) struct GlobalPackCache {
 
 pub(crate) static GLOBAL_PACK: OnceLock<Mutex<Option<GlobalPackCache>>> = OnceLock::new();
 
+/// Returns the cached [`ChunithmRuntimePack`] for `directory` ONLY if it is already loaded in memory,
+/// never blocking on disk I/O or catalog scanning.
+#[must_use]
+pub fn try_get_loaded_pack(directory: &str) -> Option<Arc<ChunithmRuntimePack>> {
+    let trimmed = directory.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lock = GLOBAL_PACK.get()?;
+    let guard = lock.lock().ok()?;
+    let cached = guard.as_ref()?;
+    (cached.path == trimmed).then(|| cached.pack.clone()).flatten()
+}
+
+/// Fast non-scanning check of whether `directory` points to a valid CHUNITHM installation.
+#[must_use]
+pub fn has_valid_data_directory(directory: &str) -> bool {
+    let trimmed = directory.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(lock) = GLOBAL_PACK.get()
+        && let Ok(guard) = lock.lock()
+        && let Some(cached) = guard.as_ref()
+        && cached.path == trimmed
+    {
+        return cached.pack.is_some();
+    }
+    chunithm_data::installation::resolve_chunithm_roots(Path::new(trimmed)).is_some()
+}
+
 /// Returns the cached [`ChunithmRuntimePack`] for `directory`, scanning once on first access or path change.
 #[must_use]
 pub fn get_or_load_pack(directory: &str) -> Option<Arc<ChunithmRuntimePack>> {
@@ -349,7 +439,7 @@ pub fn rescan_pack(directory: &str) -> Option<Arc<ChunithmRuntimePack>> {
         }
         return None;
     }
-    let loaded = GameData::rescan(trimmed).map(ChunithmRuntimePack::new).map(Arc::new);
+    let loaded = GameData::rescan(trimmed).map(ChunithmRuntimePack::new_fresh).map(Arc::new);
     if let Ok(mut guard) = lock.lock() {
         *guard = Some(GlobalPackCache { path: trimmed.to_owned(), pack: loaded.clone() });
     }

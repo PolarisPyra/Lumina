@@ -8,12 +8,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use chunithm_sound::envelope::{Envelope, SoundLayer};
+use chunithm_sound::envelope::SoundLayer;
 use chunithm_sound::{SoundBank, SoundEffect, VOICE_POOL_SIZE, VoiceLimit};
 use chunithm_fumen::model::{Chart, Note, Tick};
 use lumina_audio::{mix_stereo_at, write_wav_stereo_i16};
 use lumina_playback::{
-    EditorSounds, GameSound, Volumes, chunithm_mix_settings, decode_audio_stereo, umiguri_sound,
+    GameSound, Volumes, chunithm_mix_settings, decode_audio_stereo,
 };
 
 use super::panes;
@@ -228,28 +228,22 @@ fn load_export_sounds(settings: &lumina_play_settings::PlaySettings) -> ExportSo
     let aisac_gains = chunithm
         .as_ref()
         .map(|bank| SoundEffect::ALL.map(|kind| bank.playback_gain(kind, &mix_settings)));
-    let stand_ins = EditorSounds::load().umiguri_stand_ins();
     let voice = ExportVoices {
         limits: SoundEffect::ALL.map(|kind| {
-            chunithm.as_ref()
+            chunithm
+                .as_ref()
                 .map(|bank| bank.voice_limits(kind).collect())
                 .unwrap_or_default()
         }),
         layers: SoundEffect::ALL.map(|kind| {
             if use_chunithm {
                 // A sound the game data lacks stays silent.
-                chunithm.as_ref()
+                chunithm
+                    .as_ref()
                     .and_then(|bank| bank.layers_for_mix(kind, &mix_settings, EXPORT_AUDIO_RATE))
                     .unwrap_or_default()
             } else {
-                umiguri_sound(kind)
-                    .map(|sound| SoundLayer {
-                        stereo: umiguri_audio::sound_sample(sound, &stand_ins)
-                            .stereo_at(EXPORT_AUDIO_RATE),
-                        envelope: Envelope::without_envelope(EXPORT_AUDIO_RATE),
-                    })
-                    .into_iter()
-                    .collect()
+                Vec::new()
             }
         }),
     };
@@ -774,6 +768,7 @@ pub(crate) fn export_chart_video(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chunithm_sound::envelope::Envelope;
 
     #[test]
     fn ensure_mp4_extension_appends_when_missing() {

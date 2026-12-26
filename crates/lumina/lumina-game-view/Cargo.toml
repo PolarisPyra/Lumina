@@ -13,7 +13,6 @@ chunithm-field.workspace = true
 gpui.workspace = true
 lumina-graphics.workspace = true
 lumina-play-settings.workspace = true
-umiguri-rendering.workspace = true
 
 [dev-dependencies]
 chunithm-avatar.workspace = true

@@ -996,16 +996,14 @@ impl Game {
     }
 
     fn apply_skin_inner(self, settings: &mut Settings, force_reload: bool) {
-        use crate::sekai::skin::SekaiSkinMode;
         use lumina_play_settings::SkinMode;
         match self {
             Self::Chunithm => settings.umiguri.skin_mode = SkinMode::ChunithmData,
             Self::Sekai => {
-                let mode = SekaiSkinMode::GameData;
                 if force_reload {
-                    crate::sekai::skin::reload(mode, &settings.sekai_data_directory);
+                    crate::sekai::skin::reload(&settings.sekai_data_directory);
                 } else {
-                    crate::sekai::skin::configure(mode, &settings.sekai_data_directory);
+                    crate::sekai::skin::configure(&settings.sekai_data_directory);
                 }
             }
         }
@@ -1201,21 +1199,21 @@ impl Shell {
     /// A Project SEKAI level at `path`, or `sekai`, starts in the Project SEKAI editor; another
     /// `path` starts in the CHUNITHM editor; with neither, the editor of the last session opens.
     #[expect(clippy::too_many_lines, reason = "initializes all shell state fields")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "receives preloaded startup config so main.rs does not read config.ini twice"
+    )]
     pub fn new(
         path: Option<&Path>,
         sekai: bool,
         listener: Option<single_instance::Listener>,
+        languages: Vec<i18n::Entry>,
+        settings_directory: PathBuf,
+        settings: Settings,
+        settings_error: Option<std::io::Error>,
         window: &mut Window,
         context: &mut Context<Self>,
     ) -> Self {
-        let settings_directory = settings::data_directory();
-        // `InitInstance` chooses the language before it reads the preferences, whose key the
-        // language names.
-        let languages = i18n::initialize(&settings::app_directory(), &settings_directory);
-        let (settings, settings_error) = match Settings::load(&settings_directory) {
-            Ok(settings) => (settings, None),
-            Err(error) => (Settings::default(), Some(error)),
-        };
         // Margrete writes its preferences when its main window closes (`FUN_1400be0b0`). The
         // window may be gone before the program quits, so both write them.
         // The window sees no key going up while another one is active.
@@ -1273,7 +1271,9 @@ impl Shell {
         let mut settings = settings;
         game.apply_skin(&mut settings);
         let panes = panes::Panes::from_settings(&settings, game);
-        let sekai = context.new(|context| crate::sekai::Workspace::new(level, context));
+        let sekai = context.new(|context| {
+            crate::sekai::Workspace::new(level, game == Game::Sekai, context)
+        });
         context.observe(&sekai, |_, _, context| context.notify()).detach();
         let mut shell = Self {
             chart: Rc::new(new_chart(&settings.default_notes_designer)),
@@ -1381,12 +1381,77 @@ impl Shell {
             )
             .into();
         }
+        shell.prewarm_chunithm_pack(context);
         shell.prewarm_audio(context);
         shell.check_for_update(context);
         if let Some(path) = path.filter(|_| level.is_none()) {
             shell.load(path);
         }
         shell
+    }
+
+    /// Loads and prewarms the CHUNITHM game data pack on a background worker so Frame 1 paints
+    /// immediately without stalling the UI thread, then notifies the view once ready and warms
+    /// hit effects + result screen HUD in a secondary background pass.
+    pub(super) fn prewarm_chunithm_pack(&self, context: &mut Context<Self>) {
+        if self.game != Game::Chunithm {
+            return;
+        }
+        let u = &self.settings.umiguri;
+        if !chunithm_field::has_valid_data_directory(&u.chunithm_data_directory) {
+            return;
+        }
+        let directory = u.chunithm_data_directory.clone();
+        let stage_id = u.stage_id.clone();
+        let field_wall_id = u.field_wall_id.clone();
+        let frame_id = u.frame_id.clone();
+        let nameplate_id = u.nameplate_id.clone();
+        let trophy_primary_id = u.trophy_primary_id.clone();
+        let trophy_secondary_id = u.trophy_secondary_id.clone();
+        let character_id = u.character_id.clone();
+        let avatar_accessory_ids: [String; 7] = [
+            u.avatar_wear_id.clone(),
+            u.avatar_head_id.clone(),
+            u.avatar_face_id.clone(),
+            u.avatar_skin_id.clone(),
+            u.avatar_item_id.clone(),
+            u.avatar_front_id.clone(),
+            u.avatar_back_id.clone(),
+        ];
+        let task = context.background_executor().spawn(async move {
+            let pack = chunithm_field::get_or_load_pack(&directory)?;
+            let acc_refs: [&str; 7] = avatar_accessory_ids.each_ref().map(String::as_str);
+            pack.prewarm_core(
+                &stage_id,
+                &field_wall_id,
+                &frame_id,
+                &nameplate_id,
+                &trophy_primary_id,
+                &trophy_secondary_id,
+                &character_id,
+                acc_refs,
+            );
+            Some(pack)
+        });
+        context
+            .spawn(async move |this, cx| {
+                let Some(pack) = task.await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    this.panes.umiguri.borrow_mut().cache.last_frame_key = 0;
+                    cx.notify();
+                });
+                cx.background_executor()
+                    .spawn(async move {
+                        let _ = pack.effect();
+                        if let Some(hud) = pack.hud() {
+                            hud.prewarm_result_hud();
+                        }
+                    })
+                    .detach();
+            })
+            .detach();
     }
 
     /// Makes the chart view edit `game`: stops the playback of the game it leaves, closes the
@@ -1408,8 +1473,15 @@ impl Shell {
         self.panes.switch_game(self.game, game);
         game.apply_skin(&mut self.settings);
         self.game = game;
-        if game == Game::Chunithm {
-            self.ensure_chunithm_sounds(context);
+        match game {
+            Game::Chunithm => {
+                self.prewarm_chunithm_pack(context);
+                self.ensure_chunithm_sounds(context);
+            }
+            Game::Sekai => {
+                self.sekai
+                    .update(context, crate::sekai::Workspace::ensure_preloaded);
+            }
         }
         self.save_settings();
         match game {

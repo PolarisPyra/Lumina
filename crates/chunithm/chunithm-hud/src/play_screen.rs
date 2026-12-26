@@ -100,12 +100,16 @@ pub enum HudRenderPass {
 
 impl ChunithmSurfRideHud {
     #[must_use]
-    pub const fn has_result_surfride(&self) -> bool {
-        self.result_00.is_some() && self.result_01.is_some()
+    pub fn has_result_surfride(&self) -> bool {
+        if let Some(result) = self.result_hud.get() {
+            return result.result_00.is_some() && result.result_01.is_some();
+        }
+        self.data_directory.join("surfboard/play/result/CHU_UI_Result_00_v10.srd").is_file()
+            && self.data_directory.join("surfboard/play/result/CHU_UI_Result_01_v10.srd").is_file()
     }
 
     /// Renders a decoded BGA video frame through official `CHU_UI_Common_movie_00.srd`
-    /// (`L_Common_movie_00::C_movie_dummy`), falling back to a full-viewport quad if absent.
+    /// (`L_Common_movie_00::C_movie_dummy`).
     pub fn render_bga_movie(
         &self,
         framebuffer: &mut Framebuffer,
@@ -113,7 +117,7 @@ impl ChunithmSurfRideHud {
         frame_texture: &GpuTexture,
         song_time: f32,
     ) {
-        if let Some(common_movie_project) = &self.common_movie
+        if let Some(common_movie_project) = self.common_movie()
             && let Some((scene, layer)) = common_movie_project.find_layer("L_Common_movie_00")
         {
             let mut overrides = SurfRideOverrides::default();
@@ -134,18 +138,7 @@ impl ChunithmSurfRideHud {
                 &overrides,
                 &mut dummy_slots,
             );
-            return;
         }
-        let [x, y, w, h] = viewport;
-        framebuffer.blit_2d_quad_clamped_flipped(
-            [[x, y], [x + w, y], [x + w, y + h], [x, y + h]],
-            frame_texture,
-            (0.0, 0.0, frame_texture.width as f32, frame_texture.height as f32),
-            [[1.0; 4]; 4],
-            lumina_graphics::raster::BlendMode::Alpha,
-            false,
-            false,
-        );
     }
 
     /// Applies the official `L_SkillData` icon overrides (`chusanApp.exe:0xc750f0`) onto a

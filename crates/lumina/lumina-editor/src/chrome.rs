@@ -2,12 +2,52 @@
 
 // Rust guideline compliant 2026-10-09
 
-use gpui::{AnyView, App, Div, SharedString, Window, div, prelude::*, px};
+use gpui::{
+    AnyView, App, BoxShadow, Div, FontWeight, Hsla, SharedString, Window, div, point, prelude::*,
+    px, rgb,
+};
 
-use crate::design::{TypeScale as _, radius, ui};
+use crate::design::{Mode, TypeScale as _, mode, ui};
 
-/// Opacity of the key shown after a hint's label.
-const HINT_KEY_OPACITY: f32 = 0.7;
+/// Visual styling tokens for hover tooltips ([`Hint`]).
+mod hint_style {
+    pub const DARK_SURFACE: u32 = 0x1f_2025;
+    pub const LIGHT_SURFACE: u32 = 0x22_2328;
+    pub const TEXT_COLOR: u32 = 0xf4_f4f6;
+    pub const BORDER_ALPHA: f32 = 0.14;
+    pub const KEY_BG_ALPHA: f32 = 0.08;
+    pub const KEY_BORDER_ALPHA: f32 = 0.13;
+    pub const KEY_TEXT_ALPHA: f32 = 0.82;
+    pub const RADIUS: f32 = 6.0;
+    pub const KEY_RADIUS: f32 = 4.0;
+    pub const PAD_X: f32 = 8.0;
+    pub const PAD_Y: f32 = 4.0;
+    pub const GAP: f32 = 6.0;
+    pub const LABEL_SIZE: f32 = 11.5;
+    pub const LABEL_LINE_HEIGHT: f32 = 15.0;
+    pub const KEY_SIZE: f32 = 10.5;
+    pub const KEY_LINE_HEIGHT: f32 = 12.0;
+    pub const KEY_PAD_X: f32 = 5.0;
+    pub const KEY_HEIGHT: f32 = 16.0;
+}
+
+const fn white(alpha: f32) -> Hsla {
+    Hsla {
+        h: 0.0,
+        s: 0.0,
+        l: 1.0,
+        a: alpha,
+    }
+}
+
+const fn black(alpha: f32) -> Hsla {
+    Hsla {
+        h: 0.0,
+        s: 0.0,
+        l: 0.0,
+        a: alpha,
+    }
+}
 
 /// The pulsing dot of [`activity`].
 mod activity_dot {
@@ -35,22 +75,62 @@ struct Hint(SharedString, Option<&'static str>);
 
 impl Render for Hint {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let surface = match mode() {
+            Mode::Dark => rgb(hint_style::DARK_SURFACE),
+            Mode::Light => rgb(hint_style::LIGHT_SURFACE),
+        };
         div()
             .font_family(crate::fonts::UI_FONT)
-            .type_metadata()
-            .text_color(ui().on_inverse)
-            .bg(ui().inverse)
-            .rounded(px(radius::SMALL))
-            .shadow_md()
-            .px_2()
-            .py_1()
+            .text_size(px(hint_style::LABEL_SIZE))
+            .line_height(px(hint_style::LABEL_LINE_HEIGHT))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(hint_style::TEXT_COLOR))
+            .bg(surface)
+            .border_1()
+            .border_color(white(hint_style::BORDER_ALPHA))
+            .rounded(px(hint_style::RADIUS))
+            .shadow(vec![
+                BoxShadow {
+                    color: black(0.32),
+                    offset: point(px(0.0), px(2.0)),
+                    blur_radius: px(6.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: black(0.42),
+                    offset: point(px(0.0), px(6.0)),
+                    blur_radius: px(16.0),
+                    spread_radius: px(-2.0),
+                    inset: false,
+                },
+            ])
+            .px(px(hint_style::PAD_X))
+            .py(px(hint_style::PAD_Y))
             .flex()
-            .gap_2()
+            .flex_row()
+            .items_center()
+            .gap(px(hint_style::GAP))
+            .whitespace_nowrap()
             .child(self.0.clone())
-            .children(
-                self.1
-                    .map(|key| div().text_color(ui().on_inverse.opacity(HINT_KEY_OPACITY)).child(key)),
-            )
+            .children(self.1.map(|key| {
+                div()
+                    .h(px(hint_style::KEY_HEIGHT))
+                    .px(px(hint_style::KEY_PAD_X))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(hint_style::KEY_RADIUS))
+                    .bg(white(hint_style::KEY_BG_ALPHA))
+                    .border_1()
+                    .border_color(white(hint_style::KEY_BORDER_ALPHA))
+                    .text_size(px(hint_style::KEY_SIZE))
+                    .line_height(px(hint_style::KEY_LINE_HEIGHT))
+                    .font_weight(FontWeight::MEDIUM)
+                    .tabular()
+                    .text_color(white(hint_style::KEY_TEXT_ALPHA))
+                    .child(key)
+            }))
     }
 }
 

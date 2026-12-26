@@ -623,10 +623,10 @@ impl FieldBackgroundTheme {
 /// Active gameplay preview visual skin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SkinMode {
-    /// Built-in original UMIGURI skin (default, zero external files required).
-    #[default]
+    /// Legacy UMIGURI skin code (kept only for INI compatibility).
     Umiguri = 0,
     /// Load stages, SurfRide HUD, notes, and VFX directly from a local CHUNITHM game folder.
+    #[default]
     ChunithmData = 1,
 }
 
@@ -798,7 +798,7 @@ pub struct PlaySettings {
 impl Default for PlaySettings {
     fn default() -> Self {
         Self {
-            skin_mode: SkinMode::Umiguri,
+            skin_mode: SkinMode::ChunithmData,
             chunithm_data_directory: String::new(),
             scroll_speed: default_setting::SCROLL_SPEED,
             mirror: false,

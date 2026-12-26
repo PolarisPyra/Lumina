@@ -5,13 +5,12 @@ use chunithm_play::{PlaySession, sustain_state};
 use chunithm_acroarts::paint_svo_model_at;
 use crate::assets::note_models::{ChunithmNoteModels, WIDEST_NOTE_LANES, cap_sprite};
 use crate::assets::playfield_textures::ChunithmPlayfieldTexture;
-use crate::field::{CHUNITHM_FIELD_Z_NEAR, CHUNITHM_FIELD_Z_SPAN, PLAYFIELD_UNITS_PER_CABINET_UNIT, chunithm_note_z_clip};
+use crate::field::{CHUNITHM_FIELD_Z_SPAN, PLAYFIELD_UNITS_PER_CABINET_UNIT, chunithm_note_z_clip};
 use crate::scroll_range::CHUNITHM_PROGRESS_AIR_MIN;
 use lumina_graphics::camera::{lane_center_x, lane_left_x};
 use lumina_graphics::dds::WrapMode;
 use lumina_graphics::raster::{BlendMode, Framebuffer, GpuTexture, Vertex};
 
-pub(crate) const NOTE_HALF_Z: f32 = 54.0;
 /// Height of a note cap over the field, in playfield units.
 const CAP_HEIGHT: f32 = 0.8;
 
@@ -70,18 +69,6 @@ mod cap_layer {
     pub(super) const TAP_AND_FLICK: u8 = 5;
     pub(super) const EXTAP: u8 = 6;
     pub(super) const DAMAGE: u8 = 7;
-}
-
-/// The flat three-slice cap drawn when a note model is missing.
-mod fallback_cap {
-    /// Width of each end slice relative to the note.
-    pub(super) const END_WIDTH_RATIO: f32 = 0.25;
-    /// Upper limit of an end slice, in playfield units.
-    pub(super) const WIDEST_END: f32 = 48.0;
-    pub(super) const LEFT_END_U: f32 = 0.25_f32;
-    pub(super) const RIGHT_END_U: f32 = 0.75_f32;
-    /// Slices no wider than this (playfield units) are not drawn.
-    pub(super) const NARROWEST_SLICE: f32 = 0.1;
 }
 
 /// Computes the horizontal world-space scale (`sx`) for a CHUNITHM note `.svo` mesh, matching
@@ -428,7 +415,6 @@ fn paint_hold_body(
 pub(crate) fn paint_ground_notes(
     framebuffer: &mut Framebuffer,
     models: &ChunithmNoteModels,
-    playfield: &ChunithmPlayfieldTexture,
     chart: &CompiledChart,
     engine: &PlaySession,
     visible: &[usize],
@@ -541,7 +527,6 @@ pub(crate) fn paint_ground_notes(
         draw_chunithm_tap_cap(
             framebuffer,
             models,
-            playfield,
             lane,
             width,
             pg,
@@ -555,11 +540,10 @@ pub(crate) fn paint_ground_notes(
 }
 
 /// Draws an authentic CHUNITHM 3D `.svo` ground note cap (`ntt_*_{01..16}.svo`) with `.uvc`
-/// animation for ExTap shine and Damage electric sparks, falling back to 3-slice DDS if missing.
+/// animation for ExTap shine and Damage electric sparks.
 pub(crate) fn draw_chunithm_tap_cap(
     framebuffer: &mut Framebuffer,
     models: &ChunithmNoteModels,
-    playfield: &ChunithmPlayfieldTexture,
     lane: f64,
     width: f64,
     pg: f64,
@@ -579,66 +563,24 @@ pub(crate) fn draw_chunithm_tap_cap(
     };
 
     let svo_option = if sprite_id == cap_sprite::EXTAP && extap_effect_off {
-        models.extap_noeff(iw).or_else(|| models.ground_cap(sprite_id, iw))
+        models.extap_noeff(iw)
     } else {
         models.ground_cap(sprite_id, iw)
     };
-    if let Some((svo, base_width)) = svo_option {
-        let sx = chunithm_note_scale_x(width, base_width);
-        paint_svo_model_at(
-            framebuffer,
-            svo,
-            uvc,
-            [cx, CAP_HEIGHT, z],
-            [0.0; 3],
-            [sx, PLAYFIELD_UNITS_PER_CABINET_UNIT, PLAYFIELD_UNITS_PER_CABINET_UNIT],
-            [1.0; 4],
-            animation_time,
-            Some(chunithm_note_z_clip(wall_progress)),
-        );
-        return true;
-    }
-
-    let texture: Option<&GpuTexture> = match sprite_id {
-        cap_sprite::HOLD_END => playfield.hold_end.as_ref().or(playfield.hold.as_ref()),
-        cap_sprite::SLIDE_RELAY | cap_sprite::SLIDE_START => playfield.slide.as_ref(),
-        cap_sprite::AIR_END => playfield.slide_end.as_ref().or(playfield.hold_end.as_ref()),
-        cap_sprite::HOLD_START => playfield.hold.as_ref(),
-        cap_sprite::TAP => playfield.tap.as_ref(),
-        cap_sprite::FLICK => playfield.flick.as_ref(),
-        cap_sprite::EXTAP => playfield.extap.as_ref(),
-        _ => playfield.damage.as_ref(),
-    };
-    let Some(texture) = texture else { return false };
-    let z_far_edge = z - NOTE_HALF_Z;
-    let z_near_edge = (z + NOTE_HALF_Z).min(CHUNITHM_FIELD_Z_NEAR);
-    if z_far_edge >= z_near_edge {
+    let Some((svo, base_width)) = svo_option else {
         return false;
-    }
-    let v_near = ((z_near_edge - z_far_edge) / (2.0 * NOTE_HALF_Z)).clamp(0.0, 1.0);
-
-    let x0 = lane_left_x(lane) as f32;
-    let x1 = lane_left_x(lane + width) as f32;
-    let total_width = (x1 - x0).max(1.0);
-    let clamp = (WrapMode::Clamp, WrapMode::Clamp);
-
-    let cap_width = (total_width * fallback_cap::END_WIDTH_RATIO).min(fallback_cap::WIDEST_END);
-    let slices = [
-        (x0, x0 + cap_width, 0.0_f32, fallback_cap::LEFT_END_U),
-        (x0 + cap_width, x1 - cap_width, fallback_cap::LEFT_END_U, fallback_cap::RIGHT_END_U),
-        (x1 - cap_width, x1, fallback_cap::RIGHT_END_U, 1.0_f32),
-    ];
-    for (xa, xb, u0, u1) in slices {
-        if xb <= xa + fallback_cap::NARROWEST_SLICE {
-            continue;
-        }
-        let quad = [
-            Vertex::new([xa, CAP_HEIGHT, z_far_edge], [u0, 0.0]),
-            Vertex::new([xb, CAP_HEIGHT, z_far_edge], [u1, 0.0]),
-            Vertex::new([xb, CAP_HEIGHT, z_near_edge], [u1, v_near]),
-            Vertex::new([xa, CAP_HEIGHT, z_near_edge], [u0, v_near]),
-        ];
-        framebuffer.draw_quad_textured(quad, texture, clamp, BlendMode::Alpha, [1.0; 4]);
-    }
+    };
+    let sx = chunithm_note_scale_x(width, base_width);
+    paint_svo_model_at(
+        framebuffer,
+        svo,
+        uvc,
+        [cx, CAP_HEIGHT, z],
+        [0.0; 3],
+        [sx, PLAYFIELD_UNITS_PER_CABINET_UNIT, PLAYFIELD_UNITS_PER_CABINET_UNIT],
+        [1.0; 4],
+        animation_time,
+        Some(chunithm_note_z_clip(wall_progress)),
+    );
     true
 }

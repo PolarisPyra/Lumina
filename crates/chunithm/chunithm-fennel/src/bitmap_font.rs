@@ -6,8 +6,8 @@
 //! by embedded 16-bit `A4R4G4B4` `.dds` glyph atlas pages.
 
 use std::collections::HashMap;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use chunithm_yabukita::YabxDatabase;
 use lumina_graphics::dds::Texture;
@@ -229,7 +229,32 @@ impl RfoGlyph {
     }
 }
 
-/// One decoded `.rfz` point-size font (metrics + glyph table + uploaded DDS atlas pages).
+/// A single embedded `.dds` glyph atlas page decoded lazily on first draw.
+///
+/// The raw `.dds` bytes are dropped immediately after decoding so memory stays bounded.
+#[derive(Debug)]
+struct LazyGlyphPage {
+    raw_dds: Mutex<Option<Vec<u8>>>,
+    texture: OnceLock<Option<GpuTexture>>,
+}
+
+impl LazyGlyphPage {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self { raw_dds: Mutex::new(Some(bytes)), texture: OnceLock::new() }
+    }
+
+    fn get(&self) -> Option<&GpuTexture> {
+        self.texture
+            .get_or_init(|| {
+                let bytes = self.raw_dds.lock().ok()?.take()?;
+                let texture = Texture::from_dds_mips(&bytes, GLYPH_PAGE_MIP_LEVELS);
+                (texture.width > 1 && texture.height > 1).then(|| GpuTexture::from_texture(Arc::new(texture)))
+            })
+            .as_ref()
+    }
+}
+
+/// One decoded `.rfz` point-size font (metrics + glyph table + lazily decoded DDS atlas pages).
 #[derive(Debug)]
 pub struct RfoFont {
     pub database_flags: u32,
@@ -239,14 +264,45 @@ pub struct RfoFont {
     pub max_descent: f32,
     pub glyph_margin: f32,
     pub glyphs: HashMap<u32, RfoGlyph>,
-    pub pages: Vec<GpuTexture>,
+    pages: Vec<LazyGlyphPage>,
+}
+
+/// Lazily decompressed `.rfz` font entry for one native point size.
+#[derive(Debug)]
+struct LazyRfoFont {
+    nominal_point: f32,
+    path: PathBuf,
+    font: OnceLock<Option<RfoFont>>,
+}
+
+impl LazyRfoFont {
+    #[inline]
+    fn expected_line_height(&self) -> f32 {
+        self.nominal_point
+    }
+
+    #[inline]
+    fn expected_cell_height(&self) -> f32 {
+        (self.nominal_point * PIXELS_PER_POINT + 0.5).trunc().max(self.nominal_point)
+    }
+
+    fn get(&self) -> Option<&RfoFont> {
+        self.font
+            .get_or_init(|| {
+                let bytes = std::fs::read(&self.path).ok()?;
+                let mut font = RfoFont::parse(&bytes)?;
+                font.nominal_point = self.nominal_point;
+                Some(font)
+            })
+            .as_ref()
+    }
 }
 
 /// Collection of CHUNITHM SEGA Kaku Gothic DB bitmap fonts at multiple native point sizes.
 #[derive(Debug)]
 pub struct RfoFontPack {
-    /// Sorted ascending by `point` (`14`, `18`, `24`, `32`, `60`).
-    fonts: Vec<RfoFont>,
+    /// Sorted ascending by `nominal_point` (`14`, `18`, `24`, `32`, `60`), decompressed lazily.
+    fonts: Vec<LazyRfoFont>,
 }
 
 /// Decompresses a SEGA `YS\x02\x00` LZW stream (9..12-bit MSB-first, early-change = 1,
@@ -419,7 +475,7 @@ impl RfoFont {
             );
         }
 
-        // Extract embedded DDS atlas pages sequentially after the YABX body.
+        // Index embedded DDS atlas pages sequentially after the YABX body (decoded lazily on draw).
         let mut pages = Vec::with_capacity(texture_page_count);
         let mut search = 0usize;
         while pages.len() < texture_page_count && search + dds_header::SIZE <= raw.len() {
@@ -430,12 +486,9 @@ impl RfoFont {
             if let Some(blob_length) = dds_blob_length(&raw[offset..])
                 && offset + blob_length <= raw.len()
             {
-                let texture = Texture::from_dds_mips(&raw[offset..offset + blob_length], GLYPH_PAGE_MIP_LEVELS);
-                if texture.width > 1 && texture.height > 1 {
-                    pages.push(GpuTexture::from_texture(Arc::new(texture)));
-                    search = offset + blob_length;
-                    continue;
-                }
+                pages.push(LazyGlyphPage::new(raw[offset..offset + blob_length].to_vec()));
+                search = offset + blob_length;
+                continue;
             }
             search = offset + MAGIC_LENGTH;
         }
@@ -446,6 +499,20 @@ impl RfoFont {
 
         let nominal_point = (point * PIXELS_PER_POINT + 0.5).trunc().max(max_ascent + max_descent);
         Some(Self { database_flags, nominal_point, point, max_ascent, max_descent, glyph_margin, glyphs, pages })
+    }
+
+    /// Number of embedded DDS glyph atlas pages in this font.
+    #[inline]
+    #[must_use]
+    pub const fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// Returns the lazily decoded atlas page `index`.
+    #[inline]
+    #[must_use]
+    pub fn page(&self, index: usize) -> Option<&GpuTexture> {
+        self.pages.get(index)?.get()
     }
 
     #[inline]
@@ -531,7 +598,7 @@ impl RfoFont {
                 continue;
             };
             if g.has_bitmap()
-                && let Some(texture) = self.pages.get(usize::from(g.page))
+                && let Some(texture) = self.page(usize::from(g.page))
             {
                 // `chusanApp.exe` (`0x7cfd27..0x7cfd4d`): inclusive glyph box with a 1-px
                 // bilinear atlas pad (`sx = box_x1 - 1`, `sw = (box_x2 - box_x1 + 1) + 2`).
@@ -596,7 +663,9 @@ fn blit_clipped(
 }
 
 impl RfoFontPack {
-    /// Loads the standard HUD point sizes (`14, 18, 24, 32, 60`) from `<data_directory>/A000/font/`.
+    /// Registers the standard HUD point sizes (`14, 18, 24, 32, 60`) from `<data_directory>/A000/font/`.
+    ///
+    /// Each `.rfz` stream is decompressed and its DDS glyph pages decoded lazily on first draw.
     #[must_use]
     pub fn load_from_data_directory(data_directory: &Path) -> Option<Self> {
         let font_directory = data_directory.join("A000/font");
@@ -606,17 +675,14 @@ impl RfoFontPack {
         let mut fonts = Vec::new();
         for point in HUD_POINT_SIZES {
             let path = font_directory.join(format!("RFO_SEGAKAKUGOTHIC_DB_{point}pt.rfz"));
-            if let Ok(bytes) = std::fs::read(&path)
-                && let Some(mut font) = RfoFont::parse(&bytes)
-            {
-                font.nominal_point = point as f32;
-                fonts.push(font);
+            if path.is_file() {
+                fonts.push(LazyRfoFont { nominal_point: point as f32, path, font: OnceLock::new() });
             }
         }
         if fonts.is_empty() {
             return None;
         }
-        fonts.sort_by(|a, b| a.point.total_cmp(&b.point));
+        fonts.sort_by(|a, b| a.nominal_point.total_cmp(&b.nominal_point));
         Some(Self { fonts })
     }
 
@@ -624,20 +690,26 @@ impl RfoFontPack {
     /// or the largest loaded font).
     #[must_use]
     pub fn pick_font(&self, target_px: f32) -> Option<&RfoFont> {
-        self.fonts
+        let entry = self
+            .fonts
             .iter()
-            .find(|f| f.line_height() >= target_px * SMALLEST_FONT_SHARE_OF_TARGET)
-            .or_else(|| self.fonts.last())
+            .find(|f| f.expected_line_height() >= target_px * SMALLEST_FONT_SHARE_OF_TARGET)
+            .or_else(|| self.fonts.last())?;
+        entry.get()
     }
 
     /// Picks the exact `.rfz` font matching a SurfRide `FONT` chunk's nominal point size
-    /// (e.g. `14`, `18`, `24`, `32`, `60`), falling back to [`Self::pick_font`].
+    /// (e.g. `14`, `18`, `24`, `32`, `60`).
     #[must_use]
     pub fn pick_font_for_point(&self, point: f32) -> Option<&RfoFont> {
-        self.fonts
+        let entry = self
+            .fonts
             .iter()
-            .find(|f| (f.nominal_point - point).abs() < NOMINAL_POINT_TOLERANCE || (f.cell_height() - point).abs() <= CELL_HEIGHT_TOLERANCE)
-            .or_else(|| self.pick_font(point))
+            .find(|f| (f.nominal_point - point).abs() < NOMINAL_POINT_TOLERANCE || (f.expected_cell_height() - point).abs() <= CELL_HEIGHT_TOLERANCE);
+        if let Some(found) = entry {
+            return found.get();
+        }
+        self.pick_font(point)
     }
 
     /// Renders a [`SurfRideTextSlot`] directly into `framebuffer` using the authentic SEGA Kaku Gothic DB
@@ -788,9 +860,6 @@ impl RfoFontPack {
             let Some((font, scale_x, scale_y)) = resolve_font_and_scale(rich_fallback) else {
                 return false;
             };
-            if !lines.iter().all(|l| l.iter().all(|(s, _)| font.supports_text(s))) {
-                return false;
-            }
             let line_height = font.cell_height() * scale_y;
             let total_height = line_height * lines.len() as f32;
             let valign_y = match slot.valign {
@@ -837,9 +906,6 @@ impl RfoFontPack {
         let Some((font, scale_x, scale_y)) = resolve_font_and_scale(fallback_font_size) else {
             return false;
         };
-        if !font.supports_text(&slot.text) {
-            return false;
-        }
         let text_width = font.measure_width(&slot.text, scale_x);
         let line_height = font.cell_height() * scale_y;
         let box_height = if raw_height > 0.0 { raw_height } else { h };
@@ -1000,7 +1066,8 @@ mod tests {
             let font = RfoFont::parse(&bytes).unwrap_or_else(|| panic!("failed to parse {path:?}"));
             assert!(font.point > 0.0);
             assert!((font.line_height() - expected_line_height).abs() <= 1.0, "{point}pt line_height");
-            assert!(!font.pages.is_empty(), "{point}pt must have DDS pages");
+            assert!(font.page_count() > 0, "{point}pt must have DDS pages");
+            assert!(font.page(0).is_some(), "{point}pt page 0 must decode");
             assert!(font.lookup('P').is_some(), "{point}pt missing 'P'");
             assert!(font.lookup('あ').is_some(), "{point}pt missing 'あ'");
             assert!(font.supports_text("Polaris"), "{point}pt must support 'Polaris'");

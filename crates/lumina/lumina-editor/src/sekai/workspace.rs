@@ -245,6 +245,7 @@ pub(crate) struct Workspace {
     timeline_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     play: Option<Play>,
     engine: Option<SoundSystem>,
+    preloaded: bool,
     music: Option<PathBuf>,
     /// Note speed of the preview, 1 to 12.
     speed: f64,
@@ -266,21 +267,10 @@ impl Focusable for Workspace {
 
 impl Workspace {
     /// A workspace on the level at `path`, or on a new level.
-    pub(crate) fn new(path: Option<&Path>, context: &mut Context<'_, Self>) -> Self {
-        context.background_spawn(async { super::skin::preload() })
-            .detach();
-        let prewarm = context
-            .background_executor()
-            .spawn(async move { open_sound_system() });
-        context.spawn(async move |this, cx| {
-            let engine = prewarm.await;
-            let _ = this.update(cx, |this, _| {
-                if this.engine.is_none() {
-                    this.engine = Some(engine);
-                }
-            });
-        })
-        .detach();
+    ///
+    /// Pass `preload = true` only when starting directly in Project SEKAI mode so CHUNITHM
+    /// cold boot does not decode SEKAI textures or open SEKAI's sound system upfront.
+    pub(crate) fn new(path: Option<&Path>, preload: bool, context: &mut Context<'_, Self>) -> Self {
         let mut status = SharedString::from("New level");
         let document = match path.map(Document::open) {
             Some(Ok(document)) => {
@@ -293,7 +283,7 @@ impl Workspace {
             }
             None => Document::new(),
         };
-        Self {
+        let mut workspace = Self {
             document,
             revision: 0,
             focus: context.focus_handle(),
@@ -312,12 +302,41 @@ impl Workspace {
             timeline_bounds: Rc::new(Cell::new(None)),
             play: None,
             engine: None,
+            preloaded: false,
             music: None,
             speed: DEFAULT_SPEED,
             status,
             form: None,
             marks_cache: None,
+        };
+        if preload {
+            workspace.ensure_preloaded(context);
         }
+        workspace
+    }
+
+    /// Warms Project SEKAI's baked stage and sound system on background threads once.
+    pub(crate) fn ensure_preloaded(&mut self, context: &mut Context<'_, Self>) {
+        if self.preloaded {
+            return;
+        }
+        self.preloaded = true;
+        context
+            .background_spawn(async { super::skin::preload() })
+            .detach();
+        let prewarm = context
+            .background_executor()
+            .spawn(async move { open_sound_system() });
+        context
+            .spawn(async move |this, cx| {
+                let engine = prewarm.await;
+                let _ = this.update(cx, |this, _| {
+                    if this.engine.is_none() {
+                        this.engine = Some(engine);
+                    }
+                });
+            })
+            .detach();
     }
 
     fn changed(&mut self, context: &mut Context<'_, Self>) {

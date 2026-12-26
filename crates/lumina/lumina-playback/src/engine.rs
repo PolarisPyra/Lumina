@@ -8,7 +8,6 @@ use std::time::Instant;
 
 use chunithm_sound::{MixSettings, SoundBank, SoundEffect};
 use lumina_audio::{MusicPlayer, Output, OutputStatistics, SamplePlayer, Track};
-use umiguri_audio::UmiguriSound;
 
 use crate::audio_file::open_audio_file;
 use crate::editor_sounds::EditorSounds;
@@ -41,7 +40,6 @@ pub struct Engine {
     /// Plays the editor's sounds on request, also while playback is paused.
     preview_track: Option<Track>,
     music: MusicPlayer,
-    umiguri: Option<umiguri_audio::SoundSystem>,
     chunithm: Option<chunithm_sound::SoundSystem>,
 }
 
@@ -62,9 +60,6 @@ impl Engine {
                 SamplePlayer::install(output, [&editor_sounds.tap, &editor_sounds.metronome])
             }),
             preview_track: device.and_then(Output::track),
-            umiguri: device.and_then(|output| {
-                umiguri_audio::SoundSystem::open(output, &editor_sounds.umiguri_stand_ins())
-            }),
             chunithm,
             music: MusicPlayer::new(output.clone(), open_audio_file, volumes.music),
             editor_sounds,
@@ -135,13 +130,6 @@ impl Engine {
             && self.volumes.metronome > 0.0
         {
             track.play_sample(&self.editor_sounds.metronome, self.volumes.metronome);
-        }
-    }
-
-    /// Plays a sound of UMIGURI at `gain` for the moment `when`, or at once for `None`.
-    pub fn play_umiguri_sound_at(&self, sound: UmiguriSound, gain: f32, when: Option<Instant>) {
-        if let Some(umiguri) = &self.umiguri {
-            umiguri.play(sound, gain, self.due(when));
         }
     }
 
@@ -257,9 +245,6 @@ impl Engine {
         if let Some(player) = &self.editor_player {
             player.set_paused(true);
         }
-        if let Some(umiguri) = &self.umiguri {
-            umiguri.set_paused(true);
-        }
         if let Some(chunithm) = &self.chunithm {
             chunithm.pause();
         }
@@ -273,9 +258,6 @@ impl Engine {
         if let Some(player) = &self.editor_player {
             player.set_paused(false);
         }
-        if let Some(umiguri) = &self.umiguri {
-            umiguri.set_paused(false);
-        }
         if let Some(chunithm) = &self.chunithm {
             chunithm.resume();
         }
@@ -286,9 +268,6 @@ impl Engine {
     pub fn stop_all_sounds(&self) {
         if let Some(player) = &self.editor_player {
             player.stop_all();
-        }
-        if let Some(umiguri) = &self.umiguri {
-            umiguri.stop_all();
         }
         if let Some(chunithm) = &self.chunithm {
             chunithm.stop_all_sounds();

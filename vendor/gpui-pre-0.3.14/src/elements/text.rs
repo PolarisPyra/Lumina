@@ -1258,6 +1258,7 @@ impl Element for InteractiveText {
                     register_tooltip_mouse_handlers(
                         &active_tooltip,
                         self.tooltip_id,
+                        None,
                         build_tooltip,
                         check_is_hovered,
                         check_is_hovered_during_prepaint,

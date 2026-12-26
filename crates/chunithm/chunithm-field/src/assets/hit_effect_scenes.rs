@@ -3,7 +3,7 @@
 use chunithm_acroarts::AfncScene;
 use chunithm_acroarts::afnc::{AfncNodeKind, AfncTransformChannel};
 use crate::assets::files::load_afb_scene;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Lanes of the widest note.
 pub(crate) const WIDEST_NOTE_WIDTH: f64 = 16.0;
@@ -69,45 +69,150 @@ pub struct ChunithmEffectPack {
     pub air_hold_goalline: Option<AfncScene>,
 }
 
+const SINGLE_EFFECT_FILES: [&str; 21] = [
+    "CHU_EF_Tap_bomb_v10.afb",
+    "CHU_EF_Tap_reaction_v10.afb",
+    "CHU_EF_Tap_KeyBeam_v10.afb",
+    "CHU_EF_Tap_text_v10.afb",
+    "CHU_EF_Tap_textAirAction_v10.afb",
+    "chu_ef_exnt_nml.afb",
+    "CHU_EF_Flick_bomb_v10.afb",
+    "CHU_EF_Flick_reaction_v10.afb",
+    "CHU_EF_Slide_Keep_v10.afb",
+    "CHU_EF_Airhold_Action_End_v10.afb",
+    "CHU_EF_Airhold_Keep_v10.afb",
+    "chu_ef_dmg_notes_lightning_v110.afb",
+    "chu_ef_dmg_notes_lightning_bg_v110.afb",
+    "chu_ef_airlad_bombfin.afb",
+    "CHU_EF_Airhold_Float_v10.afb",
+    "CHU_EF_Airhold_Normal_End_v10.afb",
+    "CHU_EF_Airhold_Bounce_v10.afb",
+    "CHU_EF_AirBounce_KeyBeam_v10.afb",
+    "CHU_EF_AirBounce_BombFin_v10.afb",
+    "CHU_EF_Airhold_Sonicwave01_v10.afb",
+    "CHU_EF_Airhold_Success_v10.afb",
+];
+
 impl ChunithmEffectPack {
     #[must_use]
     pub fn load_from_data_directory(data_directory: &Path) -> Self {
         let directory = data_directory.join("acroarts");
-        Self {
-            tap_bomb: load_afb_scene(&directory.join("CHU_EF_Tap_bomb_v10.afb")),
-            tap_reaction: load_afb_scene(&directory.join("CHU_EF_Tap_reaction_v10.afb"))
-                .or_else(|| load_afb_scene(&directory.join("CHU_EF_Tap_reaction_v20.afb"))),
-            tap_keybeam: load_afb_scene(&directory.join("CHU_EF_Tap_KeyBeam_v10.afb")),
-            tap_text: load_afb_scene(&directory.join("CHU_EF_Tap_text_v10.afb")),
-            air_action_text: load_afb_scene(&directory.join("CHU_EF_Tap_textAirAction_v10.afb")),
-            extap_note: load_afb_scene(&directory.join("chu_ef_exnt_nml.afb")),
-            extap_background: EXTAP_BACKGROUND_VARIANTS.map(|v| {
-                let mut scene = load_afb_scene(&directory.join(format!("chu_ef_exbg_{v}.afb")));
-                if matches!(v, "nml" | "down") {
-                    scene.as_mut().map(turn_extap_background_walls_along_lane);
+        let mut jobs: Vec<(PathBuf, bool)> = Vec::with_capacity(
+            SINGLE_EFFECT_FILES.len() + 1 + EXTAP_BACKGROUND_VARIANT_COUNT + AIR_BOMB_WIDTH_COUNT * 3,
+        );
+        for file in SINGLE_EFFECT_FILES {
+            jobs.push((directory.join(file), false));
+        }
+        jobs.push((directory.join("CHU_EF_Airhold_Success_Goalline_v10.afb"), false));
+        for variant in EXTAP_BACKGROUND_VARIANTS {
+            jobs.push((
+                directory.join(format!("chu_ef_exbg_{variant}.afb")),
+                matches!(variant, "nml" | "down"),
+            ));
+        }
+        for stem in ["chu_ef_air_bomb", "chu_ef_airdown_bomb", "chu_ef_airhold_section"] {
+            for &w in &AIR_BOMB_WIDTHS {
+                jobs.push((directory.join(format!("{stem}_{w:02}.afb")), false));
+            }
+        }
+
+        let worker_count = std::thread::available_parallelism()
+            .map_or(4, std::num::NonZeroUsize::get)
+            .min(jobs.len())
+            .max(1);
+        let chunk_size = jobs.len().div_ceil(worker_count);
+
+        let loaded: Vec<Option<AfncScene>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for chunk in jobs.chunks(chunk_size) {
+                handles.push(scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|(path, turn_walls)| {
+                            let mut scene = load_afb_scene(path);
+                            if *turn_walls
+                                && let Some(scene) = scene.as_mut()
+                            {
+                                turn_extap_background_walls_along_lane(scene);
+                            }
+                            scene
+                        })
+                        .collect::<Vec<_>>()
+                }));
+            }
+            let mut all = Vec::with_capacity(jobs.len());
+            for handle in handles {
+                if let Ok(part) = handle.join() {
+                    all.extend(part);
                 }
-                scene
-            }),
-            flick_bomb: load_afb_scene(&directory.join("CHU_EF_Flick_bomb_v10.afb")),
-            flick_reaction: load_afb_scene(&directory.join("CHU_EF_Flick_reaction_v10.afb"))
-                .or_else(|| load_afb_scene(&directory.join("CHU_EF_Flick_reaction_v20.afb"))),
-            hold_keep: load_afb_scene(&directory.join("CHU_EF_Slide_Keep_v10.afb")),
-            air_up_bomb: load_width_variants(&directory, "chu_ef_air_bomb"),
-            air_down_bomb: load_width_variants(&directory, "chu_ef_airdown_bomb"),
-            air_hold_section: load_width_variants(&directory, "chu_ef_airhold_section"),
-            air_action_end: load_afb_scene(&directory.join("CHU_EF_Airhold_Action_End_v10.afb")),
-            air_hold_keep: load_afb_scene(&directory.join("CHU_EF_Airhold_Keep_v10.afb")),
-            damage_lightning: load_afb_scene(&directory.join("chu_ef_dmg_notes_lightning_v110.afb")),
-            damage_lightning_background: load_afb_scene(&directory.join("chu_ef_dmg_notes_lightning_bg_v110.afb")),
-            air_crush_fin: load_afb_scene(&directory.join("chu_ef_airlad_bombfin.afb")),
-            air_float: load_afb_scene(&directory.join("CHU_EF_Airhold_Float_v10.afb")),
-            air_hold_end: load_afb_scene(&directory.join("CHU_EF_Airhold_Normal_End_v10.afb")),
-            air_bounce_text: load_afb_scene(&directory.join("CHU_EF_Airhold_Bounce_v10.afb")),
-            air_bounce_keybeam: load_afb_scene(&directory.join("CHU_EF_AirBounce_KeyBeam_v10.afb")),
-            air_bounce_fin: load_afb_scene(&directory.join("CHU_EF_AirBounce_BombFin_v10.afb")),
-            air_sonicwave: load_afb_scene(&directory.join("CHU_EF_Airhold_Sonicwave01_v10.afb")),
-            air_hold_success: load_afb_scene(&directory.join("CHU_EF_Airhold_Success_v10.afb")),
-            air_hold_goalline: load_afb_scene(&directory.join("CHU_EF_Airhold_Success_Goalline_v10.afb")),
+            }
+            all
+        });
+
+        let mut iter = loaded.into_iter();
+        let mut next = || iter.next().flatten();
+
+        let tap_bomb = next();
+        let tap_reaction = next();
+        let tap_keybeam = next();
+        let tap_text = next();
+        let air_action_text = next();
+        let extap_note = next();
+        let flick_bomb = next();
+        let flick_reaction = next();
+        let hold_keep = next();
+        let air_action_end = next();
+        let air_hold_keep = next();
+        let damage_lightning = next();
+        let damage_lightning_background = next();
+        let air_crush_fin = next();
+        let air_float = next();
+        let air_hold_end = next();
+        let air_bounce_text = next();
+        let air_bounce_keybeam = next();
+        let air_bounce_fin = next();
+        let air_sonicwave = next();
+        let air_hold_success = next();
+        let air_hold_goalline = next();
+        let extap_background = std::array::from_fn(|_| next());
+
+        let mut take_widths = || -> Vec<(u8, AfncScene)> {
+            AIR_BOMB_WIDTHS
+                .iter()
+                .filter_map(|&w| next().map(|scene| (w, scene)))
+                .collect()
+        };
+        let air_up_bomb = take_widths();
+        let air_down_bomb = take_widths();
+        let air_hold_section = take_widths();
+
+        Self {
+            tap_bomb,
+            tap_reaction,
+            tap_keybeam,
+            tap_text,
+            air_action_text,
+            extap_note,
+            extap_background,
+            flick_bomb,
+            flick_reaction,
+            hold_keep,
+            air_up_bomb,
+            air_down_bomb,
+            air_hold_section,
+            air_action_end,
+            air_hold_keep,
+            damage_lightning,
+            damage_lightning_background,
+            air_crush_fin,
+            air_float,
+            air_hold_end,
+            air_bounce_text,
+            air_bounce_keybeam,
+            air_bounce_fin,
+            air_sonicwave,
+            air_hold_success,
+            air_hold_goalline,
         }
     }
 }
@@ -143,22 +248,14 @@ pub(crate) const EXTAP_BACKGROUND_VARIANTS: [&str; EXTAP_BACKGROUND_VARIANT_COUN
     ["nml", "down", "center", "horizontalLeft", "horizontalRight", "horizontalOut", "rotLeft", "rotRight"];
 const AIR_BOMB_WIDTHS: [u8; AIR_BOMB_WIDTH_COUNT] = [1, 2, 3, 4, 6, 8, 16];
 
-fn load_width_variants(directory: &Path, stem: &str) -> Vec<(u8, AfncScene)> {
-    AIR_BOMB_WIDTHS
-        .iter()
-        .filter_map(|&w| load_afb_scene(&directory.join(format!("{stem}_{w:02}.afb"))).map(|scene| (w, scene)))
-        .collect()
-}
-
-/// Selects the smallest width variant `>= width` (falling back to the widest), matching
-/// `chusanApp.exe:0x00b4522f..0x00b452c8` (`1, 2, 3, 4, 6, 8, 16`), and returns `(bucket_w, scene)`
-/// so callers can apply the exact `width / bucket_w` horizontal scale (`0x00b45320`).
+/// Selects the smallest width variant `>= width`, matching `chusanApp.exe:0x00b4522f..0x00b452c8`
+/// (`1, 2, 3, 4, 6, 8, 16`), and returns `(bucket_w, scene)` so callers can apply the exact
+/// `width / bucket_w` horizontal scale (`0x00b45320`).
 pub(crate) fn ceil_width(variants: &[(u8, AfncScene)], width: f64) -> Option<(u8, &AfncScene)> {
     let w_int = width.ceil().clamp(1.0, WIDEST_NOTE_WIDTH) as u8;
     variants
         .iter()
         .find(|&&(bw, _)| bw >= w_int)
-        .or_else(|| variants.last())
         .map(|(bw, scene)| (*bw, scene))
 }
 
@@ -177,7 +274,7 @@ impl ChunithmEffectPack {
             D::RotateRight => extap_background_variant::ROTATE_RIGHT,
             D::None | D::Auto | D::Up | D::UpLeft | D::UpRight => extap_background_variant::NORMAL,
         };
-        self.extap_background[index].as_ref().or(self.extap_background[extap_background_variant::NORMAL].as_ref())
+        self.extap_background[index].as_ref()
     }
 
     #[must_use]

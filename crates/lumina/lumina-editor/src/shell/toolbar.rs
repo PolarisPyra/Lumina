@@ -1586,16 +1586,17 @@ impl Shell {
             .bg(if open { ui().focus } else { ui().raised })
             .text_color(ui().text)
             .cursor_pointer()
-            .when(!open, |field| field.hover(|s| s.bg(ui().hover)))
-            .tooltip(move |_, context| {
-                let name = match control {
-                    Control::Division | Control::SekaiDivision => i18n::ui("Division", "分割"),
-                    Control::SekaiWidth => i18n::ui("Width", "幅"),
-                    Control::Timeline | Control::Speed | Control::Volume => {
-                        i18n::ui("Timeline", "タイムライン")
-                    }
-                };
-                crate::chrome::hint(name, context)
+            .when(!open, |field| {
+                field.hover(|s| s.bg(ui().hover)).tooltip(move |_, context| {
+                    let name = match control {
+                        Control::Division | Control::SekaiDivision => i18n::ui("Division", "分割"),
+                        Control::SekaiWidth => i18n::ui("Width", "幅"),
+                        Control::Timeline | Control::Speed | Control::Volume => {
+                            i18n::ui("Timeline", "タイムライン")
+                        }
+                    };
+                    crate::chrome::hint(name, context)
+                })
             })
             .active(|s| s.bg(ui().pressed))
             .child(

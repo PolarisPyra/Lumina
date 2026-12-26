@@ -1470,7 +1470,7 @@ impl PreferenceDialog {
             .upgrade()
             .is_some_and(|shell| shell.read(context).game == super::Game::Sekai)
         {
-            crate::sekai::skin::reload(crate::sekai::skin::SekaiSkinMode::GameData, directory);
+            crate::sekai::skin::reload(directory);
         }
     }
 
@@ -2805,6 +2805,7 @@ impl Shell {
         self.settings = settings;
         self.game.reload_skin(&mut self.settings);
         self.apply_volumes();
+        self.prewarm_chunithm_pack(context);
         self.ensure_chunithm_sounds(context);
         self.save_settings();
     }

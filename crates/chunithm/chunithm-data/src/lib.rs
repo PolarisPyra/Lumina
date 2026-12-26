@@ -19,6 +19,7 @@
     reason = "3D graphics math, binary format parsers, and shader state structs naturally use float casts, coordinate names, and multi-field draw pipelines"
 )]
 
+pub mod cache;
 pub mod catalog;
 pub mod database;
 mod game_data;

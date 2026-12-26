@@ -1,6 +1,5 @@
 //! Songs of `music/music*/Music.xml` and their charts.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::xml::{extract_nested_tag, extract_tag, parse_trailing_u32, read_xml_prefix, unescape_xml};
@@ -149,18 +148,4 @@ pub fn parse_music_xml_directory(item_directory: &Path) -> Option<MusicEntry> {
         star_difficulty_type,
         fumens,
     })
-}
-
-pub(crate) fn scan_music(pack: &Path, out: &mut BTreeMap<u32, MusicEntry>) {
-    let directory = pack.join("music");
-    let Ok(entries) = std::fs::read_dir(directory) else { return };
-    for entry in entries.flatten() {
-        let item_directory = entry.path();
-        if !item_directory.is_dir() {
-            continue;
-        }
-        if let Some(music) = parse_music_xml_directory(&item_directory) {
-            out.insert(music.number, music);
-        }
-    }
 }

@@ -137,26 +137,23 @@ impl ChunithmNoteModels {
     #[inline]
     #[must_use]
     pub fn ground_cap(&self, sprite_id: u8, iw: usize) -> Option<(&SvoModel, u32)> {
-        let kind = usize::from(sprite_id.min(cap_sprite::DAMAGE));
+        let kind_u8 = sprite_id.min(cap_sprite::DAMAGE);
+        let kind = usize::from(kind_u8);
         let w = iw.clamp(1, WIDEST_NOTE_LANES);
         self.ground_caps[kind][w]
             .get_or_init(|| {
-                let stem = match kind {
-                    0 => "ntt_holdend",
-                    1 => "ntt_slideend",
-                    2 => "ntt_ahtapend",
-                    3 => "ntt_hold",
-                    4 => "ntt_slide",
-                    5 => "ntt_tap",
-                    6 => "ntt_flick",
-                    7 => "ntt_extap",
+                let stem = match kind_u8 {
+                    cap_sprite::HOLD_END => "ntt_holdend",
+                    cap_sprite::SLIDE_RELAY => "ntt_slideend",
+                    cap_sprite::AIR_END => "ntt_ahtapend",
+                    cap_sprite::HOLD_START => "ntt_hold",
+                    cap_sprite::SLIDE_START => "ntt_slide",
+                    cap_sprite::TAP => "ntt_tap",
+                    cap_sprite::FLICK => "ntt_flick",
+                    cap_sprite::EXTAP => "ntt_extap",
                     _ => "ntt_dmg",
                 };
-                self.get_sized(&format!("{stem}_{w:02}"), w).or_else(|| match kind {
-                    1 => self.get_sized(&format!("ntt_slide_{w:02}"), w),
-                    2 => self.get_sized(&format!("ntt_holdend_{w:02}"), w),
-                    _ => None,
-                })
+                self.get_sized(&format!("{stem}_{w:02}"), w)
             })
             .as_ref()
             .map(|(m, bw)| (m.as_ref(), *bw))
@@ -217,10 +214,7 @@ impl ChunithmNoteModels {
         let w = iw.clamp(1, WIDEST_NOTE_LANES);
         if is_head {
             self.air_ladder_top[w]
-                .get_or_init(|| {
-                    self.get_sized(&format!("ntt_airladtop_{w:02}"), w)
-                        .or_else(|| self.get_sized(&format!("ntt_airlad_{w:02}"), w))
-                })
+                .get_or_init(|| self.get_sized(&format!("ntt_airladtop_{w:02}"), w))
                 .as_ref()
                 .map(|(m, bw)| (m.as_ref(), *bw))
         } else {
@@ -326,10 +320,7 @@ impl ChunithmNoteModels {
             _ => "white",
         };
         self.barlines[index]
-            .get_or_init(|| {
-                self.get(&format!("chu_barline_{key}_v10"))
-                    .or_else(|| self.get("chu_barline_white_v10"))
-            })
+            .get_or_init(|| self.get(&format!("chu_barline_{key}_v10")))
             .as_deref()
     }
 }

@@ -20,7 +20,6 @@ use chunithm_sound::{SoundBank, SoundEffect};
 use chunithm_play::SoundEvent;
 use lumina_playback::{
     Engine, GameSound, Music, Schedule, Session, Step, Volumes, chunithm_mix_settings,
-    umiguri_sound,
 };
 
 use super::Shell;
@@ -1234,8 +1233,6 @@ impl Shell {
                     if use_chunithm {
                         let gain = master * engine.chunithm_playback_gain(sound.effect);
                         engine.play_chunithm_sound_at(sound.effect, gain, when);
-                    } else if let Some(umiguri) = umiguri_sound(sound.effect) {
-                        engine.play_umiguri_sound_at(umiguri, master * sound.setting_gain(), when);
                     }
                 }
             }

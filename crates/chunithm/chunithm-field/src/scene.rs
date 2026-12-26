@@ -1,8 +1,8 @@
 //! One CHUNITHM frame: stage, notefield, notes, hit effects and play interface in draw order.
 
 use chunithm_fumen::playback::{CompiledChart, PlayNoteKind};
-use chunithm_play::input::InputState;
-use chunithm_play::{ChartInformation, PlaySession, HitEffectKind, should_spawn_note, sustain_state};
+use chunithm_play::input::{InputState, LANE_COUNT};
+use chunithm_play::{ChartInformation, PlaySession, HitEffectKind, LaneGlowKind, should_spawn_note, sustain_state};
 use chunithm_acroarts::{paint_stage_scene, paint_stage_scene_dynamic, paint_stage_scene_static};
 use chunithm_surfride::SurfRideTextSlot;
 use lumina_graphics::raster::Framebuffer;
@@ -21,7 +21,7 @@ use crate::assets::stage::LoadedStage;
 use crate::counters::paint_chunithm_combo;
 use crate::field::{
     paint_bar_lines, paint_chunithm_field_lines, paint_chunithm_field_static, paint_chunithm_judge_line,
-    paint_chunithm_touch_keybeams, paint_field_wall, paint_lane_glows,
+    paint_chunithm_touch_keybeams, paint_field_wall,
 };
 use crate::ground_notes::{paint_ground_long_body, paint_ground_notes};
 use crate::hit_effects::{
@@ -96,7 +96,20 @@ pub fn render_scene(
     let database = &pack.game_data.database;
     let playfield = pack.playfield_texture();
     let models = pack.note_models();
-    let effect = settings.acroarts_effect_enabled.then(|| pack.effect());
+    let effect = if settings.acroarts_effect_enabled {
+        let needs_effects = pack.effect_if_loaded().is_some()
+            || engine.playing
+            || !engine.flashes.is_empty()
+            || !engine.popups.is_empty()
+            || engine.air_hold_active
+            || engine.air_line_alpha > 0.005
+            || engine.active_ground_long_lanes != 0
+            || engine.lane_glows.iter().any(|g| g.kind != LaneGlowKind::None)
+            || (0..LANE_COUNT).any(|lane| input.lane_held(lane));
+        needs_effects.then(|| pack.effect())
+    } else {
+        None
+    };
     let effect = effect.as_deref();
     let line_color = pack
         .game_data
@@ -133,8 +146,6 @@ pub fn render_scene(
     // `LayerTableRecord.bin`: `KeyBeam` (prio 12) draws before `GoalLine` (prio 13).
     if let Some(effect) = effect {
         paint_chunithm_touch_keybeams(framebuffer, effect, engine, input);
-    } else {
-        paint_lane_glows(framebuffer, engine, input);
     }
     paint_chunithm_judge_line(framebuffer, &models, animation_time);
     paint_chunithm_combo(framebuffer, &playfield, Some(&models), engine, settings);
@@ -398,7 +409,6 @@ fn paint_ground_layers(
     paint_ground_notes(
         framebuffer,
         models,
-        playfield,
         chart,
         engine,
         visible,

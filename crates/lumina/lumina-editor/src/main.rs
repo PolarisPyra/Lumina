@@ -91,10 +91,12 @@ fn main() {
             return;
         }
     }
-    app_icon::integrate();
-    if let Err(error) = update::clear_previous() {
-        eprintln!("Cannot remove the version the last update replaced: {error}");
-    }
+    std::thread::spawn(|| {
+        app_icon::integrate();
+        if let Err(error) = update::clear_previous() {
+            eprintln!("Cannot remove the version the last update replaced: {error}");
+        }
+    });
     let mut instance_listener = single_instance::bind_default();
     gpui_platform::application()
         .with_assets(icons::Assets)
@@ -112,10 +114,14 @@ fn main() {
             // Migrate legacy Margrete config once before reading theme or shell settings.
             let config_directory = settings::data_directory();
             settings::migrate_legacy_config(&config_directory);
-            // The theme the last run was left in, before anything is drawn.
-            let theme = settings::Settings::load(&config_directory)
-                .map_or(0, |settings| settings.theme);
-            design::set_mode(design::Mode::from_setting(theme));
+            // `InitInstance` chooses the language before it reads the preferences, whose key the
+            // language names. Load settings once and hand them to `Shell::new`.
+            let languages = i18n::initialize(&settings::app_directory(), &config_directory);
+            let (loaded_settings, settings_error) = match settings::Settings::load(&config_directory) {
+                Ok(settings) => (settings, None),
+                Err(error) => (settings::Settings::default(), Some(error)),
+            };
+            design::set_mode(design::Mode::from_setting(loaded_settings.theme));
             context.set_prompt_builder(shell::prompt::build);
             let mut bounds = Bounds::centered(None, initial_window_size(context), context);
             // `SetWindowPos` with `SWP_NOSIZE`: only the corner moves.
@@ -141,12 +147,20 @@ fn main() {
                 ..Default::default()
             };
             let listener = instance_listener.take();
+            let mut startup = Some((languages, config_directory, loaded_settings, settings_error));
             let opened = design::open_window(options, context, |window, context| {
+                let (languages, config_directory, loaded_settings, settings_error) = startup
+                    .take()
+                    .expect("startup state is consumed once by the main window");
                 let shell = context.new(|context| {
                     Shell::new(
                         command_line.chart.as_deref(),
                         sekai_workspace,
                         listener,
+                        languages,
+                        config_directory,
+                        loaded_settings,
+                        settings_error,
                         window,
                         context,
                     )

@@ -97,10 +97,6 @@ mod combo_tint {
 /// The combo pop of `chu_mark_number_countup_v10.uvc`.
 mod combo_pop {
     pub(super) const FRAMES_PER_SECOND: f32 = 60.0;
-    pub(super) const FRAME_COUNT: usize = 11;
-    pub(super) const LAST_FRAME: f32 = 10.0;
-    /// Index of the interval between the last two frames.
-    pub(super) const LAST_INTERVAL: usize = 9;
 }
 /// Builds the exact `chusanApp.exe` (`0xd852c0`) tag-to-motion table for `chu_count_combo.afb`
 /// / `chu_count_chain.afb` (up to 5 digits, `tag=100`, `101..=105`, `201..=205`, `301..=305`).
@@ -243,24 +239,12 @@ pub(crate) fn paint_chunithm_combo(
         } else {
             (1.0, 1.0, 0.0)
         }
-    } else if pop_age < combo_pop::LAST_FRAME / combo_pop::FRAMES_PER_SECOND {
-        const TRANSLATION_Z: [f32; combo_pop::FRAME_COUNT] = [0.0, -0.416, -1.408, -2.592, -3.584, -4.0, -3.584, -2.592, -1.408, -0.416, 0.0];
-        const SCALE_X: [f32; combo_pop::FRAME_COUNT] = [1.0, 1.0104, 1.0352, 1.0648, 1.0896, 1.1, 1.0896, 1.0648, 1.0352, 1.0104, 1.0];
-        const SIZE: [f32; combo_pop::FRAME_COUNT] = [1.0, 1.0156, 1.0528, 1.0972, 1.1344, 1.15, 1.1344, 1.0972, 1.0528, 1.0156, 1.0];
-        let f = (pop_age * combo_pop::FRAMES_PER_SECOND).clamp(0.0, combo_pop::LAST_FRAME);
-        let i0 = (f.floor() as usize).min(combo_pop::LAST_INTERVAL);
-        let u = f - i0 as f32;
-        (
-            SCALE_X[i0] + (SCALE_X[i0 + 1] - SCALE_X[i0]) * u,
-            SIZE[i0] + (SIZE[i0 + 1] - SIZE[i0]) * u,
-            TRANSLATION_Z[i0] + (TRANSLATION_Z[i0 + 1] - TRANSLATION_Z[i0]) * u,
-        )
     } else {
         (1.0, 1.0, 0.0)
     };
 
     let scene = if settings.small_field_counter {
-        playfield.combo_scene_s.as_deref().or(playfield.combo_scene.as_deref())
+        playfield.combo_scene_s.as_deref()
     } else {
         playfield.combo_scene.as_deref()
     };
@@ -293,7 +277,7 @@ pub(crate) fn paint_chunithm_score_counter(
     let (scene, border_row) = match label {
         CounterLabel::Score => (
             if small {
-                playfield.score_scene_s.as_deref().or(playfield.score_scene.as_deref())
+                playfield.score_scene_s.as_deref()
             } else {
                 playfield.score_scene.as_deref()
             },
@@ -301,7 +285,7 @@ pub(crate) fn paint_chunithm_score_counter(
         ),
         CounterLabel::Border(row) => (
             if small {
-                playfield.border_scene_s.as_deref().or(playfield.border_scene.as_deref())
+                playfield.border_scene_s.as_deref()
             } else {
                 playfield.border_scene.as_deref()
             },

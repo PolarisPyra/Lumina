@@ -27,5 +27,8 @@ mod scroll_range;
 #[cfg(test)]
 mod tests;
 
-pub use assets::runtime_pack::{ChunithmRuntimePack, catalog_for_directory, get_or_load_pack, rescan_pack};
+pub use assets::runtime_pack::{
+    ChunithmRuntimePack, catalog_for_directory, get_or_load_pack, has_valid_data_directory, rescan_pack,
+    try_get_loaded_pack,
+};
 pub use scene::render_scene;

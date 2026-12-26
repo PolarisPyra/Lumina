@@ -9,7 +9,7 @@ use crate::judgment::Judgment;
 use crate::judgment_windows::JudgeWindows;
 use crate::score::{Rank, ScoreSummary};
 use crate::sound_event::SoundEvent;
-use lumina_play_settings::PlaySettings;
+use lumina_play_settings::{PlaySettings, SkinMode};
 use super::PlaySession;
 use super::player_input::any_rising_in_span;
 
@@ -45,7 +45,7 @@ fn manual_tap_and_extap_judgments_follow_exact_windows() {
     let chart = Chart { notes: vec![tap, extap], ..Chart::default() };
     let compiled = CompiledChart::compile(&chart, false, true);
     let mut engine = PlaySession::new(&compiled);
-    let mut settings = PlaySettings { auto_play: false, ..PlaySettings::default() };
+    let mut settings = PlaySettings { skin_mode: SkinMode::Umiguri, auto_play: false, ..PlaySettings::default() };
     settings.judgment_timing_a = -100; // cancel fixed -1/60s offset so judge_time == time_secs
 
     // Press lane 0 at 0.95s (+50ms early = 3.0 frames -> JUSTICE FAST on tapHard).
@@ -168,7 +168,7 @@ fn manual_step_sound_effect_follows_the_early_grade_and_attack_is_audible() {
     hold.children.push(Note::new(NoteKind::Hold, LongAttribute::End, Tick(1440), 0, 4)); // 1.5s
     let chart = Chart { notes: vec![hold], ..Chart::default() };
     let compiled = CompiledChart::compile(&chart, false, true);
-    let settings = PlaySettings { auto_play: false, ..PlaySettings::default() };
+    let settings = PlaySettings { skin_mode: SkinMode::Umiguri, auto_play: false, ..PlaySettings::default() };
     let long = JudgeWindows::standard(false).long;
     // `released` seconds of drop are on the timer when the early stage looks at the grade.
     let steps = |released: f64| {
@@ -235,7 +235,7 @@ fn air_ended_long_keeps_its_end_sounds() {
         let compiled = CompiledChart::compile(&chart, false, true);
         let index = compiled.notes.iter().position(|n| n.kind == PlayNoteKind::Slide).unwrap();
         assert!(compiled.notes[index].ticks.iter().all(|t| t.time < 1.5 - 1e-6), "end tick is not judged");
-        let settings = PlaySettings { auto_play, ..PlaySettings::default() };
+        let settings = PlaySettings { skin_mode: SkinMode::Umiguri, auto_play, ..PlaySettings::default() };
         let mut engine = PlaySession::new(&compiled);
         engine.states[index].judgment = Some(Judgment::JusticeCritical);
         engine.states[index].ever_held = true;
@@ -493,7 +493,7 @@ fn missed_air_slide_and_air_hold_do_not_activate_air_hold_bar_or_end_flash() {
     let chart = Chart { notes: vec![air_slide, air_hold], ..Chart::default() };
     let compiled = CompiledChart::compile(&chart, false, true);
     let mut engine = PlaySession::new_chunithm(&compiled);
-    let settings = PlaySettings { auto_play: false, ..PlaySettings::default() };
+    let settings = PlaySettings { skin_mode: SkinMode::Umiguri, auto_play: false, ..PlaySettings::default() };
     let input = InputState::default();
 
     let mut saw_released_slide = false;

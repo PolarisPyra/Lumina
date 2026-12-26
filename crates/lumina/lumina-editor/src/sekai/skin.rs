@@ -4,13 +4,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum SekaiSkinMode {
-    #[default]
-    Default,
-    GameData,
-}
-
 /// Offset basis of the 64-bit FNV-1a hash.
 pub(super) const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 /// Prime of the 64-bit FNV-1a hash.
@@ -65,7 +58,11 @@ impl Sprite {
     }
 
     fn lod_count(width: u32, height: u32) -> u32 {
-        width.min(height).ilog2().saturating_sub(SMALLEST_MIP_LOGARITHM).min(MIP_LIMIT)
+        width
+            .min(height)
+            .ilog2()
+            .saturating_sub(SMALLEST_MIP_LOGARITHM)
+            .min(MIP_LIMIT)
     }
 
     pub(super) fn pixels(&self) -> &image::RgbaImage {
@@ -141,16 +138,6 @@ macro_rules! sekai_keys {
         $(pub(super) const $id: &str = $file;)*
 
         pub(super) const ALL_KEYS: &[&str] = &[$($file),*];
-
-        fn load_default_map() -> HashMap<&'static str, Arc<Sprite>> {
-            let mut map = HashMap::new();
-            $(
-                if let Some(sp) = Sprite::decode(include_bytes!(concat!("../../../../sekai/assets/", $file, ".png"))) {
-                    map.insert($file, Arc::new(sp));
-                }
-            )*
-            map
-        }
     };
 }
 
@@ -276,9 +263,9 @@ pub(crate) struct SekaiSkin {
 }
 
 impl SekaiSkin {
-    fn load_default() -> Self {
+    fn empty() -> Self {
         Self {
-            sprites: load_default_map(),
+            sprites: HashMap::new(),
             stage: OnceLock::new(),
             custom_stages: std::sync::Mutex::new(HashMap::new()),
         }
@@ -287,15 +274,44 @@ impl SekaiSkin {
     fn load_external(directory: &Path) -> Self {
         let mut index: HashMap<String, PathBuf> = HashMap::new();
         collect_pngs(&resolve_asset_directory(directory), &mut index, 0);
-        let mut sprites = HashMap::new();
-        for &key in ALL_KEYS {
-            if let Some(path) = index.get(&key.to_ascii_lowercase())
-                && let Ok(bytes) = std::fs::read(path)
-                && let Some(sprite) = Sprite::decode(&bytes)
-            {
-                sprites.insert(key, Arc::new(sprite));
+        let jobs: Vec<(&'static str, PathBuf)> = ALL_KEYS
+            .iter()
+            .filter_map(|&key| {
+                index
+                    .get(&key.to_ascii_lowercase())
+                    .map(|path| (key, path.clone()))
+            })
+            .collect();
+        let worker_count = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(jobs.len().max(1));
+        let chunk_size = jobs.len().div_ceil(worker_count).max(1);
+        let mut sprites = HashMap::with_capacity(jobs.len());
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = jobs
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        let mut decoded = Vec::with_capacity(chunk.len());
+                        for (key, path) in chunk {
+                            if let Ok(bytes) = std::fs::read(path)
+                                && let Some(sprite) = Sprite::decode(&bytes)
+                            {
+                                decoded.push((*key, Arc::new(sprite)));
+                            }
+                        }
+                        decoded
+                    })
+                })
+                .collect();
+            for handle in handles {
+                if let Ok(decoded) = handle.join() {
+                    sprites.extend(decoded);
+                }
             }
-        }
+        });
         Self {
             sprites,
             stage: OnceLock::new(),
@@ -340,7 +356,7 @@ impl SekaiSkin {
             }
             guard.insert(hash, baked.clone());
         }
-        baked.or_else(|| self.stage().cloned())
+        baked
     }
 
     pub(super) fn body(&self, note_type: NoteType) -> Option<&Arc<Sprite>> {
@@ -439,20 +455,17 @@ fn collect_pngs(directory: &Path, out: &mut HashMap<String, PathBuf>, depth: usi
     }
 }
 
-static DEFAULT_SKIN: LazyLock<Arc<SekaiSkin>> =
-    LazyLock::new(|| Arc::new(SekaiSkin::load_default()));
-
 struct ActiveSkin {
-    mode: SekaiSkinMode,
+    loaded: bool,
     directory: String,
     skin: Arc<SekaiSkin>,
 }
 
 static ACTIVE: LazyLock<RwLock<ActiveSkin>> = LazyLock::new(|| {
     RwLock::new(ActiveSkin {
-        mode: SekaiSkinMode::Default,
+        loaded: false,
         directory: String::new(),
-        skin: Arc::clone(&DEFAULT_SKIN),
+        skin: Arc::new(SekaiSkin::empty()),
     })
 });
 
@@ -492,7 +505,8 @@ pub(crate) fn extract_xapk(source: &Path, destination: &Path) -> Result<(usize, 
     if !source.exists() {
         return Err(format!("File not found: {}", source.display()));
     }
-    std::fs::create_dir_all(destination).map_err(|e| format!("Failed to create {}: {e}", destination.display()))?;
+    std::fs::create_dir_all(destination)
+        .map_err(|e| format!("Failed to create {}: {e}", destination.display()))?;
 
     let mut child = Command::new("uv")
         .args([
@@ -528,29 +542,26 @@ pub(crate) fn extract_xapk(source: &Path, destination: &Path) -> Result<(usize, 
     Ok(scan_directory(&destination.to_string_lossy()))
 }
 
-pub(crate) fn configure(mode: SekaiSkinMode, directory: &str) {
-    configure_inner(mode, directory, false);
+pub(crate) fn configure(directory: &str) {
+    configure_inner(directory, false);
 }
 
-pub(crate) fn reload(mode: SekaiSkinMode, directory: &str) {
-    configure_inner(mode, directory, true);
+pub(crate) fn reload(directory: &str) {
+    configure_inner(directory, true);
 }
 
-fn configure_inner(mode: SekaiSkinMode, directory: &str, force: bool) {
+fn configure_inner(directory: &str, force: bool) {
     let resolved = effective_data_directory(directory);
     let resolved_text = resolved.to_string_lossy().into_owned();
     if !force {
         let guard = ACTIVE.read().expect("sekai skin lock is never poisoned");
-        if guard.mode == mode && guard.directory == resolved_text {
+        if guard.loaded && guard.directory == resolved_text {
             return;
         }
     }
-    let skin = match mode {
-        SekaiSkinMode::Default => Arc::clone(&DEFAULT_SKIN),
-        SekaiSkinMode::GameData => Arc::new(SekaiSkin::load_external(&resolved)),
-    };
+    let skin = Arc::new(SekaiSkin::load_external(&resolved));
     let mut guard = ACTIVE.write().expect("sekai skin lock is never poisoned");
-    guard.mode = mode;
+    guard.loaded = true;
     guard.directory = resolved_text;
     guard.skin = skin;
 }

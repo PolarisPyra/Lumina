@@ -127,10 +127,11 @@ impl ChunithmSurfRideHud {
         let clear_requirement = state.gauge_clear_blocks.clamp(1, MAXIMUM_GAUGE_BLOCKS);
         let cleared = !state.track_failed && state.gauge_blocks >= f32::from(clear_requirement);
         let result_frame = (result_age * ANIMATION_FRAMES_PER_SECOND).max(0.0);
+        let result = self.result_hud();
 
         // Full-screen authentic CHUNITHM common background (`L_Background_Default`) replacing
         // the 3D gameplay stage across both Phase 2 (CLEAR celebration) and Phase 3 (result cards).
-        if let Some(common_background) = &self.common_background
+        if let Some(common_background) = &result.common_background
             && let Some((scene, layer)) = common_background.find_layer("L_Background_Default")
         {
             let overrides = SurfRideOverrides::default();
@@ -151,7 +152,7 @@ impl ChunithmSurfRideHud {
 
         // Phase 2 & 3 backdrop: `L_Result_BG` plays from frame 0 (narrow horizontal band during
         // `C L E A R` -> white flash at 60..80 -> expands to full 650px result backdrop at 100..150).
-        if let Some(r00) = &self.result_00 {
+        if let Some(r00) = &result.result_00 {
             if let Some((scene, layer)) = r00.find_layer("L_Result_BG") {
                 let overrides = SurfRideOverrides::default();
                 let (animation, background_end) = if cleared {
@@ -205,7 +206,7 @@ impl ChunithmSurfRideHud {
         // (`chusanApp.exe:0xd068f0`) Step 0 (170f), Step 1 (215f), Step 2 (275f), Step 3 (315f).
         // Skipped completely on Page 2 (`CHU_UI_Result_02_v10` Map / Clear Bonus screen).
         if state.result_page != result_page::MAP
-            && let Some(r01) = &self.result_01
+            && let Some(r01) = &result.result_01
         {
             // Step 0 (`result_frame >= 170`): Page 0 draws SCORE + CLEAR + MAX COMBO + CHARACTER RANK;
             // Page 1 draws `L_Result_player_info` (equipped skill card) cleanly without Page 0 overlap.
@@ -779,7 +780,7 @@ impl ChunithmSurfRideHud {
         // (Map / Clear Bonus / Block Stock summary page).
         if state.result_page == result_page::MAP
             && result_frame >= start_frame::MAP_PAGE
-            && let Some(r02) = &self.result_02
+            && let Some(r02) = &result.result_02
         {
             let page2_f = result_frame - start_frame::MAP_PAGE;
             let clear_steps = if cleared {
@@ -853,7 +854,7 @@ impl ChunithmSurfRideHud {
 
         // Phase 2 clear gauge burst effect (`L_Result_gauge_eff` in `CHU_UI_Result_05_v10.srd`).
         if cleared
-            && let Some(r05) = &self.result_05
+            && let Some(r05) = &result.result_05
             && let Some((scene, layer)) = r05.find_layer("L_Result_gauge_eff")
         {
             let max_f = animation_end_frame(layer, "A_Block_inout").max(minimum_end_frame::GAUGE_BURST);
@@ -876,7 +877,7 @@ impl ChunithmSurfRideHud {
 
         // Phase 2 clear/fail banner (`L_Result_success`): plays on its own from frame 0 and exits
         // completely once `A_success_00_in` (121f) / `A_failed_in` (100f) finishes.
-        if let Some(r00) = &self.result_00
+        if let Some(r00) = &result.result_00
             && let Some((scene, layer)) = r00.find_layer("L_Result_success")
         {
             let animation = if cleared { "A_success_00_in" } else { "A_failed_in" };

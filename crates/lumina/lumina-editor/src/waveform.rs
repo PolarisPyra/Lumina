@@ -14,7 +14,8 @@
 )]
 
 use gpui::{
-    App, Bounds, ContentMask, Hsla, PathBuilder, Pixels, Point, Window, fill, font, point, px,
+    App, BorderStyle, Bounds, ContentMask, Corners, Edges, FontWeight, Hsla, PathBuilder, Pixels,
+    Point, Window, fill, font, point, px, quad, rgb,
 };
 use lumina_audio::Waveform;
 use chunithm_fumen::model::{Chart, TICKS_PER_BAR, Tick};
@@ -51,26 +52,28 @@ const MIN_AGGREGATE_BUCKET: i32 = 64;
 const BARS_PER_QUARTER: f64 = 0.25;
 const SECONDS_PER_MINUTE: f64 = 60.0;
 
-/// The badge beside the hover line. Measures are in pixels, colours are RGBA.
+/// The badge beside the hover line. Measures are in pixels, colours match [`crate::chrome::Hint`].
 mod tooltip {
     pub const TEXT_SIZE: f32 = 11.0;
-    pub const LINE_HEIGHT: f32 = 11.0;
+    pub const LINE_HEIGHT: f32 = 14.0;
     /// Top of the text in the badge.
-    pub const TEXT_TOP: f32 = 2.0;
+    pub const TEXT_TOP: f32 = 4.0;
     /// Space left and right of the text.
-    pub const PADDING: f32 = 5.0;
-    pub const HEIGHT: f32 = 18.0;
-    pub const MIN_WIDTH: f32 = 20.0;
+    pub const PADDING: f32 = 7.0;
+    pub const HEIGHT: f32 = 22.0;
+    pub const RADIUS: f32 = 6.0;
+    pub const MIN_WIDTH: f32 = 24.0;
     /// Least distance from the pane's sides and top.
-    pub const MARGIN: f32 = 4.0;
+    pub const MARGIN: f32 = 5.0;
     /// What the widest badge is narrower than the pane by.
-    pub const MARGIN_BOTH_SIDES: f32 = 8.0;
+    pub const MARGIN_BOTH_SIDES: f32 = 10.0;
     /// Least distance from the pane's bottom.
-    pub const BOTTOM_MARGIN: f32 = 2.0;
+    pub const BOTTOM_MARGIN: f32 = 4.0;
     /// Distance from the hover line.
-    pub const LINE_GAP: f32 = 4.0;
-    pub const BACKGROUND: u32 = 0x1f1f_1fe6;
-    pub const BORDER: u32 = 0x5555_55ff;
+    pub const LINE_GAP: f32 = 5.0;
+    pub const BACKGROUND: u32 = 0x1f20_25eb;
+    pub const TEXT: u32 = 0xf4_f4f6;
+    pub const BORDER_ALPHA: f32 = 0.14;
 }
 
 /// What the pane draws in one paint.
@@ -521,10 +524,12 @@ impl Painter<'_> {
 
     /// Draws a compact dark tooltip badge above (or below, near the top) the hover line.
     fn tooltip(&mut self, text: &str, y: f32, pane_height: f32) {
+        let mut badge_font = font(UI_FONT);
+        badge_font.weight = FontWeight::MEDIUM;
         let run = gpui::TextRun {
             len: text.len(),
-            font: font(UI_FONT),
-            color: colorref(palette::FOREGROUND, 1.0),
+            font: badge_font,
+            color: rgb(tooltip::TEXT).into(),
             background_color: None,
             underline: None,
             strikethrough: None,
@@ -534,21 +539,35 @@ impl Painter<'_> {
                 .text_system()
                 .shape_line(text.to_owned().into(), px(tooltip::TEXT_SIZE), &[run], None);
         let pad_x = tooltip::PADDING;
-        let box_width = (f32::from(line.width) + pad_x * 2.0).min((self.width - tooltip::MARGIN_BOTH_SIDES).max(tooltip::MIN_WIDTH));
+        let box_width = (f32::from(line.width) + pad_x * 2.0)
+            .min((self.width - tooltip::MARGIN_BOTH_SIDES).max(tooltip::MIN_WIDTH));
         let box_height = tooltip::HEIGHT;
         let left = (self.width - box_width - tooltip::MARGIN).max(tooltip::MARGIN);
         let top = if y - box_height - tooltip::LINE_GAP >= tooltip::MARGIN {
             y - box_height - tooltip::LINE_GAP
         } else {
-            (y + tooltip::LINE_GAP).min((pane_height - box_height - tooltip::BOTTOM_MARGIN).max(tooltip::BOTTOM_MARGIN))
+            (y + tooltip::LINE_GAP)
+                .min((pane_height - box_height - tooltip::BOTTOM_MARGIN).max(tooltip::BOTTOM_MARGIN))
         };
         let background: Hsla = gpui::rgba(tooltip::BACKGROUND).into();
-        let border: Hsla = gpui::rgba(tooltip::BORDER).into();
-        self.rectangle(left, top, left + box_width, top + box_height, background);
-        self.rectangle(left, top, left + box_width, top + 1.0, border);
-        self.rectangle(left, top + box_height - 1.0, left + box_width, top + box_height, border);
-        self.rectangle(left, top, left + 1.0, top + box_height, border);
-        self.rectangle(left + box_width - 1.0, top, left + box_width, top + box_height, border);
+        let border = Hsla {
+            h: 0.0,
+            s: 0.0,
+            l: 1.0,
+            a: tooltip::BORDER_ALPHA,
+        };
+        let bounds = Bounds::from_corners(
+            self.at(left, top),
+            self.at(left + box_width, top + box_height),
+        );
+        self.window.paint_quad(quad(
+            bounds,
+            Corners::all(px(tooltip::RADIUS)),
+            background,
+            Edges::all(px(1.0)),
+            border,
+            BorderStyle::Solid,
+        ));
         line.paint(
             self.at(left + pad_x, top + tooltip::TEXT_TOP),
             px(tooltip::LINE_HEIGHT),

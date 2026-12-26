@@ -1271,6 +1271,9 @@ pub struct Window {
     next_native_view_id: u64,
     pub(crate) next_tooltip_id: TooltipId,
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
+    pub(crate) active_tooltip_dismiss: Option<Rc<dyn Fn()>>,
+    pub(crate) pending_tooltip_cancel: Option<Rc<dyn Fn()>>,
+    pub(crate) last_tooltip_dismissed: Option<Instant>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
     pub(crate) dirty_views: FxHashSet<EntityId>,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
@@ -2463,6 +2466,9 @@ impl Window {
             next_native_view_id: 0,
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
+            active_tooltip_dismiss: None,
+            pending_tooltip_cancel: None,
+            last_tooltip_dismissed: None,
             dirty_views: FxHashSet::default(),
             focus_listeners: SingleSubscriberSet::new(),
             focus_lost_listeners: SingleSubscriberSet::new(),
@@ -4133,10 +4139,16 @@ impl Window {
 
         self.prepaint_deferred_draws(cx);
 
+        // Compute the current frame's hit test before prepainting tooltips so tooltip visibility
+        // checks respect newly opened occluding layers (menus, dropdowns, modals) and scrolling.
+        self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
+
         let mut prompt_element = None;
         let mut active_drag_element = None;
         let mut tooltip_element = None;
         if let Some(prompt) = self.prompt.take() {
+            self.cancel_pending_tooltip();
+            self.dismiss_active_tooltip();
             let mut element = prompt.view.any_view().into_any_element();
             let prompt_layout_id = element.request_layout(self, cx);
             self.layout_engine
@@ -4147,6 +4159,8 @@ impl Window {
             prompt_element = Some(element);
             self.prompt = Some(prompt);
         } else if let Some(active_drag) = cx.active_drag.take() {
+            self.cancel_pending_tooltip();
+            self.dismiss_active_tooltip();
             let mut element = active_drag.view.clone().into_any_element();
             let offset = self.mouse_position() - active_drag.cursor_offset;
             element.prepaint_as_root(offset, AvailableSpace::min_size(), self, cx);
@@ -4216,6 +4230,42 @@ impl Window {
         }
     }
 
+    pub(crate) fn dismiss_active_tooltip(&mut self) -> bool {
+        self.tooltip_bounds = None;
+        if let Some(dismiss) = self.active_tooltip_dismiss.take() {
+            dismiss();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn set_active_tooltip_dismiss(&mut self, dismiss: Rc<dyn Fn()>) {
+        self.active_tooltip_dismiss = Some(dismiss);
+    }
+
+    pub(crate) fn cancel_pending_tooltip(&mut self) {
+        if let Some(cancel) = self.pending_tooltip_cancel.take() {
+            cancel();
+        }
+    }
+
+    pub(crate) fn set_pending_tooltip_cancel(&mut self, cancel: Rc<dyn Fn()>) {
+        self.pending_tooltip_cancel = Some(cancel);
+    }
+
+    pub(crate) fn record_tooltip_dismissed(&mut self) {
+        self.last_tooltip_dismissed = Some(Instant::now());
+    }
+
+    pub(crate) fn tooltip_is_warm(&self) -> bool {
+        const TOOLTIP_WARM_WINDOW: Duration = Duration::from_millis(350);
+        self.tooltip_bounds.is_some()
+            || self
+                .last_tooltip_dismissed
+                .is_some_and(|t| Instant::now().saturating_duration_since(t) < TOOLTIP_WARM_WINDOW)
+    }
+
     fn prepaint_tooltip(&mut self, cx: &mut App) -> Option<AnyElement> {
         // Use indexing instead of iteration to avoid borrowing self for the duration of the loop.
         for tooltip_request_index in (0..self.next_frame.tooltip_requests.len()).rev() {
@@ -4232,22 +4282,60 @@ impl Window {
             let mouse_position = tooltip_request.tooltip.mouse_position;
             let tooltip_size = element.layout_as_root(AvailableSpace::min_size(), self, cx);
 
-            // Lumina: centre the tooltip horizontally on the cursor and drop it below the cursor's
-            // arrow, so it covers neither the hovered control nor its neighbours; flip it above the
-            // cursor when there is no room below, and keep it inside the window.
-            const CURSOR_CLEARANCE: Pixels = px(32.);
-            const GAP_ABOVE: Pixels = px(8.);
+            // Lumina: anchor tooltips tightly to compact controls (buttons, icon pills, chips) so
+            // they sit neatly below/above the hovered control with viewport breathing room, and
+            // fall back to a compact cursor offset for larger elements.
+            const CONTROL_GAP: Pixels = px(6.);
+            const CURSOR_GAP_BELOW: Pixels = px(16.);
+            const CURSOR_GAP_ABOVE: Pixels = px(8.);
+            const EDGE_MARGIN: Pixels = px(8.);
+            const MAX_ANCHOR_WIDTH: Pixels = px(180.);
+            const MAX_ANCHOR_HEIGHT: Pixels = px(56.);
+
             let window_bounds = Bounds {
                 origin: Point::default(),
                 size: self.viewport_size(),
             };
-            let max_x = cmp::max(Pixels::ZERO, window_bounds.right() - tooltip_size.width);
-            let x = (mouse_position.x - tooltip_size.width / 2.).clamp(Pixels::ZERO, max_x);
-            let below = mouse_position.y + CURSOR_CLEARANCE;
-            let y = if below + tooltip_size.height <= window_bounds.bottom() {
-                below
+            let min_x = EDGE_MARGIN;
+            let max_x = cmp::max(min_x, window_bounds.right() - tooltip_size.width - EDGE_MARGIN);
+            let min_y = EDGE_MARGIN;
+            let max_y = cmp::max(min_y, window_bounds.bottom() - tooltip_size.height - EDGE_MARGIN);
+
+            let anchor = tooltip_request
+                .tooltip
+                .source_bounds
+                .as_ref()
+                .map(|bounds| bounds.get())
+                .filter(|bounds| {
+                    !bounds.is_empty()
+                        && bounds.size.width <= MAX_ANCHOR_WIDTH
+                        && bounds.size.height <= MAX_ANCHOR_HEIGHT
+                });
+
+            let (x, y) = if let Some(anchor) = anchor {
+                let x = (anchor.center().x - tooltip_size.width / 2.).clamp(min_x, max_x);
+                let below = anchor.bottom() + CONTROL_GAP;
+                let above = anchor.top() - CONTROL_GAP - tooltip_size.height;
+                let y = if below + tooltip_size.height <= window_bounds.bottom() - EDGE_MARGIN {
+                    below
+                } else if above >= min_y {
+                    above
+                } else {
+                    below.clamp(min_y, max_y)
+                };
+                (x, y)
             } else {
-                cmp::max(Pixels::ZERO, mouse_position.y - GAP_ABOVE - tooltip_size.height)
+                let x = (mouse_position.x - tooltip_size.width / 2.).clamp(min_x, max_x);
+                let below = mouse_position.y + CURSOR_GAP_BELOW;
+                let above = mouse_position.y - CURSOR_GAP_ABOVE - tooltip_size.height;
+                let y = if below + tooltip_size.height <= window_bounds.bottom() - EDGE_MARGIN {
+                    below
+                } else if above >= min_y {
+                    above
+                } else {
+                    below.clamp(min_y, max_y)
+                };
+                (x, y)
             };
             let tooltip_bounds = Bounds::new(point(x, y), tooltip_size);
 
@@ -4258,6 +4346,16 @@ impl Window {
                 (tooltip_request.tooltip.check_visible_and_update)(tooltip_bounds, self, cx);
             if !is_visible {
                 continue;
+            }
+
+            // Enforce the single-tooltip invariant: dismiss any lower-priority requests that were
+            // also active on this frame so they cannot linger or pop back in behind this one.
+            for earlier_index in 0..tooltip_request_index {
+                if let Some(Some(earlier)) = self.next_frame.tooltip_requests.get(earlier_index) {
+                    if let Some(dismiss) = earlier.tooltip.dismiss.as_ref() {
+                        dismiss();
+                    }
+                }
             }
 
             self.with_absolute_element_offset(tooltip_bounds.origin, |window| {
@@ -6139,6 +6237,15 @@ impl Window {
         };
         if self.last_input_modality != old_modality {
             self.refresh();
+        }
+        if matches!(
+            &event,
+            PlatformInput::KeyDown(_) | PlatformInput::MouseExited(_)
+        ) {
+            self.cancel_pending_tooltip();
+            if self.dismiss_active_tooltip() {
+                self.refresh();
+            }
         }
 
         // Handlers may set this to false by calling `stop_propagation`.

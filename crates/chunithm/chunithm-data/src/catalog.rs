@@ -4,9 +4,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::cache::{load_catalog_cache, save_catalog_cache};
 use crate::installation::ChunithmRoots;
-use crate::music::{MusicEntry, scan_music};
-use crate::skills::{SkillEntry, default_skill_catalog, read_skill_sort_order, scan_skills, skill_crop, skill_number};
+use crate::music::{MusicEntry, parse_music_xml_directory};
+use crate::skills::{SkillEntry, read_skill_sort_order, scan_skills, skill_crop, skill_number};
 use crate::xml::{extract_nested_tag, extract_tag, parse_trailing_u32, read_xml_prefix, unescape_xml};
 /// Shortest normalized song title that is searched for among the movies, in bytes.
 const MINIMUM_MOVIE_TITLE_LENGTH: usize = 3;
@@ -88,38 +89,125 @@ pub struct ChunithmCatalog {
 }
 
 impl ChunithmCatalog {
-    /// Scans all option packs in `roots` and merges entries by numeric ID.
+    /// Loads the catalog from the persistent binary disk cache when valid, falling back to a
+    /// parallel scan and populating the cache on a miss.
+    #[must_use]
+    pub fn load_or_scan(roots: &ChunithmRoots) -> Self {
+        if let Some(cached) = load_catalog_cache(roots) {
+            return cached;
+        }
+        let scanned = Self::scan(roots);
+        save_catalog_cache(roots, &scanned);
+        scanned
+    }
+
+    /// Scans all option packs in `roots` in parallel and overwrites the persistent disk cache.
+    #[must_use]
+    pub fn rescan(roots: &ChunithmRoots) -> Self {
+        let scanned = Self::scan(roots);
+        save_catalog_cache(roots, &scanned);
+        scanned
+    }
+
+    /// Scans all option packs in `roots` in parallel and merges entries by numeric ID.
     #[must_use]
     pub fn scan(roots: &ChunithmRoots) -> Self {
+        let threads = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(4)
+            .clamp(1, 16);
+
+        let collect_dirs = |subdir: &str| -> Vec<(usize, PathBuf)> {
+            let mut out = Vec::new();
+            for (pack_index, pack) in roots.packs.iter().enumerate() {
+                let Ok(entries) = std::fs::read_dir(pack.join(subdir)) else { continue };
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        out.push((pack_index, p));
+                    }
+                }
+            }
+            out
+        };
+
+        // Run the major categories concurrently on separate worker threads; within the massive
+        // trophy/chara/music categories, fan out across CPU cores.
         let mut stages: BTreeMap<u32, StageEntry> = BTreeMap::new();
         let mut frames: BTreeMap<u32, ImageEntry> = BTreeMap::new();
         let mut nameplates: BTreeMap<u32, ImageEntry> = BTreeMap::new();
         let mut field_walls: BTreeMap<u32, ImageEntry> = BTreeMap::new();
-        let mut trophies: BTreeMap<u32, TrophyEntry> = BTreeMap::new();
-        let mut characters: BTreeMap<u32, CharacterEntry> = BTreeMap::new();
         let mut skills_map: BTreeMap<u32, SkillEntry> = BTreeMap::new();
         let mut skill_sort_order: Vec<u32> = Vec::new();
-        let mut music: BTreeMap<u32, MusicEntry> = BTreeMap::new();
         let mut movies: BTreeMap<u32, MovieEntry> = BTreeMap::new();
 
-        for pack in &roots.packs {
-            scan_stages(pack, &mut stages);
-            scan_images(pack, "frame", "Frame.xml", &mut frames);
-            scan_images(pack, "namePlate", "NamePlate.xml", &mut nameplates);
-            scan_images(pack, "ddsFieldWall", "DDSFieldWall.xml", &mut field_walls);
-            scan_trophies(pack, &mut trophies);
-            scan_characters(pack, &mut characters);
-            scan_skills(pack, &mut skills_map);
-            if let Some(order) = read_skill_sort_order(pack) {
+        let trophy_dirs = collect_dirs("trophy");
+        let chara_dirs = collect_dirs("chara");
+        let music_dirs = collect_dirs("music");
+        let nameplate_dirs = collect_dirs("namePlate");
+
+        let (trophy_entries, chara_entries, music_entries, nameplate_entries) = std::thread::scope(|scope| {
+            let h_small = scope.spawn(|| {
+                let mut st = BTreeMap::new();
+                let mut fr = BTreeMap::new();
+                let mut fw = BTreeMap::new();
+                let mut sk = BTreeMap::new();
+                let mut order = Vec::new();
+                let mut mv = BTreeMap::new();
+                for pack in &roots.packs {
+                    scan_stages(pack, &mut st);
+                    scan_images(pack, "frame", "Frame.xml", &mut fr);
+                    scan_images(pack, "ddsFieldWall", "DDSFieldWall.xml", &mut fw);
+                    scan_skills(pack, &mut sk);
+                    if let Some(o) = read_skill_sort_order(pack) {
+                        order = o;
+                    }
+                    scan_movies(pack, &mut mv);
+                }
+                (st, fr, fw, sk, order, mv)
+            });
+
+            let t_parsed = parallel_parse(&trophy_dirs, threads, |p| {
+                parse_trophy_dir(p).map(|e| (e.number, e))
+            });
+            let c_parsed = parallel_parse(&chara_dirs, threads, |p| {
+                parse_character_dir(p).map(|e| (e.number, e))
+            });
+            let m_parsed = parallel_parse(&music_dirs, threads, |p| {
+                parse_music_xml_directory(p).map(|e| (e.number, e))
+            });
+            let np_parsed = parallel_parse(&nameplate_dirs, threads, |p| {
+                parse_image_dir(p, "NamePlate.xml").map(|e| (e.number, e))
+            });
+
+            if let Ok((st, fr, fw, sk, order, mv)) = h_small.join() {
+                stages = st;
+                frames = fr;
+                field_walls = fw;
+                skills_map = sk;
                 skill_sort_order = order;
+                movies = mv;
             }
-            scan_music(pack, &mut music);
-            scan_movies(pack, &mut movies);
+            (t_parsed, c_parsed, m_parsed, np_parsed)
+        });
+
+        let mut trophies: BTreeMap<u32, TrophyEntry> = BTreeMap::new();
+        for (_, number, entry) in trophy_entries {
+            trophies.insert(number, entry);
+        }
+        let mut characters: BTreeMap<u32, CharacterEntry> = BTreeMap::new();
+        for (_, number, entry) in chara_entries {
+            characters.insert(number, entry);
+        }
+        let mut music: BTreeMap<u32, MusicEntry> = BTreeMap::new();
+        for (_, number, entry) in music_entries {
+            music.insert(number, entry);
+        }
+        for (_, number, entry) in nameplate_entries {
+            nameplates.insert(number, entry);
         }
 
-        let skills = if skills_map.is_empty() {
-            default_skill_catalog()
-        } else {
+        let skills = {
             let mut ordered = Vec::with_capacity(skills_map.len());
             for id in skill_sort_order {
                 if let Some(entry) = skills_map.remove(&id) {
@@ -268,6 +356,44 @@ impl ChunithmCatalog {
     }
 }
 
+fn parallel_parse<T: Send>(
+    items: &[(usize, PathBuf)],
+    threads: usize,
+    parse: impl Fn(&Path) -> Option<(u32, T)> + Sync,
+) -> Vec<(usize, u32, T)> {
+    if items.len() <= 32 || threads <= 1 {
+        return items
+            .iter()
+            .filter_map(|(pi, p)| parse(p).map(|(n, e)| (*pi, n, e)))
+            .collect();
+    }
+    let chunk_size = items.len().div_ceil(threads);
+    let mut merged = Vec::with_capacity(items.len());
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .chunks(chunk_size)
+            .map(|chunk| {
+                let parse = &parse;
+                scope.spawn(move || {
+                    let mut local = Vec::with_capacity(chunk.len());
+                    for (pi, p) in chunk {
+                        if let Some((n, e)) = parse(p) {
+                            local.push((*pi, n, e));
+                        }
+                    }
+                    local
+                })
+            })
+            .collect();
+        for handle in handles {
+            if let Ok(local) = handle.join() {
+                merged.extend(local);
+            }
+        }
+    });
+    merged
+}
+
 fn scan_stages(pack: &Path, out: &mut BTreeMap<u32, StageEntry>) {
     let directory = pack.join("stage");
     let Ok(entries) = std::fs::read_dir(directory) else { return };
@@ -307,6 +433,24 @@ fn scan_stages(pack: &Path, out: &mut BTreeMap<u32, StageEntry>) {
     }
 }
 
+fn parse_image_dir(item_directory: &Path, xml_file: &str) -> Option<ImageEntry> {
+    let xml = read_xml_prefix(&item_directory.join(xml_file), xml_prefix::IMAGE_ITEM)?;
+    if extract_tag(&xml, "disableFlag") == Some("true") {
+        return None;
+    }
+    let id = extract_tag(&xml, "dataName").filter(|s| !s.is_empty())?;
+    let image_relative = extract_nested_tag(&xml, "image", "path").filter(|s| !s.is_empty())?;
+    let image_path = item_directory.join(image_relative);
+    if !image_path.is_file() {
+        return None;
+    }
+    let number = extract_nested_tag(&xml, "name", "id")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or_else(|| parse_trailing_u32(id));
+    let name = unescape_xml(extract_nested_tag(&xml, "name", "str").filter(|s| !s.is_empty()).unwrap_or(id));
+    Some(ImageEntry { id: id.to_owned(), number, name, image_path })
+}
+
 fn scan_images(pack: &Path, subdir: &str, xml_file: &str, out: &mut BTreeMap<u32, ImageEntry>) {
     let directory = pack.join(subdir);
     let Ok(entries) = std::fs::read_dir(directory) else { return };
@@ -315,79 +459,49 @@ fn scan_images(pack: &Path, subdir: &str, xml_file: &str, out: &mut BTreeMap<u32
         if !item_directory.is_dir() {
             continue;
         }
-        let Some(xml) = read_xml_prefix(&item_directory.join(xml_file), xml_prefix::IMAGE_ITEM) else { continue };
-        if extract_tag(&xml, "disableFlag") == Some("true") {
-            continue;
+        if let Some(image) = parse_image_dir(&item_directory, xml_file) {
+            out.insert(image.number, image);
         }
-        let Some(id) = extract_tag(&xml, "dataName").filter(|s| !s.is_empty()) else { continue };
-        let Some(image_relative) = extract_nested_tag(&xml, "image", "path").filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let image_path = item_directory.join(image_relative);
-        if !image_path.is_file() {
-            continue;
-        }
-        let number = extract_nested_tag(&xml, "name", "id")
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or_else(|| parse_trailing_u32(id));
-        let name = unescape_xml(extract_nested_tag(&xml, "name", "str").filter(|s| !s.is_empty()).unwrap_or(id));
-        out.insert(number, ImageEntry { id: id.to_owned(), number, name, image_path });
     }
 }
 
-fn scan_trophies(pack: &Path, out: &mut BTreeMap<u32, TrophyEntry>) {
-    let directory = pack.join("trophy");
-    let Ok(entries) = std::fs::read_dir(directory) else { return };
-    for entry in entries.flatten() {
-        let item_directory = entry.path();
-        if !item_directory.is_dir() {
-            continue;
-        }
-        let Some(xml) = read_xml_prefix(&item_directory.join("Trophy.xml"), xml_prefix::TROPHY) else { continue };
-        if extract_tag(&xml, "disableFlag") == Some("true") {
-            continue;
-        }
-        let Some(id) = extract_tag(&xml, "dataName").filter(|s| !s.is_empty()) else { continue };
-        let number = extract_nested_tag(&xml, "name", "id")
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or_else(|| parse_trailing_u32(id));
-        let name = unescape_xml(extract_nested_tag(&xml, "name", "str").filter(|s| !s.is_empty()).unwrap_or(id));
-        let rare_type = extract_tag(&xml, "rareType")
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(0);
-        let image_path = extract_nested_tag(&xml, "image", "path")
-            .filter(|s| !s.is_empty())
-            .map(|relative| item_directory.join(relative))
-            .filter(|p| p.is_file());
-        out.insert(number, TrophyEntry { id: id.to_owned(), number, name, rare_type, image_path });
+fn parse_trophy_dir(item_directory: &Path) -> Option<TrophyEntry> {
+    let xml = read_xml_prefix(&item_directory.join("Trophy.xml"), xml_prefix::TROPHY)?;
+    if extract_tag(&xml, "disableFlag") == Some("true") {
+        return None;
     }
+    let id = extract_tag(&xml, "dataName").filter(|s| !s.is_empty())?;
+    let number = extract_nested_tag(&xml, "name", "id")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or_else(|| parse_trailing_u32(id));
+    let name = unescape_xml(extract_nested_tag(&xml, "name", "str").filter(|s| !s.is_empty()).unwrap_or(id));
+    let rare_type = extract_tag(&xml, "rareType")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let image_path = extract_nested_tag(&xml, "image", "path")
+        .filter(|s| !s.is_empty())
+        .map(|relative| item_directory.join(relative))
+        .filter(|p| p.is_file());
+    Some(TrophyEntry { id: id.to_owned(), number, name, rare_type, image_path })
 }
 
-fn scan_characters(pack: &Path, out: &mut BTreeMap<u32, CharacterEntry>) {
-    let directory = pack.join("chara");
-    let Ok(entries) = std::fs::read_dir(directory) else { return };
-    for entry in entries.flatten() {
-        let item_directory = entry.path();
-        if !item_directory.is_dir() {
-            continue;
-        }
-        let Some(xml) = read_xml_prefix(&item_directory.join("Chara.xml"), xml_prefix::CHARACTER) else { continue };
-        if extract_tag(&xml, "disableFlag") == Some("true") {
-            continue;
-        }
-        let Some(id) = extract_tag(&xml, "dataName").filter(|s| !s.is_empty()) else { continue };
-        let number = extract_nested_tag(&xml, "name", "id")
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or_else(|| parse_trailing_u32(id));
-        let name = unescape_xml(extract_nested_tag(&xml, "name", "str").filter(|s| !s.is_empty()).unwrap_or(id));
-        let dds_image_id = extract_nested_tag(&xml, "defaultImages", "id")
-            .and_then(|s| s.parse::<i32>().ok())
-            .unwrap_or(-1);
-        if dds_image_id < 0 {
-            continue;
-        }
-        out.insert(number, CharacterEntry { id: id.to_owned(), number, name, dds_image_id });
+fn parse_character_dir(item_directory: &Path) -> Option<CharacterEntry> {
+    let xml = read_xml_prefix(&item_directory.join("Chara.xml"), xml_prefix::CHARACTER)?;
+    if extract_tag(&xml, "disableFlag") == Some("true") {
+        return None;
     }
+    let id = extract_tag(&xml, "dataName").filter(|s| !s.is_empty())?;
+    let number = extract_nested_tag(&xml, "name", "id")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or_else(|| parse_trailing_u32(id));
+    let name = unescape_xml(extract_nested_tag(&xml, "name", "str").filter(|s| !s.is_empty()).unwrap_or(id));
+    let dds_image_id = extract_nested_tag(&xml, "defaultImages", "id")
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(-1);
+    if dds_image_id < 0 {
+        return None;
+    }
+    Some(CharacterEntry { id: id.to_owned(), number, name, dds_image_id })
 }
 
 fn scan_movies(pack: &Path, out: &mut BTreeMap<u32, MovieEntry>) {

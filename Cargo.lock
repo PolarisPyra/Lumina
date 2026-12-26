@@ -3156,7 +3156,6 @@ dependencies = [
  "gpui-pre",
  "lumina-graphics",
  "lumina-play-settings",
- "umiguri-rendering",
 ]
 
 [[package]]

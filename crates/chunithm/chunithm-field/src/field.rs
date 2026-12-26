@@ -1,14 +1,14 @@
 //! Notefield, divider lines, measure lines, judgment line, touch beams and field wall.
 
 use chunithm_fumen::playback::CompiledChart;
-use chunithm_play::{PlaySession, LaneGlowKind};
-use chunithm_play::input::{InputState, LANE_COUNT};
+use chunithm_play::PlaySession;
+use chunithm_play::input::LANE_COUNT;
 use chunithm_acroarts::{paint_notefield_scene, paint_svo_model_at, paint_effect_instance_tagged};
 use crate::assets::hit_effect_scenes::ChunithmEffectPack;
 use crate::assets::note_models::ChunithmNoteModels;
 use crate::assets::playfield_textures::ChunithmPlayfieldTexture;
 use crate::assets::stage::LoadedStage;
-use lumina_graphics::camera::{FIELD_LANE_WIDTH, lane_center_x, lane_left_x};
+use lumina_graphics::camera::{lane_center_x, lane_left_x};
 use lumina_graphics::dds::WrapMode;
 use lumina_graphics::raster::{BlendMode, Framebuffer, GpuTexture, Vertex};
 use lumina_play_settings::{FieldLineColor, PlaySettings};
@@ -65,15 +65,6 @@ const KEY_BEAM_HELD_ELAPSED_SECONDS: f32 = 0.0499;
 
 /// The white touch beam in `CHU_EF_Tap_KeyBeam_v10.afb` (`node[5]`).
 const KEY_BEAM_TOUCH_TAG: i32 = 140;
-
-/// The plain lane glow of a pressed key.
-mod lane_glow {
-    pub(super) const ALPHA: f32 = 0.5;
-    /// Playfield Z of the end toward the player, where the glow has its full alpha.
-    pub(super) const NEAR_Z: f32 = 90.0;
-    /// Playfield Z of the far end, where the glow has faded out.
-    pub(super) const FAR_Z: f32 = -960.0;
-}
 
 /// `chusanApp.exe:0x00d810d0`: the CHUNITHM wall quad is `x = ±36`, `y = 0..54` cabinet units
 /// (`16` Lumina units each). Its top edge is above the camera eye, so it hides all that is behind.
@@ -149,7 +140,7 @@ pub(crate) fn paint_chunithm_field_lines(
     let z_far = CHUNITHM_FIELD_Z_FAR.max((-wall_progress * CHUNITHM_FIELD_Z_SPAN) as f32);
     for i in 0..=divisions {
         let x = lane_left_x(i as f64 * step) as f32;
-        framebuffer.draw_field_line_aa(x, half_width, z_far, CHUNITHM_FIELD_Z_NEAR, texture);
+        framebuffer.draw_field_line_aa(x, half_width, z_far, CHUNITHM_FIELD_Z_NEAR, &texture);
     }
     true
 }
@@ -281,42 +272,6 @@ pub(crate) fn paint_chunithm_touch_keybeams(
             Some(KEY_BEAM_TOUCH_TAG),
             None,
         );
-    }
-}
-
-pub(crate) fn paint_lane_glows(framebuffer: &mut Framebuffer, engine: &PlaySession, input: &InputState) {
-    // Active key touch glow beams (Z `[-960, +90]`), drawn while the hit effect scenes are switched off.
-    // Suppressed on lanes covered by an active ground HOLD/SLIDE sustain (`active_ground_long_lanes`),
-    // matching `chusanApp.exe:0x00b5a610..0x00b5a632` (`KeyBeamManager::update`).
-    for lane in 0..LANE_COUNT {
-        if (engine.active_ground_long_lanes & (1u16 << lane)) != 0 {
-            continue;
-        }
-        let x0 = lane_left_x(lane as f64) as f32;
-        let x1 = x0 + FIELD_LANE_WIDTH as f32;
-        let held = input.lane_held(lane);
-        let glow = engine.lane_glows[lane];
-        let (r, g, b, alpha, z_near) = match glow.kind {
-            LaneGlowKind::Touch => {
-                // 50ms ramp-in, pure white `[1.0, 1.0, 1.0, 0.5]` held while finger is pressed.
-                let ramp = (glow.age as f32 / TOUCH_FADE_IN_SECONDS).clamp(0.0, 1.0);
-                (1.0, 1.0, 1.0, lane_glow::ALPHA * ramp, lane_glow::NEAR_Z)
-            }
-            _ if held => (1.0, 1.0, 1.0, lane_glow::ALPHA, lane_glow::NEAR_Z),
-            _ => continue,
-        };
-        if alpha <= SMALLEST_VISIBLE_ALPHA {
-            continue;
-        }
-        let near_c = [r, g, b, alpha];
-        let far_c = [r, g, b, 0.0];
-        let quad = [
-            Vertex::with_color([x0, 0.0, lane_glow::FAR_Z], [0.0, 0.0], far_c),
-            Vertex::with_color([x1, 0.0, lane_glow::FAR_Z], [1.0, 0.0], far_c),
-            Vertex::with_color([x1, 0.0, z_near], [1.0, 1.0], near_c),
-            Vertex::with_color([x0, 0.0, z_near], [0.0, 1.0], near_c),
-        ];
-        framebuffer.draw_quad_solid(quad, BlendMode::Additive);
     }
 }
 

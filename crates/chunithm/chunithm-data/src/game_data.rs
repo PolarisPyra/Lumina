@@ -24,16 +24,34 @@ struct CachedFolder {
 static CACHE: Mutex<Option<CachedFolder>> = Mutex::new(None);
 
 impl GameData {
-    /// Scans the game folder `folder`; `None` when it holds no CHUNITHM data.
+    /// Opens `folder`, reusing the persistent disk cache for the catalog when up to date.
+    /// Returns `None` when `folder` holds no CHUNITHM data.
     #[must_use]
     pub fn open(folder: &Path) -> Option<Self> {
         let roots = resolve_chunithm_roots(folder)?;
-        let catalog = Arc::new(ChunithmCatalog::scan(&roots));
-        let database = Arc::new(ChunithmDatabase::load(&roots));
+        let (catalog, database) = std::thread::scope(|scope| {
+            let db_handle = scope.spawn(|| Arc::new(ChunithmDatabase::load(&roots)));
+            let catalog = Arc::new(ChunithmCatalog::load_or_scan(&roots));
+            let database = db_handle.join().unwrap_or_else(|_| Arc::new(ChunithmDatabase::load(&roots)));
+            (catalog, database)
+        });
         Some(Self { roots, catalog, database })
     }
 
-    /// The data of `folder`, scanned on the first call and whenever the folder changes.
+    /// Forces a fresh parallel scan of `folder` and updates the persistent disk cache.
+    #[must_use]
+    pub fn open_fresh(folder: &Path) -> Option<Self> {
+        let roots = resolve_chunithm_roots(folder)?;
+        let (catalog, database) = std::thread::scope(|scope| {
+            let db_handle = scope.spawn(|| Arc::new(ChunithmDatabase::load(&roots)));
+            let catalog = Arc::new(ChunithmCatalog::rescan(&roots));
+            let database = db_handle.join().unwrap_or_else(|_| Arc::new(ChunithmDatabase::load(&roots)));
+            (catalog, database)
+        });
+        Some(Self { roots, catalog, database })
+    }
+
+    /// The data of `folder`, loaded from cache on the first call and whenever the folder changes.
     #[must_use]
     pub fn for_folder(folder: &str) -> Option<Arc<Self>> {
         let folder = folder.trim();
@@ -45,13 +63,17 @@ impl GameData {
         {
             return cached.data.clone();
         }
-        Self::rescan(folder)
+        let data = Self::open(Path::new(folder)).map(Arc::new);
+        *CACHE.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(CachedFolder { folder: folder.to_owned(), data: data.clone() });
+        data
     }
 
-    /// Scans `folder` again and replaces the cached data; an empty `folder` clears it.
+    /// Scans `folder` again (bypassing the disk cache) and replaces the cached data; an empty
+    /// `folder` clears it.
     pub fn rescan(folder: &str) -> Option<Arc<Self>> {
         let folder = folder.trim();
-        let data = if folder.is_empty() { None } else { Self::open(Path::new(folder)).map(Arc::new) };
+        let data = if folder.is_empty() { None } else { Self::open_fresh(Path::new(folder)).map(Arc::new) };
         *CACHE.lock().unwrap_or_else(PoisonError::into_inner) =
             (!folder.is_empty()).then(|| CachedFolder { folder: folder.to_owned(), data: data.clone() });
         data

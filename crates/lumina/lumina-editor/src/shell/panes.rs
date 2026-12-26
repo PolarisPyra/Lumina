@@ -1968,8 +1968,9 @@ impl Shell {
             };
             let level = &self.chart.metadata.play_level;
             let key = chunithm_data::profile::ChunithmProfile::chart_key(title, difficulty_index, level);
-            let pack =
-                chunithm_field::get_or_load_pack(&self.settings.umiguri.chunithm_data_directory);
+            let pack = chunithm_field::try_get_loaded_pack(
+                &self.settings.umiguri.chunithm_data_directory,
+            );
             let cc = pack
                 .as_deref()
                 .and_then(|p| {
@@ -2473,8 +2474,9 @@ impl Shell {
             .flatten();
 
         let missing_chunithm_data = self.game == Game::Chunithm
-            && chunithm_field::get_or_load_pack(&self.settings.umiguri.chunithm_data_directory)
-                .is_none();
+            && !chunithm_field::has_valid_data_directory(
+                &self.settings.umiguri.chunithm_data_directory,
+            );
 
         let game = if missing_chunithm_data {
             let configured = self.settings.umiguri.chunithm_data_directory.trim();

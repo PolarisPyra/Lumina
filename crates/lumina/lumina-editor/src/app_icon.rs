@@ -27,9 +27,13 @@ const PNGS: [(u32, &[u8]); 6] = [
 #[cfg(target_os = "linux")]
 const X11_ICON: usize = 3;
 
-/// The window icon pixels for X11; `None` elsewhere, where the platform finds the icon itself.
+/// The window icon pixels for X11; `None` on Wayland and non-Linux platforms, where the compositor
+/// resolves the icon by app id without decoding PNG pixels on startup.
 #[cfg(target_os = "linux")]
 pub(crate) fn window_icon() -> Option<Arc<image::RgbaImage>> {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty()) {
+        return None;
+    }
     // 64 px: large enough for task switchers, small enough for the X11 property.
     let (_, png) = PNGS[X11_ICON];
     match image::load_from_memory_with_format(png, image::ImageFormat::Png) {
